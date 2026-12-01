@@ -3,7 +3,7 @@ pub enum Error {
 	Unimplemented,
 	NotFound,
 	PermissionDenied,
-	IO,
+	IO(std::io::Error),
 }
 
 impl From<std::io::Error> for Error {
@@ -11,7 +11,7 @@ impl From<std::io::Error> for Error {
 		match err.kind() {
 			std::io::ErrorKind::NotFound => Error::NotFound,
 			std::io::ErrorKind::PermissionDenied => Error::PermissionDenied,
-			_ => Error::IO,
+			_ => Error::IO(err),
 		}
 	}
 }

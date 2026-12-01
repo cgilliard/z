@@ -156,6 +156,7 @@ mod test {
 		let mut f = OpenOptions::new().read(true).open(path).unwrap();
 		let mut s = String::new();
 		let r = f.read_to_string(&mut s).unwrap();
+                assert_eq!(r, 30);
                 let (header, msg) = s.split_once("] ").expect("missing '] ' delimiter");
                 assert_eq!(header.len(), 24); // header's len is fixed 24 bytes
 		assert_eq!(msg, "abc\n"); // our messgage
