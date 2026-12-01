@@ -1,0 +1,14 @@
+[package]
+name = "tabminer"
+version = "0.1.0"
+edition = "2024"
+
+[features]
+dev = []
+
+# No dependencies: the standard library and nothing else.
+[dependencies]
+
+[profile.release]
+codegen-units = 1
+lto = true
