@@ -9,7 +9,9 @@ fn now_millis() -> u64 {
 	SystemTime::now()
 		.duration_since(UNIX_EPOCH)
 		.expect("System clock is before 1970")
-		.as_millis().try_into().unwrap()
+		.as_millis()
+		.try_into()
+		.unwrap()
 }
 
 #[derive(Default, Debug)]
@@ -97,7 +99,7 @@ impl Logger {
 		let now = now_millis();
 		let mut s = String::with_capacity(1024);
 		s.push_str(&Moment::of(now).header());
-                s.push(' ');
+		s.push(' ');
 		s.push_str(msg);
 		s.push('\n');
 		s
@@ -156,9 +158,9 @@ mod test {
 		let mut f = OpenOptions::new().read(true).open(path).unwrap();
 		let mut s = String::new();
 		let r = f.read_to_string(&mut s).unwrap();
-                assert_eq!(r, 30);
-                let (header, msg) = s.split_once("] ").expect("missing '] ' delimiter");
-                assert_eq!(header.len(), 24); // header's len is fixed 24 bytes
+		assert_eq!(r, 30);
+		let (header, msg) = s.split_once("] ").expect("missing '] ' delimiter");
+		assert_eq!(header.len(), 24); // header's len is fixed 24 bytes
 		assert_eq!(msg, "abc\n"); // our messgage
 		let _ = fs::remove_dir_all(&dir);
 	}
