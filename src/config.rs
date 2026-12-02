@@ -2,11 +2,14 @@ use crate::error::Error;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
-	pub main_log: PathBuf,
-	pub stat_log: PathBuf,
-	pub request_log: PathBuf,
+	/// The directory the logs go in; `None` when the command line does not say.
+	pub logs_path: Option<PathBuf>,
+	/// Where each log is written; `None` when the command line does not say.
+	pub main_log: Option<PathBuf>,
+	pub stat_log: Option<PathBuf>,
+	pub request_log: Option<PathBuf>,
 	/// Milliseconds a log may be written to before it is rotated; 0 is never.
 	pub main_log_max_age: u64,
 	pub stat_log_max_age: u64,
@@ -16,23 +19,6 @@ pub struct NodeConfig {
 	pub stat_log_max_size: u64,
 	pub request_log_max_size: u64,
 	pub no_mine: bool,
-}
-
-impl Default for NodeConfig {
-	fn default() -> Self {
-		Self {
-			main_log: PathBuf::from("main.log"),
-			stat_log: PathBuf::from("stat.log"),
-			request_log: PathBuf::from("request.log"),
-			main_log_max_age: 0,
-			stat_log_max_age: 0,
-			request_log_max_age: 0,
-			main_log_max_size: 0,
-			stat_log_max_size: 0,
-			request_log_max_size: 0,
-			no_mine: false,
-		}
-	}
 }
 
 /// The value that follows the flag `name`.
@@ -67,9 +53,10 @@ impl NodeConfig {
 		while let Some(arg) = args.next() {
 			let a = &mut args;
 			match arg.to_str() {
-				Some("--main-log") => config.main_log = path(a, "--main-log")?,
-				Some("--stat-log") => config.stat_log = path(a, "--stat-log")?,
-				Some("--request-log") => config.request_log = path(a, "--request-log")?,
+				Some("--logs-path") => config.logs_path = Some(path(a, "--logs-path")?),
+				Some("--main-log") => config.main_log = Some(path(a, "--main-log")?),
+				Some("--stat-log") => config.stat_log = Some(path(a, "--stat-log")?),
+				Some("--request-log") => config.request_log = Some(path(a, "--request-log")?),
 				Some("--main-log-max-age") => {
 					config.main_log_max_age = number(a, "--main-log-max-age")?
 				}
@@ -111,9 +98,9 @@ mod test {
 	fn config_defaults() {
 		let c = parse(&[]).unwrap();
 		assert_eq!(c, NodeConfig::default());
-		assert_eq!(c.main_log, PathBuf::from("main.log"));
-		assert_eq!(c.stat_log, PathBuf::from("stat.log"));
-		assert_eq!(c.request_log, PathBuf::from("request.log"));
+		assert_eq!(c.main_log, None);
+		assert_eq!(c.stat_log, None);
+		assert_eq!(c.request_log, None);
 		assert!(!c.no_mine);
 	}
 
@@ -129,23 +116,35 @@ mod test {
 			"/tmp/r.log",
 		])
 		.unwrap();
-		assert_eq!(c.main_log, PathBuf::from("/tmp/m.log"));
-		assert_eq!(c.stat_log, PathBuf::from("/tmp/s.log"));
-		assert_eq!(c.request_log, PathBuf::from("/tmp/r.log"));
+		assert_eq!(c.main_log, Some(PathBuf::from("/tmp/m.log")));
+		assert_eq!(c.stat_log, Some(PathBuf::from("/tmp/s.log")));
+		assert_eq!(c.request_log, Some(PathBuf::from("/tmp/r.log")));
 		assert!(c.no_mine);
 	}
 
 	#[test]
 	fn config_partial() {
 		let c = parse(&["--stat-log", "s.log"]).unwrap();
-		assert_eq!(c.stat_log, PathBuf::from("s.log"));
-		assert_eq!(c.main_log, NodeConfig::default().main_log);
+		assert_eq!(c.stat_log, Some(PathBuf::from("s.log")));
+		assert_eq!(c.main_log, None);
+		assert_eq!(c.request_log, None);
 	}
 
 	#[test]
 	fn config_missing_value() {
 		let r = parse(&["--main-log"]);
 		assert!(matches!(r, Err(Error::MissingValue("--main-log"))));
+	}
+
+	#[test]
+	fn config_logs_path() {
+		let c = parse(&[]).unwrap();
+		assert_eq!(c.logs_path, None);
+		let c = parse(&["--logs-path", "/var/log/tabminer"]).unwrap();
+		assert_eq!(c.logs_path, Some(PathBuf::from("/var/log/tabminer")));
+		assert_eq!(c.main_log, None);
+		let r = parse(&["--logs-path"]);
+		assert!(matches!(r, Err(Error::MissingValue("--logs-path"))));
 	}
 
 	#[test]
