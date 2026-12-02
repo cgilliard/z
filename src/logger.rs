@@ -18,7 +18,7 @@ fn now_millis() -> u64 {
 pub struct Config {
 	pub max_age: u64,
 	pub max_size: u64,
-	path: PathBuf,
+	pub path: PathBuf,
 }
 
 pub struct Moment {
