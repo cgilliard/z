@@ -2,6 +2,7 @@ use crate::config::NodeConfig;
 use crate::display;
 use crate::error::Error;
 use crate::logger::{Config, Logger};
+use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 
 /// The line of dashes that sets the configuration apart in the main log.
@@ -27,8 +28,16 @@ impl Server {
 		}
 	}
 
-	/// Starts the node: opens the main log and writes the configuration to it.
+	/// Starts the node and runs it: opens the main log and the listener,
+	/// and then waits on the listener for ever. It returns only on an error.
 	pub fn start(&mut self) -> Result<(), Error> {
+		let listener = self.open()?;
+		self.run(&listener)
+	}
+
+	/// Opens the main log, writes the configuration to it, and opens the
+	/// listener: a UDP socket at the address and port of the configuration.
+	fn open(&mut self) -> Result<UdpSocket, Error> {
 		let mut main_log = Logger::logger(Config {
 			path: self.config.main_log_path(&self.logs_path),
 			max_age: self.config.main_log_max_age,
@@ -38,9 +47,20 @@ impl Server {
 		main_log.log_all_no_header(SPACER)?;
 		self.log_config(&mut main_log)?;
 		main_log.log_all_no_header(SPACER)?;
+		let addr = self.config.listener;
+		let listener = UdpSocket::bind(addr).map_err(|err| Error::Listen(addr, err))?;
 		main_log.log_all("Server is ready!")?;
 		self.main_log = Some(main_log);
-		Ok(())
+		Ok(listener)
+	}
+
+	/// Waits on `listener` for ever.
+	// TODO: what is received is read and dropped.
+	fn run(&mut self, listener: &UdpSocket) -> Result<(), Error> {
+		let mut datagram = [0u8; 65_535];
+		loop {
+			listener.recv_from(&mut datagram)?;
+		}
 	}
 
 	/// Each setting by its name, as it is written to the log: a path as it
@@ -70,6 +90,7 @@ impl Server {
 			("request_log", quoted(&c.request_log_path(dir))),
 			("request_log_max_age", max_age(c.request_log_max_age)),
 			("request_log_max_size", max_size(c.request_log_max_size)),
+			("listener", c.listener.to_string()),
 			("no_mine", c.no_mine.to_string()),
 		]
 	}
@@ -101,7 +122,9 @@ impl Server {
 #[cfg(test)]
 mod test {
 	use crate::config::NodeConfig;
+	use crate::error::Error;
 	use crate::server::Server;
+	use std::net::UdpSocket;
 	use std::path::{Path, PathBuf};
 	use std::{env, fs};
 
@@ -127,19 +150,24 @@ mod test {
 		config.request_log_max_age = 0;
 		config.request_log_max_size = 0;
 		config.no_mine = true;
+		// Port 0 is any port that is free.
+		config.listener = "127.0.0.1:0".parse().unwrap();
 		let mut server = Server::new(config, dir.clone());
-		server.start().unwrap();
+		let listener = server.open().unwrap();
+		let addr = listener.local_addr().unwrap();
+		assert!(addr.ip().is_loopback());
+		assert_ne!(addr.port(), 0);
 		assert!(server.main_log.is_some());
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 15);
+		assert_eq!(lines.len(), 16);
 		assert!(lines[0].ends_with("] Server is starting up..."));
-		assert!(lines[14].ends_with("] Server is ready!"));
+		assert!(lines[15].ends_with("] Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[13], "-".repeat(100));
+		assert_eq!(lines[14], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -165,7 +193,7 @@ mod test {
 		assert!(has(String::from("] stat_log_max_size:    1 MiB")));
 		assert!(has(String::from("] no_mine:              true")));
 		// After a header of 26 bytes and a name padded to 21, with a space.
-		for line in &lines[2..13] {
+		for line in &lines[2..14] {
 			assert_eq!(line.as_bytes()[47], b' ');
 			assert_ne!(line.as_bytes()[48], b' ');
 		}
@@ -188,8 +216,9 @@ mod test {
 		let mut config = NodeConfig::default();
 		config.main_log = Some(dir.join("mine.log"));
 		config.request_log = Some(dir.join("elsewhere").join("request.log"));
+		config.listener = "127.0.0.1:0".parse().unwrap();
 		let mut server = Server::new(config, logs.clone());
-		server.start().unwrap();
+		server.open().unwrap();
 
 		let s = fs::read_to_string(dir.join("mine.log")).unwrap();
 		let has = |text: String| s.lines().any(|l| l.ends_with(&text));
@@ -201,6 +230,35 @@ mod test {
 			dir.join("elsewhere").join("request.log").display()
 		)));
 		assert!(!logs.join("main.log").exists());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_listens() {
+		let dir = env::temp_dir().join("server_listens");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+
+		let mut config = NodeConfig::default();
+		config.listener = "127.0.0.1:0".parse().unwrap();
+		let mut server = Server::new(config.clone(), dir.clone());
+		let listener = server.open().unwrap();
+		let addr = listener.local_addr().unwrap();
+
+		// What is sent to the address reaches the listener.
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender.send_to(b"hello", addr).unwrap();
+		let mut datagram = [0u8; 16];
+		let (len, from) = listener.recv_from(&mut datagram).unwrap();
+		assert_eq!(&datagram[..len], b"hello");
+		assert_eq!(from, sender.local_addr().unwrap());
+
+		// An address that is taken cannot be listened on again.
+		config.listener = addr;
+		let mut second = Server::new(config, dir.clone());
+		let r = second.open();
+		assert!(matches!(r, Err(Error::Listen(a, _)) if a == addr));
+		assert!(second.main_log.is_none());
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

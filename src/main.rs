@@ -58,6 +58,9 @@ fn main() -> ExitCode {
 				Error::NoDirectory(flag, dir) => {
 					eprintln!("tabminer: {}: no such directory '{}'", flag, dir.display())
 				}
+				Error::Listen(addr, err) => {
+					eprintln!("tabminer: cannot listen on udp {}: {}", addr, err)
+				}
 				Error::NoHome => {
 					eprintln!("tabminer: HOME is not set; give the directory with --logs-path")
 				}

@@ -14,6 +14,8 @@ pub enum Error {
 	NoDirectory(&'static str, std::path::PathBuf),
 	/// The home directory of the user is not known: `HOME` is not set.
 	NoHome,
+	/// The UDP address the node could not listen on, and why.
+	Listen(std::net::SocketAddr, std::io::Error),
 	/// Not a failure: the command line asks for the help message, and so
 	/// gives no configuration to run with.
 	Help,

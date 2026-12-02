@@ -1,6 +1,7 @@
 use crate::display;
 use crate::error::Error;
 use std::ffi::OsString;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
 /// How long a log is written to before it is rotated, when the command
@@ -9,6 +10,10 @@ pub const DEFAULT_LOG_MAX_AGE: u64 = 60 * 60 * 1000;
 /// How large a log grows before it is rotated, when the command line does
 /// not say: a mebibyte, in bytes.
 pub const DEFAULT_LOG_MAX_SIZE: u64 = 1024 * 1024;
+/// The UDP address the node listens on, when the command line does not
+/// say: port 3737, at every IPv4 address of this machine.
+pub const DEFAULT_LISTENER: SocketAddr =
+	SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
@@ -26,6 +31,9 @@ pub struct NodeConfig {
 	pub main_log_max_size: u64,
 	pub stat_log_max_size: u64,
 	pub request_log_max_size: u64,
+	/// The UDP address the node listens on: which of the addresses of this
+	/// machine, and the port.
+	pub listener: SocketAddr,
 	pub no_mine: bool,
 }
 
@@ -42,6 +50,7 @@ impl Default for NodeConfig {
 			main_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			stat_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			request_log_max_size: DEFAULT_LOG_MAX_SIZE,
+			listener: DEFAULT_LISTENER,
 			no_mine: false,
 		}
 	}
@@ -59,6 +68,19 @@ fn path(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result
 
 /// The whole number that follows the flag `name`.
 fn number(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<u64, Error> {
+	let v = value(args, name)?;
+	match v.to_str().and_then(|s| s.parse().ok()) {
+		Some(n) => Ok(n),
+		None => Err(Error::InvalidValue(name, v.to_string_lossy().into_owned())),
+	}
+}
+
+/// The address and port that follow the flag `name`: `0.0.0.0:3737`, or
+/// `[::1]:3737` where the address is an IPv6 one.
+fn addr(
+	args: &mut impl Iterator<Item = OsString>,
+	name: &'static str,
+) -> Result<SocketAddr, Error> {
 	let v = value(args, name)?;
 	match v.to_str().and_then(|s| s.parse().ok()) {
 		Some(n) => Ok(n),
@@ -103,6 +125,7 @@ impl NodeConfig {
 				Some("--request-log-max-size") => {
 					config.request_log_max_size = number(a, "--request-log-max-size")?
 				}
+				Some("--listener") => config.listener = addr(a, "--listener")?,
 				Some("--no-mine") => config.no_mine = true,
 				Some("--help" | "-h") => return Err(Error::Help),
 				Some("--version" | "-v") => return Err(Error::Version),
@@ -187,6 +210,7 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Error> {
 pub fn help() -> String {
 	let age = display::age(DEFAULT_LOG_MAX_AGE);
 	let size = display::size(DEFAULT_LOG_MAX_SIZE);
+	let listener = DEFAULT_LISTENER;
 	format!(
 		"\
 Usage: tabminer [OPTIONS]
@@ -204,6 +228,7 @@ Logging options:
   --request-log-max-size <bytes>  Rotate it at this size; 0 for never [default: {size}]
 
 General node configuration options:
+  --listener <addr:port>          UDP address to listen on [default: {listener}]
   --no-mine                       Run the node without mining
   --help, -h                      Print this message and exit
   --version, -v                   Print the version and exit
@@ -224,6 +249,7 @@ mod test {
 	use crate::config::{check_config, help, version, NodeConfig, VERSION};
 	use crate::error::Error;
 	use std::ffi::OsString;
+	use std::net::SocketAddr;
 	use std::path::{Path, PathBuf};
 	use std::{env, fs};
 
@@ -428,6 +454,39 @@ mod test {
 	}
 
 	#[test]
+	fn config_listener() {
+		let listener = |s: &str| s.parse::<SocketAddr>().unwrap();
+		assert_eq!(parse(&[]).unwrap().listener, listener("0.0.0.0:3737"));
+		let c = parse(&["--listener", "127.0.0.1:4000"]).unwrap();
+		assert_eq!(c.listener, listener("127.0.0.1:4000"));
+		assert!(c.listener.ip().is_loopback());
+		assert_eq!(c.listener.port(), 4000);
+		let c = parse(&["--listener", "[::1]:3737"]).unwrap();
+		assert_eq!(c.listener, listener("[::1]:3737"));
+
+		// It is an address and a port, and neither alone.
+		let bad = [
+			"3737",
+			"127.0.0.1",
+			"127.0.0.1:",
+			":3737",
+			"localhost:3737",
+			"1.2.3.4:65536",
+			"",
+		];
+		for bad in bad {
+			let r = parse(&["--listener", bad]);
+			assert!(matches!(r, Err(Error::InvalidValue("--listener", v)) if v == bad));
+		}
+		assert!(matches!(
+			parse(&["--listener"]),
+			Err(Error::MissingValue("--listener"))
+		));
+		// The flag it takes the place of is gone.
+		assert!(matches!(parse(&["--port", "1"]), Err(Error::UnknownArg(_))));
+	}
+
+	#[test]
 	fn config_help() {
 		assert!(matches!(parse(&["--help"]), Err(Error::Help)));
 		assert!(matches!(parse(&["--no-mine", "--help"]), Err(Error::Help)));
@@ -462,7 +521,11 @@ mod test {
 		assert_eq!(lines[0], "Usage: tabminer [OPTIONS]");
 		assert_eq!(lines[2], "Logging options:");
 		assert_eq!(lines[14], "General node configuration options:");
-		assert_eq!(lines.len(), 18);
+		assert_eq!(lines.len(), 19);
+		assert_eq!(
+			lines[15],
+			"  --listener <addr:port>          UDP address to listen on [default: 0.0.0.0:3737]"
+		);
 		assert!(s.ends_with("Print the version and exit\n"));
 		// The defaults are the ones the configuration has.
 		assert!(lines[5].ends_with("[default: 1 hr]"));
@@ -479,13 +542,14 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 13);
+		assert_eq!(flags.len(), 14);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
-			let r = match flag[1].starts_with('<') {
-				true => parse(&[name, "1"]),
-				false => parse(&[name]),
+			let r = match flag[1] {
+				"<addr:port>" => parse(&[name, "127.0.0.1:1"]),
+				value if value.starts_with('<') => parse(&[name, "1"]),
+				_ => parse(&[name]),
 			};
 			match name {
 				"--help" => {
