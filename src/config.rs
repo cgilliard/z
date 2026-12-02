@@ -104,8 +104,8 @@ impl NodeConfig {
 					config.request_log_max_size = number(a, "--request-log-max-size")?
 				}
 				Some("--no-mine") => config.no_mine = true,
-				Some("--help") => return Err(Error::Help),
-				Some("--version") => return Err(Error::Version),
+				Some("--help" | "-h") => return Err(Error::Help),
+				Some("--version" | "-v") => return Err(Error::Version),
 				_ => return Err(Error::UnknownArg(arg.to_string_lossy().into_owned())),
 			}
 		}
@@ -205,8 +205,8 @@ Logging options:
 
 General node configuration options:
   --no-mine                       Run the node without mining
-  --help                          Print this message and exit
-  --version                       Print the version and exit
+  --help, -h                      Print this message and exit
+  --version, -v                   Print the version and exit
 "
 	)
 }
@@ -438,6 +438,12 @@ mod test {
 	#[test]
 	fn config_version() {
 		assert!(matches!(parse(&["--version"]), Err(Error::Version)));
+		assert!(matches!(parse(&["-v"]), Err(Error::Version)));
+		assert!(matches!(parse(&["-h"]), Err(Error::Help)));
+		assert!(matches!(parse(&["--no-mine", "-h"]), Err(Error::Help)));
+		// No other short flag is known, nor the two in capitals.
+		assert!(matches!(parse(&["-V"]), Err(Error::UnknownArg(_))));
+		assert!(matches!(parse(&["-x"]), Err(Error::UnknownArg(_))));
 		assert!(matches!(parse(&["--no-mine", "--version"]), Err(Error::Version)));
 		// The first of the two that is met is the one that is answered.
 		assert!(matches!(parse(&["--version", "--help"]), Err(Error::Version)));
@@ -475,13 +481,21 @@ mod test {
 			.collect();
 		assert_eq!(flags.len(), 13);
 		for flag in flags {
+			// A long flag with a short one has a comma after it.
+			let name = flag[0].trim_end_matches(',');
 			let r = match flag[1].starts_with('<') {
-				true => parse(&[flag[0], "1"]),
-				false => parse(&[flag[0]]),
+				true => parse(&[name, "1"]),
+				false => parse(&[name]),
 			};
-			match flag[0] {
-				"--help" => assert!(matches!(r, Err(Error::Help))),
-				"--version" => assert!(matches!(r, Err(Error::Version))),
+			match name {
+				"--help" => {
+					assert!(matches!(r, Err(Error::Help)));
+					assert_eq!(flag[1], "-h");
+				}
+				"--version" => {
+					assert!(matches!(r, Err(Error::Version)));
+					assert_eq!(flag[1], "-v");
+				}
 				name => assert!(r.is_ok(), "{} is not parsed", name),
 			}
 		}

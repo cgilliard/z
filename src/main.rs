@@ -47,7 +47,10 @@ fn main() -> ExitCode {
 				_ => EXIT_FAILURE,
 			};
 			match err {
-				Error::UnknownArg(arg) => eprintln!("tabminer: unknown argument '{}'", arg),
+				Error::UnknownArg(arg) => {
+					eprintln!("tabminer: unknown argument '{}'", arg);
+					eprintln!("Try 'tabminer --help' for more information.");
+				}
 				Error::MissingValue(flag) => eprintln!("tabminer: {} needs a value", flag),
 				Error::InvalidValue(flag, value) => {
 					eprintln!("tabminer: invalid value '{}' for {}", value, flag)
