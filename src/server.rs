@@ -162,19 +162,32 @@ fn receive(
 ) -> Result<(), Error> {
 	let mut datagram = [0u8; 65_535];
 	loop {
-		let (len, from) = listener.recv_from(&mut datagram)?;
-		if let (true, Some(log)) = (debug, &mut main_log) {
-			let bytes = display::commas(len as u64);
-			log.log_all(&format!("thread {}: {} bytes from {}", thread, bytes, from))?;
-		}
+		receive_one(thread, listener, &mut main_log, debug, &mut datagram)?;
 	}
+}
+
+/// Waits on `listener` for one datagram, which is read into `datagram`,
+/// and where `debug` is set, writes a line for it to `main_log`.
+fn receive_one(
+	thread: usize,
+	listener: &UdpSocket,
+	main_log: &mut Option<Logger>,
+	debug: bool,
+	datagram: &mut [u8],
+) -> Result<(), Error> {
+	let (len, from) = listener.recv_from(datagram)?;
+	if let (true, Some(log)) = (debug, main_log) {
+		let bytes = display::commas(len as u64);
+		log.log_all(&format!("thread {}: {} bytes from {}", thread, bytes, from))?;
+	}
+	Ok(())
 }
 
 #[cfg(test)]
 mod test {
 	use crate::config::NodeConfig;
 	use crate::error::Error;
-	use crate::server::Server;
+	use crate::server::{receive_one, Server};
 	use std::net::UdpSocket;
 	use std::path::{Path, PathBuf};
 	use std::thread::sleep;
@@ -377,20 +390,35 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 
-		// Without `debug`, the datagrams are taken and nothing is logged.
 		let mut config = NodeConfig::default();
 		config.listener = "127.0.0.1:0".parse().unwrap();
 		let mut server = Server::new(config, dir.clone());
 		let listener = server.open().unwrap();
 		let addr = listener.local_addr().unwrap();
-		let _results = server.listen(listener, 4).unwrap();
-
+		// Were a datagram lost, the test would fail and not wait for ever.
+		let timeout = Some(Duration::from_secs(5));
+		listener.set_read_timeout(timeout).unwrap();
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let log = dir.join("main.log");
+		let mut datagram = [0u8; 16];
+
+		// No thread listens: the datagrams are taken here, one at a time,
+		// so that each is known to be taken when the log is looked at.
+		// Without `debug`, nothing is logged for them.
 		for _ in 0..5 {
 			sender.send_to(b"hello", addr).unwrap();
+			receive_one(7, &listener, &mut server.main_log, false, &mut datagram).unwrap();
+			assert_eq!(&datagram[..5], b"hello");
 		}
-		sleep(Duration::from_millis(200));
-		assert!(datagrams(&dir.join("main.log")).is_empty());
+		assert!(datagrams(&log).is_empty());
+
+		// With it, there is a line for each.
+		for _ in 0..5 {
+			sender.send_to(b"hello", addr).unwrap();
+			receive_one(7, &listener, &mut server.main_log, true, &mut datagram).unwrap();
+		}
+		let line = format!("7: 5 bytes from {}", sender.local_addr().unwrap());
+		assert_eq!(datagrams(&log), vec![line; 5]);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }
