@@ -10,6 +10,10 @@ pub enum Error {
 	MissingValue(&'static str),
 	/// A flag on the command line, and the value it could not take.
 	InvalidValue(&'static str, String),
+	/// A flag on the command line, and the directory it needs that is not there.
+	NoDirectory(&'static str, std::path::PathBuf),
+	/// The home directory of the user is not known: `HOME` is not set.
+	NoHome,
 }
 
 impl From<std::io::Error> for Error {

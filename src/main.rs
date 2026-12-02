@@ -1,1 +1,51 @@
-fn main() {}
+use std::process::ExitCode;
+use tabminer::config::{check_config, default_logs_path, NodeConfig};
+use tabminer::error::Error;
+
+fn run() -> Result<(), Error> {
+	let mut config = NodeConfig::from_env()?;
+	// With no directory for the logs given, they go in the default one,
+	// which is made if it is not there. One that is given must exist.
+	if config.logs_path.is_none() {
+		let dir = default_logs_path()?;
+		std::fs::create_dir_all(&dir)?;
+		config.logs_path = Some(dir);
+	}
+	check_config(&config)?;
+	Ok(())
+}
+
+/// The exit code for a command line that cannot be used.
+const EXIT_USAGE: u8 = 2;
+/// The exit code for every other failure.
+const EXIT_FAILURE: u8 = 1;
+
+fn main() -> ExitCode {
+	match run() {
+		Ok(()) => ExitCode::SUCCESS,
+		Err(err) => {
+			let code = match err {
+				Error::UnknownArg(_)
+				| Error::MissingValue(_)
+				| Error::InvalidValue(..)
+				| Error::NoDirectory(..) => EXIT_USAGE,
+				_ => EXIT_FAILURE,
+			};
+			match err {
+				Error::UnknownArg(arg) => eprintln!("tabminer: unknown argument '{}'", arg),
+				Error::MissingValue(flag) => eprintln!("tabminer: {} needs a value", flag),
+				Error::InvalidValue(flag, value) => {
+					eprintln!("tabminer: invalid value '{}' for {}", value, flag)
+				}
+				Error::NoDirectory(flag, dir) => {
+					eprintln!("tabminer: {}: no such directory '{}'", flag, dir.display())
+				}
+				Error::NoHome => {
+					eprintln!("tabminer: HOME is not set; give the directory with --logs-path")
+				}
+				err => eprintln!("tabminer: {:?}", err),
+			}
+			ExitCode::from(code)
+		}
+	}
+}

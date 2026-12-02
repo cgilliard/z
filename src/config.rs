@@ -1,6 +1,6 @@
 use crate::error::Error;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
@@ -83,12 +83,57 @@ impl NodeConfig {
 	}
 }
 
+/// The directory the logs go in when the command line names none:
+/// `.tabminer` in the home directory of the user.
+pub fn default_logs_path() -> Result<PathBuf, Error> {
+	match std::env::var_os("HOME") {
+		Some(home) if !home.is_empty() => Ok(PathBuf::from(home).join(".tabminer")),
+		_ => Err(Error::NoHome),
+	}
+}
+
+/// That `dir`, given by the flag `name`, is a directory that exists.
+fn check_dir(name: &'static str, dir: &Path) -> Result<(), Error> {
+	if dir.is_dir() {
+		Ok(())
+	} else {
+		Err(Error::NoDirectory(name, dir.to_path_buf()))
+	}
+}
+
+/// That the directory holding `log`, given by the flag `name`, exists.
+/// The log itself need not: it is made when first written to.
+fn check_log(name: &'static str, log: &Option<PathBuf>) -> Result<(), Error> {
+	let Some(log) = log else {
+		return Ok(());
+	};
+	match log.parent() {
+		// A bare file name is in the current directory.
+		Some(dir) if dir.as_os_str().is_empty() => check_dir(name, Path::new(".")),
+		Some(dir) => check_dir(name, dir),
+		// No parent: the path is empty or a root, and so names no file.
+		None => Err(Error::NoDirectory(name, log.clone())),
+	}
+}
+
+/// Whether `config` is one the node can run with.
+pub fn check_config(config: &NodeConfig) -> Result<(), Error> {
+	if let Some(dir) = &config.logs_path {
+		check_dir("--logs-path", dir)?;
+	}
+	check_log("--main-log", &config.main_log)?;
+	check_log("--stat-log", &config.stat_log)?;
+	check_log("--request-log", &config.request_log)?;
+	Ok(())
+}
+
 #[cfg(test)]
 mod test {
-	use crate::config::NodeConfig;
+	use crate::config::{check_config, NodeConfig};
 	use crate::error::Error;
 	use std::ffi::OsString;
 	use std::path::PathBuf;
+	use std::{env, fs};
 
 	fn parse(args: &[&str]) -> Result<NodeConfig, Error> {
 		NodeConfig::parse(args.iter().map(OsString::from))
@@ -145,6 +190,71 @@ mod test {
 		assert_eq!(c.main_log, None);
 		let r = parse(&["--logs-path"]);
 		assert!(matches!(r, Err(Error::MissingValue("--logs-path"))));
+	}
+
+	#[test]
+	fn check_nothing_given() {
+		assert!(check_config(&NodeConfig::default()).is_ok());
+	}
+
+	#[test]
+	fn check_logs_path() {
+		let dir = env::temp_dir().join("check_logs_path");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+
+		let mut c = NodeConfig::default();
+		c.logs_path = Some(dir.clone());
+		assert!(check_config(&c).is_ok());
+
+		let missing = dir.join("missing");
+		c.logs_path = Some(missing.clone());
+		let r = check_config(&c);
+		assert!(matches!(r, Err(Error::NoDirectory("--logs-path", p)) if p == missing));
+
+		// A file is not a directory.
+		let file = dir.join("file");
+		fs::write(&file, "").unwrap();
+		c.logs_path = Some(file);
+		assert!(matches!(
+			check_config(&c),
+			Err(Error::NoDirectory("--logs-path", _))
+		));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn check_logs() {
+		let dir = env::temp_dir().join("check_logs");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+
+		// The logs need not exist, only the directory they go in.
+		let mut c = NodeConfig::default();
+		c.main_log = Some(dir.join("main.log"));
+		c.stat_log = Some(dir.join("stat.log"));
+		c.request_log = Some(dir.join("request.log"));
+		assert!(check_config(&c).is_ok());
+
+		// A bare name is in the current directory.
+		c.main_log = Some(PathBuf::from("main.log"));
+		assert!(check_config(&c).is_ok());
+
+		let missing = dir.join("missing");
+		c.main_log = Some(missing.join("main.log"));
+		let r = check_config(&c);
+		assert!(matches!(r, Err(Error::NoDirectory("--main-log", p)) if p == missing));
+		c.main_log = None;
+
+		c.stat_log = Some(missing.join("stat.log"));
+		let r = check_config(&c);
+		assert!(matches!(r, Err(Error::NoDirectory("--stat-log", _))));
+		c.stat_log = None;
+
+		c.request_log = Some(missing.join("request.log"));
+		let r = check_config(&c);
+		assert!(matches!(r, Err(Error::NoDirectory("--request-log", _))));
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
