@@ -1,5 +1,5 @@
 use crate::error::Error;
-use std::fs::{File, OpenOptions};
+use std::fs::{rename, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
 
@@ -70,42 +70,131 @@ impl Moment {
 			self.year, self.month, self.day, self.hour, self.minute, self.second, self.milli
 		)
 	}
+
+	/// What goes into the name of a file put aside at this moment:
+	/// `_R_02_03_2026_10_00` (month, day, year, hour, minute).
+	pub fn rotated(&self) -> String {
+		format!(
+			"R_{:02}_{:02}_{:04}_{:02}_{:02}_{:02}",
+			self.month, self.day, self.year, self.hour, self.minute, self.second
+		)
+	}
 }
 
 pub struct Logger {
 	config: Config,
 	file: Option<File>,
+	last_rotate: u64,
 }
 
 impl Logger {
 	pub fn logger(config: Config) -> Self {
-		Self { config, file: None }
+		Self {
+			config,
+			file: None,
+			last_rotate: now_millis(),
+		}
 	}
 
 	pub fn log(&mut self, msg: &str) -> Result<(), Error> {
-		let s = self.format_msg(msg);
+		let s = self.format_msg(msg, true);
 		self.log_file(&s)?;
 		Ok(())
 	}
 
 	pub fn log_all(&mut self, msg: &str) -> Result<(), Error> {
-		let s = self.format_msg(msg);
+		let s = self.format_msg(msg, true);
 		self.log_stderr(&s)?;
 		self.log_file(&s)?;
 		Ok(())
 	}
 
-	fn format_msg(&self, msg: &str) -> String {
-		let now = now_millis();
-		let mut s = String::with_capacity(1024);
-		s.push_str(&Moment::of(now).header());
-		s.push(' ');
+	pub fn log_no_header(&mut self, msg: &str) -> Result<(), Error> {
+		let s = self.format_msg(msg, false);
+		self.log_file(&s)?;
+		Ok(())
+	}
+
+	fn need_rotate(&mut self, now: u64) -> bool {
+		let cmax_size = self.config.max_size;
+		let cmax_age = self.config.max_age;
+		let lr = self.last_rotate;
+		let size = match &self.file {
+			Some(file) => match file.metadata() {
+				Ok(f) => f.len(),
+				Err(_) => 0,
+			},
+			None => 0,
+		};
+		let age_ex = cmax_age > 0 && (now < lr || now - lr > cmax_age);
+		let size_ex = cmax_size > 0 && size > cmax_size;
+
+		if age_ex || size_ex {
+			self.last_rotate = now;
+			true
+		} else {
+			false
+		}
+	}
+
+	/*
+	fn rotated_path(&self, now: u64) -> PathBuf {
+		let mut os_path = self.config.path.clone().into_os_string();
+		os_path.push(".");
+				os_path.push(Moment::of(now).rotated());
+		PathBuf::from(os_path)
+	}
+		*/
+
+	fn rotated_path(&self, now: u64) -> PathBuf {
+		let rotated = Moment::of(now).rotated();
+		let stem = self
+			.config
+			.path
+			.file_stem()
+			.and_then(|s| s.to_str())
+			.unwrap_or("log");
+
+		let new_name = match self.config.path.extension().and_then(|e| e.to_str()) {
+			Some(ext) => format!("{}.{}.{}", stem, rotated, ext),
+			None => format!("{}.{}", stem, rotated),
+		};
+
+		self.config.path.with_file_name(new_name)
+	}
+
+	fn rotate(&mut self, now: u64) -> Result<(), Error> {
+		if let Some(mut file) = self.file.take() {
+			file.flush()?;
+		}
+
+		let rotated_path = self.rotated_path(now);
+		rename(&self.config.path, &rotated_path)?;
+		self.file = None;
+		Ok(())
+	}
+
+	fn format_msg(&self, msg: &str, header: bool) -> String {
+		let mut s = if header {
+			let mut s = String::with_capacity(msg.len() + 30);
+			let now = now_millis();
+			s.push_str(&Moment::of(now).header());
+			s.push(' ');
+			s
+		} else {
+			String::with_capacity(msg.len() + 1)
+		};
+
 		s.push_str(msg);
 		s.push('\n');
 		s
 	}
 
 	fn log_file(&mut self, msg: &str) -> Result<(), Error> {
+		let now = now_millis();
+		if self.need_rotate(now) {
+			self.rotate(now)?;
+		}
 		self.check()?;
 		match &mut self.file {
 			Some(file) => {
@@ -162,6 +251,50 @@ mod test {
 		let (header, msg) = s.split_once("] ").expect("missing '] ' delimiter");
 		assert_eq!(header.len(), 24); // header's len is fixed 24 bytes
 		assert_eq!(msg, "abc\n"); // our messgage
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn log_rotate() {
+		let dir = env::temp_dir().join("log_rotate");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+
+		let path = dir.join("tmp.log");
+		let c = Config {
+			path: path.clone(),
+			max_size: 100,
+			..Default::default()
+		};
+		let mut l = Logger::logger(c);
+		l.log_all("0123456789").unwrap();
+
+		let entries: Vec<_> = fs::read_dir(&dir)
+			.unwrap()
+			.map(|e| e.unwrap().file_name().into_string().unwrap())
+			.collect();
+
+		assert_eq!(entries.len(), 1);
+
+		// each entry is 11 bytes + 26 byte header.
+		l.log_all("0123456789").unwrap();
+		l.log_all("0123456789").unwrap();
+		l.log_all("0123456789").unwrap();
+
+		let entries: Vec<_> = fs::read_dir(&dir)
+			.unwrap()
+			.map(|e| e.unwrap().file_name().into_string().unwrap())
+			.collect();
+
+		let mut rot = 0;
+		for ent in &entries {
+			match ent.find(".R_") {
+				Some(_) => rot += 1,
+				None => {}
+			};
+		}
+		assert_eq!(rot, 1);
+		assert_eq!(entries.len(), 2);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }
