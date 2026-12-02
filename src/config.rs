@@ -2,7 +2,14 @@ use crate::error::Error;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+/// How long a log is written to before it is rotated, when the command
+/// line does not say: an hour, in milliseconds.
+pub const DEFAULT_LOG_MAX_AGE: u64 = 60 * 60 * 1000;
+/// How large a log grows before it is rotated, when the command line does
+/// not say: a mebibyte, in bytes.
+pub const DEFAULT_LOG_MAX_SIZE: u64 = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
 	/// The directory the logs go in; `None` when the command line does not say.
 	pub logs_path: Option<PathBuf>,
@@ -19,6 +26,24 @@ pub struct NodeConfig {
 	pub stat_log_max_size: u64,
 	pub request_log_max_size: u64,
 	pub no_mine: bool,
+}
+
+impl Default for NodeConfig {
+	fn default() -> Self {
+		Self {
+			logs_path: None,
+			main_log: None,
+			stat_log: None,
+			request_log: None,
+			main_log_max_age: DEFAULT_LOG_MAX_AGE,
+			stat_log_max_age: DEFAULT_LOG_MAX_AGE,
+			request_log_max_age: DEFAULT_LOG_MAX_AGE,
+			main_log_max_size: DEFAULT_LOG_MAX_SIZE,
+			stat_log_max_size: DEFAULT_LOG_MAX_SIZE,
+			request_log_max_size: DEFAULT_LOG_MAX_SIZE,
+			no_mine: false,
+		}
+	}
 }
 
 /// The value that follows the flag `name`.
@@ -330,13 +355,21 @@ mod test {
 
 	#[test]
 	fn config_rotation_defaults() {
+		// An hour and a mebibyte.
 		let c = parse(&[]).unwrap();
+		assert_eq!(c.main_log_max_age, 3_600_000);
+		assert_eq!(c.stat_log_max_age, 3_600_000);
+		assert_eq!(c.request_log_max_age, 3_600_000);
+		assert_eq!(c.main_log_max_size, 1_048_576);
+		assert_eq!(c.stat_log_max_size, 1_048_576);
+		assert_eq!(c.request_log_max_size, 1_048_576);
+
+		// A limit can still be taken off, and one given leaves the others.
+		let c = parse(&["--main-log-max-age", "0", "--stat-log-max-size", "0"]).unwrap();
 		assert_eq!(c.main_log_max_age, 0);
-		assert_eq!(c.stat_log_max_age, 0);
-		assert_eq!(c.request_log_max_age, 0);
-		assert_eq!(c.main_log_max_size, 0);
 		assert_eq!(c.stat_log_max_size, 0);
-		assert_eq!(c.request_log_max_size, 0);
+		assert_eq!(c.main_log_max_size, 1_048_576);
+		assert_eq!(c.stat_log_max_age, 3_600_000);
 	}
 
 	#[test]

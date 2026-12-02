@@ -3,6 +3,9 @@ use crate::error::Error;
 use crate::logger::{Config, Logger};
 use std::path::{Path, PathBuf};
 
+/// The line of dashes that sets the configuration apart in the main log.
+const SPACER: &str = "----------------------------------------------------------------------------------------------------";
+
 /// The node as a whole: what is started with a configuration and runs by it.
 pub struct Server {
 	config: NodeConfig,
@@ -30,37 +33,52 @@ impl Server {
 			max_age: self.config.main_log_max_age,
 			max_size: self.config.main_log_max_size,
 		});
+		main_log.log_all("Server is starting up...")?;
+		main_log.log_all_no_header(SPACER)?;
 		self.log_config(&mut main_log)?;
+		main_log.log_all_no_header(SPACER)?;
+		main_log.log_all("Server is ready!")?;
 		self.main_log = Some(main_log);
 		Ok(())
 	}
 
-	/// Writes the configuration to `log` and to the standard error, with the
-	/// path of each log as it is used, not as it was given.
-	fn log_config(&self, log: &mut Logger) -> Result<(), Error> {
+	/// Each setting by its name, as it is written to the log: a path as it
+	/// is used, not as it was given, and every string between quotes, so
+	/// that a space or a newline in it can be seen.
+	fn settings(&self) -> Vec<(&'static str, String)> {
 		let c = &self.config;
 		let dir = &self.logs_path;
-		log.log_all("Configuration:")?;
-		log.log_all(&format!("  logs_path: {}", dir.display()))?;
-		log.log_all(&format!("  main_log: {}", c.main_log_path(dir).display()))?;
-		log.log_all(&format!("  main_log_max_age: {}", c.main_log_max_age))?;
-		log.log_all(&format!("  main_log_max_size: {}", c.main_log_max_size))?;
-		log.log_all(&format!("  stat_log: {}", c.stat_log_path(dir).display()))?;
-		log.log_all(&format!("  stat_log_max_age: {}", c.stat_log_max_age))?;
-		log.log_all(&format!("  stat_log_max_size: {}", c.stat_log_max_size))?;
-		log.log_all(&format!(
-			"  request_log: {}",
-			c.request_log_path(dir).display()
-		))?;
-		log.log_all(&format!(
-			"  request_log_max_age: {}",
-			c.request_log_max_age
-		))?;
-		log.log_all(&format!(
-			"  request_log_max_size: {}",
-			c.request_log_max_size
-		))?;
-		log.log_all(&format!("  no_mine: {}", c.no_mine))?;
+		let quoted = |path: &Path| format!("'{}'", path.display());
+		// A limit of 0 is no limit: the log is not rotated on that account.
+		let limit = |n: u64| match n {
+			0 => String::from("none"),
+			n => n.to_string(),
+		};
+		vec![
+			("logs_path", quoted(dir)),
+			("main_log", quoted(&c.main_log_path(dir))),
+			("main_log_max_age", limit(c.main_log_max_age)),
+			("main_log_max_size", limit(c.main_log_max_size)),
+			("stat_log", quoted(&c.stat_log_path(dir))),
+			("stat_log_max_age", limit(c.stat_log_max_age)),
+			("stat_log_max_size", limit(c.stat_log_max_size)),
+			("request_log", quoted(&c.request_log_path(dir))),
+			("request_log_max_age", limit(c.request_log_max_age)),
+			("request_log_max_size", limit(c.request_log_max_size)),
+			("no_mine", c.no_mine.to_string()),
+		]
+	}
+
+	/// Writes the configuration to `log` and to the standard error, a
+	/// setting to a line, with the values in one column.
+	fn log_config(&self, log: &mut Logger) -> Result<(), Error> {
+		let settings = self.settings();
+		// The longest name and its colon set where the values begin.
+		let width = settings.iter().map(|(name, _)| name.len()).max().unwrap_or(0) + 1;
+		for (name, value) in &settings {
+			let name = format!("{}:", name);
+			log.log_all(&format!("{:<width$} {}", name, value))?;
+		}
 		Ok(())
 	}
 
@@ -101,6 +119,8 @@ mod test {
 		// With no log given, the main log is `main.log` in the directory.
 		let mut config = NodeConfig::default();
 		config.main_log_max_size = 1_000_000;
+		config.request_log_max_age = 0;
+		config.request_log_max_size = 0;
 		config.no_mine = true;
 		let mut server = Server::new(config, dir.clone());
 		server.start().unwrap();
@@ -108,19 +128,40 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 12);
-		assert!(lines[0].ends_with("] Configuration:"));
+		assert_eq!(lines.len(), 15);
+		assert!(lines[0].ends_with("] Server is starting up..."));
+		assert!(lines[14].ends_with("] Server is ready!"));
+
+		// The spacers have no header, and are a hundred dashes.
+		assert_eq!(lines[1], "-".repeat(100));
+		assert_eq!(lines[13], "-".repeat(100));
+
+		// The values are in one column, set by the longest name, and the
+		// strings are between quotes.
 		let has = |text: String| lines.iter().any(|l| l.ends_with(&text));
-		assert!(has(format!("  logs_path: {}", dir.display())));
-		assert!(has(format!("  main_log: {}", dir.join("main.log").display())));
-		assert!(has(format!("  stat_log: {}", dir.join("stat.log").display())));
+		assert!(has(format!("] logs_path:            '{}'", dir.display())));
 		assert!(has(format!(
-			"  request_log: {}",
+			"] main_log:             '{}'",
+			dir.join("main.log").display()
+		)));
+		assert!(has(format!(
+			"] stat_log:             '{}'",
+			dir.join("stat.log").display()
+		)));
+		assert!(has(format!(
+			"] request_log:          '{}'",
 			dir.join("request.log").display()
 		)));
-		assert!(has(String::from("  main_log_max_size: 1000000")));
-		assert!(has(String::from("  main_log_max_age: 0")));
-		assert!(has(String::from("  no_mine: true")));
+		assert!(has(String::from("] main_log_max_age:     3600000")));
+		assert!(has(String::from("] main_log_max_size:    1000000")));
+		assert!(has(String::from("] request_log_max_age:  none")));
+		assert!(has(String::from("] request_log_max_size: none")));
+		assert!(has(String::from("] no_mine:              true")));
+		// After a header of 26 bytes and a name padded to 21, with a space.
+		for line in &lines[2..13] {
+			assert_eq!(line.as_bytes()[47], b' ');
+			assert_ne!(line.as_bytes()[48], b' ');
+		}
 
 		// The other logs are not made yet.
 		assert!(!dir.join("stat.log").exists());
@@ -145,11 +186,11 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("mine.log")).unwrap();
 		let has = |text: String| s.lines().any(|l| l.ends_with(&text));
-		assert!(has(format!("  logs_path: {}", logs.display())));
-		assert!(has(format!("  main_log: {}", dir.join("mine.log").display())));
-		assert!(has(format!("  stat_log: {}", logs.join("stat.log").display())));
+		assert!(has(format!(" '{}'", logs.display())));
+		assert!(has(format!(" '{}'", dir.join("mine.log").display())));
+		assert!(has(format!(" '{}'", logs.join("stat.log").display())));
 		assert!(has(format!(
-			"  request_log: {}",
+			" '{}'",
 			dir.join("elsewhere").join("request.log").display()
 		)));
 		assert!(!logs.join("main.log").exists());

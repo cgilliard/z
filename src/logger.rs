@@ -115,6 +115,13 @@ impl Logger {
 		Ok(())
 	}
 
+	pub fn log_all_no_header(&mut self, msg: &str) -> Result<(), Error> {
+		let s = self.format_msg(msg, false);
+		self.log_stderr(&s)?;
+		self.log_file(&s)?;
+		Ok(())
+	}
+
 	fn need_rotate(&mut self, now: u64) -> bool {
 		let cmax_size = self.config.max_size;
 		let cmax_age = self.config.max_age;
