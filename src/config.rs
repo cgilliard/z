@@ -15,6 +15,35 @@ pub const DEFAULT_LOG_MAX_SIZE: u64 = 1024 * 1024;
 pub const DEFAULT_LISTENER: SocketAddr =
 	SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737));
 
+/// The cores of this machine: two hardware threads of one core count once.
+/// `None` where the system does not tell, which is anywhere but Linux.
+fn cores() -> Option<usize> {
+	// Each processor names the processors that share its core, itself among
+	// them, so that there are as many different lists as there are cores.
+	let mut cores = std::collections::BTreeSet::new();
+	for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()? {
+		let siblings = entry.ok()?.path().join("topology/thread_siblings_list");
+		if let Ok(siblings) = std::fs::read_to_string(siblings) {
+			cores.insert(siblings);
+		}
+	}
+	match cores.len() {
+		0 => None,
+		n => Some(n),
+	}
+}
+
+/// The threads the node listens with, when the command line does not say:
+/// one to each core of this machine, and no more than the system lets the
+/// process run at once.
+pub fn default_threads() -> usize {
+	let allowed = std::thread::available_parallelism().map_or(1, usize::from);
+	match cores() {
+		Some(cores) => cores.min(allowed),
+		None => allowed,
+	}
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NodeConfig {
 	/// The directory the logs go in; `None` when the command line does not say.
@@ -34,7 +63,12 @@ pub struct NodeConfig {
 	/// The UDP address the node listens on: which of the addresses of this
 	/// machine, and the port.
 	pub listener: SocketAddr,
+	/// The threads that listen, all on the one socket; 1 at the least.
+	pub threads: usize,
 	pub no_mine: bool,
+	/// Whether what the node does is logged as it does it: each datagram
+	/// that is received, and the thread that takes it.
+	pub debug: bool,
 }
 
 impl Default for NodeConfig {
@@ -51,7 +85,9 @@ impl Default for NodeConfig {
 			stat_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			request_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			listener: DEFAULT_LISTENER,
+			threads: default_threads(),
 			no_mine: false,
+			debug: false,
 		}
 	}
 }
@@ -85,6 +121,15 @@ fn addr(
 	match v.to_str().and_then(|s| s.parse().ok()) {
 		Some(n) => Ok(n),
 		None => Err(Error::InvalidValue(name, v.to_string_lossy().into_owned())),
+	}
+}
+
+/// The count that follows the flag `name`: a whole number, 1 at the least.
+fn count(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<usize, Error> {
+	let v = value(args, name)?;
+	match v.to_str().and_then(|s| s.parse().ok()) {
+		Some(n) if n > 0 => Ok(n),
+		_ => Err(Error::InvalidValue(name, v.to_string_lossy().into_owned())),
 	}
 }
 
@@ -126,7 +171,9 @@ impl NodeConfig {
 					config.request_log_max_size = number(a, "--request-log-max-size")?
 				}
 				Some("--listener") => config.listener = addr(a, "--listener")?,
+				Some("--threads") => config.threads = count(a, "--threads")?,
 				Some("--no-mine") => config.no_mine = true,
+				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Error::Help),
 				Some("--version" | "-v") => return Err(Error::Version),
 				_ => return Err(Error::UnknownArg(arg.to_string_lossy().into_owned())),
@@ -211,6 +258,7 @@ pub fn help() -> String {
 	let age = display::age(DEFAULT_LOG_MAX_AGE);
 	let size = display::size(DEFAULT_LOG_MAX_SIZE);
 	let listener = DEFAULT_LISTENER;
+	let threads = default_threads();
 	format!(
 		"\
 Usage: tabminer [OPTIONS]
@@ -227,9 +275,13 @@ Logging options:
   --request-log-max-age <ms>      Rotate it at this age; 0 for never [default: {age}]
   --request-log-max-size <bytes>  Rotate it at this size; 0 for never [default: {size}]
 
-General node configuration options:
+Networking options:
   --listener <addr:port>          UDP address to listen on [default: {listener}]
+  --threads <n>                   Threads that listen [default: one per core, {threads} here]
+
+General node configuration options:
   --no-mine                       Run the node without mining
+  --debug                         Log each datagram received and the thread that takes it
   --help, -h                      Print this message and exit
   --version, -v                   Print the version and exit
 "
@@ -246,7 +298,7 @@ pub fn version() -> String {
 
 #[cfg(test)]
 mod test {
-	use crate::config::{check_config, help, version, NodeConfig, VERSION};
+	use crate::config::{check_config, default_threads, help, version, NodeConfig, VERSION};
 	use crate::error::Error;
 	use std::ffi::OsString;
 	use std::net::SocketAddr;
@@ -487,6 +539,36 @@ mod test {
 	}
 
 	#[test]
+	fn config_threads() {
+		// By default, one to each core, which is no more than one to each
+		// processor the system counts.
+		let processors = std::thread::available_parallelism().unwrap().get();
+		let threads = default_threads();
+		assert!(threads >= 1 && threads <= processors);
+		assert_eq!(parse(&[]).unwrap().threads, threads);
+
+		assert_eq!(parse(&["--threads", "1"]).unwrap().threads, 1);
+		assert_eq!(parse(&["--threads", "64"]).unwrap().threads, 64);
+		// There is no listening with no thread.
+		for bad in ["0", "-1", "1.5", "many", ""] {
+			let r = parse(&["--threads", bad]);
+			assert!(matches!(r, Err(Error::InvalidValue("--threads", v)) if v == bad));
+		}
+		assert!(matches!(
+			parse(&["--threads"]),
+			Err(Error::MissingValue("--threads"))
+		));
+	}
+
+	#[test]
+	fn config_debug() {
+		assert!(!parse(&[]).unwrap().debug);
+		let c = parse(&["--debug"]).unwrap();
+		assert!(c.debug);
+		assert!(!c.no_mine);
+	}
+
+	#[test]
 	fn config_help() {
 		assert!(matches!(parse(&["--help"]), Err(Error::Help)));
 		assert!(matches!(parse(&["--no-mine", "--help"]), Err(Error::Help)));
@@ -520,8 +602,18 @@ mod test {
 		let lines: Vec<&str> = s.lines().collect();
 		assert_eq!(lines[0], "Usage: tabminer [OPTIONS]");
 		assert_eq!(lines[2], "Logging options:");
-		assert_eq!(lines[14], "General node configuration options:");
-		assert_eq!(lines.len(), 19);
+		assert_eq!(lines[14], "Networking options:");
+		assert_eq!(lines[17], "");
+		assert_eq!(lines[18], "General node configuration options:");
+		assert!(lines[19].starts_with("  --no-mine "));
+		assert_eq!(lines.len(), 23);
+		assert_eq!(
+			lines[16],
+			format!(
+				"  --threads <n>                   Threads that listen [default: one per core, {} here]",
+				default_threads()
+			)
+		);
 		assert_eq!(
 			lines[15],
 			"  --listener <addr:port>          UDP address to listen on [default: 0.0.0.0:3737]"
@@ -542,7 +634,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 14);
+		assert_eq!(flags.len(), 16);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');

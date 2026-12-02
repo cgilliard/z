@@ -4,6 +4,9 @@ use crate::error::Error;
 use crate::logger::{Config, Logger};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread;
 
 /// The line of dashes that sets the configuration apart in the main log.
 const SPACER: &str = "----------------------------------------------------------------------------------------------------";
@@ -13,8 +16,9 @@ pub struct Server {
 	config: NodeConfig,
 	/// The directory a log goes in when the configuration gives it no path.
 	logs_path: PathBuf,
-	/// The main log, once the server is started.
-	main_log: Option<Logger>,
+	/// The main log, once the server is started. The threads of the server
+	/// share it, and each locks it for as long as it writes a line.
+	main_log: Option<Arc<Mutex<Logger>>>,
 }
 
 impl Server {
@@ -29,10 +33,17 @@ impl Server {
 	}
 
 	/// Starts the node and runs it: opens the main log and the listener,
-	/// and then waits on the listener for ever. It returns only on an error.
+	/// and then waits on the listener for ever, with as many threads as
+	/// the configuration says. It returns only on an error.
 	pub fn start(&mut self) -> Result<(), Error> {
 		let listener = self.open()?;
-		self.run(&listener)
+		let threads = self.config.threads;
+		// The threads do not stop but on an error, and the first of them
+		// that does stops the node.
+		match self.listen(listener, threads)?.recv() {
+			Ok(result) => result,
+			Err(_) => Ok(()),
+		}
 	}
 
 	/// Opens the main log, writes the configuration to it, and opens the
@@ -50,17 +61,36 @@ impl Server {
 		let addr = self.config.listener;
 		let listener = UdpSocket::bind(addr).map_err(|err| Error::Listen(addr, err))?;
 		main_log.log_all("Server is ready!")?;
-		self.main_log = Some(main_log);
+		self.main_log = Some(Arc::new(Mutex::new(main_log)));
 		Ok(listener)
 	}
 
-	/// Waits on `listener` for ever.
-	// TODO: what is received is read and dropped.
-	fn run(&mut self, listener: &UdpSocket) -> Result<(), Error> {
-		let mut datagram = [0u8; 65_535];
-		loop {
-			listener.recv_from(&mut datagram)?;
+	/// Sets `threads` threads to wait on `listener`, all on the one socket:
+	/// a datagram that comes in goes to one of them, whichever is waiting.
+	/// What a thread stops with is sent to the receiver that is returned.
+	fn listen(
+		&self,
+		listener: UdpSocket,
+		threads: usize,
+	) -> Result<Receiver<Result<(), Error>>, Error> {
+		let listener = Arc::new(listener);
+		// The datagrams are logged only where the configuration asks for it.
+		let debug_log = match self.config.debug {
+			true => self.main_log.clone(),
+			false => None,
+		};
+		let (stopped, results) = mpsc::channel();
+		for thread in 0..threads {
+			let listener = Arc::clone(&listener);
+			let debug_log = debug_log.clone();
+			let stopped = stopped.clone();
+			thread::Builder::new()
+				.name(format!("listener-{}", thread))
+				.spawn(move || {
+					let _ = stopped.send(receive(thread, &listener, debug_log.as_deref()));
+				})?;
 		}
+		Ok(results)
 	}
 
 	/// Each setting by its name, as it is written to the log: a path as it
@@ -91,7 +121,9 @@ impl Server {
 			("request_log_max_age", max_age(c.request_log_max_age)),
 			("request_log_max_size", max_size(c.request_log_max_size)),
 			("listener", c.listener.to_string()),
+			("threads", display::commas(c.threads as u64)),
 			("no_mine", c.no_mine.to_string()),
+			("debug", c.debug.to_string()),
 		]
 	}
 
@@ -119,6 +151,28 @@ impl Server {
 	}
 }
 
+/// What the thread numbered `thread` does: waits on `listener` for ever,
+/// and writes a line to `debug_log`, where there is one, for each datagram
+/// it takes. It returns only on an error.
+// TODO: what is received is read and dropped.
+fn receive(
+	thread: usize,
+	listener: &UdpSocket,
+	debug_log: Option<&Mutex<Logger>>,
+) -> Result<(), Error> {
+	let mut datagram = [0u8; 65_535];
+	loop {
+		let (len, from) = listener.recv_from(&mut datagram)?;
+		if let Some(log) = debug_log {
+			let bytes = display::commas(len as u64);
+			let line = format!("thread {}: {} bytes from {}", thread, bytes, from);
+			// A log that a thread died with the lock of is still a log.
+			let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
+			log.log_all(&line)?;
+		}
+	}
+}
+
 #[cfg(test)]
 mod test {
 	use crate::config::NodeConfig;
@@ -126,7 +180,19 @@ mod test {
 	use crate::server::Server;
 	use std::net::UdpSocket;
 	use std::path::{Path, PathBuf};
+	use std::thread::sleep;
+	use std::time::{Duration, Instant};
 	use std::{env, fs};
+
+	/// The lines of the log at `path` that tell of a datagram, each from
+	/// the number of its thread on.
+	fn datagrams(path: &Path) -> Vec<String> {
+		let s = fs::read_to_string(path).unwrap();
+		s.lines()
+			.filter_map(|line| line.split_once("] thread "))
+			.map(|(_, rest)| String::from(rest))
+			.collect()
+	}
 
 	#[test]
 	fn server_new() {
@@ -150,6 +216,7 @@ mod test {
 		config.request_log_max_age = 0;
 		config.request_log_max_size = 0;
 		config.no_mine = true;
+		config.threads = 3;
 		// Port 0 is any port that is free.
 		config.listener = "127.0.0.1:0".parse().unwrap();
 		let mut server = Server::new(config, dir.clone());
@@ -161,13 +228,13 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 16);
+		assert_eq!(lines.len(), 18);
 		assert!(lines[0].ends_with("] Server is starting up..."));
-		assert!(lines[15].ends_with("] Server is ready!"));
+		assert!(lines[17].ends_with("] Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[14], "-".repeat(100));
+		assert_eq!(lines[16], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -192,8 +259,10 @@ mod test {
 		assert!(has(String::from("] stat_log_max_age:     1 hr")));
 		assert!(has(String::from("] stat_log_max_size:    1 MiB")));
 		assert!(has(String::from("] no_mine:              true")));
+		assert!(has(String::from("] debug:                false")));
+		assert!(has(String::from("] threads:              3")));
 		// After a header of 26 bytes and a name padded to 21, with a space.
-		for line in &lines[2..14] {
+		for line in &lines[2..16] {
 			assert_eq!(line.as_bytes()[47], b' ');
 			assert_ne!(line.as_bytes()[48], b' ');
 		}
@@ -259,6 +328,72 @@ mod test {
 		let r = second.open();
 		assert!(matches!(r, Err(Error::Listen(a, _)) if a == addr));
 		assert!(second.main_log.is_none());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_debug() {
+		let dir = env::temp_dir().join("server_debug");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+
+		let mut config = NodeConfig::default();
+		config.listener = "127.0.0.1:0".parse().unwrap();
+		config.debug = true;
+		let mut server = Server::new(config, dir.clone());
+		let listener = server.open().unwrap();
+		let addr = listener.local_addr().unwrap();
+		let _results = server.listen(listener, 4).unwrap();
+
+		// Twenty datagrams, of 1 to 20 bytes.
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = sender.local_addr().unwrap();
+		for len in 1..=20 {
+			sender.send_to(&vec![0u8; len], addr).unwrap();
+		}
+
+		// Each is logged once, by one of the four threads.
+		let log = dir.join("main.log");
+		let deadline = Instant::now() + Duration::from_secs(5);
+		while datagrams(&log).len() < 20 && Instant::now() < deadline {
+			sleep(Duration::from_millis(10));
+		}
+		let lines = datagrams(&log);
+		assert_eq!(lines.len(), 20);
+		let mut sizes = Vec::new();
+		for line in &lines {
+			// `3: 17 bytes from 127.0.0.1:40000`
+			let (thread, rest) = line.split_once(": ").unwrap();
+			assert!(thread.parse::<usize>().unwrap() < 4);
+			let (bytes, rest) = rest.split_once(" bytes from ").unwrap();
+			sizes.push(bytes.parse::<usize>().unwrap());
+			assert_eq!(rest, from.to_string());
+		}
+		sizes.sort();
+		assert_eq!(sizes, (1..=20).collect::<Vec<_>>());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_no_debug() {
+		let dir = env::temp_dir().join("server_no_debug");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+
+		// Without `debug`, the datagrams are taken and nothing is logged.
+		let mut config = NodeConfig::default();
+		config.listener = "127.0.0.1:0".parse().unwrap();
+		let mut server = Server::new(config, dir.clone());
+		let listener = server.open().unwrap();
+		let addr = listener.local_addr().unwrap();
+		let _results = server.listen(listener, 4).unwrap();
+
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		for _ in 0..5 {
+			sender.send_to(b"hello", addr).unwrap();
+		}
+		sleep(Duration::from_millis(200));
+		assert!(datagrams(&dir.join("main.log")).is_empty());
 		let _ = fs::remove_dir_all(&dir);
 	}
 }
