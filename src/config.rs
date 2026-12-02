@@ -74,7 +74,8 @@ impl NodeConfig {
 
 	/// The configuration given by `args`, which are the arguments alone,
 	/// without the name of the program. What is not given keeps its default.
-	/// Where `--help` is met, there is no configuration, but `Error::Help`.
+	/// Where `--help` or `--version` is met, there is no configuration, but
+	/// `Error::Help` or `Error::Version`.
 	pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
 		let mut config = Self::default();
 		while let Some(arg) = args.next() {
@@ -104,6 +105,7 @@ impl NodeConfig {
 				}
 				Some("--no-mine") => config.no_mine = true,
 				Some("--help") => return Err(Error::Help),
+				Some("--version") => return Err(Error::Version),
 				_ => return Err(Error::UnknownArg(arg.to_string_lossy().into_owned())),
 			}
 		}
@@ -204,13 +206,22 @@ Logging options:
 General node configuration options:
   --no-mine                       Run the node without mining
   --help                          Print this message and exit
+  --version                       Print the version and exit
 "
 	)
 }
 
+/// The version of the program, which is that of its package in `Cargo.toml`.
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// The line `--version` prints: the name of the program and its version.
+pub fn version() -> String {
+	format!("tabminer {}\n", VERSION)
+}
+
 #[cfg(test)]
 mod test {
-	use crate::config::{check_config, help, NodeConfig};
+	use crate::config::{check_config, help, version, NodeConfig, VERSION};
 	use crate::error::Error;
 	use std::ffi::OsString;
 	use std::path::{Path, PathBuf};
@@ -425,14 +436,28 @@ mod test {
 	}
 
 	#[test]
+	fn config_version() {
+		assert!(matches!(parse(&["--version"]), Err(Error::Version)));
+		assert!(matches!(parse(&["--no-mine", "--version"]), Err(Error::Version)));
+		// The first of the two that is met is the one that is answered.
+		assert!(matches!(parse(&["--version", "--help"]), Err(Error::Version)));
+		assert!(matches!(parse(&["--help", "--version"]), Err(Error::Help)));
+
+		// The version is the one in `Cargo.toml`.
+		let manifest = include_str!("../Cargo.toml");
+		assert!(manifest.contains(&format!("\nversion = \"{}\"\n", VERSION)));
+		assert_eq!(version(), format!("tabminer {}\n", VERSION));
+	}
+
+	#[test]
 	fn help_message() {
 		let s = help();
 		let lines: Vec<&str> = s.lines().collect();
 		assert_eq!(lines[0], "Usage: tabminer [OPTIONS]");
 		assert_eq!(lines[2], "Logging options:");
 		assert_eq!(lines[14], "General node configuration options:");
-		assert_eq!(lines.len(), 17);
-		assert!(s.ends_with("Print this message and exit\n"));
+		assert_eq!(lines.len(), 18);
+		assert!(s.ends_with("Print the version and exit\n"));
 		// The defaults are the ones the configuration has.
 		assert!(lines[5].ends_with("[default: 1 hr]"));
 		assert!(lines[6].ends_with("[default: 1 MiB]"));
@@ -448,7 +473,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 12);
+		assert_eq!(flags.len(), 13);
 		for flag in flags {
 			let r = match flag[1].starts_with('<') {
 				true => parse(&[flag[0], "1"]),
@@ -456,6 +481,7 @@ mod test {
 			};
 			match flag[0] {
 				"--help" => assert!(matches!(r, Err(Error::Help))),
+				"--version" => assert!(matches!(r, Err(Error::Version))),
 				name => assert!(r.is_ok(), "{} is not parsed", name),
 			}
 		}

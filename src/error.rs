@@ -17,6 +17,8 @@ pub enum Error {
 	/// Not a failure: the command line asks for the help message, and so
 	/// gives no configuration to run with.
 	Help,
+	/// Not a failure: the command line asks for the version of the program.
+	Version,
 }
 
 impl From<std::io::Error> for Error {
