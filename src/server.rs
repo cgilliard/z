@@ -5,7 +5,7 @@ use crate::logger::{Config, Logger};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::thread;
 
 /// The line of dashes that sets the configuration apart in the main log.
@@ -17,8 +17,8 @@ pub struct Server {
 	/// The directory a log goes in when the configuration gives it no path.
 	logs_path: PathBuf,
 	/// The main log, once the server is started. The threads of the server
-	/// share it, and each locks it for as long as it writes a line.
-	main_log: Option<Arc<Mutex<Logger>>>,
+	/// share it, each by a logger of its own.
+	main_log: Option<Logger>,
 }
 
 impl Server {
@@ -53,6 +53,8 @@ impl Server {
 			path: self.config.main_log_path(&self.logs_path),
 			max_age: self.config.main_log_max_age,
 			max_size: self.config.main_log_max_size,
+			// The threads of the server all write to it.
+			sync: true,
 		});
 		main_log.log_all("Server is starting up...")?;
 		main_log.log_all_no_header(SPACER)?;
@@ -61,7 +63,7 @@ impl Server {
 		let addr = self.config.listener;
 		let listener = UdpSocket::bind(addr).map_err(|err| Error::Listen(addr, err))?;
 		main_log.log_all("Server is ready!")?;
-		self.main_log = Some(Arc::new(Mutex::new(main_log)));
+		self.main_log = Some(main_log);
 		Ok(listener)
 	}
 
@@ -74,20 +76,17 @@ impl Server {
 		threads: usize,
 	) -> Result<Receiver<Result<(), Error>>, Error> {
 		let listener = Arc::new(listener);
-		// The datagrams are logged only where the configuration asks for it.
-		let debug_log = match self.config.debug {
-			true => self.main_log.clone(),
-			false => None,
-		};
+		let debug = self.config.debug;
 		let (stopped, results) = mpsc::channel();
 		for thread in 0..threads {
 			let listener = Arc::clone(&listener);
-			let debug_log = debug_log.clone();
+			// Each thread has a logger of its own to the main log.
+			let main_log = self.main_log.as_ref().map(Logger::share).transpose()?;
 			let stopped = stopped.clone();
 			thread::Builder::new()
 				.name(format!("listener-{}", thread))
 				.spawn(move || {
-					let _ = stopped.send(receive(thread, &listener, debug_log.as_deref()));
+					let _ = stopped.send(receive(thread, &listener, main_log, debug));
 				})?;
 		}
 		Ok(results)
@@ -152,23 +151,21 @@ impl Server {
 }
 
 /// What the thread numbered `thread` does: waits on `listener` for ever,
-/// and writes a line to `debug_log`, where there is one, for each datagram
+/// and where `debug` is set, writes a line to `main_log` for each datagram
 /// it takes. It returns only on an error.
 // TODO: what is received is read and dropped.
 fn receive(
 	thread: usize,
 	listener: &UdpSocket,
-	debug_log: Option<&Mutex<Logger>>,
+	mut main_log: Option<Logger>,
+	debug: bool,
 ) -> Result<(), Error> {
 	let mut datagram = [0u8; 65_535];
 	loop {
 		let (len, from) = listener.recv_from(&mut datagram)?;
-		if let Some(log) = debug_log {
+		if let (true, Some(log)) = (debug, &mut main_log) {
 			let bytes = display::commas(len as u64);
-			let line = format!("thread {}: {} bytes from {}", thread, bytes, from);
-			// A log that a thread died with the lock of is still a log.
-			let mut log = log.lock().unwrap_or_else(PoisonError::into_inner);
-			log.log_all(&line)?;
+			log.log_all(&format!("thread {}: {} bytes from {}", thread, bytes, from))?;
 		}
 	}
 }

@@ -2,6 +2,7 @@ use crate::error::Error;
 use std::fs::{rename, File, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -19,6 +20,11 @@ pub struct Config {
 	pub max_age: u64,
 	pub max_size: u64,
 	pub path: PathBuf,
+	/// Whether the log is one that threads share: it is then locked for as
+	/// long as a line is written, and `Logger::share` gives each thread a
+	/// logger of its own to the one file. A log that one thread alone
+	/// writes to has no need of it, and is not locked.
+	pub sync: bool,
 }
 
 pub struct Moment {
@@ -81,14 +87,76 @@ impl Moment {
 	}
 }
 
+/// A log: a file that lines are written to, and that is rotated by its age
+/// and its size.
 pub struct Logger {
+	writer: Handle,
+}
+
+/// How a logger holds what writes its file: as its own, or with the other
+/// loggers that share it, behind a lock.
+enum Handle {
+	Own(Writer),
+	Shared(Arc<Mutex<Writer>>),
+}
+
+impl Logger {
+	pub fn logger(config: Config) -> Self {
+		let writer = match config.sync {
+			true => Handle::Shared(Arc::new(Mutex::new(Writer::writer(config)))),
+			false => Handle::Own(Writer::writer(config)),
+		};
+		Self { writer }
+	}
+
+	/// Another logger to the same file, for another thread. Only a log
+	/// that was made with `sync` can be shared.
+	pub fn share(&self) -> Result<Logger, Error> {
+		match &self.writer {
+			Handle::Shared(writer) => Ok(Logger {
+				writer: Handle::Shared(Arc::clone(writer)),
+			}),
+			Handle::Own(_) => Err(Error::LogNotSync),
+		}
+	}
+
+	pub fn log(&mut self, msg: &str) -> Result<(), Error> {
+		self.with(|writer| writer.log(msg))
+	}
+
+	pub fn log_all(&mut self, msg: &str) -> Result<(), Error> {
+		self.with(|writer| writer.log_all(msg))
+	}
+
+	pub fn log_no_header(&mut self, msg: &str) -> Result<(), Error> {
+		self.with(|writer| writer.log_no_header(msg))
+	}
+
+	pub fn log_all_no_header(&mut self, msg: &str) -> Result<(), Error> {
+		self.with(|writer| writer.log_all_no_header(msg))
+	}
+
+	/// Does `write` with what writes the file, which is locked meanwhile
+	/// where the log is shared: a line is written whole, and in the same
+	/// order to the file and to the standard error.
+	fn with<T>(&mut self, write: impl FnOnce(&mut Writer) -> T) -> T {
+		match &mut self.writer {
+			Handle::Own(writer) => write(writer),
+			// A log that a thread died with the lock of is still a log.
+			Handle::Shared(writer) => write(&mut writer.lock().unwrap_or_else(PoisonError::into_inner)),
+		}
+	}
+}
+
+/// What writes the file of a log, and rotates it.
+struct Writer {
 	config: Config,
 	file: Option<File>,
 	last_rotate: u64,
 }
 
-impl Logger {
-	pub fn logger(config: Config) -> Self {
+impl Writer {
+	fn writer(config: Config) -> Self {
 		Self {
 			config,
 			file: None,
@@ -96,26 +164,26 @@ impl Logger {
 		}
 	}
 
-	pub fn log(&mut self, msg: &str) -> Result<(), Error> {
+	fn log(&mut self, msg: &str) -> Result<(), Error> {
 		let s = self.format_msg(msg, true);
 		self.log_file(&s)?;
 		Ok(())
 	}
 
-	pub fn log_all(&mut self, msg: &str) -> Result<(), Error> {
+	fn log_all(&mut self, msg: &str) -> Result<(), Error> {
 		let s = self.format_msg(msg, true);
 		self.log_stderr(&s)?;
 		self.log_file(&s)?;
 		Ok(())
 	}
 
-	pub fn log_no_header(&mut self, msg: &str) -> Result<(), Error> {
+	fn log_no_header(&mut self, msg: &str) -> Result<(), Error> {
 		let s = self.format_msg(msg, false);
 		self.log_file(&s)?;
 		Ok(())
 	}
 
-	pub fn log_all_no_header(&mut self, msg: &str) -> Result<(), Error> {
+	fn log_all_no_header(&mut self, msg: &str) -> Result<(), Error> {
 		let s = self.format_msg(msg, false);
 		self.log_stderr(&s)?;
 		self.log_file(&s)?;
@@ -234,10 +302,69 @@ impl Logger {
 
 #[cfg(test)]
 mod test {
+	use crate::error::Error;
 	use crate::logger::{Config, Logger};
 	use std::fs::OpenOptions;
 	use std::io::Read;
-	use std::{env, fs};
+	use std::{env, fs, thread};
+
+	#[test]
+	fn log_sync() {
+		let dir = env::temp_dir().join("log_sync");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("tmp.log");
+		let c = Config {
+			path: path.clone(),
+			sync: true,
+			..Default::default()
+		};
+		let mut l = Logger::logger(c);
+		l.log("first").unwrap();
+
+		// Eight threads, each with a logger of its own to the one file,
+		// write a hundred lines apiece.
+		let threads: Vec<_> = (0..8)
+			.map(|t| {
+				let mut l = l.share().unwrap();
+				thread::spawn(move || {
+					for i in 0..100 {
+						l.log(&format!("thread {} line {}", t, i)).unwrap();
+					}
+				})
+			})
+			.collect();
+		for t in threads {
+			t.join().unwrap();
+		}
+		l.log("last").unwrap();
+
+		// Every line is there, whole, and those of a thread are in order.
+		let s = fs::read_to_string(&path).unwrap();
+		let lines: Vec<&str> = s.lines().map(|l| l.split_once("] ").unwrap().1).collect();
+		assert_eq!(lines.len(), 802);
+		assert_eq!(lines[0], "first");
+		assert_eq!(lines[801], "last");
+		for t in 0..8 {
+			let prefix = format!("thread {} line ", t);
+			let of_thread: Vec<&str> = lines
+				.iter()
+				.filter_map(|l| l.strip_prefix(prefix.as_str()))
+				.collect();
+			let expected: Vec<String> = (0..100).map(|i| i.to_string()).collect();
+			assert_eq!(of_thread, expected);
+		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn log_not_sync() {
+		// A log is not shared unless it is made to be.
+		let c = Config::default();
+		assert!(!c.sync);
+		let l = Logger::logger(c);
+		assert!(matches!(l.share(), Err(Error::LogNotSync)));
+	}
 
 	#[test]
 	fn log_simple() {
