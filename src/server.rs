@@ -1,4 +1,5 @@
 use crate::config::NodeConfig;
+use crate::display;
 use crate::error::Error;
 use crate::logger::{Config, Logger};
 use std::path::{Path, PathBuf};
@@ -50,21 +51,25 @@ impl Server {
 		let dir = &self.logs_path;
 		let quoted = |path: &Path| format!("'{}'", path.display());
 		// A limit of 0 is no limit: the log is not rotated on that account.
-		let limit = |n: u64| match n {
+		let max_age = |millis: u64| match millis {
 			0 => String::from("none"),
-			n => n.to_string(),
+			millis => display::age(millis),
+		};
+		let max_size = |bytes: u64| match bytes {
+			0 => String::from("none"),
+			bytes => display::size(bytes),
 		};
 		vec![
 			("logs_path", quoted(dir)),
 			("main_log", quoted(&c.main_log_path(dir))),
-			("main_log_max_age", limit(c.main_log_max_age)),
-			("main_log_max_size", limit(c.main_log_max_size)),
+			("main_log_max_age", max_age(c.main_log_max_age)),
+			("main_log_max_size", max_size(c.main_log_max_size)),
 			("stat_log", quoted(&c.stat_log_path(dir))),
-			("stat_log_max_age", limit(c.stat_log_max_age)),
-			("stat_log_max_size", limit(c.stat_log_max_size)),
+			("stat_log_max_age", max_age(c.stat_log_max_age)),
+			("stat_log_max_size", max_size(c.stat_log_max_size)),
 			("request_log", quoted(&c.request_log_path(dir))),
-			("request_log_max_age", limit(c.request_log_max_age)),
-			("request_log_max_size", limit(c.request_log_max_size)),
+			("request_log_max_age", max_age(c.request_log_max_age)),
+			("request_log_max_size", max_size(c.request_log_max_size)),
 			("no_mine", c.no_mine.to_string()),
 		]
 	}
@@ -152,10 +157,12 @@ mod test {
 			"] request_log:          '{}'",
 			dir.join("request.log").display()
 		)));
-		assert!(has(String::from("] main_log_max_age:     3600000")));
-		assert!(has(String::from("] main_log_max_size:    1000000")));
+		assert!(has(String::from("] main_log_max_age:     1 hr")));
+		assert!(has(String::from("] main_log_max_size:    976.56 KiB")));
 		assert!(has(String::from("] request_log_max_age:  none")));
 		assert!(has(String::from("] request_log_max_size: none")));
+		assert!(has(String::from("] stat_log_max_age:     1 hr")));
+		assert!(has(String::from("] stat_log_max_size:    1 MiB")));
 		assert!(has(String::from("] no_mine:              true")));
 		// After a header of 26 bytes and a name padded to 21, with a space.
 		for line in &lines[2..13] {
