@@ -1,18 +1,24 @@
 use std::process::ExitCode;
 use tabminer::config::{check_config, default_logs_path, NodeConfig};
 use tabminer::error::Error;
+use tabminer::server::Server;
 
 fn run() -> Result<(), Error> {
-	let mut config = NodeConfig::from_env()?;
-	// With no directory for the logs given, they go in the default one,
-	// which is made if it is not there. One that is given must exist.
-	if config.logs_path.is_none() {
-		let dir = default_logs_path()?;
-		std::fs::create_dir_all(&dir)?;
-		config.logs_path = Some(dir);
-	}
+	let config = NodeConfig::from_env()?;
 	check_config(&config)?;
-	Ok(())
+	// With no directory for the logs given, they go in the default one,
+	// which is made if it is not there. One that is given must exist,
+	// which `check_config` has seen to.
+	let logs_path = match &config.logs_path {
+		Some(dir) => dir.clone(),
+		None => {
+			let dir = default_logs_path()?;
+			std::fs::create_dir_all(&dir)?;
+			dir
+		}
+	};
+	let mut server = Server::new(config, logs_path);
+	server.start()
 }
 
 /// The exit code for a command line that cannot be used.

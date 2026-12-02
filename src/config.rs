@@ -81,6 +81,30 @@ impl NodeConfig {
 		}
 		Ok(config)
 	}
+
+	/// Where the main log is written: where the command line says, or else
+	/// `main.log` in `logs_path`, the directory of the logs.
+	pub fn main_log_path(&self, logs_path: &Path) -> PathBuf {
+		log_path(&self.main_log, logs_path, "main.log")
+	}
+
+	/// Where the log of statistics is written; see `main_log_path`.
+	pub fn stat_log_path(&self, logs_path: &Path) -> PathBuf {
+		log_path(&self.stat_log, logs_path, "stat.log")
+	}
+
+	/// Where the log of requests is written; see `main_log_path`.
+	pub fn request_log_path(&self, logs_path: &Path) -> PathBuf {
+		log_path(&self.request_log, logs_path, "request.log")
+	}
+}
+
+/// The path `given` for a log, or else `name` in `logs_path`.
+fn log_path(given: &Option<PathBuf>, logs_path: &Path, name: &str) -> PathBuf {
+	match given {
+		Some(path) => path.clone(),
+		None => logs_path.join(name),
+	}
 }
 
 /// The directory the logs go in when the command line names none:
@@ -132,7 +156,7 @@ mod test {
 	use crate::config::{check_config, NodeConfig};
 	use crate::error::Error;
 	use std::ffi::OsString;
-	use std::path::PathBuf;
+	use std::path::{Path, PathBuf};
 	use std::{env, fs};
 
 	fn parse(args: &[&str]) -> Result<NodeConfig, Error> {
@@ -190,6 +214,28 @@ mod test {
 		assert_eq!(c.main_log, None);
 		let r = parse(&["--logs-path"]);
 		assert!(matches!(r, Err(Error::MissingValue("--logs-path"))));
+	}
+
+	#[test]
+	fn config_log_paths() {
+		// With no log given, each goes by its own name in the directory.
+		let dir = Path::new("/opt/mylogs");
+		let mut c = NodeConfig::default();
+		assert_eq!(c.main_log_path(dir), PathBuf::from("/opt/mylogs/main.log"));
+		assert_eq!(c.stat_log_path(dir), PathBuf::from("/opt/mylogs/stat.log"));
+		assert_eq!(
+			c.request_log_path(dir),
+			PathBuf::from("/opt/mylogs/request.log")
+		);
+
+		// A log that is given goes where it is given, and the others stay.
+		c.request_log = Some(PathBuf::from("/home/chris/logs/request.log"));
+		assert_eq!(
+			c.request_log_path(dir),
+			PathBuf::from("/home/chris/logs/request.log")
+		);
+		assert_eq!(c.main_log_path(dir), PathBuf::from("/opt/mylogs/main.log"));
+		assert_eq!(c.stat_log_path(dir), PathBuf::from("/opt/mylogs/stat.log"));
 	}
 
 	#[test]
