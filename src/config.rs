@@ -1,3 +1,4 @@
+use crate::display;
 use crate::error::Error;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -73,6 +74,7 @@ impl NodeConfig {
 
 	/// The configuration given by `args`, which are the arguments alone,
 	/// without the name of the program. What is not given keeps its default.
+	/// Where `--help` is met, there is no configuration, but `Error::Help`.
 	pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
 		let mut config = Self::default();
 		while let Some(arg) = args.next() {
@@ -101,6 +103,7 @@ impl NodeConfig {
 					config.request_log_max_size = number(a, "--request-log-max-size")?
 				}
 				Some("--no-mine") => config.no_mine = true,
+				Some("--help") => return Err(Error::Help),
 				_ => return Err(Error::UnknownArg(arg.to_string_lossy().into_owned())),
 			}
 		}
@@ -176,9 +179,38 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Error> {
 	Ok(())
 }
 
+/// The help message: how the program is run, and each flag under the
+/// heading of its section. A flag added to `NodeConfig::parse` is added
+/// here as well.
+pub fn help() -> String {
+	let age = display::age(DEFAULT_LOG_MAX_AGE);
+	let size = display::size(DEFAULT_LOG_MAX_SIZE);
+	format!(
+		"\
+Usage: tabminer [OPTIONS]
+
+Logging options:
+  --logs-path <dir>               Directory for the logs; must exist [default: ~/.tabminer]
+  --main-log <file>               Main log file [default: main.log in the logs directory]
+  --main-log-max-age <ms>         Rotate it at this age; 0 for never [default: {age}]
+  --main-log-max-size <bytes>     Rotate it at this size; 0 for never [default: {size}]
+  --stat-log <file>               Statistics log file [default: stat.log in the logs directory]
+  --stat-log-max-age <ms>         Rotate it at this age; 0 for never [default: {age}]
+  --stat-log-max-size <bytes>     Rotate it at this size; 0 for never [default: {size}]
+  --request-log <file>            Request log file [default: request.log in the logs directory]
+  --request-log-max-age <ms>      Rotate it at this age; 0 for never [default: {age}]
+  --request-log-max-size <bytes>  Rotate it at this size; 0 for never [default: {size}]
+
+General node configuration options:
+  --no-mine                       Run the node without mining
+  --help                          Print this message and exit
+"
+	)
+}
+
 #[cfg(test)]
 mod test {
-	use crate::config::{check_config, NodeConfig};
+	use crate::config::{check_config, help, NodeConfig};
 	use crate::error::Error;
 	use std::ffi::OsString;
 	use std::path::{Path, PathBuf};
@@ -382,6 +414,51 @@ mod test {
 		assert!(matches!(r, Err(Error::InvalidValue("--main-log-max-age", _))));
 		let r = parse(&["--request-log-max-age"]);
 		assert!(matches!(r, Err(Error::MissingValue("--request-log-max-age"))));
+	}
+
+	#[test]
+	fn config_help() {
+		assert!(matches!(parse(&["--help"]), Err(Error::Help)));
+		assert!(matches!(parse(&["--no-mine", "--help"]), Err(Error::Help)));
+		// What comes before it is still read.
+		assert!(matches!(parse(&["--bogus", "--help"]), Err(Error::UnknownArg(_))));
+	}
+
+	#[test]
+	fn help_message() {
+		let s = help();
+		let lines: Vec<&str> = s.lines().collect();
+		assert_eq!(lines[0], "Usage: tabminer [OPTIONS]");
+		assert_eq!(lines[2], "Logging options:");
+		assert_eq!(lines[14], "General node configuration options:");
+		assert_eq!(lines.len(), 17);
+		assert!(s.ends_with("Print this message and exit\n"));
+		// The defaults are the ones the configuration has.
+		assert!(lines[5].ends_with("[default: 1 hr]"));
+		assert!(lines[6].ends_with("[default: 1 MiB]"));
+		assert!(lines.iter().all(|line| line.len() <= 100));
+	}
+
+	#[test]
+	fn help_flags_parse() {
+		// Every flag the help message tells of is one the parser takes.
+		let s = help();
+		let flags: Vec<Vec<&str>> = s
+			.lines()
+			.filter(|line| line.starts_with("  --"))
+			.map(|line| line.split_whitespace().take(2).collect())
+			.collect();
+		assert_eq!(flags.len(), 12);
+		for flag in flags {
+			let r = match flag[1].starts_with('<') {
+				true => parse(&[flag[0], "1"]),
+				false => parse(&[flag[0]]),
+			};
+			match flag[0] {
+				"--help" => assert!(matches!(r, Err(Error::Help))),
+				name => assert!(r.is_ok(), "{} is not parsed", name),
+			}
+		}
 	}
 
 	#[test]

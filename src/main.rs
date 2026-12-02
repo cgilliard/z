@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use tabminer::config::{check_config, default_logs_path, NodeConfig};
+use tabminer::config::{check_config, default_logs_path, help, NodeConfig};
 use tabminer::error::Error;
 use tabminer::server::Server;
 
@@ -29,6 +29,11 @@ const EXIT_FAILURE: u8 = 1;
 fn main() -> ExitCode {
 	match run() {
 		Ok(()) => ExitCode::SUCCESS,
+		// Asked for, and so not a failure: it goes to the standard output.
+		Err(Error::Help) => {
+			print!("{}", help());
+			ExitCode::SUCCESS
+		}
 		Err(err) => {
 			let code = match err {
 				Error::UnknownArg(_)
