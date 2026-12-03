@@ -1,0 +1,100 @@
+# Builds the node and runs its tests on each system it is meant for, and
+# measures how much of the code the tests run.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+# A newer push to a branch stops the run for the one before it.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      # One system failing does not stop the others: it is worth knowing
+      # which of them fail.
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux x64
+            os: ubuntu-24.04
+          - name: linux arm64
+            os: ubuntu-24.04-arm
+          - name: macos arm64
+            os: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+      - name: Build
+        run: cargo build --all-targets
+      - name: Test
+        run: cargo test --all
+
+  format:
+    name: format
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add rustfmt
+      - name: Format
+        run: cargo fmt --check
+
+  coverage:
+    name: coverage
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add llvm-tools
+      # The tool is built once and kept: to build it takes a few minutes.
+      - name: Cache cargo-llvm-cov
+        id: tool
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/cargo-llvm-cov
+          key: cargo-llvm-cov-${{ runner.os }}-${{ runner.arch }}-0.9.1
+      - name: Install cargo-llvm-cov
+        if: steps.tool.outputs.cache-hit != 'true'
+        run: cargo install cargo-llvm-cov --version 0.9.1 --locked
+      - name: Coverage
+        run: scripts/coverage.sh | tee coverage.txt
+      # The table, where the run is looked at, without the lines of the
+      # tests that come before it.
+      - name: Summary
+        run: |
+          {
+            echo '```'
+            sed -n '/^Filename/,$p' coverage.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      # The report to browse, made from what the tests already left: they
+      # are not run again.
+      - name: Report
+        run: cargo llvm-cov report --html
+      - uses: actions/upload-artifact@v4
+        with:
+          name: coverage
+          path: target/llvm-cov/html
