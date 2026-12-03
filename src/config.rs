@@ -13,6 +13,20 @@ pub const DEFAULT_LOG_MAX_AGE: u64 = 60 * 60 * 1000;
 pub const DEFAULT_LOG_MAX_SIZE: u64 = 1024 * 1024;
 /// How many requests may wait to be written to the request log, by default.
 pub const DEFAULT_REQUEST_LOG_QUEUE: usize = 8192;
+/// How long it is since a peer was seen when it is forgotten, by default:
+/// a day, in milliseconds.
+pub const DEFAULT_PEER_MAX_AGE: u64 = 24 * 60 * 60 * 1000;
+/// The most peers that there are at once, by default.
+pub const DEFAULT_MAX_LIVE_PEERS: usize = 256;
+/// The most peers that the node seeks itself, by default.
+pub const DEFAULT_MAX_OUTBOUND_PEERS: usize = 16;
+/// The most peers that the store has at once, by default.
+pub const DEFAULT_MAX_STORED_PEERS: usize = 4096;
+/// The most addresses that are tried at once on the word of a peer alone,
+/// by default.
+pub const DEFAULT_MAX_UNCONFIRMED_PEERS: usize = 1024;
+/// The most peers that there are at once at one address, by default.
+pub const DEFAULT_MAX_PEERS_PER_HOST: usize = 2;
 /// The UDP address the node listens on, when the command line does not
 /// say: port 3737, at every IPv4 address of this machine.
 pub const DEFAULT_LISTENER: SocketAddr =
@@ -74,6 +88,27 @@ pub struct NodeConfig {
 	/// The UDP addresses of nodes that this one makes itself known to when
 	/// it starts, and learns of other nodes from.
 	pub peers: Vec<SocketAddr>,
+	/// Milliseconds since a peer was last seen after which it is forgotten:
+	/// tried no more, and taken out of the store; 0 is never.
+	pub peer_max_age: u64,
+	/// The most peers that there are at once: nodes that answer, and are
+	/// asked now and then whether they are still there; 1 at the least.
+	pub max_live_peers: usize,
+	/// The most peers that the node seeks itself, of those: when it has
+	/// as many, it tries no more addresses but those of `peers`. The rest
+	/// of `max_live_peers` are for nodes that come to it.
+	pub max_outbound_peers: usize,
+	/// The most peers that the store has at once. When there are as many
+	/// and a new one comes, the one that it is longest since it was seen,
+	/// of those that do not answer, is forgotten.
+	pub max_stored_peers: usize,
+	/// The most addresses that are tried at once on the word of a peer
+	/// alone: those it told of that have not answered yet. With as many,
+	/// no more that a peer tells of are tried.
+	pub max_unconfirmed_peers: usize,
+	/// The most peers that there are at once at one address, each at a
+	/// port of its own; 1 at the least.
+	pub max_peers_per_host: usize,
 	/// The directory that what the node keeps goes in; `None` when the
 	/// command line does not say.
 	pub data_path: Option<PathBuf>,
@@ -100,6 +135,12 @@ impl Default for NodeConfig {
 			listener: DEFAULT_LISTENER,
 			threads: default_threads(),
 			peers: Vec::new(),
+			peer_max_age: DEFAULT_PEER_MAX_AGE,
+			max_live_peers: DEFAULT_MAX_LIVE_PEERS,
+			max_outbound_peers: DEFAULT_MAX_OUTBOUND_PEERS,
+			max_stored_peers: DEFAULT_MAX_STORED_PEERS,
+			max_unconfirmed_peers: DEFAULT_MAX_UNCONFIRMED_PEERS,
+			max_peers_per_host: DEFAULT_MAX_PEERS_PER_HOST,
 			data_path: None,
 			no_mine: false,
 			debug: false,
@@ -259,6 +300,20 @@ impl NodeConfig {
 				Some("--threads") => config.threads = count(a, "--threads")?,
 				// Each one that is given is one more.
 				Some("--peer") => config.peers.push(addr(a, "--peer")?),
+				Some("--peer-max-age") => config.peer_max_age = number(a, "--peer-max-age")?,
+				Some("--max-live-peers") => config.max_live_peers = count(a, "--max-live-peers")?,
+				Some("--max-outbound-peers") => {
+					config.max_outbound_peers = number(a, "--max-outbound-peers")? as usize
+				}
+				Some("--max-stored-peers") => {
+					config.max_stored_peers = number(a, "--max-stored-peers")? as usize
+				}
+				Some("--max-unconfirmed-peers") => {
+					config.max_unconfirmed_peers = number(a, "--max-unconfirmed-peers")? as usize
+				}
+				Some("--max-peers-per-host") => {
+					config.max_peers_per_host = count(a, "--max-peers-per-host")?
+				}
 				Some("--data-path") => config.data_path = Some(path(a, "--data-path")?),
 				Some("--no-mine") => config.no_mine = true,
 				Some("--debug") => config.debug = true,
@@ -352,9 +407,6 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Error> {
 	if let Some(dir) = &config.logs_path {
 		check_dir("--logs-path", dir)?;
 	}
-	if let Some(dir) = &config.data_path {
-		check_dir("--data-path", dir)?;
-	}
 	check_log("--main-log", &config.main_log)?;
 	check_log("--stat-log", &config.stat_log)?;
 	check_log("--request-log", &config.request_log)?;
@@ -368,6 +420,12 @@ pub fn help() -> String {
 	let age = display::age(DEFAULT_LOG_MAX_AGE);
 	let size = display::size(DEFAULT_LOG_MAX_SIZE);
 	let queue = display::commas(DEFAULT_REQUEST_LOG_QUEUE as u64);
+	let peer_age = display::age(DEFAULT_PEER_MAX_AGE);
+	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
+	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
+	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
+	let unconfirmed = display::commas(DEFAULT_MAX_UNCONFIRMED_PEERS as u64);
+	let per_host = DEFAULT_MAX_PEERS_PER_HOST;
 	let listener = DEFAULT_LISTENER;
 	let threads = default_threads();
 	format!(
@@ -379,7 +437,7 @@ where it has one, as they are written here. A '#' begins a comment. What is give
 here overrides what a file gives, and a later file overrides an earlier one.
 
 Logging options:
-  --logs-path <dir>               Directory for the logs; must exist [default: ~/.tabminer]
+  --logs-path <dir>               Directory for the logs; must exist [default: the data directory]
   --main-log <file>               Main log file [default: main.log in the logs directory]
   --main-log-max-age <ms>         Rotate it at this age; 0 for never [default: {age}]
   --main-log-max-size <bytes>     Rotate it at this size; 0 for never [default: {size}]
@@ -395,9 +453,15 @@ Networking options:
   --listener <addr:port>          UDP address to listen on [default: {listener}]
   --threads <n>                   Threads that listen [default: one per core, {threads} here]
   --peer <addr:port>              Node to make this one known to; may be given many times
+  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: {peer_age}]
+  --max-live-peers <n>            Most peers at once [default: {live}]
+  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: {outbound}]
+  --max-stored-peers <n>          Most peers remembered in the store [default: {stored}]
+  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: {unconfirmed}]
+  --max-peers-per-host <n>        Most peers at once at one IP address [default: {per_host}]
 
 General node configuration options:
-  --data-path <dir>               Directory for the store; must exist [default: ~/.tabminer]
+  --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
   --debug                         Log each datagram to the main log and to stderr
   --help, -h                      Print this message and exit
@@ -886,11 +950,35 @@ mod test {
 		);
 		assert_eq!(lines[19], "Networking options:");
 		assert!(lines[22].starts_with("  --peer <addr:port> "));
-		assert_eq!(lines[23], "");
-		assert_eq!(lines[24], "General node configuration options:");
-		assert!(lines[25].starts_with("  --data-path <dir> "));
-		assert!(lines[26].starts_with("  --no-mine "));
-		assert_eq!(lines.len(), 30);
+		assert_eq!(
+			lines[23],
+			"  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: 24 hr]"
+		);
+		assert_eq!(
+			lines[24],
+			"  --max-live-peers <n>            Most peers at once [default: 256]"
+		);
+		assert_eq!(
+			lines[25],
+			"  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: 16]"
+		);
+		assert_eq!(
+			lines[26],
+			"  --max-stored-peers <n>          Most peers remembered in the store [default: 4,096]"
+		);
+		assert_eq!(
+			lines[27],
+			"  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: 1,024]"
+		);
+		assert_eq!(
+			lines[28],
+			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
+		);
+		assert_eq!(lines[29], "");
+		assert_eq!(lines[30], "General node configuration options:");
+		assert!(lines[31].starts_with("  --data-path <dir> "));
+		assert!(lines[32].starts_with("  --no-mine "));
+		assert_eq!(lines.len(), 36);
 		assert_eq!(
 			lines[21],
 			format!(
@@ -918,7 +1006,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 19);
+		assert_eq!(flags.len(), 25);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -985,7 +1073,7 @@ mod test {
 		let c = parse(&["--data-path", "/data"]).unwrap();
 		assert_eq!(c.data_path, Some(PathBuf::from("/data")));
 
-		// One that is given must be there.
+		// One that is given need not be there: it is made.
 		let dir = env::temp_dir().join("config_data_path");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
@@ -993,8 +1081,7 @@ mod test {
 		c.data_path = Some(dir.clone());
 		assert!(check_config(&c).is_ok());
 		c.data_path = Some(dir.join("missing"));
-		let r = check_config(&c);
-		assert!(matches!(r, Err(Error::NoDirectory("--data-path", d)) if d == dir.join("missing")));
+		assert!(check_config(&c).is_ok());
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1006,5 +1093,51 @@ mod test {
 		// There is room for one at the least.
 		let r = parse(&["--request-log-queue", "0"]);
 		assert!(matches!(r, Err(Error::InvalidValue("--request-log-queue", v)) if v == "0"));
+	}
+
+	#[test]
+	fn config_peer_max_age() {
+		// A day, unless it is given; and 0 for never.
+		assert_eq!(parse(&[]).unwrap().peer_max_age, 86_400_000);
+		assert_eq!(
+			parse(&["--peer-max-age", "60000"]).unwrap().peer_max_age,
+			60_000
+		);
+		assert_eq!(parse(&["--peer-max-age", "0"]).unwrap().peer_max_age, 0);
+		let r = parse(&["--peer-max-age", "soon"]);
+		assert!(matches!(r, Err(Error::InvalidValue("--peer-max-age", v)) if v == "soon"));
+	}
+
+	#[test]
+	fn config_max_peers() {
+		let c = parse(&[]).unwrap();
+		assert_eq!((c.max_live_peers, c.max_stored_peers), (256, 4096));
+		assert_eq!(c.max_unconfirmed_peers, 1024);
+		assert_eq!(c.max_peers_per_host, 2);
+		assert_eq!(c.max_outbound_peers, 16);
+		let c = parse(&["--max-outbound-peers", "0"]).unwrap();
+		assert_eq!(c.max_outbound_peers, 0);
+		let c = parse(&["--max-peers-per-host", "8"]).unwrap();
+		assert_eq!(c.max_peers_per_host, 8);
+		let r = parse(&["--max-peers-per-host", "0"]);
+		assert!(matches!(r, Err(Error::InvalidValue("--max-peers-per-host", v)) if v == "0"));
+		let c = parse(&["--max-unconfirmed-peers", "0"]).unwrap();
+		assert_eq!(c.max_unconfirmed_peers, 0);
+		let r = parse(&["--max-unconfirmed-peers", "-1"]);
+		assert!(matches!(r, Err(Error::InvalidValue("--max-unconfirmed-peers", v)) if v == "-1"));
+		let c = parse(&["--max-live-peers", "8", "--max-stored-peers", "100"]).unwrap();
+		assert_eq!((c.max_live_peers, c.max_stored_peers), (8, 100));
+		// There is room for one peer at the least; the store may have
+		// room for none.
+		let r = parse(&["--max-live-peers", "0"]);
+		assert!(matches!(r, Err(Error::InvalidValue("--max-live-peers", v)) if v == "0"));
+		assert_eq!(
+			parse(&["--max-stored-peers", "0"])
+				.unwrap()
+				.max_stored_peers,
+			0
+		);
+		let r = parse(&["--max-stored-peers", "many"]);
+		assert!(matches!(r, Err(Error::InvalidValue("--max-stored-peers", v)) if v == "many"));
 	}
 }

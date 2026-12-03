@@ -4,7 +4,7 @@ use crate::error::Error;
 use crate::heap;
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Id, Message};
-use crate::peers::{self, Peer, Peers};
+use crate::peers::{self, Limits, Peer, Peers};
 use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Schedule, Stats};
@@ -124,6 +124,9 @@ type Running = (Receiver<Result<(), Error>>, Arc<Peers>);
 /// What a thread that listens asks the thread that writes to put in the
 /// store.
 enum Update {
+	/// An address that was of a peer, and is to be taken out of the
+	/// store.
+	Forget(SocketAddr),
 	/// A peer that has shown itself to be at its address.
 	Peer(SocketAddr, Peer),
 }
@@ -174,15 +177,40 @@ impl Server {
 		// with the configuration.
 		let mut store = Store::open(&self.data_path.join(STORE_FILE))?;
 		let id = peers::node_id(&mut store)?;
+		// And the peers of the last time the node ran: how many there
+		// are is written with it too.
+		let known = peers::load(&store)?;
+		let mut known: Vec<(SocketAddr, u64)> = known
+			.into_iter()
+			.map(|(addr, peer)| (addr, peer.last_seen))
+			.collect();
+		// If there are more than the store is to have, as there may be
+		// when that is set lower than it was, those that it is longest
+		// since they were seen are taken out of it.
+		let most = self.config.max_stored_peers;
+		if known.len() > most {
+			known.sort_by_key(|&(addr, seen)| (std::cmp::Reverse(seen), addr));
+			let mut txn = store.begin();
+			for (addr, _) in known.drain(most..) {
+				peers::forget(&mut txn, &addr)?;
+			}
+			txn.commit()?;
+		}
 		main_log.log_all_no_header(SPACER);
-		self.log_config(&mut main_log, &id);
+		self.log_config(&mut main_log, &id, known.len());
 		main_log.log_all_no_header(SPACER);
 		let addr = self.config.listener;
 		let listener = UdpSocket::bind(addr).map_err(|err| Error::Listen(addr, err))?;
-		let known = peers::load(&store)?;
-		let known: Vec<SocketAddr> = known.into_iter().map(|(addr, _)| addr).collect();
 		// The cookies of this run are good for this run alone.
-		let peers = Peers::new(id, random::bytes()?);
+		let peers = Peers::new(id, random::bytes()?)
+			.forget_after(self.config.peer_max_age)
+			.with_limits(Limits {
+				live: self.config.max_live_peers,
+				outbound: self.config.max_outbound_peers,
+				stored: most,
+				unconfirmed: self.config.max_unconfirmed_peers,
+				per_host: self.config.max_peers_per_host,
+			});
 		peers.know(&known);
 		let seeds: Vec<SocketAddr> = self
 			.config
@@ -275,6 +303,7 @@ impl Server {
 				name,
 				thread,
 				stats: Arc::clone(&counted),
+				peer_max_age: self.config.peer_max_age,
 				requests: requests.clone(),
 				socket: Arc::clone(&listener),
 				peers: Arc::clone(&peers),
@@ -306,7 +335,7 @@ impl Server {
 	/// Each setting by its name, as it is written to the log: a path as it
 	/// is used, not as it was given, and every string between quotes, so
 	/// that a space or a newline in it can be seen.
-	fn settings(&self, id: &Id) -> Vec<(&'static str, String)> {
+	fn settings(&self, id: &Id, known: usize) -> Vec<(&'static str, String)> {
 		let c = &self.config;
 		let dir = &self.logs_path;
 		let quoted = |path: &Path| format!("'{}'", path.display());
@@ -344,6 +373,26 @@ impl Server {
 			("listener", c.listener.to_string()),
 			("threads", display::commas(c.threads as u64)),
 			("peers", peers),
+			// Those that the store has from the last time the node ran.
+			("known_peers", display::commas(known as u64)),
+			("peer_max_age", max_age(c.peer_max_age)),
+			("max_live_peers", display::commas(c.max_live_peers as u64)),
+			(
+				"max_outbound_peers",
+				display::commas(c.max_outbound_peers as u64),
+			),
+			(
+				"max_stored_peers",
+				display::commas(c.max_stored_peers as u64),
+			),
+			(
+				"max_unconfirmed_peers",
+				display::commas(c.max_unconfirmed_peers as u64),
+			),
+			(
+				"max_peers_per_host",
+				display::commas(c.max_peers_per_host as u64),
+			),
 			("data_path", quoted(&self.data_path)),
 			("no_mine", c.no_mine.to_string()),
 			("debug", c.debug.to_string()),
@@ -352,8 +401,8 @@ impl Server {
 
 	/// Writes the configuration to `log` and to the standard error, a
 	/// setting to a line, with the values in one column.
-	fn log_config(&self, log: &mut MainLog, id: &Id) {
-		let settings = self.settings(id);
+	fn log_config(&self, log: &mut MainLog, id: &Id, known: usize) {
+		let settings = self.settings(id, known);
 		// The longest name and its colon set where the values begin.
 		let width = settings
 			.iter()
@@ -397,8 +446,11 @@ fn write(mut store: Store, updates: Receiver<Update>) -> Result<(), Error> {
 	while let Ok(update) = updates.recv() {
 		let mut txn = store.begin();
 		let mut next = Some(update);
-		while let Some(Update::Peer(addr, peer)) = next {
-			peers::save(&mut txn, &addr, &peer)?;
+		while let Some(update) = next {
+			match update {
+				Update::Peer(addr, peer) => peers::save(&mut txn, &addr, &peer)?,
+				Update::Forget(addr) => peers::forget(&mut txn, &addr)?,
+			}
 			next = updates.try_recv().ok();
 		}
 		txn.commit()?;
@@ -421,6 +473,9 @@ struct Listener {
 	/// Where what the thread does is counted.
 	stats: Arc<Stats>,
 	main_log: Option<MainLog>,
+	/// How long it is since a peer was seen when it is forgotten: what
+	/// is told of one that is.
+	peer_max_age: u64,
 	/// Whether each datagram that is received or sent is logged in the
 	/// main log, and so on the standard error.
 	debug: bool,
@@ -486,6 +541,14 @@ impl Listener {
 					.send(Update::Peer(confirmed.addr, confirmed.peer));
 			}
 		}
+		// And one that is there, and has not answered for longer than
+		// any other, may have to make room for it.
+		if let Some(addr) = outcome.forget {
+			if let Some(log) = &mut self.main_log {
+				log.log(&format!("Peer {} forgotten: the store is full", addr));
+			}
+			let _ = self.updates.send(Update::Forget(addr));
+		}
 		for (to, message) in &outcome.send {
 			if let Some(bytes) = self.send(*to, message) {
 				request.replied(message.name(), bytes);
@@ -539,6 +602,15 @@ impl Listener {
 				let id = display::hex(&peer.id[..8]);
 				log.log(&format!("Peer {} disconnected: node {}", addr, id));
 			}
+		}
+		// And those that were peers and have not been seen for too long
+		// are forgotten: they are taken out of the store.
+		for addr in &tick.forgotten {
+			if let Some(log) = &mut self.main_log {
+				let age = display::age(self.peer_max_age);
+				log.log(&format!("Peer {} forgotten: not seen for {}", addr, age));
+			}
+			let _ = self.updates.send(Update::Forget(*addr));
 		}
 		// What else is to be done every so often goes here.
 	}
@@ -598,6 +670,8 @@ mod test {
 		let mut config = NodeConfig::default();
 		config.listener = "127.0.0.1:0".parse().unwrap();
 		config.threads = 2;
+		// The nodes of a test are all at the one address.
+		config.max_peers_per_host = 8;
 		config
 	}
 
@@ -672,50 +746,60 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 22);
+		assert_eq!(lines.len(), 29);
 		assert!(lines[0].ends_with("] Server is starting up..."));
 		let id = display::hex(opened.peers.id());
 		assert_eq!(id.len(), 64);
 		// The first half of the id of the node is with the configuration.
-		assert!(lines[2].ends_with(&format!("] node_id:              {}", &id[..32])));
-		assert!(lines[21].ends_with("] Server is ready!"));
+		assert!(lines[2].ends_with(&format!("] node_id:               {}", &id[..32])));
+		assert!(lines[28].ends_with("] Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[20], "-".repeat(100));
+		assert_eq!(lines[27], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
 		let has = |text: String| lines.iter().any(|l| l.ends_with(&text));
-		assert!(has(format!("] logs_path:            '{}'", dir.display())));
+		assert!(has(format!("] logs_path:             '{}'", dir.display())));
 		assert!(has(format!(
-			"] main_log:             '{}'",
+			"] main_log:              '{}'",
 			dir.join("main.log").display()
 		)));
 		assert!(has(format!(
-			"] stat_log:             '{}'",
+			"] stat_log:              '{}'",
 			dir.join("stat.log").display()
 		)));
 		assert!(has(format!(
-			"] request_log:          '{}'",
+			"] request_log:           '{}'",
 			dir.join("request.log").display()
 		)));
-		assert!(has(format!("] data_path:            '{}'", data.display())));
-		assert!(has(String::from("] main_log_max_age:     1 hr")));
-		assert!(has(String::from("] main_log_max_size:    976.56 KiB")));
-		assert!(has(String::from("] request_log_max_age:  none")));
-		assert!(has(String::from("] request_log_max_size: none")));
-		assert!(has(String::from("] request_log_queue:    8,192")));
-		assert!(has(String::from("] stat_log_max_age:     1 hr")));
-		assert!(has(String::from("] stat_log_max_size:    1 MiB")));
-		assert!(has(String::from("] no_mine:              true")));
-		assert!(has(String::from("] debug:                false")));
-		assert!(has(String::from("] threads:              3")));
-		assert!(has(String::from("] peers:                none")));
-		// After a header of 26 bytes and a name padded to 21, with a space.
-		for line in &lines[2..20] {
-			assert_eq!(line.as_bytes()[47], b' ');
-			assert_ne!(line.as_bytes()[48], b' ');
+		assert!(has(format!(
+			"] data_path:             '{}'",
+			data.display()
+		)));
+		assert!(has(String::from("] main_log_max_age:      1 hr")));
+		assert!(has(String::from("] main_log_max_size:     976.56 KiB")));
+		assert!(has(String::from("] request_log_max_age:   none")));
+		assert!(has(String::from("] request_log_max_size:  none")));
+		assert!(has(String::from("] request_log_queue:     8,192")));
+		assert!(has(String::from("] stat_log_max_age:      1 hr")));
+		assert!(has(String::from("] stat_log_max_size:     1 MiB")));
+		assert!(has(String::from("] no_mine:               true")));
+		assert!(has(String::from("] debug:                 false")));
+		assert!(has(String::from("] threads:               3")));
+		assert!(has(String::from("] peers:                 none")));
+		assert!(has(String::from("] known_peers:           0")));
+		assert!(has(String::from("] peer_max_age:          24 hr")));
+		assert!(has(String::from("] max_live_peers:        256")));
+		assert!(has(String::from("] max_stored_peers:      4,096")));
+		assert!(has(String::from("] max_unconfirmed_peers: 1,024")));
+		assert!(has(String::from("] max_peers_per_host:    2")));
+		assert!(has(String::from("] max_outbound_peers:    16")));
+		// After a header of 26 bytes and a name padded to 22, with a space.
+		for line in &lines[2..27] {
+			assert_eq!(line.as_bytes()[48], b' ');
+			assert_ne!(line.as_bytes()[49], b' ');
 		}
 
 		// The store is made, and the other logs are not yet.
@@ -733,7 +817,7 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		assert!(
 			s.lines()
-				.any(|l| l.ends_with("] peers:                10.0.0.1:3737, [::1]:1"))
+				.any(|l| l.ends_with("] peers:                 10.0.0.1:3737, [::1]:1"))
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -862,6 +946,7 @@ mod test {
 			thread: 7,
 			requests,
 			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
@@ -1035,18 +1120,23 @@ mod test {
 			last_seen: 1000,
 		};
 		updates.send(Update::Peer(addr(7), seen.clone())).unwrap();
+		// One that is forgotten is taken out; and it is no matter if it
+		// was never there.
+		updates.send(Update::Forget(addr(50))).unwrap();
+		updates.send(Update::Forget(addr(500))).unwrap();
 		// With no thread left to send, it is done.
 		drop(updates);
 		writer.join().unwrap().unwrap();
 
 		let store = Store::open(&path).unwrap();
 		let stored = peers::load(&store).unwrap();
-		assert_eq!(stored.len(), 100);
+		assert_eq!(stored.len(), 99);
 		assert_eq!(stored[7], (addr(7), seen));
-		assert_eq!(stored[99].1.last_seen, 99);
+		assert!(stored.iter().all(|(stored, _)| *stored != addr(50)));
+		assert_eq!(stored[98].1.last_seen, 99);
 		// A hundred peers, and the id of no node: this store was never
 		// a server's.
-		assert_eq!(store.verify().unwrap().keys, 100);
+		assert_eq!(store.verify().unwrap().keys, 99);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1087,6 +1177,7 @@ mod test {
 		let get = Message::GetPeers {
 			id: [9; 32],
 			echo: cookie,
+			cookie: [0; 16],
 		};
 		// One at a time: two threads listen, and the lines are in the
 		// order that the requests were done with.
@@ -1114,8 +1205,8 @@ mod test {
 			[
 				format!("{} invalid(too short) 5 -> none", from),
 				format!("{} HELLO 54 -> HELLO_ACK 70", from),
-				format!("{} GET_PEERS 54 -> PEERS 7 peer=new", from),
-				format!("{} GET_PEERS 54 -> PEERS 7 peer=seen", from),
+				format!("{} GET_PEERS 70 -> PEERS 7 peer=new", from),
+				format!("{} GET_PEERS 70 -> PEERS 7 peer=seen", from),
 			]
 		);
 		// None of it is in the main log.
@@ -1278,6 +1369,7 @@ mod test {
 			thread: 0,
 			requests,
 			stats: Arc::clone(&stats),
+			peer_max_age: 0,
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
@@ -1320,6 +1412,7 @@ mod test {
 			thread: 0,
 			requests,
 			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
@@ -1388,6 +1481,43 @@ mod test {
 		);
 		// And nothing more was handed to be written.
 		assert!(queue.try_recv().is_err());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_stored_peers_trimmed() {
+		// A store with more peers than it is to have, as when that is
+		// set lower than it was, is left with those seen last.
+		let dir = fresh("server_stored_peers_trimmed");
+		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
+		let mut store = Store::open(&dir.join("store")).unwrap();
+		let mut txn = store.begin();
+		for n in 1..=10u16 {
+			let peer = Peer {
+				id: [n as u8; 32],
+				// The odd ones later than the even.
+				last_seen: 1000 + (n as u64 % 2) * 100 + n as u64,
+			};
+			peers::save(&mut txn, &addr(n), &peer).unwrap();
+		}
+		txn.commit().unwrap();
+		drop(store);
+
+		let mut config = local();
+		config.max_stored_peers = 4;
+		config.max_live_peers = 3;
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		assert_eq!(opened.peers.known_len(), 4);
+		let stored = peers::load(&opened.store).unwrap();
+		let mut ports: Vec<u16> = stored.iter().map(|(addr, _)| addr.port()).collect();
+		ports.sort();
+		assert_eq!(ports, [3, 5, 7, 9]);
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		let has = |text: &str| s.lines().any(|l| l.ends_with(text));
+		assert!(has("] known_peers:           4"));
+		assert!(has("] max_live_peers:        3"));
+		assert!(has("] max_stored_peers:      4"));
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

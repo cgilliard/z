@@ -13,10 +13,11 @@
 //!   HELLO (1)         HELLO_ACK (2)      GET_PEERS (3)     PEERS (4)
 //!   6  id      32     6  id      32      6  id     32      6  count      1
 //!  38  cookie  16    38  echo    16     38  echo   16      7  addresses 18 each
-//!                    54  cookie  16
+//!                    54  cookie  16     54  cookie 16
 //!
 //!   PING (5)          PONG (6)
 //!   6  cookie  16     6  echo    16
+//!  22  echo    16    22  cookie  16
 //! ```
 //!
 //! An address is the sixteen bytes of an IPv6 address, which an IPv4 one
@@ -27,11 +28,16 @@
 //! cookie as the echo and a cookie of its own. The first, which now knows
 //! that the second receives what is sent to its address, sends GET_PEERS
 //! with the second cookie as the echo, by which the second knows the same
-//! of the first, and answers PEERS: addresses of nodes that it knows.
+//! of the first, and answers PEERS: addresses of nodes that it knows. The
+//! first then sends PEERS of its own, so that each has told the other of
+//! what it knows, and neither need begin again from its side.
 //!
 //! A node that has not heard from a peer for a while sends it PING with a
 //! cookie, and the peer, if it is still there, answers PONG with that
-//! cookie as the echo.
+//! cookie as the echo and a cookie of its own. The echo of a PING is the
+//! last cookie that the peer gave the node, in a PONG or a HELLO_ACK: by
+//! it the peer knows that the PING is from the node, and has no need to
+//! send one of its own to know that the node is still there.
 
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
@@ -78,15 +84,18 @@ pub enum Message {
 	GetPeers {
 		id: Id,
 		echo: Cookie,
+		cookie: Cookie,
 	},
 	Peers {
 		peers: Vec<SocketAddr>,
 	},
 	Ping {
 		cookie: Cookie,
+		echo: Cookie,
 	},
 	Pong {
 		echo: Cookie,
+		cookie: Cookie,
 	},
 }
 
@@ -174,10 +183,11 @@ impl Message {
 				bytes.extend_from_slice(echo);
 				bytes.extend_from_slice(cookie);
 			}
-			Message::GetPeers { id, echo } => {
+			Message::GetPeers { id, echo, cookie } => {
 				bytes.push(GET_PEERS);
 				bytes.extend_from_slice(id);
 				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(cookie);
 			}
 			Message::Peers { peers } => {
 				let peers = &peers[..peers.len().min(MAX_PEERS)];
@@ -187,13 +197,15 @@ impl Message {
 					bytes.extend_from_slice(&encode_addr(peer));
 				}
 			}
-			Message::Ping { cookie } => {
+			Message::Ping { cookie, echo } => {
 				bytes.push(PING);
 				bytes.extend_from_slice(cookie);
+				bytes.extend_from_slice(echo);
 			}
-			Message::Pong { echo } => {
+			Message::Pong { echo, cookie } => {
 				bytes.push(PONG);
 				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(cookie);
 			}
 		}
 		bytes
@@ -238,10 +250,11 @@ impl Message {
 				})
 			}
 			GET_PEERS => {
-				sized(ID_LEN + COOKIE_LEN)?;
+				sized(ID_LEN + 2 * COOKIE_LEN)?;
 				Ok(Message::GetPeers {
 					id: id(0),
 					echo: cookie(ID_LEN),
+					cookie: cookie(ID_LEN + COOKIE_LEN),
 				})
 			}
 			PEERS => {
@@ -257,12 +270,18 @@ impl Message {
 				Ok(Message::Peers { peers })
 			}
 			PING => {
-				sized(COOKIE_LEN)?;
-				Ok(Message::Ping { cookie: cookie(0) })
+				sized(2 * COOKIE_LEN)?;
+				Ok(Message::Ping {
+					cookie: cookie(0),
+					echo: cookie(COOKIE_LEN),
+				})
 			}
 			PONG => {
-				sized(COOKIE_LEN)?;
-				Ok(Message::Pong { echo: cookie(0) })
+				sized(2 * COOKIE_LEN)?;
+				Ok(Message::Pong {
+					echo: cookie(0),
+					cookie: cookie(COOKIE_LEN),
+				})
 			}
 			kind => Err(Invalid::Kind(kind)),
 		}
@@ -294,13 +313,20 @@ mod test {
 			Message::GetPeers {
 				id: [6; 32],
 				echo: [7; 16],
+				cookie: [12; 16],
 			},
 			Message::Peers { peers: vec![] },
 			Message::Peers {
 				peers: vec![addr("10.1.2.3:3737"), addr("[2001:db8::7]:80")],
 			},
-			Message::Ping { cookie: [8; 16] },
-			Message::Pong { echo: [9; 16] },
+			Message::Ping {
+				cookie: [8; 16],
+				echo: [9; 16],
+			},
+			Message::Pong {
+				echo: [10; 16],
+				cookie: [11; 16],
+			},
 		]
 	}
 
@@ -325,7 +351,7 @@ mod test {
 		assert_eq!(bytes[6..38], [0xaa; 32]);
 		assert_eq!(bytes[38..], [0xbb; 16]);
 		assert_eq!(all()[1].encode().len(), 70);
-		assert_eq!(all()[2].encode().len(), 54);
+		assert_eq!(all()[2].encode().len(), 70);
 
 		let peers = Message::Peers {
 			peers: vec![addr("10.1.2.3:3737")],
@@ -343,14 +369,24 @@ mod test {
 		assert_eq!(all()[2].name(), "GET_PEERS");
 		assert_eq!(peers.name(), "PEERS");
 
-		let ping = Message::Ping { cookie: [0xcc; 16] };
+		let ping = Message::Ping {
+			cookie: [0xcc; 16],
+			echo: [0xdd; 16],
+		};
 		let bytes = ping.encode();
-		assert_eq!(bytes.len(), 22);
+		assert_eq!(bytes.len(), 38);
 		assert_eq!(bytes[5], 5);
-		assert_eq!(bytes[6..], [0xcc; 16]);
-		let pong = Message::Pong { echo: [0xcc; 16] };
-		assert_eq!(pong.encode().len(), 22);
-		assert_eq!(pong.encode()[5], 6);
+		assert_eq!(bytes[6..22], [0xcc; 16]);
+		assert_eq!(bytes[22..], [0xdd; 16]);
+		let pong = Message::Pong {
+			echo: [0xcc; 16],
+			cookie: [0xee; 16],
+		};
+		let bytes = pong.encode();
+		assert_eq!(bytes.len(), 38);
+		assert_eq!(bytes[5], 6);
+		assert_eq!(bytes[6..22], [0xcc; 16]);
+		assert_eq!(bytes[22..], [0xee; 16]);
 		assert_eq!((ping.name(), pong.name()), ("PING", "PONG"));
 	}
 

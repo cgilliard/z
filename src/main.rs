@@ -1,35 +1,35 @@
+use std::path::PathBuf;
 use std::process::ExitCode;
-use tabminer::config::{
-	NodeConfig, check_config, default_data_path, default_logs_path, help, version,
-};
+use tabminer::config::{NodeConfig, check_config, default_data_path, help, version};
 use tabminer::error::Error;
 use tabminer::server::Server;
 
 fn run() -> Result<(), Error> {
 	let config = NodeConfig::from_env()?;
 	check_config(&config)?;
-	// With no directory for the logs given, they go in the default one,
-	// which is made if it is not there. One that is given must exist,
-	// which `check_config` has seen to.
+	// The directory for the store is made if it is not there, whether it
+	// is given or the default one.
+	let data_path = match &config.data_path {
+		Some(dir) => made(dir.clone())?,
+		None => made(default_data_path()?)?,
+	};
+	// With no directory for the logs given, they go where the store is.
+	// One that is given must exist, which `check_config` has seen to.
 	let logs_path = match &config.logs_path {
 		Some(dir) => dir.clone(),
-		None => {
-			let dir = default_logs_path()?;
-			std::fs::create_dir_all(&dir)?;
-			dir
-		}
-	};
-	// The same of the directory for the store.
-	let data_path = match &config.data_path {
-		Some(dir) => dir.clone(),
-		None => {
-			let dir = default_data_path()?;
-			std::fs::create_dir_all(&dir)?;
-			dir
-		}
+		None => data_path.clone(),
 	};
 	let mut server = Server::new(config, logs_path, data_path);
 	server.start()
+}
+
+/// The directory `dir`, which is made if it is not there, with the
+/// directories it is in.
+fn made(dir: PathBuf) -> Result<PathBuf, Error> {
+	match std::fs::create_dir_all(&dir) {
+		Ok(()) => Ok(dir),
+		Err(err) => Err(Error::CreateDirectory(dir, err)),
+	}
 }
 
 /// The exit code for a command line, or a file of configuration, that
@@ -52,7 +52,14 @@ fn main() -> ExitCode {
 		}
 		Err(err) => {
 			eprintln!("tabminer: {}", err);
-			if let Error::UnknownArg(_) = err {
+			// An argument that is not known, on the command line or on a
+			// line of a file of configuration.
+			let unknown = match &err {
+				Error::UnknownArg(_) => true,
+				Error::ConfigLine(_, _, err) => matches!(**err, Error::UnknownArg(_)),
+				_ => false,
+			};
+			if unknown {
 				eprintln!("Try 'tabminer --help' for more information.");
 			}
 			let code = match err {
@@ -60,6 +67,7 @@ fn main() -> ExitCode {
 				| Error::MissingValue(_)
 				| Error::InvalidValue(..)
 				| Error::NoDirectory(..)
+				| Error::CreateDirectory(..)
 				| Error::ConfigFile(..)
 				| Error::ConfigLine(..) => EXIT_USAGE,
 				_ => EXIT_FAILURE,

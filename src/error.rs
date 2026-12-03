@@ -12,6 +12,8 @@ pub enum Error {
 	InvalidValue(&'static str, String),
 	/// A flag on the command line, and the directory it needs that is not there.
 	NoDirectory(&'static str, std::path::PathBuf),
+	/// A directory that could not be made, and why.
+	CreateDirectory(std::path::PathBuf, std::io::Error),
 	/// The home directory of the user is not known: `HOME` is not set.
 	NoHome,
 	/// The UDP address the node could not listen on, and why.
@@ -64,6 +66,9 @@ impl std::fmt::Display for Error {
 			}
 			Error::NoDirectory(flag, dir) => {
 				write!(f, "{}: no such directory '{}'", flag, dir.display())
+			}
+			Error::CreateDirectory(dir, err) => {
+				write!(f, "cannot create directory '{}': {}", dir.display(), err)
 			}
 			Error::ConfigFile(path, err) => {
 				write!(f, "cannot read config file '{}': {}", path.display(), err)

@@ -90,7 +90,7 @@ impl Request {
 	///
 	/// ```text
 	/// 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0
-	/// 10.0.0.7:3737 GET_PEERS 54 -> PEERS 43 20us thread=1 peer=new
+	/// 10.0.0.7:3737 GET_PEERS 70 -> PEERS 43 20us thread=1 peer=new
 	/// 10.0.0.7:3737 PEERS 61 -> HELLO x3 162 31us thread=0
 	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3
 	/// ```
