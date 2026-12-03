@@ -186,53 +186,77 @@ impl Queue {
 	/// that cannot be written does not stop the thread: `tell` is told
 	/// when that begins, and why, and is told again when the log can be
 	/// written once more, with how many requests were not logged.
-	pub fn write(self, mut log: Logger, mut tell: impl FnMut(String)) {
-		// Whether the last line could not be written, and how many
-		// requests have not been since one could.
-		let mut failing = false;
-		let mut lost = 0;
-		let mut full = Full::default();
+	pub fn write(self, log: Logger, mut tell: impl FnMut(String)) {
+		let mut writer = Writer {
+			log,
+			failing: false,
+			lost: 0,
+			full: Full::default(),
+		};
 		while let Ok(request) = self.queue.recv() {
 			let dropped = self.dropped.swap(0, Ordering::Relaxed);
-			if let Some(count) = full.note(dropped, Instant::now()) {
-				tell(full_line(count));
-			}
-			let mut written = log.log(&request.line());
-			match written {
-				Err(_) => lost += 1 + dropped,
-				Ok(()) if dropped > 0 => {
-					written = log.log(&not_logged(dropped));
-					if written.is_err() {
-						lost += dropped;
-					}
-				}
-				Ok(()) => {}
-			}
-			match written {
-				Err(err) if !failing => {
-					failing = true;
-					tell(format!("Request log cannot be written: {}", err));
-				}
-				Err(_) => {}
-				Ok(()) if failing => {
-					failing = false;
-					tell(format!(
-						"Request log is written again: {}",
-						not_logged(lost)
-					));
-					let _ = log.log(&not_logged(lost));
-					lost = 0;
-				}
-				Ok(()) => {}
-			}
+			writer.write(&request, dropped, Instant::now(), &mut tell);
 		}
 		let dropped = self.dropped.swap(0, Ordering::Relaxed);
 		if dropped > 0 {
-			let _ = log.log(&not_logged(dropped));
+			let _ = writer.log.log(&not_logged(dropped));
 		}
 		// What has not been told of yet is told of now.
-		if full.count + dropped > 0 {
-			tell(full_line(full.count + dropped));
+		if writer.full.count + dropped > 0 {
+			tell(full_line(writer.full.count + dropped));
+		}
+	}
+}
+
+/// The request log, and how the writing of it stands.
+struct Writer {
+	log: Logger,
+	/// Whether the last line could not be written.
+	failing: bool,
+	/// How many requests have not been logged since a line could be.
+	lost: u64,
+	full: Full,
+}
+
+impl Writer {
+	/// Writes the line of `request`, taken at the time `now`, and if
+	/// there was no room for `dropped` requests since the one before
+	/// it, a line for them. `tell` is told of what goes wrong.
+	fn write(
+		&mut self,
+		request: &Request,
+		dropped: u64,
+		now: Instant,
+		tell: &mut impl FnMut(String),
+	) {
+		if let Some(count) = self.full.note(dropped, now) {
+			tell(full_line(count));
+		}
+		let mut written = self.log.log(&request.line());
+		match written {
+			Err(_) => self.lost += 1 + dropped,
+			Ok(()) if dropped > 0 => {
+				written = self.log.log(&not_logged(dropped));
+				if written.is_err() {
+					self.lost += dropped;
+				}
+			}
+			Ok(()) => {}
+		}
+		match written {
+			Err(err) if !self.failing => {
+				self.failing = true;
+				tell(format!("Request log cannot be written: {}", err));
+			}
+			Err(_) => {}
+			Ok(()) if self.failing => {
+				self.failing = false;
+				let lost = not_logged(self.lost);
+				tell(format!("Request log is written again: {}", lost));
+				let _ = self.log.log(&lost);
+				self.lost = 0;
+			}
+			Ok(()) => {}
 		}
 	}
 }
@@ -283,10 +307,9 @@ fn not_logged(count: u64) -> String {
 mod test {
 	use crate::logger::{Config, Logger};
 	use crate::message::Invalid;
-	use crate::request::{Full, Proved, Request, channel};
+	use crate::request::{Full, Proved, Request, Writer, channel};
 	use std::net::SocketAddr;
 	use std::path::Path;
-	use std::sync::mpsc;
 	use std::time::{Duration, Instant};
 	use std::{env, fs, thread};
 
@@ -468,41 +491,45 @@ mod test {
 		fs::create_dir_all(&dir).unwrap();
 		// The directory of the log is not there.
 		let path = dir.join("missing").join("request.log");
-		let (requests, queue) = channel(100);
-		let log = logger(&path);
-		let (tell, told) = mpsc::channel();
-		let writer = thread::spawn(move || queue.write(log, |line| tell.send(line).unwrap()));
-		let wait = Duration::from_secs(5);
-
+		let mut writer = Writer {
+			log: logger(&path),
+			failing: false,
+			lost: 0,
+			full: Full::default(),
+		};
+		let mut told = Vec::new();
+		let now = Instant::now();
 		for thread in 0..3 {
-			requests.log(request(thread));
+			writer.write(&request(thread), 0, now, &mut |line| told.push(line));
 		}
-		let first = told.recv_timeout(wait).unwrap();
+		assert_eq!(told.len(), 1);
 		assert!(
-			first.starts_with("Request log cannot be written: "),
+			told[0].starts_with("Request log cannot be written: "),
 			"{}",
-			first
+			told[0]
 		);
+		// With two more that there was no room for.
+		writer.write(&request(3), 2, now, &mut |line| told.push(line));
+		assert_eq!(told.len(), 2);
+		assert_eq!(told[1], "Request log queue was full: 2 requests not logged");
 
 		// Now it is.
 		fs::create_dir_all(dir.join("missing")).unwrap();
-		requests.log(request(3));
-		let second = told.recv_timeout(wait).unwrap();
+		writer.write(&request(4), 0, now, &mut |line| told.push(line));
+		assert_eq!(told.len(), 3);
 		assert_eq!(
-			second,
-			"Request log is written again: 3 requests not logged"
+			told[2],
+			"Request log is written again: 6 requests not logged"
 		);
-		requests.log(request(4));
-		drop(requests);
-		writer.join().unwrap();
+		writer.write(&request(5), 0, now, &mut |line| told.push(line));
 		// Nothing more was told.
-		assert!(told.try_recv().is_err());
+		assert_eq!(told.len(), 3);
 
 		let found = lines(&path);
 		assert_eq!(found.len(), 3);
-		assert!(found[0].ends_with(" thread=3"));
-		assert_eq!(found[1], "3 requests not logged");
-		assert!(found[2].ends_with(" thread=4"));
+		assert!(found[0].ends_with(" thread=4"));
+		assert_eq!(found[1], "6 requests not logged");
+		assert!(found[2].ends_with(" thread=5"));
 		let _ = fs::remove_dir_all(&dir);
 	}
 

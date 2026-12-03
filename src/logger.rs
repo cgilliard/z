@@ -87,6 +87,20 @@ impl Moment {
 	}
 }
 
+/// Writes `msg` to the standard error, as it is. A standard error that
+/// cannot be written to is not told of: there is nowhere to tell it.
+#[cfg(not(test))]
+pub fn to_stderr(msg: &str) {
+	let _ = std::io::stderr().write_all(msg.as_bytes());
+}
+
+/// Writes `msg` to the standard error, as it is: in the tests, by the way
+/// that lets what a test writes be kept back unless the test fails.
+#[cfg(test)]
+pub fn to_stderr(msg: &str) {
+	eprint!("{}", msg);
+}
+
 /// A log: a file that lines are written to, and that is rotated by its age
 /// and its size.
 pub struct Logger {
@@ -283,9 +297,7 @@ impl Writer {
 	}
 
 	fn log_stderr(&mut self, msg: &str) -> Result<(), Error> {
-		// A standard error that cannot be written to is not told of:
-		// there is nowhere to tell it.
-		let _ = std::io::stderr().write_all(msg.as_bytes());
+		to_stderr(msg);
 		Ok(())
 	}
 
