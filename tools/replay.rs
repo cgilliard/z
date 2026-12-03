@@ -4,8 +4,11 @@
 //! kept to.
 //!
 //! The requests are sent from a few sockets, each of which is one peer
-//! to the node: every address in the log is given to one of them, and
-//! all that came from it goes out by that one, in the order of the log.
+//! to the node. They are dealt out to the sockets in turn, whatever
+//! address each came from in the log, so that every socket has as much
+//! to send as the others. The sockets send at the same time, each from
+//! a thread of its own: what goes out by one is in the order of the
+//! log, and in no order with what goes out by another.
 //!
 //! What is sent is not what the log has byte for byte, and cannot be:
 //! a node takes a message for proof of an address only if it echoes a
@@ -25,13 +28,13 @@
 //! The tool sends what the log says and no more: it does not answer the
 //! node, but for keeping its cookies.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Barrier, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tabminer::blake3;
@@ -279,11 +282,6 @@ fn number(bytes: &[u8]) -> u64 {
 	])
 }
 
-/// Which of `connections` sockets sends what came from `from`.
-fn connection(from: &SocketAddr, connections: usize) -> usize {
-	(number(&message::encode_addr(from)) % connections as u64) as usize
-}
-
 /// An address on this machine to stand for the address `bytes` are of,
 /// so that a node that is told of it does not go and send datagrams to
 /// a machine that has nothing to do with the test.
@@ -448,18 +446,96 @@ impl Heard {
 	}
 }
 
-/// A socket, what it is to the node, and what it has had from it, which
-/// the thread that listens on the socket keeps.
+/// Where the echo and the cookie of the message are in the message as
+/// it is sent, for one that has them.
+fn places(message: &Message) -> (Option<usize>, Option<usize>) {
+	match message {
+		Message::Hello { .. } => (None, Some(38)),
+		Message::HelloAck { .. } | Message::GetPeers { .. } => (Some(38), Some(54)),
+		Message::Peers { .. } => (None, None),
+		Message::Ping { .. } => (Some(22), Some(6)),
+		Message::Pong { .. } => (Some(6), Some(22)),
+	}
+}
+
+/// A request of the log made ready to send: all of the datagram that is
+/// the same each time it is sent, and where what is not goes in it.
+#[derive(Clone, Debug, PartialEq)]
+struct Ready {
+	/// Which of the kinds of the log it is.
+	kind: usize,
+	bytes: Vec<u8>,
+	echo_at: Option<usize>,
+	cookie_at: Option<usize>,
+}
+
+impl Ready {
+	/// The request `event`, which is of the kind numbered `kind`, as
+	/// `sender` sends it.
+	fn new(event: &Event, kind: usize, sender: &Sender) -> Ready {
+		// The cookie says what kind of message it is for. When it is
+		// sent is put in each time.
+		let cookie = marked(&event.kind, Duration::ZERO);
+		let bytes = sender.datagram(event, [0; 16], cookie);
+		let (echo_at, cookie_at) = match Message::decode(&bytes) {
+			Ok(message) => places(&message),
+			Err(_) => (None, None),
+		};
+		Ready {
+			kind,
+			bytes,
+			echo_at,
+			cookie_at,
+		}
+	}
+
+	/// Puts in the datagram what is not the same each time: `echo`, the
+	/// last cookie that the node gave the socket, and `at`, how long it
+	/// is since the tool began, which the cookie of the message is made
+	/// of.
+	fn stamp(&mut self, echo: &Cookie, at: Duration) {
+		if let Some(place) = self.echo_at {
+			self.bytes[place..place + 16].copy_from_slice(echo);
+		}
+		if let Some(place) = self.cookie_at {
+			let nanos = (at.as_nanos() as u64).to_be_bytes();
+			self.bytes[place..place + 8].copy_from_slice(&nanos);
+		}
+	}
+}
+
+/// The last cookie that the node gave a socket: the thread that listens
+/// on the socket keeps it, and the thread that sends from the socket
+/// takes it when it has changed, which it seldom has.
+#[derive(Default)]
+struct Echo {
+	cookie: Mutex<Cookie>,
+	/// How many times the cookie has changed.
+	changes: AtomicU64,
+}
+
+impl Echo {
+	/// Keeps `cookie`, if it is not the one that is kept already.
+	fn keep(&self, cookie: Cookie) {
+		let mut kept = self.cookie.lock().unwrap_or_else(PoisonError::into_inner);
+		if *kept != cookie {
+			*kept = cookie;
+			self.changes.fetch_add(1, Ordering::Release);
+		}
+	}
+
+	/// The cookie that is kept.
+	fn cookie(&self) -> Cookie {
+		*self.cookie.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
+/// A socket, what it is to the node, and the last cookie that the node
+/// gave it.
 struct Connection {
 	socket: Arc<UdpSocket>,
 	sender: Sender,
-	heard: Arc<Mutex<Heard>>,
-}
-
-/// What a socket has had, for one thread at a time: it is taken even
-/// from a thread that died with it.
-fn locked(heard: &Mutex<Heard>) -> MutexGuard<'_, Heard> {
-	heard.lock().unwrap_or_else(PoisonError::into_inner)
+	echo: Arc<Echo>,
 }
 
 impl Connection {
@@ -479,7 +555,7 @@ impl Connection {
 				keep_ids: options.keep_ids,
 				keep_peers: options.keep_peers,
 			},
-			heard: Arc::new(Mutex::new(Heard::default())),
+			echo: Arc::new(Echo::default()),
 		})
 	}
 
@@ -503,7 +579,9 @@ impl Connection {
 		let mut datagram = [0u8; 2048];
 		let answered = match self.socket.recv_from(&mut datagram) {
 			Ok((len, from)) if message::canonical(from) == message::canonical(*target) => {
-				locked(&self.heard).hear(&datagram[..len], Duration::ZERO);
+				let mut heard = Heard::default();
+				heard.hear(&datagram[..len], Duration::ZERO);
+				self.echo.keep(heard.echo);
 				true
 			}
 			_ => false,
@@ -515,18 +593,32 @@ impl Connection {
 	/// Starts the thread that takes what the node at `target` sends to
 	/// the socket, as it comes, so that when it came is known. `began`
 	/// is when the tool began. The thread goes on until `done` is set
-	/// and the socket has been quiet for a while.
-	fn listen(&self, target: SocketAddr, began: Instant, done: Arc<AtomicBool>) -> JoinHandle<()> {
+	/// and the socket has been quiet for a while, and then gives what
+	/// it has had.
+	fn listen(
+		&self,
+		target: SocketAddr,
+		began: Instant,
+		done: Arc<AtomicBool>,
+	) -> JoinHandle<Heard> {
 		let socket = Arc::clone(&self.socket);
-		let heard = Arc::clone(&self.heard);
+		let echo = Arc::clone(&self.echo);
 		let target = message::canonical(target);
 		thread::spawn(move || {
+			let mut heard = Heard {
+				echo: echo.cookie(),
+				..Heard::default()
+			};
 			let mut datagram = [0u8; 2048];
 			loop {
 				match socket.recv_from(&mut datagram) {
 					Ok((len, from)) if message::canonical(from) == target => {
 						let at = began.elapsed();
-						locked(&heard).hear(&datagram[..len], at);
+						let before = heard.echo;
+						heard.hear(&datagram[..len], at);
+						if heard.echo != before {
+							echo.keep(heard.echo);
+						}
 					}
 					// From another, or of a datagram that found nobody
 					// to take it: there may be more to take.
@@ -537,13 +629,48 @@ impl Connection {
 						if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
 					{
 						if done.load(Ordering::Relaxed) {
-							return;
+							return heard;
 						}
 					}
-					Err(_) => return,
+					Err(_) => return heard,
 				}
 			}
 		})
+	}
+
+	/// Sends each of `ready` to `target`, one after another without
+	/// waiting, and all of them `passes` times over. `began` is when
+	/// the tool began. How many were sent, by the number of the kind,
+	/// of which there are `kinds`, is returned, and how many could not
+	/// be sent.
+	fn send(
+		&self,
+		ready: &mut [Ready],
+		kinds: usize,
+		passes: u64,
+		target: SocketAddr,
+		began: Instant,
+	) -> (Vec<u64>, u64) {
+		let (mut sent, mut failed) = (vec![0; kinds], 0);
+		// The cookie of the node's is taken again only when the thread
+		// that listens has a new one, which is not often.
+		let mut changes = self.echo.changes.load(Ordering::Acquire);
+		let mut echo = self.echo.cookie();
+		for _ in 0..passes {
+			for ready in ready.iter_mut() {
+				let now = self.echo.changes.load(Ordering::Acquire);
+				if now != changes {
+					changes = now;
+					echo = self.echo.cookie();
+				}
+				ready.stamp(&echo, began.elapsed());
+				match self.socket.send_to(&ready.bytes, target) {
+					Ok(_) => sent[ready.kind] += 1,
+					Err(_) => failed += 1,
+				}
+			}
+		}
+		(sent, failed)
 	}
 }
 
@@ -556,28 +683,6 @@ struct Tally {
 	failed: u64,
 	/// What the node sent back, to all the sockets.
 	heard: Heard,
-}
-
-/// Sends each of `events` to the node from the one of `connections`
-/// that it falls to, one after another without waiting. `began` is when
-/// the tool began.
-fn pass(
-	events: &[Event],
-	connections: &[Connection],
-	options: &Options,
-	began: Instant,
-	tally: &mut Tally,
-) {
-	for event in events {
-		let connection = &connections[connection(&event.from, options.connections)];
-		let echo = locked(&connection.heard).echo;
-		let cookie = marked(&event.kind, began.elapsed());
-		let datagram = connection.sender.datagram(event, echo, cookie);
-		match connection.socket.send_to(&datagram, options.target) {
-			Ok(_) => *tally.sent.entry(event.kind.clone()).or_default() += 1,
-			Err(_) => tally.failed += 1,
-		}
-	}
 }
 
 /// How long each of `answered` answers took, in microseconds, where
@@ -675,28 +780,65 @@ fn run(options: &Options, out: &mut impl Write) -> Result<(), String> {
 			options.connections
 		);
 	}
+	// All that can be done once to a request is done before any is
+	// sent: the datagram is made, but for what changes each time it is
+	// sent. The requests are dealt out to the sockets in turn.
+	let kinds: Vec<&str> = events
+		.iter()
+		.map(|event| event.kind.as_str())
+		.collect::<BTreeSet<&str>>()
+		.into_iter()
+		.collect();
+	let mut ready: Vec<Vec<Ready>> = vec![Vec::new(); options.connections];
+	for (n, event) in events.iter().enumerate() {
+		let to = n % options.connections;
+		let kind = kinds.binary_search(&event.kind.as_str()).unwrap_or(0);
+		ready[to].push(Ready::new(event, kind, &connections[to].sender));
+	}
 	// What the node sends back is taken as it comes, by a thread to a
 	// socket, so that how long each answer took is known.
 	let began = Instant::now();
 	let done = Arc::new(AtomicBool::new(false));
-	let listeners: Vec<JoinHandle<()>> = connections
+	let listeners: Vec<JoinHandle<Heard>> = connections
 		.iter()
 		.map(|connection| connection.listen(target, began, Arc::clone(&done)))
 		.collect();
+	// And each socket sends from a thread of its own, all of which
+	// begin together.
+	let begin = Barrier::new(options.connections + 1);
+	let (sent, elapsed) = thread::scope(|scope| {
+		let senders: Vec<_> = connections
+			.iter()
+			.zip(ready.iter_mut())
+			.map(|(connection, ready)| {
+				let (begin, kinds, passes) = (&begin, kinds.len(), options.passes);
+				scope.spawn(move || {
+					begin.wait();
+					connection.send(ready, kinds, passes, target, began)
+				})
+			})
+			.collect();
+		begin.wait();
+		let started = Instant::now();
+		let sent: Vec<_> = senders.into_iter().map(|sender| sender.join()).collect();
+		(sent, started.elapsed())
+	});
 	let mut tally = Tally::default();
-	let started = Instant::now();
-	for _ in 0..options.passes {
-		pass(&events, &connections, options, began, &mut tally);
+	for (sent, failed) in sent.into_iter().flatten() {
+		tally.failed += failed;
+		for (kind, count) in kinds.iter().zip(sent) {
+			if count > 0 {
+				*tally.sent.entry(String::from(*kind)).or_default() += count;
+			}
+		}
 	}
-	let elapsed = started.elapsed();
 	// The answers to the last of the requests are waited for: until
 	// the sockets have been quiet for a while.
 	done.store(true, Ordering::Relaxed);
 	for listener in listeners {
-		let _ = listener.join();
-	}
-	for connection in &connections {
-		tally.heard.add(&locked(&connection.heard));
+		if let Ok(heard) = listener.join() {
+			tally.heard.add(&heard);
+		}
 	}
 	let told = summary(&tally, elapsed, options.connections);
 	let _ = write!(out, "{}", told);
@@ -892,21 +1034,6 @@ mod test {
 	}
 
 	#[test]
-	fn replay_connection() {
-		// An address goes to the same socket each time, and the
-		// addresses are spread over the sockets.
-		let mut used = [0; 4];
-		for port in 1..=200u16 {
-			let from = SocketAddr::from(([10, 0, 0, 7], port));
-			let index = connection(&from, 4);
-			assert_eq!(index, connection(&from, 4));
-			assert_eq!(connection(&from, 1), 0);
-			used[index] += 1;
-		}
-		assert!(used.iter().all(|count| *count > 20), "{:?}", used);
-	}
-
-	#[test]
 	fn replay_stand_in() {
 		let a = stand_in(b"a");
 		assert_eq!(a, stand_in(b"a"));
@@ -1058,6 +1185,85 @@ mod test {
 		// What was not a message is sent as it was.
 		let junk = logged("invalid", 5, Some(b"hello".to_vec()));
 		assert_eq!(s.datagram(&junk, echo, cookie), b"hello");
+	}
+
+	#[test]
+	fn replay_ready() {
+		// Where the echo and the cookie go is where the message has
+		// them when it is sent.
+		let (id, echo, cookie) = ([1; 32], [0xee; 16], [0xcc; 16]);
+		let messages = [
+			Message::Hello { id, cookie },
+			Message::HelloAck { id, echo, cookie },
+			Message::GetPeers { id, echo, cookie },
+			Message::Ping { cookie, echo },
+			Message::Pong { echo, cookie },
+		];
+		for message in &messages {
+			let bytes = message.encode();
+			let (echo_at, cookie_at) = places(message);
+			let at = cookie_at.unwrap();
+			assert_eq!(bytes[at..at + 16], cookie, "{}", message.name());
+			match echo_at {
+				Some(at) => assert_eq!(bytes[at..at + 16], echo, "{}", message.name()),
+				None => assert_eq!(message.name(), "HELLO"),
+			}
+		}
+		assert_eq!(places(&Message::Peers { peers: vec![] }), (None, None));
+
+		// A request made ready is sent with the echo and the time that
+		// it is given each time, and is otherwise the same.
+		let s = sender();
+		let at = Duration::from_micros(1234);
+		let mut ping = Ready::new(&logged("PING", 38, None), 3, &s);
+		assert_eq!(ping.kind, 3);
+		ping.stamp(&echo, at);
+		let Ok(Message::Ping { cookie, echo: sent }) = Message::decode(&ping.bytes) else {
+			panic!("not PING");
+		};
+		assert_eq!(sent, echo);
+		assert_eq!(mark_of(&cookie), Some((2, at)));
+		ping.stamp(&[7; 16], Duration::from_secs(9));
+		let Ok(Message::Ping { cookie, echo: sent }) = Message::decode(&ping.bytes) else {
+			panic!("not PING");
+		};
+		assert_eq!(sent, [7; 16]);
+		assert_eq!(mark_of(&cookie), Some((2, Duration::from_secs(9))));
+
+		let mut hello = Ready::new(&logged("HELLO", 54, None), 0, &s);
+		hello.stamp(&echo, at);
+		let Ok(Message::Hello { id, cookie }) = Message::decode(&hello.bytes) else {
+			panic!("not HELLO");
+		};
+		assert_eq!(id, s.id);
+		assert_eq!(mark_of(&cookie), Some((0, at)));
+
+		// What has no echo and no cookie is sent as it is.
+		for event in [
+			logged("PEERS", 43, None),
+			logged("invalid", 9, None),
+			logged("invalid", 5, Some(b"hello".to_vec())),
+		] {
+			let mut ready = Ready::new(&event, 0, &s);
+			let before = ready.clone();
+			ready.stamp(&echo, at);
+			assert_eq!(ready, before);
+			assert_eq!(ready.bytes, s.datagram(&event, [0; 16], [0; 16]));
+		}
+	}
+
+	#[test]
+	fn replay_echo() {
+		let echo = Echo::default();
+		let changes = || echo.changes.load(Ordering::Relaxed);
+		assert_eq!((echo.cookie(), changes()), ([0; 16], 0));
+		echo.keep([0; 16]);
+		assert_eq!(changes(), 0);
+		echo.keep([5; 16]);
+		echo.keep([5; 16]);
+		assert_eq!((echo.cookie(), changes()), ([5; 16], 1));
+		echo.keep([6; 16]);
+		assert_eq!((echo.cookie(), changes()), ([6; 16], 2));
 	}
 
 	#[test]
@@ -1309,6 +1515,92 @@ mod test {
 		}
 		assert_eq!(row(lines[8])[..3], ["Total", "10", "4"]);
 		assert_eq!(lines.len(), 9);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn replay_run_many() {
+		// From four sockets at once, three times over: all of it is
+		// sent, and as much by one socket as by another.
+		let node = UdpSocket::bind("127.0.0.1:0").unwrap();
+		node.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		let target = node.local_addr().unwrap();
+		const REQUESTS: usize = 40 * 2 * 3;
+		let listener = thread::spawn(move || {
+			let mut received = Vec::new();
+			let mut datagram = [0u8; 2048];
+			// A HELLO to greet from each socket, and the requests.
+			while received.len() < 4 + REQUESTS {
+				let (len, from) = node.recv_from(&mut datagram).unwrap();
+				let bytes = datagram[..len].to_vec();
+				if let Ok(Message::Hello { cookie, .. }) = Message::decode(&bytes) {
+					let ack = Message::HelloAck {
+						id: [5; 32],
+						echo: cookie,
+						cookie: [42; 16],
+					};
+					node.send_to(&ack.encode(), from).unwrap();
+				}
+				received.push((from, bytes));
+			}
+			received
+		});
+
+		// Forty addresses, each with a HELLO and then a datagram that is
+		// not a message and has the number of the address in it.
+		let dir = fresh("run_many");
+		let log = dir.join("request.log");
+		let mut text = String::new();
+		for n in 0..40u8 {
+			text.push_str(&format!(
+				"[2026-10-17 19:49:31:000] 10.0.0.{n}:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0\n\
+				 [2026-10-17 19:49:31:000] 10.0.0.{n}:3737 invalid(too short) 1 -> none 1us \
+				 thread=0 data={n:02x}\n"
+			));
+		}
+		std::fs::write(&log, text).unwrap();
+		let args = [
+			log.to_str().unwrap(),
+			&target.to_string(),
+			"--connections",
+			"4",
+			"--loop",
+			"3",
+		];
+		let mut out = Vec::new();
+		run(&options(&args).unwrap(), &mut out).unwrap();
+		let out = String::from_utf8(out).unwrap();
+		let received = listener.join().unwrap();
+
+		assert_eq!(received.len(), 4 + REQUESTS);
+		let mut sockets: Vec<SocketAddr> = received.iter().map(|(from, _)| *from).collect();
+		sockets.sort();
+		sockets.dedup();
+		assert_eq!(sockets.len(), 4);
+		// A HELLO to greet and a quarter of the requests from each.
+		for socket in &sockets {
+			let of = received.iter().filter(|(from, _)| from == socket);
+			assert_eq!(of.count(), 1 + REQUESTS / 4, "{}", socket);
+		}
+		// Each address was sent three times, and by one socket: the
+		// log is dealt out the same way each time it is sent.
+		for n in 0..40u8 {
+			let of: Vec<SocketAddr> = received
+				.iter()
+				.filter(|(_, bytes)| *bytes == [n])
+				.map(|(from, _)| *from)
+				.collect();
+			assert_eq!(of.len(), 3, "{}", n);
+			assert!(of.iter().all(|from| *from == of[0]), "{}", n);
+		}
+		let lines: Vec<&str> = out.lines().collect();
+		assert!(lines[1].starts_with("Sent 240 requests in 0."), "{}", out);
+		assert!(lines[1].ends_with(" from 4 sockets"), "{}", out);
+		let row =
+			|line: &str| -> Vec<String> { line.split_whitespace().map(String::from).collect() };
+		assert_eq!(row(lines[3])[..3], ["HELLO", "120", "120"]);
+		assert_eq!(row(lines[4]), ["invalid", "120", "-", "-"]);
+		assert_eq!(row(lines[5])[..3], ["Total", "240", "120"]);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
