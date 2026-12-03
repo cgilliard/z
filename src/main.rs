@@ -45,6 +45,15 @@ fn message(err: &Error) -> String {
 		}
 		Error::Listen(addr, err) => format!("cannot listen on udp {}: {}", addr, err),
 		Error::NoHome => String::from("HOME is not set; give the directory with --logs-path"),
+		Error::StoreCorrupt(path) => format!("'{}' is not a store, or is damaged", path.display()),
+		Error::StoreVersion(path, version) => {
+			format!(
+				"store '{}' is of version {}, which is not known",
+				path.display(),
+				version
+			)
+		}
+		Error::StoreLocked(path) => format!("store '{}' is in use", path.display()),
 		err => format!("{:?}", err),
 	}
 }

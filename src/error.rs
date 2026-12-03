@@ -23,6 +23,16 @@ pub enum Error {
 	ConfigLine(std::path::PathBuf, usize, Box<Error>),
 	/// A log that is shared between threads, but was not made with `sync`.
 	LogNotSync,
+	/// A file that is not a store, or is one that is damaged past use.
+	StoreCorrupt(std::path::PathBuf),
+	/// A store, and the version of it, which this program does not know.
+	StoreVersion(std::path::PathBuf, u32),
+	/// A store that is open elsewhere: in another node, most likely.
+	StoreLocked(std::path::PathBuf),
+	/// The length of a key that is too long for the store.
+	StoreKeyLen(usize),
+	/// The length of a value that is too long for the store.
+	StoreValueLen(usize),
 	/// Not a failure: the command line asks for the help message, and so
 	/// gives no configuration to run with.
 	Help,
