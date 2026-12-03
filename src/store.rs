@@ -26,6 +26,13 @@
 //! in force still uses is not free until the next commit is: only then is
 //! there no meta that could be fallen back to and need it. Free cells at
 //! the end of the file are given back to the disk.
+//!
+//! One thread writes. Any number may read, each from a snapshot: the store
+//! as one commit left it, which no later commit changes, since a commit
+//! writes over nothing that the one before it has. So a read waits for no
+//! write, and a write for no read. What a commit gives up is only kept
+//! from being used again for as long as there is a snapshot from before
+//! that commit, which may still have it.
 
 use crate::blake3;
 use crate::error::Error;
@@ -35,6 +42,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The length of a cell, in bytes.
 pub const CELL_LEN: usize = 64;
@@ -479,7 +487,7 @@ impl Cells for Store {
 	}
 
 	fn corrupt(&self) -> Error {
-		Error::StoreCorrupt(self.path.clone())
+		Error::StoreCorrupt(self.shared.path.clone())
 	}
 }
 
@@ -493,21 +501,171 @@ impl Cells for Txn<'_> {
 	}
 
 	fn corrupt(&self) -> Error {
-		Error::StoreCorrupt(self.store.path.clone())
+		Error::StoreCorrupt(self.store.shared.path.clone())
 	}
 }
 
 /// The store, open. It has the file to itself: no other may open it until
 /// this one is dropped.
 pub struct Store {
-	file: File,
-	path: PathBuf,
+	/// The file, and what those that read the store share with it.
+	shared: Arc<Shared>,
 	/// The meta in force: that of the last commit.
 	meta: Meta,
-	/// The cells that are free as of the last commit.
+	/// The cells that are free as of the last commit, and may be taken.
 	free: Free,
-	/// How many cells the block that lists them is.
+	/// The runs of cells that are free as of the last commit, and may
+	/// not be taken yet, as a snapshot from before the commit that gave
+	/// them up may still have them: the number of that commit, the first
+	/// cell of the run, and how many.
+	held: Vec<(u64, u64, u64)>,
+	/// How many cells the block that lists the free cells is.
 	free_list: u64,
+}
+
+/// What the store and those that read it have between them.
+struct Shared {
+	file: File,
+	path: PathBuf,
+	published: Mutex<Published>,
+}
+
+/// What those that read the store are told of it, and what it is told of
+/// them.
+struct Published {
+	/// The meta in force: that of the last commit.
+	meta: Meta,
+	/// How many snapshots there are of each commit that has any, by the
+	/// number of the commit.
+	snapshots: BTreeMap<u64, usize>,
+}
+
+impl Shared {
+	fn published(&self) -> std::sync::MutexGuard<'_, Published> {
+		// What a thread died with the lock of is as it was left.
+		self.published
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
+/// A way to read the store from another thread than the one that writes
+/// it. It is cheap to copy, and each thread may have its own. The file of
+/// the store is open, and no other may open it, until the store and every
+/// reader and snapshot of it are dropped.
+#[derive(Clone)]
+pub struct Reader {
+	shared: Arc<Shared>,
+}
+
+impl Reader {
+	/// The store as the last commit left it, to be read for as long as
+	/// the snapshot is kept, whatever is committed meanwhile. It is not
+	/// to be kept longer than it is read: what later commits give up is
+	/// not used again while it is, and the file grows.
+	pub fn snapshot(&self) -> Snapshot {
+		let mut published = self.shared.published();
+		let meta = published.meta.clone();
+		*published.snapshots.entry(meta.txn).or_insert(0) += 1;
+		Snapshot {
+			shared: Arc::clone(&self.shared),
+			meta,
+		}
+	}
+}
+
+/// The store as one commit left it.
+pub struct Snapshot {
+	shared: Arc<Shared>,
+	meta: Meta,
+}
+
+impl Drop for Snapshot {
+	fn drop(&mut self) {
+		let mut published = self.shared.published();
+		if let Some(count) = published.snapshots.get_mut(&self.meta.txn) {
+			*count -= 1;
+			if *count == 0 {
+				published.snapshots.remove(&self.meta.txn);
+			}
+		}
+	}
+}
+
+impl Cells for Snapshot {
+	fn read(&self, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
+		let shared = &self.shared;
+		read_cells(&shared.file, &shared.path, self.meta.cells, cell, buf)
+	}
+
+	fn end(&self) -> u64 {
+		self.meta.cells
+	}
+
+	fn corrupt(&self) -> Error {
+		Error::StoreCorrupt(self.shared.path.clone())
+	}
+}
+
+impl Snapshot {
+	/// The meta of the commit that this is a snapshot of.
+	pub fn meta(&self) -> &Meta {
+		&self.meta
+	}
+
+	/// The table `name`, as of that commit.
+	pub fn table(&self, name: &str) -> Result<Table<'_, Self>, Error> {
+		let root = table_root(self, &tables_of(&self.meta), name.as_bytes())?;
+		Ok(Table { cells: self, root })
+	}
+
+	/// The names of the tables that have keys, in their order.
+	pub fn table_names(&self) -> Result<Vec<String>, Error> {
+		table_names(self, &tables_of(&self.meta))
+	}
+
+	/// Reads the whole of the snapshot and checks every hash in it.
+	pub fn verify(&self) -> Result<Verified, Error> {
+		verify_all(self, &tables_of(&self.meta))
+	}
+}
+
+/// The root of the trie of the tables, as `meta` has it.
+fn tables_of(meta: &Meta) -> Root {
+	Root {
+		cell: meta.root,
+		hash: meta.root_hash,
+	}
+}
+
+/// The names of the tables in the trie of tables at `tables`.
+fn table_names<C: Cells>(cells: &C, tables: &Root) -> Result<Vec<String>, Error> {
+	let mut names = Vec::new();
+	trie::scan(cells, tables, b"", &mut |name, _| {
+		names.push(String::from_utf8_lossy(name).into_owned());
+		true
+	})?;
+	Ok(names)
+}
+
+/// Reads the trie of tables at `tables` and each table in it, and checks
+/// every hash. Returns the keys of all the tables, and the cells of all
+/// the tries.
+fn verify_all<C: Cells>(cells: &C, tables: &Root) -> Result<Verified, Error> {
+	let mut verified = trie::verify(cells, tables)?;
+	verified.keys = 0;
+	let mut roots = Vec::new();
+	trie::scan(cells, tables, b"", &mut |_, value| {
+		roots.push(decode_root(value));
+		true
+	})?;
+	for root in roots {
+		let root = root.ok_or_else(|| cells.corrupt())?;
+		let table = trie::verify(cells, &root)?;
+		verified.keys += table.keys;
+		verified.cells += table.cells;
+	}
+	Ok(verified)
 }
 
 impl Store {
@@ -529,11 +687,20 @@ impl Store {
 		}
 		let meta = Self::recover(&file, path)?;
 		let (free, free_list) = Free::load(&file, path, &meta)?;
-		Ok(Self {
+		let published = Published {
+			meta: meta.clone(),
+			snapshots: BTreeMap::new(),
+		};
+		let shared = Shared {
 			file,
 			path: path.into(),
+			published: Mutex::new(published),
+		};
+		Ok(Self {
+			shared: Arc::new(shared),
 			meta,
 			free,
+			held: Vec::new(),
 			free_list,
 		})
 	}
@@ -611,7 +778,7 @@ impl Store {
 	/// Fills `buf` from the cells that begin at `cell`, all of which must
 	/// be after the header and before the cell `end`.
 	fn read_within(&self, end: u64, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
-		read_cells(&self.file, &self.path, end, cell, buf)
+		read_cells(&self.shared.file, &self.shared.path, end, cell, buf)
 	}
 
 	/// What the cells after the header are used for, as of the last
@@ -620,17 +787,52 @@ impl Store {
 	pub fn usage(&self) -> Usage {
 		Usage {
 			cells: self.meta.cells - FIRST_CELL,
-			free: self.free.cells,
+			// Those that are kept for a snapshot are free none the less.
+			free: self.free.cells + self.held.iter().map(|held| held.2).sum::<u64>(),
 			free_list: self.free_list,
 		}
 	}
 
+	/// A way to read the store from other threads while this one writes
+	/// it.
+	pub fn reader(&self) -> Reader {
+		Reader {
+			shared: Arc::clone(&self.shared),
+		}
+	}
+
+	/// Whether nothing reads the store but the thread that has it: there
+	/// is no reader of it, and so no snapshot, nor can there come to be
+	/// one while a transaction has the store.
+	fn alone(&self) -> bool {
+		Arc::strong_count(&self.shared) == 1
+	}
+
+	/// Makes free to be taken the cells that were kept for snapshots
+	/// that are no more. What a commit gave up is had only by snapshots
+	/// from before it: when the oldest there is is of that commit or a
+	/// later one, so is every one there will be.
+	fn release(&mut self) {
+		if self.held.is_empty() {
+			return;
+		}
+		let oldest = match self.alone() {
+			true => None,
+			false => self.shared.published().snapshots.keys().next().copied(),
+		};
+		let mut held = Vec::new();
+		for (txn, cell, cells) in std::mem::take(&mut self.held) {
+			match oldest {
+				Some(oldest) if oldest < txn => held.push((txn, cell, cells)),
+				_ => self.free.insert(cell, cells),
+			}
+		}
+		self.held = held;
+	}
+
 	/// The root of the trie of the tables, as of the last commit.
 	fn tables(&self) -> Root {
-		Root {
-			cell: self.meta.root,
-			hash: self.meta.root_hash,
-		}
+		tables_of(&self.meta)
 	}
 
 	/// The table `name`, as of the last commit. A table that has never
@@ -642,39 +844,21 @@ impl Store {
 
 	/// The names of the tables that have keys, in their order.
 	pub fn table_names(&self) -> Result<Vec<String>, Error> {
-		let mut names = Vec::new();
-		trie::scan(self, &self.tables(), b"", &mut |name, _| {
-			names.push(String::from_utf8_lossy(name).into_owned());
-			true
-		})?;
-		Ok(names)
+		table_names(self, &self.tables())
 	}
 
 	/// Reads the whole store and checks every hash in it: the trie of the
 	/// tables, and each table. Returns the keys of all the tables, and
 	/// the cells of all the tries.
 	pub fn verify(&self) -> Result<Verified, Error> {
-		let tables = self.tables();
-		let mut verified = trie::verify(self, &tables)?;
-		verified.keys = 0;
-		let mut roots = Vec::new();
-		trie::scan(self, &tables, b"", &mut |_, value| {
-			roots.push(decode_root(value));
-			true
-		})?;
-		for root in roots {
-			let root = root.ok_or_else(|| self.corrupt())?;
-			let table = trie::verify(self, &root)?;
-			verified.keys += table.keys;
-			verified.cells += table.cells;
-		}
-		Ok(verified)
+		verify_all(self, &self.tables())
 	}
 
 	/// Begins a transaction. There is one at a time, and the store is not
 	/// changed by it until it is committed: one that is dropped leaves no
 	/// trace.
 	pub fn begin(&mut self) -> Txn<'_> {
+		self.release();
 		let meta = self.meta.clone();
 		let free = self.free.clone();
 		Txn {
@@ -737,7 +921,8 @@ impl Txn<'_> {
 			run.is_some_and(|(&start, &len)| cell + cells_for(data.len()) <= start + len),
 			"write to cells that are not of this transaction"
 		);
-		self.store.file.write_all_at(data, cell * CELL_LEN as u64)?;
+		let file = &self.store.shared.file;
+		file.write_all_at(data, cell * CELL_LEN as u64)?;
 		Ok(())
 	}
 
@@ -848,12 +1033,21 @@ impl Txn<'_> {
 		let Txn {
 			store,
 			mut meta,
-			mut free,
+			free,
 			mut freed,
 			..
 		} = self;
 		meta.txn = store.meta.txn + 1;
 		let mut free_list = store.free_list;
+		// With nothing that reads the store but this thread, what this
+		// transaction gave up is free to be taken as soon as it is
+		// committed. With a reader, there may be a snapshot of the commit
+		// in force, or come to be one before this is committed, which has
+		// those cells: they are free, and are kept from being taken until
+		// it is known that there is none.
+		let alone = store.alone();
+		let file = &store.shared.file;
+		let mut after = None;
 		if !freed.is_empty() || free != store.free {
 			// The list is written anew, and the block of the old one is
 			// given up with the rest.
@@ -861,78 +1055,106 @@ impl Txn<'_> {
 				freed.push((store.meta.free, store.free_list));
 			}
 			// What this transaction may still take, and all that is free
-			// once it is committed: that, and what it gave up.
+			// once it is committed: that, what it gave up, and what is
+			// kept for snapshots.
 			let mut spare = free;
-			free = spare.clone();
-			for (cell, cells) in freed {
-				free.insert(cell, cells);
+			let mut all = spare.clone();
+			for &(cell, cells) in &freed {
+				all.insert(cell, cells);
 			}
-			// Free cells at the end of the file are no longer of it. They
+			for &(_, cell, cells) in &store.held {
+				all.insert(cell, cells);
+			}
+			// Free cells at the end of the file are no longer of it:
+			// those that may be taken, for what is past the end of the
+			// file is written over by whatever is put there next. They
 			// are one run, as runs that touch are one.
 			let end = meta.cells;
-			let tail = free.last().filter(|&(cell, cells)| cell + cells == end);
+			let trimmed = if alone { &all } else { &spare };
+			let tail = trimmed.last().filter(|&(cell, cells)| cell + cells == end);
 			let mut spare_tail = Vec::new();
-			if let Some((cell, _)) = tail {
-				free.remove(cell);
+			if let Some((cell, cells)) = tail {
+				all.carve(cell, cells);
 				spare_tail = spare.remove_from(cell);
 				meta.cells = cell;
 			}
-			if free.is_empty() {
+			if all.is_empty() {
 				meta.free = 0;
 				free_list = 0;
 			} else {
 				// The block of the list is not put in what was given up,
 				// which the commit in force still uses. Taken from within
 				// a run, it may leave that run as two.
-				let cells = cells_for(free_block_len(free.len() + 1));
+				let cells = cells_for(free_block_len(all.len() + 1));
 				let in_tail = spare_tail.iter().rev().find(|&&(_, len)| len >= cells);
 				let block = if let Some(block) = spare.take(cells) {
-					free.carve(block, cells);
+					all.carve(block, cells);
 					block
 				} else if let (Some(&(block, _)), Some((start, _))) = (in_tail, tail) {
 					// There is room for it only in what is free at the
 					// end: the file ends after the block, and what is
 					// before the block stays free.
-					free.insert(start, block - start);
+					all.insert(start, block - start);
+					for &(cell, cells) in &spare_tail {
+						if cell + cells <= block {
+							spare.insert(cell, cells);
+						}
+					}
 					meta.cells = block + cells;
 					block
 				} else {
 					// There is no room for it but after the end of the
 					// file, and so what is free at the end stays.
 					if let Some((cell, cells)) = tail {
-						free.insert(cell, cells);
+						all.insert(cell, cells);
+					}
+					for &(cell, cells) in &spare_tail {
+						spare.insert(cell, cells);
 					}
 					meta.cells = end + cells;
 					end
 				};
 				let offset = block * CELL_LEN as u64;
-				store.file.write_all_at(&free.encode(cells), offset)?;
+				file.write_all_at(&all.encode(cells), offset)?;
 				meta.free = block;
 				free_list = cells;
 			}
+			after = Some((spare, all, freed));
 		}
 		// The file holds every cell the meta speaks of, written or not.
 		let len = meta.cells * CELL_LEN as u64;
-		if store.file.metadata()?.len() < len {
-			store.file.set_len(len)?;
+		if file.metadata()?.len() < len {
+			file.set_len(len)?;
 		}
 		// The cells first, and only once they are on the disk the meta
 		// that points to them.
-		store.file.sync_data()?;
+		file.sync_data()?;
 		if !write_meta {
 			return Ok(());
 		}
-		store
-			.file
-			.write_all_at(&meta.encode(), Meta::offset(meta.txn))?;
-		store.file.sync_data()?;
+		file.write_all_at(&meta.encode(), Meta::offset(meta.txn))?;
+		file.sync_data()?;
+		// The commit is made, and those that read the store are told.
+		store.shared.published().meta = meta.clone();
+		if let Some((spare, all, freed)) = after {
+			if alone {
+				store.free = all;
+				store.held.clear();
+			} else {
+				store.free = spare;
+				let held = freed
+					.into_iter()
+					.map(|(cell, cells)| (meta.txn, cell, cells));
+				store.held.extend(held);
+			}
+		}
 		store.meta = meta;
-		store.free = free;
 		store.free_list = free_list;
-		// The commit is made. What is after its last cell goes back to
-		// the disk, and if it cannot, it is only room that is not used.
-		if store.file.metadata()?.len() > len {
-			let _ = store.file.set_len(len);
+		// What is after its last cell goes back to the disk, and if it
+		// cannot, it is only room that is not used.
+		let file = &store.shared.file;
+		if file.metadata()?.len() > len {
+			let _ = file.set_len(len);
 		}
 		Ok(())
 	}
@@ -946,10 +1168,12 @@ mod test {
 		CELL_LEN, CHECKSUM_AT, CHECKSUM_KEY, FIRST_CELL, HEADER_LEN, META_LEN, META_SPACING, Meta,
 		Store, cells_for,
 	};
-	use crate::store::{Free, Usage};
+	use crate::store::{Free, Reader, Snapshot, Usage};
 	use std::fs::{self, OpenOptions};
 	use std::os::unix::fs::FileExt;
 	use std::path::PathBuf;
+	use std::sync::Arc;
+	use std::sync::atomic::{AtomicBool, Ordering};
 
 	/// An empty directory for the test of this name, and the path of a
 	/// store in it.
@@ -1821,5 +2045,299 @@ mod test {
 		assert_eq!(accounted(&other), 201);
 		let _ = fs::remove_dir_all(&dir);
 		let _ = fs::remove_dir_all(&other_dir);
+	}
+
+	/// Checks the trie that `snapshot` is of, and that each of the keys
+	/// numbered up to `keys` has the value `value` in it.
+	fn snapshot_has(snapshot: &Snapshot, keys: u64, value: &[u8]) {
+		assert_eq!(snapshot.verify().unwrap().keys, keys);
+		let table = snapshot.table(T).unwrap();
+		for n in 0..keys {
+			assert_eq!(
+				table.get(&key(n)).unwrap().as_deref(),
+				Some(value),
+				"key {}",
+				n
+			);
+		}
+	}
+
+	#[test]
+	fn store_snapshot() {
+		let (dir, path) = fresh("store_snapshot");
+		let mut store = Store::open(&path).unwrap();
+		let reader = store.reader();
+		// Of a store with nothing in it.
+		let empty = reader.snapshot();
+		assert_eq!(empty.meta().txn, 0);
+		assert!(empty.table(T).unwrap().is_empty());
+		assert_eq!(empty.table_names().unwrap(), Vec::<String>::new());
+
+		let mut txn = store.begin();
+		for n in 0..50 {
+			txn.put(T, &key(n), b"first").unwrap();
+		}
+		// What is not committed is in no snapshot.
+		assert!(reader.snapshot().table(T).unwrap().is_empty());
+		txn.commit().unwrap();
+		let first = reader.snapshot();
+		assert_eq!(first.meta(), store.meta());
+		assert_eq!(first.table_names().unwrap(), [T]);
+		snapshot_has(&first, 50, b"first");
+
+		// What is committed after a snapshot is taken is not in it: it is
+		// of the one commit, for as long as it is kept.
+		let mut txn = store.begin();
+		for n in 0..50 {
+			txn.put(T, &key(n), b"second").unwrap();
+		}
+		txn.put("other", b"key", b"value").unwrap();
+		txn.commit().unwrap();
+		let second = reader.snapshot();
+		let mut txn = store.begin();
+		for n in 0..25 {
+			assert!(txn.delete(T, &key(n)).unwrap());
+		}
+		txn.commit().unwrap();
+		snapshot_has(&first, 50, b"first");
+		assert_eq!(second.verify().unwrap().keys, 51);
+		assert_eq!(
+			second.table(T).unwrap().get(&key(3)).unwrap(),
+			Some(b"second".to_vec())
+		);
+		assert_eq!(second.table_names().unwrap(), ["other", T]);
+		assert!(empty.table(T).unwrap().is_empty());
+		// One that is taken now has what is there now.
+		let third = reader.snapshot();
+		assert_eq!(third.table(T).unwrap().get(&key(3)).unwrap(), None);
+		assert_eq!(
+			third.table(T).unwrap().get(&key(30)).unwrap(),
+			Some(b"second".to_vec())
+		);
+		assert_eq!(accounted(&store), 26);
+
+		// It is read from another thread as well, with the store gone on
+		// meanwhile.
+		let reader = reader.clone();
+		let thread = std::thread::spawn(move || {
+			snapshot_has(&first, 50, b"first");
+			reader.snapshot().meta().txn
+		});
+		assert_eq!(thread.join().unwrap(), 3);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_snapshot_keeps_cells() {
+		// The same keys given new values over and over, with a snapshot
+		// kept from before: nothing that the snapshot has is written
+		// over, and so the file grows. When the snapshot is dropped, the
+		// cells are used again, and it grows no more.
+		let (dir, path) = fresh("store_snapshot_keeps_cells");
+		let mut store = Store::open(&path).unwrap();
+		let reader = store.reader();
+		let round = |store: &mut Store, value: u8| {
+			let mut txn = store.begin();
+			for n in 0..100 {
+				txn.put(T, &key(n), &[value; 40]).unwrap();
+			}
+			txn.commit().unwrap();
+			fs::metadata(&path).unwrap().len()
+		};
+		let one = round(&mut store, 1);
+		let kept = reader.snapshot();
+		let mut sizes = vec![one];
+		for value in 2..12 {
+			sizes.push(round(&mut store, value));
+			snapshot_has(&kept, 100, &[1; 40]);
+			assert_eq!(accounted(&store), 100);
+		}
+		// Each round took new cells for all that it wrote.
+		assert!(
+			sizes.windows(2).all(|pair| pair[1] > pair[0]),
+			"{:?}",
+			sizes
+		);
+		assert!(sizes[10] > 5 * one, "{:?}", sizes);
+		// A later snapshot does not keep what the first one did.
+		let later = reader.snapshot();
+		drop(kept);
+		let grown = sizes[10];
+		let mut after = Vec::new();
+		for value in 12..22 {
+			after.push(round(&mut store, value));
+			snapshot_has(&later, 100, &[11; 40]);
+			assert_eq!(accounted(&store), 100);
+		}
+		// What the first kept is used again, and goes a long way.
+		assert!(after[3] <= grown, "{:?} after {}", after, grown);
+		drop(later);
+		for value in 22..30 {
+			round(&mut store, value);
+		}
+		assert_eq!(accounted(&store), 100);
+		// With no snapshot, the file is as small as it is without readers.
+		assert!(fs::metadata(&path).unwrap().len() < 3 * one);
+		drop(store);
+		drop(reader);
+
+		// And it is whole when it is opened again.
+		let store = Store::open(&path).unwrap();
+		assert_eq!(accounted(&store), 100);
+		assert_eq!(
+			store.table(T).unwrap().get(&key(7)).unwrap(),
+			Some(vec![29; 40])
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_snapshot_crash() {
+		// A store that stops with cells kept for a snapshot has them as
+		// free when it is opened again, there being no snapshot then.
+		let (dir, path) = fresh("store_snapshot_crash");
+		let mut store = Store::open(&path).unwrap();
+		let reader = store.reader();
+		let round = |store: &mut Store, value: u8, commit: bool| {
+			let mut txn = store.begin();
+			for n in 0..100 {
+				txn.put(T, &key(n), &[value; 40]).unwrap();
+			}
+			txn.finish(commit).unwrap();
+		};
+		round(&mut store, 1, true);
+		let kept = reader.snapshot();
+		round(&mut store, 2, true);
+		round(&mut store, 3, true);
+		assert!(!store.held.is_empty());
+		let usage = store.usage();
+		// Stopped when all of the next was written but its meta.
+		round(&mut store, 4, false);
+		snapshot_has(&kept, 100, &[1; 40]);
+		drop(kept);
+		drop(store);
+		// The file is open, and no other may open it, for as long as
+		// there is a reader of it.
+		assert!(matches!(Store::open(&path), Err(Error::StoreLocked(_))));
+		drop(reader);
+
+		let mut store = Store::open(&path).unwrap();
+		assert_eq!(store.meta().txn, 3);
+		assert_eq!(store.usage(), usage);
+		assert!(store.held.is_empty());
+		assert_eq!(accounted(&store), 100);
+		assert_eq!(
+			store.table(T).unwrap().get(&key(7)).unwrap(),
+			Some(vec![3; 40])
+		);
+		round(&mut store, 5, true);
+		assert_eq!(accounted(&store), 100);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_snapshot_trim() {
+		// With a reader, free cells at the end of the file go back to the
+		// disk a commit later than without: once they may be taken.
+		let (dir, path) = fresh("store_snapshot_trim");
+		let mut store = Store::open(&path).unwrap();
+		let reader = store.reader();
+		let put = |store: &mut Store, key: &[u8], value: &[u8]| {
+			let mut txn = store.begin();
+			txn.put(T, key, value).unwrap();
+			txn.commit().unwrap();
+			fs::metadata(&path).unwrap().len()
+		};
+		put(&mut store, b"small", b"1");
+		let small = put(&mut store, b"small", b"2");
+		let large = put(&mut store, b"large", &vec![1; 1000 * CELL_LEN]);
+		assert!(large > small + 1000 * CELL_LEN as u64);
+		let kept = reader.snapshot();
+		let mut txn = store.begin();
+		assert!(txn.delete(T, b"large").unwrap());
+		txn.commit().unwrap();
+		// The snapshot has the value still.
+		assert_eq!(fs::metadata(&path).unwrap().len(), large);
+		assert_eq!(
+			kept.table(T).unwrap().value_len(b"large").unwrap(),
+			Some(1000 * CELL_LEN as u64)
+		);
+		assert_eq!(kept.verify().unwrap().keys, 2);
+		// And for as long as it is kept.
+		assert!(put(&mut store, b"small", b"3") >= large);
+		assert_eq!(kept.verify().unwrap().keys, 2);
+		drop(kept);
+		put(&mut store, b"small", b"4");
+		let after = put(&mut store, b"small", b"5");
+		assert!(after < small + 20 * CELL_LEN as u64, "{}", after);
+		assert_eq!(accounted(&store), 1);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_snapshot_threads() {
+		// One thread writes, commit after commit, and others read. In
+		// each commit every key has the one value: a snapshot that had
+		// two values in it would be of no one commit.
+		let (dir, path) = fresh("store_snapshot_threads");
+		let mut store = Store::open(&path).unwrap();
+		let mut txn = store.begin();
+		for n in 0..30 {
+			txn.put(T, &key(n), &[0; 20]).unwrap();
+		}
+		txn.commit().unwrap();
+		let done = Arc::new(AtomicBool::new(false));
+		let readers: Vec<_> = (0..3)
+			.map(|_| {
+				let (reader, done) = (store.reader(), Arc::clone(&done));
+				std::thread::spawn(move || {
+					let mut seen = Vec::new();
+					while !done.load(Ordering::Relaxed) {
+						let snapshot = reader.snapshot();
+						let table = snapshot.table(T).unwrap();
+						let mut values = Vec::new();
+						table
+							.scan(b"", &mut |_, value| {
+								values.push(value.to_vec());
+								true
+							})
+							.unwrap();
+						assert_eq!(values.len(), 30);
+						assert!(values.iter().all(|value| *value == values[0]));
+						assert_eq!(values[0], [snapshot.meta().txn as u8 - 1; 20]);
+						seen.push(snapshot.meta().txn);
+					}
+					seen
+				})
+			})
+			.collect();
+		for round in 1..150u8 {
+			let mut txn = store.begin();
+			for n in 0..30 {
+				txn.put(T, &key(n), &[round; 20]).unwrap();
+			}
+			txn.commit().unwrap();
+		}
+		done.store(true, Ordering::Relaxed);
+		for reader in readers {
+			let seen = reader.join().unwrap();
+			// Each read many snapshots, of commits that came one after
+			// another.
+			assert!(!seen.is_empty());
+			assert!(seen.windows(2).all(|pair| pair[0] <= pair[1]));
+		}
+		// With the readers gone, all that was kept for them is free.
+		drop(store.begin());
+		assert!(store.held.is_empty());
+		assert_eq!(accounted(&store), 30);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_reader_sent() {
+		// A reader, and a snapshot, may go to another thread.
+		fn sent<T: Send + Sync>() {}
+		sent::<Reader>();
+		sent::<Snapshot>();
 	}
 }
