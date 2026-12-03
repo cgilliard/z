@@ -2,6 +2,7 @@ pub mod blake3;
 pub mod config;
 pub mod display;
 pub mod error;
+pub mod file;
 pub mod heap;
 pub mod logger;
 pub mod message;

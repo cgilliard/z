@@ -18,6 +18,11 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
+# The same shell on every system: Windows has it too.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   test:
     name: test (${{ matrix.name }})
@@ -34,12 +39,16 @@ jobs:
             os: ubuntu-24.04-arm
           - name: macos arm64
             os: macos-15
+          - name: windows x64
+            os: windows-2025
     steps:
       # The repository names its objects by SHA-256, which the checkout
-      # action cannot fetch: it is fetched by hand.
+      # action cannot fetch: it is fetched by hand. The ends of lines are
+      # left as they are, on Windows too.
       - name: Checkout
         run: |
           git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
           git fetch --quiet --depth 1 origin "${{ github.sha }}"
           git checkout --quiet FETCH_HEAD
@@ -58,10 +67,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # The repository names its objects by SHA-256, which the checkout
-      # action cannot fetch: it is fetched by hand.
+      # action cannot fetch: it is fetched by hand. The ends of lines are
+      # left as they are, on Windows too.
       - name: Checkout
         run: |
           git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
           git fetch --quiet --depth 1 origin "${{ github.sha }}"
           git checkout --quiet FETCH_HEAD
@@ -78,10 +89,12 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       # The repository names its objects by SHA-256, which the checkout
-      # action cannot fetch: it is fetched by hand.
+      # action cannot fetch: it is fetched by hand. The ends of lines are
+      # left as they are, on Windows too.
       - name: Checkout
         run: |
           git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
           git fetch --quiet --depth 1 origin "${{ github.sha }}"
           git checkout --quiet FETCH_HEAD

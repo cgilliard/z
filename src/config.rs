@@ -2,7 +2,6 @@ use crate::display;
 use crate::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// How long a log is written to before it is rotated, when the command
@@ -265,8 +264,8 @@ impl NodeConfig {
 		let config = self;
 		let mut named = Vec::new();
 		while let Some(arg) = args.next() {
-			if let (true, Some(path)) = (files, arg.as_bytes().strip_prefix(b"@")) {
-				named.push(PathBuf::from(OsStr::from_bytes(path)));
+			if let (true, Some(path)) = (files, named_file(&arg)) {
+				named.push(path);
 				continue;
 			}
 			let a = &mut args;
@@ -366,10 +365,39 @@ fn log_path(given: &Option<PathBuf>, logs_path: &Path, name: &str) -> PathBuf {
 /// The directory the logs go in when the command line names none:
 /// `.tabminer` in the home directory of the user.
 pub fn default_logs_path() -> Result<PathBuf, Error> {
-	match std::env::var_os("HOME") {
-		Some(home) if !home.is_empty() => Ok(PathBuf::from(home).join(".tabminer")),
-		_ => Err(Error::NoHome),
+	let home = |name: &&str| std::env::var_os(name).filter(|home| !home.is_empty());
+	match HOME.iter().find_map(home) {
+		Some(home) => Ok(PathBuf::from(home).join(".tabminer")),
+		None => Err(Error::NoHome),
 	}
+}
+
+/// What the home directory of the user is called in the environment:
+/// the first of these that is set is it.
+#[cfg(unix)]
+const HOME: &[&str] = &["HOME"];
+#[cfg(windows)]
+const HOME: &[&str] = &["USERPROFILE", "HOME"];
+
+/// The file of configuration that `arg` names, if it names one: it does
+/// by beginning with `@`, and the rest is the path of the file.
+#[cfg(unix)]
+fn named_file(arg: &OsStr) -> Option<PathBuf> {
+	use std::os::unix::ffi::OsStrExt;
+
+	let path = arg.as_bytes().strip_prefix(b"@")?;
+	Some(PathBuf::from(OsStr::from_bytes(path)))
+}
+
+/// The file of configuration that `arg` names, if it names one: it does
+/// by beginning with `@`, and the rest is the path of the file.
+#[cfg(windows)]
+fn named_file(arg: &OsStr) -> Option<PathBuf> {
+	use std::os::windows::ffi::{OsStrExt, OsStringExt};
+
+	let wide: Vec<u16> = arg.encode_wide().collect();
+	let path = wide.strip_prefix(&[u16::from(b'@')])?;
+	Some(PathBuf::from(OsString::from_wide(path)))
 }
 
 /// The directory that what the node keeps goes in when the command line

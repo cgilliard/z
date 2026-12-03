@@ -36,11 +36,11 @@
 
 use crate::blake3;
 use crate::error::Error;
+use crate::file::{self, FileExt};
 use crate::trie::{self, MAX_KEY_LEN, Root, Verified};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -723,7 +723,7 @@ impl Store {
 			Some(dir) if !dir.as_os_str().is_empty() => dir,
 			_ => Path::new("."),
 		};
-		File::open(dir)?.sync_all()?;
+		file::sync_dir(dir)?;
 		Ok(())
 	}
 
@@ -767,6 +767,15 @@ impl Store {
 	/// The meta in force: that of the last commit.
 	pub fn meta(&self) -> &Meta {
 		&self.meta
+	}
+
+	/// The file of the store, for a test to look at or to damage while
+	/// the store is open. It is not opened again for that: there are
+	/// systems where a file that is locked is not to be read or written
+	/// but by the one that locked it.
+	#[cfg(test)]
+	pub(crate) fn file(&self) -> &File {
+		&self.shared.file
 	}
 
 	/// Fills `buf` from the cells that begin at `cell`, as of the last
@@ -1164,13 +1173,13 @@ impl Txn<'_> {
 mod test {
 	use crate::blake3;
 	use crate::error::Error;
+	use crate::file::FileExt;
 	use crate::store::{
 		CELL_LEN, CHECKSUM_AT, CHECKSUM_KEY, FIRST_CELL, HEADER_LEN, META_LEN, META_SPACING, Meta,
 		Store, cells_for,
 	};
 	use crate::store::{Free, Reader, Snapshot, Usage};
 	use std::fs::{self, OpenOptions};
-	use std::os::unix::fs::FileExt;
 	use std::path::PathBuf;
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicBool, Ordering};
@@ -1344,7 +1353,8 @@ mod test {
 			put(&mut store, &txn.to_be_bytes());
 			// The meta of this commit is in one place, and that of the
 			// commit before it still in the other.
-			let bytes = fs::read(&path).unwrap();
+			let mut bytes = vec![0; store.file().metadata().unwrap().len() as usize];
+			store.file().read_exact_at(&mut bytes, 0).unwrap();
 			let txn_at = |offset: u64| {
 				let at = offset as usize + 16;
 				u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap())

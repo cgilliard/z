@@ -135,7 +135,38 @@ fn seed() -> Result<[u8; KEY_LEN], Error> {
 	Ok(seed)
 }
 
-#[cfg(not(unix))]
+/// A seed from the system: what `BCryptGenRandom` gives, from the
+/// generator that the system prefers.
+#[cfg(windows)]
+fn seed() -> Result<[u8; KEY_LEN], Error> {
+	#[link(name = "bcrypt")]
+	unsafe extern "system" {
+		fn BCryptGenRandom(algorithm: *mut u8, buffer: *mut u8, len: u32, flags: u32) -> i32;
+	}
+	/// No algorithm is named: the one the system prefers is used.
+	const USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+
+	let mut seed = [0u8; KEY_LEN];
+	// SAFETY: the buffer is `seed`, which is there for the whole of the
+	// call and is as long as the length that is given with it; and no
+	// algorithm is to be given when the flag is the one that is.
+	let status = unsafe {
+		BCryptGenRandom(
+			std::ptr::null_mut(),
+			seed.as_mut_ptr(),
+			KEY_LEN as u32,
+			USE_SYSTEM_PREFERRED_RNG,
+		)
+	};
+	// What is not below zero is success.
+	if status < 0 {
+		let why = format!("BCryptGenRandom failed: status {:#010x}", status);
+		return Err(std::io::Error::other(why).into());
+	}
+	Ok(seed)
+}
+
+#[cfg(not(any(unix, windows)))]
 compile_error!("random.rs: there is no seed() for this system yet");
 
 #[cfg(test)]

@@ -14,7 +14,8 @@ pub enum Error {
 	NoDirectory(&'static str, std::path::PathBuf),
 	/// A directory that could not be made, and why.
 	CreateDirectory(std::path::PathBuf, std::io::Error),
-	/// The home directory of the user is not known: `HOME` is not set.
+	/// The home directory of the user is not known: the environment does
+	/// not say.
 	NoHome,
 	/// The UDP address the node could not listen on, and why.
 	Listen(std::net::SocketAddr, std::io::Error),
@@ -80,7 +81,7 @@ impl std::fmt::Display for Error {
 			Error::Listen(addr, err) => write!(f, "cannot listen on udp {}: {}", addr, err),
 			Error::NoHome => write!(
 				f,
-				"HOME is not set; give the directories with --logs-path and --data-path"
+				"the home directory is not known; give the directories with --logs-path and --data-path"
 			),
 			Error::StoreCorrupt(path) => {
 				write!(f, "'{}' is not a store, or is damaged", path.display())

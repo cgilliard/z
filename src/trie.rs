@@ -858,11 +858,11 @@ fn check<C: Cells>(
 mod test {
 	use crate::blake3;
 	use crate::error::Error;
+	use crate::file::FileExt;
 	use crate::store::{CELL_LEN, FIRST_CELL, Store};
 	use crate::trie::{MAX_KEY_LEN, MAX_NEAR_LEN, Node, Root, Verified, diverge, symbol};
 	use std::collections::BTreeMap;
-	use std::fs::{self, OpenOptions};
-	use std::os::unix::fs::FileExt;
+	use std::fs;
 	use std::path::PathBuf;
 
 	/// The table of the tests.
@@ -1338,11 +1338,7 @@ mod test {
 		// One bit wrong in any node of the trie is found, whether it is
 		// in a key, a value, a hash, the number of a cell, or what the
 		// node begins with.
-		let file = OpenOptions::new()
-			.read(true)
-			.write(true)
-			.open(dir.join("store"))
-			.unwrap();
+		let file = store.file();
 		let mut tried = 0;
 		for &(start, len) in &found {
 			for at in (start..start + len).step_by(5) {
@@ -1517,10 +1513,7 @@ mod test {
 
 		// The value is the first cells of the store. One bit wrong in it
 		// is not seen when it is read, but is when the store is checked.
-		let file = OpenOptions::new()
-			.write(true)
-			.open(dir.join("store"))
-			.unwrap();
+		let file = store.file();
 		let at = FIRST_CELL * CELL_LEN as u64 + 4321;
 		file.write_all_at(&[3 ^ 0x40], at).unwrap();
 		let read = store.table(T).unwrap().get(b"key").unwrap().unwrap();

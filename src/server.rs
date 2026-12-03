@@ -9,6 +9,7 @@ use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
+use std::io::ErrorKind;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -495,7 +496,14 @@ impl Listener {
 	/// `datagram`, does what the message in it calls for, and hands the
 	/// request that it was to the request log.
 	fn receive_one(&mut self, datagram: &mut [u8]) -> Result<(), Error> {
-		let (len, from) = self.socket.recv_from(datagram)?;
+		let (len, from) = match self.socket.recv_from(datagram) {
+			Ok(received) => received,
+			// Some systems tell here of a datagram that was sent and
+			// found nobody there to take it. It is no fault of the
+			// socket, which goes on as before.
+			Err(err) if err.kind() == ErrorKind::ConnectionReset => return Ok(()),
+			Err(err) => return Err(err.into()),
+		};
 		self.stats.packet();
 		let from = message::canonical(from);
 		let mut request = Request::new(self.thread, from, len);
