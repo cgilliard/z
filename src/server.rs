@@ -612,6 +612,14 @@ impl Listener {
 			}
 			let _ = self.updates.send(Update::Forget(*addr));
 		}
+		// The generator of random bytes has more from the system mixed
+		// in, when it is time. It is no worse off for the system having
+		// nothing to give, but it is told of.
+		if let Err(e) = random::refresh(now)
+			&& let Some(log) = &mut self.main_log
+		{
+			log.log(&format!("Could not refresh the random generator: {}", e));
+		}
 		// What else is to be done every so often goes here.
 	}
 
