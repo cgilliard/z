@@ -48,7 +48,10 @@ pub fn size(bytes: u64) -> String {
 fn scaled(n: u64, units: &[(&str, u64)]) -> String {
 	// Hundredths of a unit of `length` in `n`, to the nearest.
 	let hundredths = |length: u64| (n as u128 * 100 + length as u128 / 2) / length as u128;
-	let mut unit = units.iter().rposition(|&(_, length)| n >= length).unwrap_or(0);
+	let mut unit = units
+		.iter()
+		.rposition(|&(_, length)| n >= length)
+		.unwrap_or(0);
 	let mut count = hundredths(units[unit].1);
 	// What rounds up to a whole one of the next unit is written in that
 	// unit: `1 hr`, not `60 min`.

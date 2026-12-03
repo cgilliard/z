@@ -189,7 +189,11 @@ impl NodeConfig {
 				applied => applied,
 			};
 			if let Err(err) = applied {
-				return Err(Error::ConfigLine(path.to_path_buf(), number + 1, Box::new(err)));
+				return Err(Error::ConfigLine(
+					path.to_path_buf(),
+					number + 1,
+					Box::new(err),
+				));
 			}
 		}
 		Ok(())
@@ -379,7 +383,7 @@ pub fn version() -> String {
 
 #[cfg(test)]
 mod test {
-	use crate::config::{check_config, default_threads, help, version, NodeConfig, VERSION};
+	use crate::config::{NodeConfig, VERSION, check_config, default_threads, help, version};
 	use crate::error::Error;
 	use std::ffi::OsString;
 	use std::net::SocketAddr;
@@ -577,13 +581,17 @@ mod test {
 	#[test]
 	fn config_invalid_value() {
 		let r = parse(&["--stat-log-max-size", "big"]);
-		assert!(
-			matches!(r, Err(Error::InvalidValue("--stat-log-max-size", v)) if v == "big")
-		);
+		assert!(matches!(r, Err(Error::InvalidValue("--stat-log-max-size", v)) if v == "big"));
 		let r = parse(&["--main-log-max-age", "-1"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--main-log-max-age", _))));
+		assert!(matches!(
+			r,
+			Err(Error::InvalidValue("--main-log-max-age", _))
+		));
 		let r = parse(&["--request-log-max-age"]);
-		assert!(matches!(r, Err(Error::MissingValue("--request-log-max-age"))));
+		assert!(matches!(
+			r,
+			Err(Error::MissingValue("--request-log-max-age"))
+		));
 	}
 
 	#[test]
@@ -800,7 +808,10 @@ mod test {
 		assert!(matches!(parse(&["--help"]), Err(Error::Help)));
 		assert!(matches!(parse(&["--no-mine", "--help"]), Err(Error::Help)));
 		// What comes before it is still read.
-		assert!(matches!(parse(&["--bogus", "--help"]), Err(Error::UnknownArg(_))));
+		assert!(matches!(
+			parse(&["--bogus", "--help"]),
+			Err(Error::UnknownArg(_))
+		));
 	}
 
 	#[test]
@@ -812,9 +823,15 @@ mod test {
 		// No other short flag is known, nor the two in capitals.
 		assert!(matches!(parse(&["-V"]), Err(Error::UnknownArg(_))));
 		assert!(matches!(parse(&["-x"]), Err(Error::UnknownArg(_))));
-		assert!(matches!(parse(&["--no-mine", "--version"]), Err(Error::Version)));
+		assert!(matches!(
+			parse(&["--no-mine", "--version"]),
+			Err(Error::Version)
+		));
 		// The first of the two that is met is the one that is answered.
-		assert!(matches!(parse(&["--version", "--help"]), Err(Error::Version)));
+		assert!(matches!(
+			parse(&["--version", "--help"]),
+			Err(Error::Version)
+		));
 		assert!(matches!(parse(&["--help", "--version"]), Err(Error::Help)));
 
 		// The version is the one in `Cargo.toml`.

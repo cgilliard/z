@@ -4,8 +4,8 @@ use crate::error::Error;
 use crate::logger::{Config, Logger};
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
 use std::thread;
 
 /// The line of dashes that sets the configuration apart in the main log.
@@ -131,7 +131,12 @@ impl Server {
 	fn log_config(&self, log: &mut Logger) -> Result<(), Error> {
 		let settings = self.settings();
 		// The longest name and its colon set where the values begin.
-		let width = settings.iter().map(|(name, _)| name.len()).max().unwrap_or(0) + 1;
+		let width = settings
+			.iter()
+			.map(|(name, _)| name.len())
+			.max()
+			.unwrap_or(0)
+			+ 1;
 		for (name, value) in &settings {
 			let name = format!("{}:", name);
 			log.log_all(&format!("{:<width$} {}", name, value))?;
@@ -187,7 +192,7 @@ fn receive_one(
 mod test {
 	use crate::config::NodeConfig;
 	use crate::error::Error;
-	use crate::server::{receive_one, Server};
+	use crate::server::{Server, receive_one};
 	use std::net::UdpSocket;
 	use std::path::{Path, PathBuf};
 	use std::thread::sleep;

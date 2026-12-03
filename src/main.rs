@@ -1,5 +1,5 @@
 use std::process::ExitCode;
-use tabminer::config::{check_config, default_logs_path, help, version, NodeConfig};
+use tabminer::config::{NodeConfig, check_config, default_logs_path, help, version};
 use tabminer::error::Error;
 use tabminer::server::Server;
 

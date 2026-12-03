@@ -1,5 +1,5 @@
 use crate::error::Error;
-use std::fs::{rename, File, OpenOptions};
+use std::fs::{File, OpenOptions, rename};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -143,7 +143,9 @@ impl Logger {
 		match &mut self.writer {
 			Handle::Own(writer) => write(writer),
 			// A log that a thread died with the lock of is still a log.
-			Handle::Shared(writer) => write(&mut writer.lock().unwrap_or_else(PoisonError::into_inner)),
+			Handle::Shared(writer) => {
+				write(&mut writer.lock().unwrap_or_else(PoisonError::into_inner))
+			}
 		}
 	}
 }
