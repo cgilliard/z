@@ -8,9 +8,12 @@
 //!
 //! The generator keeps a key of 32 bytes. For each lot of bytes that is
 //! asked for, the key is used twice, as the key of a keyed hash: once to
-//! make the key that takes its place, and once to make the bytes. The key
-//! that made them is then gone, so one who comes to read the memory of
-//! the node cannot work out what was given out before.
+//! make the key that takes its place, and once to make the bytes. The
+//! generator then has only the new key, from which the old one, and so
+//! what was given out before, cannot be worked out. That is as far as
+//! it goes: the old key is not wiped from the memory it passed through
+//! while it was used, where it may stay for a time, so one who reads
+//! all the memory of the node soon after may find it yet.
 
 use crate::blake3::{self, Hasher, KEY_LEN};
 use crate::error::Error;
@@ -94,14 +97,16 @@ fn shared() -> MutexGuard<'static, Option<Shared>> {
 /// the system is asked for the seed.
 pub fn bytes<const N: usize>() -> Result<[u8; N], Error> {
 	let mut shared = shared();
-	if shared.is_none() {
-		*shared = Some(Shared {
+	// There are bytes to give only from a generator that has a seed:
+	// with no seed to be had, there are none, and that is an error.
+	let shared = match shared.as_mut() {
+		Some(shared) => shared,
+		None => shared.insert(Shared {
 			rng: Rng::from_seed(&platform::seed()?),
 			mixed: 0,
-		});
-	}
-	// It is there: it was put there if it was not.
-	Ok(shared.as_mut().map_or([0; N], |shared| shared.rng.bytes()))
+		}),
+	};
+	Ok(shared.rng.bytes())
 }
 
 /// Asks the system for more to mix in with what the generator has, if it
