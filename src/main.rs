@@ -1,5 +1,7 @@
 use std::process::ExitCode;
-use tabminer::config::{NodeConfig, check_config, default_logs_path, help, version};
+use tabminer::config::{
+	NodeConfig, check_config, default_data_path, default_logs_path, help, version,
+};
 use tabminer::error::Error;
 use tabminer::server::Server;
 
@@ -17,7 +19,16 @@ fn run() -> Result<(), Error> {
 			dir
 		}
 	};
-	let mut server = Server::new(config, logs_path);
+	// The same of the directory for the store.
+	let data_path = match &config.data_path {
+		Some(dir) => dir.clone(),
+		None => {
+			let dir = default_data_path()?;
+			std::fs::create_dir_all(&dir)?;
+			dir
+		}
+	};
+	let mut server = Server::new(config, logs_path, data_path);
 	server.start()
 }
 
@@ -44,7 +55,9 @@ fn message(err: &Error) -> String {
 			format!("{}:{}: {}", path.display(), line, message(err))
 		}
 		Error::Listen(addr, err) => format!("cannot listen on udp {}: {}", addr, err),
-		Error::NoHome => String::from("HOME is not set; give the directory with --logs-path"),
+		Error::NoHome => {
+			String::from("HOME is not set; give the directories with --logs-path and --data-path")
+		}
 		Error::StoreCorrupt(path) => format!("'{}' is not a store, or is damaged", path.display()),
 		Error::StoreVersion(path, version) => {
 			format!(

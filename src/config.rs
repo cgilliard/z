@@ -66,6 +66,12 @@ pub struct NodeConfig {
 	pub listener: SocketAddr,
 	/// The threads that listen, all on the one socket; 1 at the least.
 	pub threads: usize,
+	/// The UDP addresses of nodes that this one makes itself known to when
+	/// it starts, and learns of other nodes from.
+	pub peers: Vec<SocketAddr>,
+	/// The directory that what the node keeps goes in; `None` when the
+	/// command line does not say.
+	pub data_path: Option<PathBuf>,
 	pub no_mine: bool,
 	/// Whether what the node does is logged as it does it: each datagram
 	/// that is received, and the thread that takes it.
@@ -87,6 +93,8 @@ impl Default for NodeConfig {
 			request_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			listener: DEFAULT_LISTENER,
 			threads: default_threads(),
+			peers: Vec::new(),
+			data_path: None,
 			no_mine: false,
 			debug: false,
 		}
@@ -240,6 +248,9 @@ impl NodeConfig {
 				}
 				Some("--listener") => config.listener = addr(a, "--listener")?,
 				Some("--threads") => config.threads = count(a, "--threads")?,
+				// Each one that is given is one more.
+				Some("--peer") => config.peers.push(addr(a, "--peer")?),
+				Some("--data-path") => config.data_path = Some(path(a, "--data-path")?),
 				Some("--no-mine") => config.no_mine = true,
 				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Error::Help),
@@ -297,6 +308,12 @@ pub fn default_logs_path() -> Result<PathBuf, Error> {
 	}
 }
 
+/// The directory that what the node keeps goes in when the command line
+/// names none: the same `.tabminer` as the logs.
+pub fn default_data_path() -> Result<PathBuf, Error> {
+	default_logs_path()
+}
+
 /// That `dir`, given by the flag `name`, is a directory that exists.
 fn check_dir(name: &'static str, dir: &Path) -> Result<(), Error> {
 	if dir.is_dir() {
@@ -325,6 +342,9 @@ fn check_log(name: &'static str, log: &Option<PathBuf>) -> Result<(), Error> {
 pub fn check_config(config: &NodeConfig) -> Result<(), Error> {
 	if let Some(dir) = &config.logs_path {
 		check_dir("--logs-path", dir)?;
+	}
+	if let Some(dir) = &config.data_path {
+		check_dir("--data-path", dir)?;
 	}
 	check_log("--main-log", &config.main_log)?;
 	check_log("--stat-log", &config.stat_log)?;
@@ -363,8 +383,10 @@ Logging options:
 Networking options:
   --listener <addr:port>          UDP address to listen on [default: {listener}]
   --threads <n>                   Threads that listen [default: one per core, {threads} here]
+  --peer <addr:port>              Node to make this one known to; may be given many times
 
 General node configuration options:
+  --data-path <dir>               Directory for the store; must exist [default: ~/.tabminer]
   --no-mine                       Run the node without mining
   --debug                         Log each datagram received and the thread that takes it
   --help, -h                      Print this message and exit
@@ -848,10 +870,12 @@ mod test {
 		assert!(lines[2].starts_with("Options are also read from each @<file>"));
 		assert_eq!(lines[6], "Logging options:");
 		assert_eq!(lines[18], "Networking options:");
-		assert_eq!(lines[21], "");
-		assert_eq!(lines[22], "General node configuration options:");
-		assert!(lines[23].starts_with("  --no-mine "));
-		assert_eq!(lines.len(), 27);
+		assert!(lines[21].starts_with("  --peer <addr:port> "));
+		assert_eq!(lines[22], "");
+		assert_eq!(lines[23], "General node configuration options:");
+		assert!(lines[24].starts_with("  --data-path <dir> "));
+		assert!(lines[25].starts_with("  --no-mine "));
+		assert_eq!(lines.len(), 29);
 		assert_eq!(
 			lines[20],
 			format!(
@@ -879,7 +903,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 16);
+		assert_eq!(flags.len(), 18);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -906,5 +930,56 @@ mod test {
 	fn config_unknown_arg() {
 		let r = parse(&["--bogus"]);
 		assert!(matches!(r, Err(Error::UnknownArg(a)) if a == "--bogus"));
+	}
+
+	#[test]
+	fn config_peers() {
+		assert!(parse(&[]).unwrap().peers.is_empty());
+		// Each one that is given is one more, in the order given.
+		let c = parse(&["--peer", "10.0.0.1:3737", "--peer", "[::1]:80"]).unwrap();
+		assert_eq!(
+			c.peers,
+			[
+				"10.0.0.1:3737".parse().unwrap(),
+				"[::1]:80".parse().unwrap()
+			]
+		);
+		let r = parse(&["--peer", "10.0.0.1"]);
+		assert!(matches!(r, Err(Error::InvalidValue("--peer", v)) if v == "10.0.0.1"));
+		assert!(matches!(
+			parse(&["--peer"]),
+			Err(Error::MissingValue("--peer"))
+		));
+
+		// Those of a file, and then those of the command line.
+		let dir = env::temp_dir().join("config_peers");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let file = dir.join("node.conf");
+		fs::write(&file, "--peer 10.0.0.2:1\n--peer 10.0.0.3:1 # another\n").unwrap();
+		let at = format!("@{}", file.display());
+		let c = parse(&["--peer", "10.0.0.1:1", &at]).unwrap();
+		let ports: Vec<String> = c.peers.iter().map(|peer| peer.ip().to_string()).collect();
+		assert_eq!(ports, ["10.0.0.2", "10.0.0.3", "10.0.0.1"]);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn config_data_path() {
+		assert_eq!(parse(&[]).unwrap().data_path, None);
+		let c = parse(&["--data-path", "/data"]).unwrap();
+		assert_eq!(c.data_path, Some(PathBuf::from("/data")));
+
+		// One that is given must be there.
+		let dir = env::temp_dir().join("config_data_path");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let mut c = NodeConfig::default();
+		c.data_path = Some(dir.clone());
+		assert!(check_config(&c).is_ok());
+		c.data_path = Some(dir.join("missing"));
+		let r = check_config(&c);
+		assert!(matches!(r, Err(Error::NoDirectory("--data-path", d)) if d == dir.join("missing")));
+		let _ = fs::remove_dir_all(&dir);
 	}
 }

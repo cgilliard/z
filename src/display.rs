@@ -30,6 +30,11 @@ pub fn commas(n: u64) -> String {
 	s
 }
 
+/// `bytes` in hexadecimal, two digits to a byte: `0a1bff`.
+pub fn hex(bytes: &[u8]) -> String {
+	bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
+}
+
 /// A time of `millis` milliseconds in the greatest unit it fills, to two
 /// places at most: `10 ms`, `30 sec`, `30 min`, `1 hr`, `1.12 hr`.
 pub fn age(millis: u64) -> String {
@@ -72,7 +77,7 @@ fn scaled(n: u64, units: &[(&str, u64)]) -> String {
 
 #[cfg(test)]
 mod test {
-	use crate::display::{age, commas, size};
+	use crate::display::{age, commas, hex, size};
 
 	#[test]
 	fn display_commas() {
@@ -84,6 +89,12 @@ mod test {
 		assert_eq!(commas(123_456), "123,456");
 		assert_eq!(commas(3_600_000), "3,600,000");
 		assert_eq!(commas(u64::MAX), "18,446,744,073,709,551,615");
+	}
+
+	#[test]
+	fn display_hex() {
+		assert_eq!(hex(&[]), "");
+		assert_eq!(hex(&[0x0a, 0x1b, 0xff, 0x00]), "0a1bff00");
 	}
 
 	#[test]

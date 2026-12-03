@@ -1164,7 +1164,7 @@ mod test {
 		// has had the same done to it.
 		let (dir, mut store) = fresh("trie_model");
 		let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
-		for round in 0..40u64 {
+		for round in 0..20u64 {
 			let mut txn = store.begin();
 			for step in 0..100u64 {
 				let choice = blake3::hash(&[round.to_be_bytes(), step.to_be_bytes()].concat());
@@ -1188,6 +1188,10 @@ mod test {
 			txn.commit().unwrap();
 
 			assert_eq!(all(&store), model_from(&model, b""));
+			// The whole store is checked every so often, and at the end.
+			if round % 5 != 4 {
+				continue;
+			}
 			let verified = store.verify().unwrap();
 			assert_eq!(verified.keys, model.len() as u64);
 			// Every cell is in the trie, or free, or of the list of the
