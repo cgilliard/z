@@ -79,6 +79,9 @@ pub struct NodeConfig {
 	/// How many requests may wait to be written to the request log. One
 	/// that comes when as many are waiting is not logged; 1 at the least.
 	pub request_log_queue: usize,
+	/// Whether the request log has the bytes of each datagram that came
+	/// in as well as what it was.
+	pub verbose_request_log: bool,
 	/// The UDP address the node listens on: which of the addresses of this
 	/// machine, and the port.
 	pub listener: SocketAddr,
@@ -131,6 +134,7 @@ impl Default for NodeConfig {
 			stat_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			request_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			request_log_queue: DEFAULT_REQUEST_LOG_QUEUE,
+			verbose_request_log: false,
 			listener: DEFAULT_LISTENER,
 			threads: default_threads(),
 			peers: Vec::new(),
@@ -314,6 +318,7 @@ impl NodeConfig {
 					config.max_peers_per_host = count(a, "--max-peers-per-host")?
 				}
 				Some("--data-path") => config.data_path = Some(path(a, "--data-path")?),
+				Some("--verbose-request-log") => config.verbose_request_log = true,
 				Some("--no-mine") => config.no_mine = true,
 				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Error::Help),
@@ -476,6 +481,7 @@ Logging options:
   --request-log-max-age <ms>      Rotate it at this age; 0 for never [default: {age}]
   --request-log-max-size <bytes>  Rotate it at this size; 0 for never [default: {size}]
   --request-log-queue <n>         Requests that may wait to be logged [default: {queue}]
+  --verbose-request-log           Log the bytes of each datagram in the request log too
 
 Networking options:
   --listener <addr:port>          UDP address to listen on [default: {listener}]
@@ -976,46 +982,50 @@ mod test {
 			lines[17],
 			"  --request-log-queue <n>         Requests that may wait to be logged [default: 8,192]"
 		);
-		assert_eq!(lines[19], "Networking options:");
-		assert!(lines[22].starts_with("  --peer <addr:port> "));
 		assert_eq!(
-			lines[23],
+			lines[18],
+			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
+		);
+		assert_eq!(lines[20], "Networking options:");
+		assert!(lines[23].starts_with("  --peer <addr:port> "));
+		assert_eq!(
+			lines[24],
 			"  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: 24 hr]"
 		);
 		assert_eq!(
-			lines[24],
+			lines[25],
 			"  --max-live-peers <n>            Most peers at once [default: 256]"
 		);
 		assert_eq!(
-			lines[25],
+			lines[26],
 			"  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: 16]"
 		);
 		assert_eq!(
-			lines[26],
+			lines[27],
 			"  --max-stored-peers <n>          Most peers remembered in the store [default: 4,096]"
 		);
 		assert_eq!(
-			lines[27],
+			lines[28],
 			"  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: 1,024]"
 		);
 		assert_eq!(
-			lines[28],
+			lines[29],
 			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
 		);
-		assert_eq!(lines[29], "");
-		assert_eq!(lines[30], "General node configuration options:");
-		assert!(lines[31].starts_with("  --data-path <dir> "));
-		assert!(lines[32].starts_with("  --no-mine "));
-		assert_eq!(lines.len(), 36);
+		assert_eq!(lines[30], "");
+		assert_eq!(lines[31], "General node configuration options:");
+		assert!(lines[32].starts_with("  --data-path <dir> "));
+		assert!(lines[33].starts_with("  --no-mine "));
+		assert_eq!(lines.len(), 37);
 		assert_eq!(
-			lines[21],
+			lines[22],
 			format!(
 				"  --threads <n>                   Threads that listen [default: one per core, {} here]",
 				default_threads()
 			)
 		);
 		assert_eq!(
-			lines[20],
+			lines[21],
 			"  --listener <addr:port>          UDP address to listen on [default: 0.0.0.0:3737]"
 		);
 		assert!(s.ends_with("Print the version and exit\n"));
@@ -1034,7 +1044,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 25);
+		assert_eq!(flags.len(), 26);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1111,6 +1121,14 @@ mod test {
 		c.data_path = Some(dir.join("missing"));
 		assert!(check_config(&c).is_ok());
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn config_verbose_request_log() {
+		assert!(!parse(&[]).unwrap().verbose_request_log);
+		let c = parse(&["--verbose-request-log"]).unwrap();
+		assert!(c.verbose_request_log);
+		assert!(!c.debug);
 	}
 
 	#[test]

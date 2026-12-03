@@ -50,6 +50,8 @@ pub struct Request {
 	started: Instant,
 	/// How long it was from then until it was done with.
 	pub elapsed: Duration,
+	/// The bytes of the datagram, where the log is to have them.
+	pub data: Option<Vec<u8>>,
 }
 
 impl Request {
@@ -68,6 +70,7 @@ impl Request {
 			proved: None,
 			started: Instant::now(),
 			elapsed: Duration::ZERO,
+			data: None,
 		}
 	}
 
@@ -94,6 +97,13 @@ impl Request {
 	/// 10.0.0.7:3737 PEERS 61 -> HELLO x3 162 31us thread=0
 	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3
 	/// ```
+	///
+	/// Where the request has the bytes of the datagram, they are the
+	/// last thing on the line, in hexadecimal:
+	///
+	/// ```text
+	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3 data=68656c6c6f
+	/// ```
 	pub fn line(&self) -> String {
 		let kind = match &self.kind {
 			Ok(kind) => String::from(*kind),
@@ -114,15 +124,20 @@ impl Request {
 			Some(Proved::New) => " peer=new",
 			Some(Proved::Seen) => " peer=seen",
 		};
+		let data = match &self.data {
+			None => String::new(),
+			Some(data) => format!(" data={}", display::hex(data)),
+		};
 		format!(
-			"{} {} {} -> {} {}us thread={}{}",
+			"{} {} {} -> {} {}us thread={}{}{}",
 			self.from,
 			kind,
 			display::commas(self.len as u64),
 			reply,
 			display::commas(self.elapsed.as_micros() as u64),
 			self.thread,
-			proved
+			proved,
+			data
 		)
 	}
 }
@@ -135,6 +150,8 @@ pub struct Requests {
 	/// How many requests were not logged, there being no room, since
 	/// that was last written to the log.
 	dropped: Arc<AtomicU64>,
+	/// Whether the log is to have the bytes of each datagram.
+	verbose: bool,
 }
 
 /// What the thread that writes the request log takes requests from.
@@ -151,6 +168,7 @@ pub fn channel(size: usize) -> (Requests, Queue) {
 	let requests = Requests {
 		queue: sender,
 		dropped: Arc::clone(&dropped),
+		verbose: false,
 	};
 	let queue = Queue {
 		queue: receiver,
@@ -160,6 +178,19 @@ pub fn channel(size: usize) -> (Requests, Queue) {
 }
 
 impl Requests {
+	/// The same, with the log to have the bytes of each datagram, or not
+	/// to: it does not unless it is said here that it is to.
+	pub fn verbose(mut self, verbose: bool) -> Self {
+		self.verbose = verbose;
+		self
+	}
+
+	/// Whether the log is to have the bytes of each datagram: where it
+	/// is, a request is to be given them before it is handed over.
+	pub fn is_verbose(&self) -> bool {
+		self.verbose
+	}
+
 	/// Hands `request` over to be logged, without waiting: if as many
 	/// wait already as may, it is counted and not logged.
 	pub fn log(&self, request: Request) {
@@ -496,6 +527,31 @@ mod test {
 		assert_eq!(lines(&path).len(), 1);
 		assert_eq!(told, Vec::<String>::new());
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn request_verbose() {
+		// With the bytes of the datagram, the line ends with them.
+		let mut hello = request(0);
+		assert_eq!(hello.line(), "10.0.0.7:3737 HELLO 54 -> none 0us thread=0");
+		hello.data = Some(vec![0x00, 0x0f, 0xa5, 0xff]);
+		assert_eq!(
+			hello.line(),
+			"10.0.0.7:3737 HELLO 54 -> none 0us thread=0 data=000fa5ff"
+		);
+		hello.proved = Some(Proved::New);
+		hello.data = Some(Vec::new());
+		assert_eq!(
+			hello.line(),
+			"10.0.0.7:3737 HELLO 54 -> none 0us thread=0 peer=new data="
+		);
+		// It is so only where it is said to be.
+		let (requests, _queue) = channel(1);
+		assert!(!requests.is_verbose());
+		assert!(!requests.clone().verbose(false).is_verbose());
+		let requests = requests.verbose(true);
+		assert!(requests.is_verbose());
+		assert!(requests.clone().is_verbose());
 	}
 
 	#[test]

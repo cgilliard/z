@@ -255,6 +255,7 @@ impl Server {
 		// And so is the request log another's: the threads that listen
 		// hand it each request when it is done with, and do not wait.
 		let (requests, queue) = request::channel(self.config.request_log_queue);
+		let requests = requests.verbose(self.config.verbose_request_log);
 		let request_log = Logger::logger(Config {
 			path: self.config.request_log_path(&self.logs_path),
 			max_age: self.config.request_log_max_age,
@@ -371,6 +372,7 @@ impl Server {
 				"request_log_queue",
 				display::commas(c.request_log_queue as u64),
 			),
+			("verbose_request_log", c.verbose_request_log.to_string()),
 			("listener", c.listener.to_string()),
 			("threads", display::commas(c.threads as u64)),
 			("peers", peers),
@@ -509,6 +511,11 @@ impl Listener {
 		let mut request = Request::new(self.thread, from, len);
 		self.take(&mut request, &datagram[..len]);
 		request.done();
+		// The bytes are copied only where the log is to have them, and
+		// after the time that the request took is taken.
+		if self.requests.is_verbose() {
+			request.data = Some(datagram[..len].to_vec());
+		}
 		// Counted whether or not there is room for it to be logged.
 		self.stats.request(request.elapsed);
 		self.requests.log(request);
@@ -762,17 +769,17 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 29);
+		assert_eq!(lines.len(), 30);
 		assert!(lines[0].ends_with("] Server is starting up..."));
 		let id = display::hex(opened.peers.id());
 		assert_eq!(id.len(), 64);
 		// The first half of the id of the node is with the configuration.
 		assert!(lines[2].ends_with(&format!("] node_id:               {}", &id[..32])));
-		assert!(lines[28].ends_with("] Server is ready!"));
+		assert!(lines[29].ends_with("] Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[27], "-".repeat(100));
+		assert_eq!(lines[28], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -799,6 +806,7 @@ mod test {
 		assert!(has(String::from("] request_log_max_age:   none")));
 		assert!(has(String::from("] request_log_max_size:  none")));
 		assert!(has(String::from("] request_log_queue:     8,192")));
+		assert!(has(String::from("] verbose_request_log:   false")));
 		assert!(has(String::from("] stat_log_max_age:      1 hr")));
 		assert!(has(String::from("] stat_log_max_size:     1 MiB")));
 		assert!(has(String::from("] no_mine:               true")));
@@ -1197,6 +1205,43 @@ mod test {
 			.filter_map(|line| line.split_once("] "))
 			.map(|(_, rest)| String::from(rest))
 			.collect()
+	}
+
+	#[test]
+	fn server_verbose_request_log() {
+		// Where it is asked for, each line of the request log ends with
+		// the bytes of the datagram, whether it is a message or not.
+		let dir = fresh("server_verbose_request_log");
+		fs::create_dir_all(&dir).unwrap();
+		let mut config = local();
+		config.verbose_request_log = true;
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		let (_stopped, _peers) = server.run(opened).unwrap();
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+		sender.send_to(b"hello", addr).unwrap();
+		assert!(wait(|| requests(&dir).len() == 1));
+		let hello = Message::Hello {
+			id: [9; 32],
+			cookie: [8; 16],
+		};
+		sender.send_to(&hello.encode(), addr).unwrap();
+		assert!(wait(|| requests(&dir).len() == 2));
+		let lines = requests(&dir);
+		assert!(lines[0].ends_with(" data=68656c6c6f"), "{}", lines[0]);
+		let data = format!(" data={}", display::hex(&hello.encode()));
+		assert!(lines[1].ends_with(&data), "{}", lines[1]);
+		assert!(
+			lines[1].contains(" HELLO 54 -> HELLO_ACK 70 "),
+			"{}",
+			lines[1]
+		);
+
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(s.contains("] verbose_request_log:   true\n"), "{}", s);
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
