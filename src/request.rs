@@ -92,9 +92,9 @@ impl Request {
 	/// length of that, how long it took in microseconds, and the thread.
 	///
 	/// ```text
-	/// 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0
-	/// 10.0.0.7:3737 GET_PEERS 70 -> PEERS 43 20us thread=1 peer=new
-	/// 10.0.0.7:3737 PEERS 61 -> HELLO x3 162 31us thread=0
+	/// 10.0.0.7:3737 HELLO 70 -> HELLO_ACK 70 12us thread=0
+	/// 10.0.0.7:3737 GET_PEERS 70 -> PEERS 59 20us thread=1 peer=new
+	/// 10.0.0.7:3737 PEERS 77 -> HELLO x3 210 31us thread=0
 	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3
 	/// ```
 	///
@@ -363,7 +363,7 @@ mod test {
 
 	fn request(thread: usize) -> Request {
 		let from: SocketAddr = "10.0.0.7:3737".parse().unwrap();
-		let mut request = Request::new(thread, from, 54);
+		let mut request = Request::new(thread, from, 70);
 		request.kind = Ok("HELLO");
 		request
 	}
@@ -392,17 +392,17 @@ mod test {
 		r.elapsed = Duration::from_micros(12);
 		assert_eq!(
 			r.line(),
-			"10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0"
+			"10.0.0.7:3737 HELLO 70 -> HELLO_ACK 70 12us thread=0"
 		);
 
 		let mut r = request(1);
 		r.kind = Ok("GET_PEERS");
-		r.replied("PEERS", 43);
+		r.replied("PEERS", 59);
 		r.proved = Some(Proved::New);
 		r.elapsed = Duration::from_micros(20);
 		assert_eq!(
 			r.line(),
-			"10.0.0.7:3737 GET_PEERS 54 -> PEERS 43 20us thread=1 peer=new"
+			"10.0.0.7:3737 GET_PEERS 70 -> PEERS 59 20us thread=1 peer=new"
 		);
 		r.proved = Some(Proved::Seen);
 		assert!(r.line().ends_with(" thread=1 peer=seen"));
@@ -410,19 +410,19 @@ mod test {
 		// Many sent on account of one.
 		let mut r = request(0);
 		r.kind = Ok("PEERS");
-		r.len = 1159;
+		r.len = 1175;
 		for _ in 0..64 {
-			r.replied("HELLO", 54);
+			r.replied("HELLO", 70);
 		}
 		r.elapsed = Duration::from_millis(1234);
 		assert_eq!(
 			r.line(),
-			"10.0.0.7:3737 PEERS 1,159 -> HELLO x64 3,456 1,234,000us thread=0"
+			"10.0.0.7:3737 PEERS 1,175 -> HELLO x64 4,480 1,234,000us thread=0"
 		);
 
 		// Nothing sent, and a datagram that is not a message.
 		let r = request(2);
-		assert_eq!(r.line(), "10.0.0.7:3737 HELLO 54 -> none 0us thread=2");
+		assert_eq!(r.line(), "10.0.0.7:3737 HELLO 70 -> none 0us thread=2");
 		let from: SocketAddr = "[2001:db8::7]:80".parse().unwrap();
 		let mut r = Request::new(3, from, 5);
 		assert_eq!(
@@ -471,7 +471,7 @@ mod test {
 		let lines = lines(&path);
 		assert_eq!(lines.len(), 40);
 		for thread in 0..2 {
-			let line = format!("10.0.0.7:3737 HELLO 54 -> none 0us thread={}", thread);
+			let line = format!("10.0.0.7:3737 HELLO 70 -> none 0us thread={}", thread);
 			assert_eq!(lines.iter().filter(|l| **l == line).count(), 20);
 		}
 		// Each line has the time it was written before it.
@@ -533,17 +533,17 @@ mod test {
 	fn request_verbose() {
 		// With the bytes of the datagram, the line ends with them.
 		let mut hello = request(0);
-		assert_eq!(hello.line(), "10.0.0.7:3737 HELLO 54 -> none 0us thread=0");
+		assert_eq!(hello.line(), "10.0.0.7:3737 HELLO 70 -> none 0us thread=0");
 		hello.data = Some(vec![0x00, 0x0f, 0xa5, 0xff]);
 		assert_eq!(
 			hello.line(),
-			"10.0.0.7:3737 HELLO 54 -> none 0us thread=0 data=000fa5ff"
+			"10.0.0.7:3737 HELLO 70 -> none 0us thread=0 data=000fa5ff"
 		);
 		hello.proved = Some(Proved::New);
 		hello.data = Some(Vec::new());
 		assert_eq!(
 			hello.line(),
-			"10.0.0.7:3737 HELLO 54 -> none 0us thread=0 peer=new data="
+			"10.0.0.7:3737 HELLO 70 -> none 0us thread=0 peer=new data="
 		);
 		// It is so only where it is said to be.
 		let (requests, _queue) = channel(1);

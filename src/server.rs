@@ -1398,7 +1398,7 @@ mod test {
 		let data = format!(" data={}", display::hex(&hello.encode()));
 		assert!(lines[1].ends_with(&data), "{}", lines[1]);
 		assert!(
-			lines[1].contains(" HELLO 54 -> HELLO_ACK 70 "),
+			lines[1].contains(" HELLO 70 -> HELLO_ACK 70 "),
 			"{}",
 			lines[1]
 		);
@@ -1449,7 +1449,7 @@ mod test {
 		assert!(wait(|| requests(&dir).len() == 4));
 		assert_eq!(running.peers.len(), 1);
 
-		// `127.0.0.1:40000 HELLO 54 -> HELLO_ACK 70 12us thread=0`, but
+		// `127.0.0.1:40000 HELLO 70 -> HELLO_ACK 70 12us thread=0`, but
 		// for the time it took and the thread that took it.
 		let lines: Vec<String> = requests(&dir)
 			.iter()
@@ -1466,9 +1466,9 @@ mod test {
 			lines,
 			[
 				format!("{} invalid(too short) 5 -> none", from),
-				format!("{} HELLO 54 -> HELLO_ACK 70", from),
-				format!("{} GET_PEERS 70 -> PEERS 7 peer=new", from),
-				format!("{} GET_PEERS 70 -> PEERS 7 peer=seen", from),
+				format!("{} HELLO 70 -> HELLO_ACK 70", from),
+				format!("{} GET_PEERS 70 -> PEERS 23 peer=new", from),
+				format!("{} GET_PEERS 70 -> PEERS 23 peer=seen", from),
 			]
 		);
 		// None of it is in the main log.

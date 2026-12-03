@@ -53,10 +53,11 @@ const QUIET: Duration = Duration::from_millis(100);
 /// The kinds of message that the node answers with a message that has
 /// an echo, and the kind that it answers with. Only for these is it
 /// known which answer is to which request, and so how long it took.
-const ANSWERED: [(&str, &str); 3] = [
+const ANSWERED: [(&str, &str); 4] = [
 	("HELLO", "HELLO_ACK"),
 	("HELLO_ACK", "GET_PEERS"),
 	("PING", "PONG"),
+	("GET_PEERS", "PEERS"),
 ];
 
 /// What the cookies of the tool end with, by which it knows them.
@@ -241,7 +242,7 @@ fn unhex(hex: &str) -> Option<Vec<u8>> {
 /// one: there are lines that tell of other things.
 ///
 /// ```text
-/// [2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0 data=5441
+/// [2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 70 -> HELLO_ACK 70 12us thread=0 data=5441
 /// ```
 fn event(line: &str) -> Option<Event> {
 	// When it was written is not kept: only that it is a line of a log.
@@ -308,9 +309,10 @@ fn echo_of(message: &Message) -> Option<Cookie> {
 	match message {
 		Message::HelloAck { echo, .. }
 		| Message::GetPeers { echo, .. }
+		| Message::Peers { echo, .. }
 		| Message::Ping { echo, .. }
 		| Message::Pong { echo, .. } => Some(*echo),
-		Message::Hello { .. } | Message::Peers { .. } => None,
+		Message::Hello { .. } => None,
 	}
 }
 
@@ -350,8 +352,9 @@ impl Sender {
 				echo,
 				cookie,
 			},
-			Message::Peers { peers } if self.keep_peers => Message::Peers { peers },
-			Message::Peers { peers } => Message::Peers {
+			Message::Peers { peers, .. } if self.keep_peers => Message::Peers { echo, peers },
+			Message::Peers { peers, .. } => Message::Peers {
+				echo,
 				peers: peers
 					.iter()
 					.map(|peer| stand_in(&message::encode_addr(peer)))
@@ -372,10 +375,11 @@ impl Sender {
 			"GET_PEERS" => Message::GetPeers { id, echo, cookie },
 			"PEERS" => {
 				// As many addresses as make it the length it was.
-				let count = (event.len.saturating_sub(7) / ADDR_LEN).min(MAX_PEERS);
+				let count = (event.len.saturating_sub(23) / ADDR_LEN).min(MAX_PEERS);
 				let from = message::encode_addr(&event.from);
 				let peer = |n: usize| stand_in(&[&from[..], &n.to_be_bytes()].concat());
 				Message::Peers {
+					echo,
 					peers: (0..count).map(peer).collect(),
 				}
 			}
@@ -452,7 +456,7 @@ fn places(message: &Message) -> (Option<usize>, Option<usize>) {
 	match message {
 		Message::Hello { .. } => (None, Some(38)),
 		Message::HelloAck { .. } | Message::GetPeers { .. } => (Some(38), Some(54)),
-		Message::Peers { .. } => (None, None),
+		Message::Peers { .. } => (Some(6), None),
 		Message::Ping { .. } => (Some(22), Some(6)),
 		Message::Pong { .. } => (Some(6), Some(22)),
 	}
@@ -1000,29 +1004,29 @@ mod test {
 
 	#[test]
 	fn replay_event() {
-		let line = "[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0";
-		assert_eq!(event(line), Some(logged("HELLO", 54, None)));
+		let line = "[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 70 -> HELLO_ACK 70 12us thread=0";
+		assert_eq!(event(line), Some(logged("HELLO", 70, None)));
 		let line = "[2026-10-17 19:49:31:471] 10.0.0.7:3737 invalid(too short) 5 -> none 1us \
 		            thread=3 data=68656c6c6f";
 		assert_eq!(
 			event(line),
 			Some(logged("invalid", 5, Some(b"hello".to_vec())))
 		);
-		let line = "[2026-10-17 19:49:31:471] [::1]:9 PEERS 1,159 -> HELLO x3 162 31us thread=0 \
+		let line = "[2026-10-17 19:49:31:471] [::1]:9 PEERS 1,175 -> HELLO x3 210 31us thread=0 \
 		            peer=seen data=";
 		let found = event(line).unwrap();
 		assert_eq!(found.from, "[::1]:9".parse().unwrap());
-		assert_eq!((found.kind.as_str(), found.len), ("PEERS", 1159));
+		assert_eq!((found.kind.as_str(), found.len), ("PEERS", 1175));
 		assert_eq!(found.data, Some(vec![]));
 
 		// Lines that tell of no request, or cannot be made out.
 		for line in [
 			"[2026-10-17 19:49:31:471] 3 requests not logged",
-			"10.0.0.7:3737 HELLO 54 -> none 1us thread=0",
-			"[2026-10-17 19:49:31:471] nowhere HELLO 54 -> none 1us thread=0",
+			"10.0.0.7:3737 HELLO 70 -> none 1us thread=0",
+			"[2026-10-17 19:49:31:471] nowhere HELLO 70 -> none 1us thread=0",
 			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO many -> none 1us thread=0",
 			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 -> none 1us thread=0",
-			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 54 -> none 1us thread=0 data=xyz",
+			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 70 -> none 1us thread=0 data=xyz",
 		] {
 			assert_eq!(event(line), None, "{}", line);
 		}
@@ -1056,7 +1060,7 @@ mod test {
 		);
 		assert_ne!(marked("HELLO", at), marked("PING", at));
 		assert_ne!(marked("HELLO", at), marked("HELLO", Duration::ZERO));
-		for kind in ["GET_PEERS", "PEERS", "PONG", "invalid", ""] {
+		for kind in ["PEERS", "PONG", "invalid", ""] {
 			assert_eq!(mark_of(&marked(kind, at)), None, "{}", kind);
 		}
 		// Other cookies are not taken for the tool's.
@@ -1076,7 +1080,7 @@ mod test {
 			let datagram = s.datagram(&logged(kind, len, None), echo, cookie);
 			Message::decode(&datagram).unwrap()
 		};
-		assert_eq!(made("HELLO", 54), Message::Hello { id, cookie });
+		assert_eq!(made("HELLO", 70), Message::Hello { id, cookie });
 		assert_eq!(
 			made("HELLO_ACK", 70),
 			Message::HelloAck { id, echo, cookie }
@@ -1088,10 +1092,11 @@ mod test {
 		assert_eq!(made("PING", 38), Message::Ping { cookie, echo });
 		assert_eq!(made("PONG", 38), Message::Pong { echo, cookie });
 		// PEERS has as many addresses as make it the length it was.
-		for (len, count) in [(7, 0), (0, 0), (25, 1), (61, 3), (1159, 64), (9999, 64)] {
-			let Message::Peers { peers } = made("PEERS", len) else {
+		for (len, count) in [(23, 0), (0, 0), (41, 1), (77, 3), (1175, 64), (9999, 64)] {
+			let Message::Peers { echo: sent, peers } = made("PEERS", len) else {
 				panic!("not PEERS");
 			};
+			assert_eq!(sent, echo);
 			assert_eq!(peers.len(), count, "{}", len);
 			assert!(peers.iter().all(|peer| peer.ip().is_loopback()));
 			if count == 3 {
@@ -1142,6 +1147,7 @@ mod test {
 			cookie: was,
 		};
 		let peers = Message::Peers {
+			echo: old,
 			peers: vec![real, real, "[2001:db8::1]:1".parse().unwrap()],
 		};
 
@@ -1165,9 +1171,14 @@ mod test {
 		);
 		assert_eq!(sent(&s, &ping), Message::Ping { cookie, echo });
 		assert_eq!(sent(&s, &pong), Message::Pong { echo, cookie });
-		let Message::Peers { peers: stood } = sent(&s, &peers) else {
+		let Message::Peers {
+			echo: sent_echo,
+			peers: stood,
+		} = sent(&s, &peers)
+		else {
 			panic!("not PEERS");
 		};
+		assert_eq!(sent_echo, echo);
 		assert_eq!(stood.len(), 3);
 		assert!(stood.iter().all(|peer| peer.ip().is_loopback()));
 		assert_eq!(stood[0], stood[1]);
@@ -1180,7 +1191,14 @@ mod test {
 		assert_eq!(sent(&s, &hello), Message::Hello { id, cookie });
 		assert_eq!(sent(&s, &ack), Message::HelloAck { id, echo, cookie });
 		assert_eq!(sent(&s, &get), Message::GetPeers { id, echo, cookie });
-		assert_eq!(sent(&s, &peers), peers);
+		let Message::Peers { peers: told, .. } = &peers else {
+			panic!("not PEERS");
+		};
+		let kept = Message::Peers {
+			echo,
+			peers: told.clone(),
+		};
+		assert_eq!(sent(&s, &peers), kept);
 
 		// What was not a message is sent as it was.
 		let junk = logged("invalid", 5, Some(b"hello".to_vec()));
@@ -1209,7 +1227,12 @@ mod test {
 				None => assert_eq!(message.name(), "HELLO"),
 			}
 		}
-		assert_eq!(places(&Message::Peers { peers: vec![] }), (None, None));
+		let peers = Message::Peers {
+			echo,
+			peers: vec![],
+		};
+		assert_eq!(places(&peers), (Some(6), None));
+		assert_eq!(peers.encode()[6..22], echo);
 
 		// A request made ready is sent with the echo and the time that
 		// it is given each time, and is otherwise the same.
@@ -1230,7 +1253,7 @@ mod test {
 		assert_eq!(sent, [7; 16]);
 		assert_eq!(mark_of(&cookie), Some((2, Duration::from_secs(9))));
 
-		let mut hello = Ready::new(&logged("HELLO", 54, None), 0, &s);
+		let mut hello = Ready::new(&logged("HELLO", 70, None), 0, &s);
 		hello.stamp(&echo, at);
 		let Ok(Message::Hello { id, cookie }) = Message::decode(&hello.bytes) else {
 			panic!("not HELLO");
@@ -1238,9 +1261,16 @@ mod test {
 		assert_eq!(id, s.id);
 		assert_eq!(mark_of(&cookie), Some((0, at)));
 
+		// PEERS has an echo, and no cookie.
+		let mut peers = Ready::new(&logged("PEERS", 59, None), 0, &s);
+		peers.stamp(&echo, at);
+		let Ok(Message::Peers { echo: sent, peers }) = Message::decode(&peers.bytes) else {
+			panic!("not PEERS");
+		};
+		assert_eq!((sent, peers.len()), (echo, 2));
+
 		// What has no echo and no cookie is sent as it is.
 		for event in [
-			logged("PEERS", 43, None),
 			logged("invalid", 9, None),
 			logged("invalid", 5, Some(b"hello".to_vec())),
 		] {
@@ -1272,7 +1302,11 @@ mod test {
 		let mut heard = Heard::default();
 		let at = Duration::from_millis(5);
 		heard.hear(b"junk", at);
-		heard.hear(&Message::Peers { peers: vec![] }.encode(), at);
+		let peers = Message::Peers {
+			echo: [0; 16],
+			peers: vec![],
+		};
+		heard.hear(&peers.encode(), at);
 		assert_eq!(heard.echo, [0; 16]);
 		let cookie = |n: u8| [n; 16];
 		let messages = [
@@ -1304,8 +1338,8 @@ mod test {
 			assert_eq!(heard.echo, cookie(10 + n as u8));
 		}
 		// None of them was the answer to a request of the tool's.
-		assert_eq!(heard.answered, [0; 3]);
-		assert_eq!(heard.waited, [Duration::ZERO; 3]);
+		assert_eq!(heard.answered, [0; 4]);
+		assert_eq!(heard.waited, [Duration::ZERO; 4]);
 	}
 
 	#[test]
@@ -1319,12 +1353,17 @@ mod test {
 		let get = |echo| Message::GetPeers { id, echo, cookie }.encode();
 		let pong = |echo| Message::Pong { echo, cookie }.encode();
 		let ping = |echo| Message::Ping { cookie, echo }.encode();
+		let peers = |echo| {
+			let peers = vec![];
+			Message::Peers { echo, peers }.encode()
+		};
 		heard.hear(&ack(marked("HELLO", ms(10))), ms(12));
 		heard.hear(&ack(marked("HELLO", ms(20))), ms(26));
 		heard.hear(&get(marked("HELLO_ACK", ms(30))), ms(31));
 		heard.hear(&pong(marked("PING", ms(40))), ms(47));
-		assert_eq!(heard.answered, [2, 1, 1]);
-		assert_eq!(heard.waited, [ms(8), ms(1), ms(7)]);
+		heard.hear(&peers(marked("GET_PEERS", ms(50))), ms(53));
+		assert_eq!(heard.answered, [2, 1, 1, 1]);
+		assert_eq!(heard.waited, [ms(8), ms(1), ms(7), ms(3)]);
 
 		// What the node sends of its own accord with a cookie of the
 		// tool's is not the answer to the request the cookie was for:
@@ -1334,41 +1373,40 @@ mod test {
 		heard.hear(&ping(marked("HELLO", ms(40))), ms(90));
 		heard.hear(&get(marked("HELLO", ms(40))), ms(90));
 		heard.hear(&pong(marked("HELLO", ms(40))), ms(90));
+		// And the PEERS that it sends in return for those it was sent,
+		// which has the cookie of a HELLO_ACK or of a PONG.
+		heard.hear(&peers(marked("HELLO_ACK", ms(40))), ms(90));
+		heard.hear(&peers(marked("PING", ms(40))), ms(90));
 		// Nor is an answer to what is not a request of the log.
 		heard.hear(&ack(marked("", ms(40))), ms(90));
 		heard.hear(&ack([5; 16]), ms(90));
 		// An answer that seems to come before the request took no time.
 		heard.hear(&pong(marked("PING", ms(100))), ms(90));
-		assert_eq!(heard.answered, [2, 1, 2]);
-		assert_eq!(heard.waited, [ms(8), ms(1), ms(7)]);
+		assert_eq!(heard.answered, [2, 1, 2, 1]);
+		assert_eq!(heard.waited, [ms(8), ms(1), ms(7), ms(3)]);
 
 		let mut all = Heard::default();
 		all.add(&heard);
 		all.add(&heard);
-		assert_eq!(all.answered, [4, 2, 4]);
-		assert_eq!(all.waited, [ms(16), ms(2), ms(14)]);
+		assert_eq!(all.answered, [4, 2, 4, 2]);
+		assert_eq!(all.waited, [ms(16), ms(2), ms(14), ms(6)]);
 	}
 
 	#[test]
 	fn replay_summary() {
 		let mut tally = Tally::default();
-		for (kind, count) in [
-			("HELLO", 1500),
-			("GET_PEERS", 20),
-			("PING", 7),
-			("invalid", 2),
-		] {
+		for (kind, count) in [("HELLO", 1500), ("PEERS", 20), ("PING", 7), ("invalid", 2)] {
 			tally.sent.insert(String::from(kind), count);
 		}
-		tally.heard.answered = [1000, 0, 5];
+		tally.heard.answered = [1000, 0, 5, 0];
 		tally.heard.waited[0] = Duration::from_micros(2_345_678);
 		tally.heard.waited[2] = Duration::from_micros(500);
 		assert_eq!(
 			summary(&tally, Duration::from_millis(2500), 2),
 			"Sent 1,529 requests in 2.500 sec (612 /sec) from 2 sockets\n\
 			 \x20 Request            Sent     Answered  AvgLatency(us)\n\
-			 \x20 GET_PEERS            20            -               -\n\
 			 \x20 HELLO             1,500        1,000           2,345\n\
+			 \x20 PEERS                20            -               -\n\
 			 \x20 PING                  7            5             100\n\
 			 \x20 invalid               2            -               -\n\
 			 \x20 Total             1,529        1,005           2,334\n"
@@ -1435,13 +1473,13 @@ mod test {
 			echo: [7; 16],
 		};
 		let text = format!(
-			"[2026-10-17 19:49:31:000] 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0\n\
+			"[2026-10-17 19:49:31:000] 10.0.0.7:3737 HELLO 70 -> HELLO_ACK 70 12us thread=0\n\
 			 [2026-10-17 19:49:31:000] 2 requests not logged\n\
-			 [2026-10-17 19:49:31:010] 10.0.0.7:3737 GET_PEERS 70 -> PEERS 7 9us thread=1 peer=new\n\
+			 [2026-10-17 19:49:31:010] 10.0.0.7:3737 GET_PEERS 70 -> PEERS 23 9us thread=1 peer=new\n\
 			 [2026-10-17 19:49:31:020] 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=0 \
 			 data=68656c6c6f\n\
 			 [2026-10-17 19:49:31:030] 10.0.0.7:3737 PING 38 -> PONG 38 4us thread=0 data={}\n\
-			 [2026-10-17 19:49:31:040] 10.0.0.7:3737 PEERS 43 -> none 4us thread=0\n",
+			 [2026-10-17 19:49:31:040] 10.0.0.7:3737 PEERS 59 -> none 4us thread=0\n",
 			display::hex(&ping.encode())
 		);
 		std::fs::write(&log, text).unwrap();
@@ -1481,10 +1519,10 @@ mod test {
 		};
 		assert_eq!(echo, given);
 		assert_eq!(mark_of(&cookie).unwrap().0, 2);
-		let Message::Peers { peers } = message(5) else {
+		let Message::Peers { echo, peers } = message(5) else {
 			panic!("not PEERS");
 		};
-		assert_eq!(peers.len(), 2);
+		assert_eq!((echo, peers.len()), (given, 2));
 		// And all of it again, the log being sent twice.
 		assert_eq!(message(6).name(), "HELLO");
 		assert_eq!(received[8].1, b"hello");
@@ -1504,7 +1542,8 @@ mod test {
 		// The two kinds that were answered have how long it took.
 		let row =
 			|line: &str| -> Vec<String> { line.split_whitespace().map(String::from).collect() };
-		assert_eq!(row(lines[3]), ["GET_PEERS", "2", "-", "-"]);
+		// It is one that is answered, but not by what is the node here.
+		assert_eq!(row(lines[3]), ["GET_PEERS", "2", "0", "-"]);
 		assert_eq!(row(lines[4])[..3], ["HELLO", "2", "2"]);
 		assert_eq!(row(lines[5]), ["PEERS", "2", "-", "-"]);
 		assert_eq!(row(lines[6])[..3], ["PING", "2", "2"]);
@@ -1556,7 +1595,7 @@ mod test {
 		let mut text = String::new();
 		for n in 0..8u8 {
 			text.push_str(&format!(
-				"[2026-10-17 19:49:31:000] 10.0.0.{n}:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0\n\
+				"[2026-10-17 19:49:31:000] 10.0.0.{n}:3737 HELLO 70 -> HELLO_ACK 70 12us thread=0\n\
 				 [2026-10-17 19:49:31:000] 10.0.0.{n}:3737 invalid(too short) 1 -> none 1us \
 				 thread=0 data={n:02x}\n"
 			));

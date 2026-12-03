@@ -11,9 +11,9 @@
 //!   5  kind           1
 //!
 //!   HELLO (1)         HELLO_ACK (2)      GET_PEERS (3)     PEERS (4)
-//!   6  id      32     6  id      32      6  id     32      6  count      1
-//!  38  cookie  16    38  echo    16     38  echo   16      7  addresses 18 each
-//!                    54  cookie  16     54  cookie 16
+//!   6  id      32     6  id      32      6  id     32      6  echo      16
+//!  38  cookie  16    38  echo    16     38  echo   16     22  count      1
+//!  54  zeros   16    54  cookie  16     54  cookie 16     23  addresses 18 each
 //!
 //!   PING (5)          PONG (6)
 //!   6  cookie  16     6  echo    16
@@ -30,7 +30,17 @@
 //! with the second cookie as the echo, by which the second knows the same
 //! of the first, and answers PEERS: addresses of nodes that it knows. The
 //! first then sends PEERS of its own, so that each has told the other of
-//! what it knows, and neither need begin again from its side.
+//! what it knows, and neither need begin again from its side. Each PEERS
+//! has for its echo a cookie that the node it is sent to gave the one
+//! that sends it: the cookie of the GET_PEERS that it answers, or the one
+//! of the HELLO_ACK. So addresses are taken only from a node that is
+//! where it says it is.
+//!
+//! HELLO is answered whatever address it comes from, which may not be
+//! the one that sent it. So that the answer is no longer than what was
+//! sent, and a node cannot be made to send more to an address than was
+//! sent to the node, HELLO is made up with zeros to the length of
+//! HELLO_ACK.
 //!
 //! A node that has not heard from a peer for a while sends it PING with a
 //! cookie, and the peer, if it is still there, answers PONG with that
@@ -60,6 +70,8 @@ pub type Cookie = [u8; 16];
 const HEAD_LEN: usize = 6;
 const ID_LEN: usize = 32;
 const COOKIE_LEN: usize = 16;
+/// How many zeros a HELLO ends with: what makes it as long as its answer.
+const HELLO_PAD_LEN: usize = COOKIE_LEN;
 /// The length of an address in a message, and as a key of the store.
 pub const ADDR_LEN: usize = 18;
 
@@ -87,6 +99,7 @@ pub enum Message {
 		cookie: Cookie,
 	},
 	Peers {
+		echo: Cookie,
 		peers: Vec<SocketAddr>,
 	},
 	Ping {
@@ -176,6 +189,7 @@ impl Message {
 				bytes.push(HELLO);
 				bytes.extend_from_slice(id);
 				bytes.extend_from_slice(cookie);
+				bytes.extend_from_slice(&[0; HELLO_PAD_LEN]);
 			}
 			Message::HelloAck { id, echo, cookie } => {
 				bytes.push(HELLO_ACK);
@@ -189,9 +203,11 @@ impl Message {
 				bytes.extend_from_slice(echo);
 				bytes.extend_from_slice(cookie);
 			}
-			Message::Peers { peers } => {
+			Message::Peers { echo, peers } => {
 				let peers = &peers[..peers.len().min(MAX_PEERS)];
+				bytes.reserve(peers.len() * ADDR_LEN);
 				bytes.push(PEERS);
+				bytes.extend_from_slice(echo);
 				bytes.push(peers.len() as u8);
 				for peer in peers {
 					bytes.extend_from_slice(&encode_addr(peer));
@@ -234,8 +250,9 @@ impl Message {
 			}
 		};
 		match bytes[5] {
+			// What it is made up with is not looked at.
 			HELLO => {
-				sized(ID_LEN + COOKIE_LEN)?;
+				sized(ID_LEN + COOKIE_LEN + HELLO_PAD_LEN)?;
 				Ok(Message::Hello {
 					id: id(0),
 					cookie: cookie(ID_LEN),
@@ -258,16 +275,19 @@ impl Message {
 				})
 			}
 			PEERS => {
-				let count = *body.first().ok_or(Invalid::Length)? as usize;
+				let count = *body.get(COOKIE_LEN).ok_or(Invalid::Length)? as usize;
 				if count > MAX_PEERS {
 					return Err(Invalid::Length);
 				}
-				sized(1 + count * ADDR_LEN)?;
-				let peers = body[1..]
+				sized(COOKIE_LEN + 1 + count * ADDR_LEN)?;
+				let peers = body[COOKIE_LEN + 1..]
 					.chunks_exact(ADDR_LEN)
 					.map(|addr| decode_addr(addr.try_into().unwrap()))
 					.collect();
-				Ok(Message::Peers { peers })
+				Ok(Message::Peers {
+					echo: cookie(0),
+					peers,
+				})
 			}
 			PING => {
 				sized(2 * COOKIE_LEN)?;
@@ -315,8 +335,12 @@ mod test {
 				echo: [7; 16],
 				cookie: [12; 16],
 			},
-			Message::Peers { peers: vec![] },
 			Message::Peers {
+				echo: [13; 16],
+				peers: vec![],
+			},
+			Message::Peers {
+				echo: [14; 16],
 				peers: vec![addr("10.1.2.3:3737"), addr("[2001:db8::7]:80")],
 			},
 			Message::Ping {
@@ -346,23 +370,32 @@ mod test {
 			cookie: [0xbb; 16],
 		};
 		let bytes = hello.encode();
-		assert_eq!(bytes.len(), 54);
+		// As long as its answer, which it is made up to be with zeros.
+		assert_eq!(bytes.len(), 70);
 		assert_eq!(bytes[5], 1);
 		assert_eq!(bytes[6..38], [0xaa; 32]);
-		assert_eq!(bytes[38..], [0xbb; 16]);
+		assert_eq!(bytes[38..54], [0xbb; 16]);
+		assert_eq!(bytes[54..], [0; 16]);
 		assert_eq!(all()[1].encode().len(), 70);
 		assert_eq!(all()[2].encode().len(), 70);
+		// What it is made up with is not looked at when it is read.
+		let mut other = bytes.clone();
+		other[54..].copy_from_slice(&[0x77; 16]);
+		assert_eq!(Message::decode(&other), Ok(hello.clone()));
 
 		let peers = Message::Peers {
+			echo: [0xee; 16],
 			peers: vec![addr("10.1.2.3:3737")],
 		};
 		let bytes = peers.encode();
-		assert_eq!(bytes.len(), 6 + 1 + 18);
-		assert_eq!(bytes[5..7], [4, 1]);
+		assert_eq!(bytes.len(), 6 + 16 + 1 + 18);
+		assert_eq!(bytes[5], 4);
+		assert_eq!(bytes[6..22], [0xee; 16]);
+		assert_eq!(bytes[22], 1);
 		// The IPv4 address, mapped into an IPv6 one, and the port.
-		assert_eq!(bytes[7..17], [0; 10]);
-		assert_eq!(bytes[17..23], [0xff, 0xff, 10, 1, 2, 3]);
-		assert_eq!(bytes[23..], 3737u16.to_be_bytes());
+		assert_eq!(bytes[23..33], [0; 10]);
+		assert_eq!(bytes[33..39], [0xff, 0xff, 10, 1, 2, 3]);
+		assert_eq!(bytes[39..], 3737u16.to_be_bytes());
 
 		assert_eq!(hello.name(), "HELLO");
 		assert_eq!(all()[1].name(), "HELLO_ACK");
@@ -414,18 +447,20 @@ mod test {
 		let peers: Vec<SocketAddr> = (0..MAX_PEERS as u16)
 			.map(|n| addr(&format!("10.0.0.1:{}", 1000 + n)))
 			.collect();
-		let bytes = Message::Peers {
+		let echo = [9; 16];
+		let full = Message::Peers {
+			echo,
 			peers: peers.clone(),
-		}
-		.encode();
-		assert_eq!(bytes.len(), 6 + 1 + 64 * 18);
+		};
+		let bytes = full.encode();
+		assert_eq!(bytes.len(), 6 + 16 + 1 + 64 * 18);
 		assert!(bytes.len() < 1200);
-		assert_eq!(Message::decode(&bytes), Ok(Message::Peers { peers }));
+		assert_eq!(Message::decode(&bytes), Ok(full));
 
 		// More than that are not sent.
 		let many = vec![addr("10.0.0.1:1"); MAX_PEERS + 10];
-		let bytes = Message::Peers { peers: many }.encode();
-		assert_eq!(bytes.len(), 6 + 1 + 64 * 18);
+		let bytes = Message::Peers { echo, peers: many }.encode();
+		assert_eq!(bytes.len(), 6 + 16 + 1 + 64 * 18);
 		assert!(Message::decode(&bytes).is_ok());
 	}
 
@@ -460,14 +495,86 @@ mod test {
 		}
 
 		// A count of more addresses than a message has, or may have.
-		let mut bytes = Message::Peers { peers: vec![] }.encode();
-		bytes[6] = 1;
+		let none = Message::Peers {
+			echo: [0; 16],
+			peers: vec![],
+		};
+		let mut bytes = none.encode();
+		bytes[22] = 1;
 		assert_eq!(Message::decode(&bytes), Err(Invalid::Length));
-		let mut bytes = vec![0; 6 + 1 + 65 * 18];
-		bytes[..7].copy_from_slice(b"TABM\x01\x04\x41");
+		let mut bytes = vec![0; 6 + 16 + 1 + 65 * 18];
+		bytes[..6].copy_from_slice(b"TABM\x01\x04");
+		bytes[22] = 65;
 		assert_eq!(Message::decode(&bytes), Err(Invalid::Length));
 
 		assert_eq!(Invalid::Short.to_string(), "too short");
 		assert_eq!(Invalid::Version(2).to_string(), "version 2 is not known");
+	}
+
+	#[test]
+	fn message_cut_short() {
+		// A message cut off at any byte is not a message, and is said
+		// not to be: nothing that comes in can stop the node.
+		let mut full = all();
+		full.push(Message::Peers {
+			echo: [1; 16],
+			peers: vec![addr("10.0.0.1:1"); MAX_PEERS],
+		});
+		for message in full {
+			let bytes = message.encode();
+			for len in 0..bytes.len() {
+				let expected = match len {
+					0..=5 => Invalid::Short,
+					_ => Invalid::Length,
+				};
+				assert_eq!(
+					Message::decode(&bytes[..len]),
+					Err(expected),
+					"{} cut to {}",
+					message.name(),
+					len
+				);
+			}
+		}
+	}
+
+	#[test]
+	fn message_any_bytes() {
+		// Nor can bytes of any kind: whatever they are, they are a
+		// message or they are not, and what is a message is the same
+		// bytes when it is sent again, but for what a HELLO is made up
+		// with.
+		let mut seed = [0u8; 32];
+		for round in 0..2000u32 {
+			seed = crate::blake3::hash(&seed);
+			let len = (u16::from_be_bytes([seed[0], seed[1]]) % 1300) as usize;
+			let mut bytes = vec![0; len];
+			crate::blake3::Hasher::new()
+				.update(&seed)
+				.finalize_xof(&mut bytes);
+			// Most begin as a message does, so that more than the
+			// first bytes of them is looked at, and are of a length
+			// that a message has.
+			if round % 4 != 0 && len >= 6 {
+				bytes[..5].copy_from_slice(b"TABM\x01");
+				bytes[5] = seed[2] % 8;
+				let lens = [70, 70, 38, 23, 41, 1175];
+				bytes.truncate(lens[seed[3] as usize % lens.len()].min(len));
+				if bytes[5] == 4 && bytes.len() > 22 {
+					bytes[22] = ((bytes.len() - 23) / ADDR_LEN) as u8;
+				}
+			}
+			if let Ok(message) = Message::decode(&bytes) {
+				let again = message.encode();
+				assert_eq!(Message::decode(&again), Ok(message.clone()));
+				if !matches!(message, Message::Hello { .. }) {
+					// An address is written in one way only, so one
+					// that came in another way is not the same bytes.
+					let same = matches!(&message, Message::Peers { peers, .. }
+						if peers.iter().any(|peer| encode_addr(peer) != encode_addr(&canonical(*peer))));
+					assert!(again == bytes || same, "{:?}", message);
+				}
+			}
+		}
 	}
 }

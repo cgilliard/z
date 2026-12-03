@@ -431,15 +431,21 @@ impl Peers {
 				if id != self.id && self.cookie_ok(&from, &echo, now) {
 					let asked = Some(Asked::Answering);
 					self.confirm(&mut outcome, from, Some(id), Some(cookie), now, asked);
+					// With the cookie that came with the asking, by which
+					// the one that asked knows whom the answer is from.
 					let peers = self.sample(&from, now);
-					outcome.send.push((from, Message::Peers { peers }));
+					let echo = cookie;
+					outcome.send.push((from, Message::Peers { echo, peers }));
 				}
 			}
-			// Taken only from a peer that they are awaited from. Each
-			// address that is not known is tried, and is of a peer if it
-			// answers. A peer that this node asked is told in return of
-			// the peers that this node knows.
-			Message::Peers { peers } => {
+			// Taken only from a peer that they are awaited from, and only
+			// with a cookie that this node gave the peer: so only from
+			// the peer, and not from another that gives its address as
+			// the one it sends from. Each address that is not known is
+			// tried, and is of a peer if it answers. A peer that this
+			// node asked is told in return of the peers that this node
+			// knows.
+			Message::Peers { echo, peers } if self.cookie_ok(&from, &echo, now) => {
 				let mut state = self.state.lock().unwrap();
 				let state = &mut *state;
 				let asked = state.asked.remove(&from);
@@ -474,9 +480,15 @@ impl Peers {
 				if asked == Some(Asked::Asking) {
 					let others = state.live.keys().filter(|addr| **addr != from);
 					let peers = self.some_of(others.copied().collect(), &from, now);
-					outcome.send.push((from, Message::Peers { peers }));
+					// With the last cookie that the peer gave this node,
+					// which is that of its HELLO_ACK if there is no later.
+					let theirs = state.live.get(&from).and_then(|live| live.theirs);
+					let echo = theirs.unwrap_or_default();
+					outcome.send.push((from, Message::Peers { echo, peers }));
 				}
 			}
+			// With no such cookie, it is not known whom it is from.
+			Message::Peers { .. } => {}
 			// Answered whatever address it is from, as HELLO is. With the
 			// cookie that the peer at `from` was given, it shows that the
 			// peer is there, as its answer to a PING would.
@@ -796,7 +808,7 @@ pub fn load(store: &Store) -> Result<Vec<(SocketAddr, Peer)>, Error> {
 
 #[cfg(test)]
 mod test {
-	use crate::message::Message;
+	use crate::message::{Cookie, Message};
 	use crate::peers::{
 		ASK_EVERY, COOKIE_WINDOW, Limits, MAX_HEARD, MAX_PER_HOST, MAX_TABLE, Outcome, PING_AFTER,
 		PING_AGAIN, Peer, Peers, RETRY_FIRST, RETRY_MOST, SAVE_EVERY, Tick, forget, load, node_id,
@@ -819,6 +831,21 @@ mod test {
 	/// The node numbered `n`, whose address is `addr(n)`.
 	fn node(n: u16) -> Peers {
 		Peers::new([n as u8; 32], [n as u8 + 100; 32])
+	}
+
+	/// The cookie that `node` gives the node at `to` at the time `NOW`:
+	/// what a message from there has for its echo, if `node` is to take
+	/// it as from there.
+	fn cookie(node: &Peers, to: SocketAddr) -> Cookie {
+		node.cookie(&to, NOW / COOKIE_WINDOW)
+	}
+
+	/// PEERS of `peers`, as the node at `from` sends it to `to`.
+	fn peers_to(to: &Peers, from: SocketAddr, peers: Vec<SocketAddr>) -> Message {
+		Message::Peers {
+			echo: cookie(to, from),
+			peers,
+		}
 	}
 
 	/// Carries messages between `nodes`, each by its number, at the time
@@ -915,12 +942,13 @@ mod test {
 		assert!(outcome.save);
 		assert_eq!(b.len(), 1);
 		// b knows no peer but a, and a is not told of itself.
-		assert_eq!(outcome.send, [(addr(1), Message::Peers { peers: vec![] })]);
+		// It has the cookie that a gave b for its echo.
+		assert_eq!(outcome.send, [(addr(1), peers_to(&a, addr(2), vec![]))]);
 
-		// a tells b of its own in return, which are none but b; and that
-		// is the end of it.
+		// a tells b of its own in return, which are none but b, with the
+		// cookie that b gave a; and that is the end of it.
 		let outcome = a.handle(addr(2), outcome.send[0].1.clone(), NOW);
-		assert_eq!(outcome.send, [(addr(2), Message::Peers { peers: vec![] })]);
+		assert_eq!(outcome.send, [(addr(2), peers_to(&b, addr(1), vec![]))]);
 		assert_eq!(outcome.confirmed, None);
 		let outcome = b.handle(addr(1), outcome.send[0].1.clone(), NOW);
 		assert_eq!(outcome, Outcome::default());
@@ -1046,15 +1074,24 @@ mod test {
 		// PEERS is taken once from a peer that was asked, and from no
 		// other.
 		let (a, b) = (node(1), node(2));
-		let peers = Message::Peers {
-			peers: vec![addr(7), addr(8)],
-		};
+		let peers = peers_to(&a, addr(2), vec![addr(7), addr(8)]);
 		assert_eq!(a.handle(addr(2), peers.clone(), NOW), Outcome::default());
 
 		let hello = a.hello(&addr(2), NOW);
 		let ack = b.handle(addr(1), hello, NOW).send.remove(0).1;
 		a.handle(addr(2), ack, NOW);
 		assert_eq!(a.handle(addr(9), peers.clone(), NOW), Outcome::default());
+		// Nor from the peer that was asked, without a cookie that this
+		// node gave it: it may be from another, that gives the address
+		// of the peer as its own. The peer is awaited still.
+		let told = vec![addr(5), addr(6)];
+		for echo in [[0; 16], cookie(&a, addr(9)), cookie(&b, addr(1))] {
+			let forged = Message::Peers {
+				echo,
+				peers: told.clone(),
+			};
+			assert_eq!(a.handle(addr(2), forged, NOW), Outcome::default());
+		}
 		let outcome = a.handle(addr(2), peers.clone(), NOW);
 		assert_eq!(outcome.confirmed, None);
 		assert_eq!(
@@ -1063,7 +1100,7 @@ mod test {
 				(addr(7), a.hello(&addr(7), NOW)),
 				(addr(8), a.hello(&addr(8), NOW)),
 				// And b is told of the peers of a, which are none but b.
-				(addr(2), Message::Peers { peers: vec![] })
+				(addr(2), peers_to(&b, addr(1), vec![]))
 			]
 		);
 		assert_eq!(a.handle(addr(2), peers, NOW), Outcome::default());
@@ -1135,7 +1172,7 @@ mod test {
 			};
 			let outcome = a.handle(from, get, NOW);
 			assert_eq!(outcome.confirmed.is_some(), n < MAX_TABLE);
-			let Message::Peers { peers } = &outcome.send[0].1 else {
+			let Message::Peers { peers, .. } = &outcome.send[0].1 else {
 				panic!("not PEERS");
 			};
 			assert_eq!(peers.len(), n.min(64));
@@ -1225,9 +1262,7 @@ mod test {
 		let hello = a.hello(&addr(2), NOW);
 		let again = b.handle(addr(1), hello, NOW).send.remove(0).1;
 		a.handle(addr(2), again, NOW);
-		let peers = Message::Peers {
-			peers: vec![addr(7)],
-		};
+		let peers = peers_to(&a, addr(2), vec![addr(7)]);
 		let outcome = a.handle(addr(2), peers, NOW);
 		assert_eq!(outcome.send[0], (addr(7), a.hello(&addr(7), NOW)));
 		assert_eq!(outcome.send.len(), 2);
@@ -1255,7 +1290,7 @@ mod test {
 			let peers: Vec<SocketAddr> = (0..64u16)
 				.map(|n| format!("10.9.{}.{}:1", batch, n).parse().unwrap())
 				.collect();
-			let outcome = c.handle(addr(1), Message::Peers { peers }, NOW);
+			let outcome = c.handle(addr(1), peers_to(&c, addr(1), peers), NOW);
 			let hellos = outcome.send.iter().filter(|(_, m)| m.name() == "HELLO");
 			sent += hellos.count();
 		}
@@ -1274,7 +1309,7 @@ mod test {
 			let peers: Vec<SocketAddr> = (0..10u16)
 				.map(|n| format!("10.8.0.{}:1", n).parse().unwrap())
 				.collect();
-			let outcome = c.handle(addr(1), Message::Peers { peers }, NOW);
+			let outcome = c.handle(addr(1), peers_to(&c, addr(1), peers), NOW);
 			let hellos = outcome.send.iter().filter(|(_, m)| m.name() == "HELLO");
 			assert_eq!(hellos.count(), room);
 		}
@@ -1843,11 +1878,9 @@ mod test {
 		let hello = a.hello(&addr(2), NOW);
 		let ack = b.handle(addr(1), hello, NOW).send.remove(0).1;
 		a.handle(addr(2), ack, NOW);
-		let peers = Message::Peers {
-			peers: vec![addr(7), addr(8)],
-		};
+		let peers = peers_to(&a, addr(2), vec![addr(7), addr(8)]);
 		let outcome = a.handle(addr(2), peers, NOW);
-		assert_eq!(outcome.send, [(addr(2), Message::Peers { peers: vec![] })]);
+		assert_eq!(outcome.send, [(addr(2), peers_to(&b, addr(1), vec![]))]);
 		assert_eq!(tick(&nodes, 1, NOW + 1000).0, NONE);
 		// b goes: they are tried, one at a time.
 		let alone = [(1, &a)];
