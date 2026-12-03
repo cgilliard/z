@@ -193,6 +193,7 @@ impl Queue {
 			lost: 0,
 			full: Full::default(),
 		};
+		writer.open(&mut tell);
 		while let Ok(request) = self.queue.recv() {
 			let dropped = self.dropped.swap(0, Ordering::Relaxed);
 			writer.write(&request, dropped, Instant::now(), &mut tell);
@@ -219,6 +220,16 @@ struct Writer {
 }
 
 impl Writer {
+	/// Makes the file of the log if it is not there, so that it is
+	/// there from when the node starts and not from the first request.
+	/// `tell` is told if it cannot be.
+	fn open(&mut self, tell: &mut impl FnMut(String)) {
+		if let Err(err) = self.log.open() {
+			self.failing = true;
+			tell(format!("Request log cannot be written: {}", err));
+		}
+	}
+
 	/// Writes the line of `request`, taken at the time `now`, and if
 	/// there was no room for `dropped` requests since the one before
 	/// it, a line for them. `tell` is told of what goes wrong.
@@ -251,10 +262,16 @@ impl Writer {
 			Err(_) => {}
 			Ok(()) if self.failing => {
 				self.failing = false;
-				let lost = not_logged(self.lost);
-				tell(format!("Request log is written again: {}", lost));
-				let _ = self.log.log(&lost);
-				self.lost = 0;
+				// None were lost if it was the making of the file that
+				// went wrong, and this is the first there was to log.
+				if self.lost == 0 {
+					tell(String::from("Request log is written again"));
+				} else {
+					let lost = not_logged(self.lost);
+					tell(format!("Request log is written again: {}", lost));
+					let _ = self.log.log(&lost);
+					self.lost = 0;
+				}
 			}
 			Ok(()) => {}
 		}
@@ -478,6 +495,45 @@ mod test {
 		queue.write(logger(&path), |line| told.push(line));
 		assert_eq!(lines(&path).len(), 1);
 		assert_eq!(told, Vec::<String>::new());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn request_log_made() {
+		// The log is there from the start, with no request yet to log.
+		let dir = env::temp_dir().join("request_log_made");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("request.log");
+		let (requests, queue) = channel(5);
+		drop(requests);
+		let mut told = Vec::new();
+		queue.write(logger(&path), |line| told.push(line));
+		assert_eq!(fs::read(&path).unwrap(), b"");
+		assert_eq!(told, Vec::<String>::new());
+
+		// One that cannot be made is told of, once, and is made when it
+		// can be, by the first request there is to log.
+		let path = dir.join("missing").join("request.log");
+		let mut writer = Writer {
+			log: logger(&path),
+			failing: false,
+			lost: 0,
+			full: Full::default(),
+		};
+		writer.open(&mut |line| told.push(line));
+		assert_eq!(told.len(), 1);
+		assert!(
+			told[0].starts_with("Request log cannot be written: "),
+			"{}",
+			told[0]
+		);
+		fs::create_dir_all(dir.join("missing")).unwrap();
+		let now = Instant::now();
+		writer.write(&request(0), 0, now, &mut |line| told.push(line));
+		assert_eq!(told.len(), 2);
+		assert_eq!(told[1], "Request log is written again");
+		assert_eq!(lines(&path).len(), 1);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

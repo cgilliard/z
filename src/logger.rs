@@ -134,6 +134,12 @@ impl Logger {
 		}
 	}
 
+	/// Opens the file of the log, which is made if it is not there, so
+	/// that it is there before the first line is written to it.
+	pub fn open(&mut self) -> Result<(), Error> {
+		self.with(|writer| writer.check())
+	}
+
 	pub fn log(&mut self, msg: &str) -> Result<(), Error> {
 		self.with(|writer| writer.log(msg))
 	}
