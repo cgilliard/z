@@ -3,8 +3,8 @@
 //!
 //! The system is asked for a seed once, and what is given out after that
 //! is made from the seed with BLAKE3: to give out bytes costs no call to
-//! the system, and cannot fail once the seed is had. The one part that
-//! differs from system to system is where the seed comes from: [`seed`].
+//! the system, and cannot fail once the seed is had. Where the seed
+//! comes from differs from system to system: it is `platform::seed`.
 //!
 //! The generator keeps a key of 32 bytes. For each lot of bytes that is
 //! asked for, the key is used twice, as the key of a keyed hash: once to
@@ -13,9 +13,8 @@
 //! the node cannot work out what was given out before.
 
 use crate::blake3::{self, Hasher, KEY_LEN};
-#[cfg(windows)]
-use crate::error::Code;
 use crate::error::Error;
+use crate::platform;
 use std::sync::{Mutex, MutexGuard};
 
 /// What a seed is hashed with to make the first key, so that the key is
@@ -97,7 +96,7 @@ pub fn bytes<const N: usize>() -> Result<[u8; N], Error> {
 	let mut shared = shared();
 	if shared.is_none() {
 		*shared = Some(Shared {
-			rng: Rng::from_seed(&seed()?),
+			rng: Rng::from_seed(&platform::seed()?),
 			mixed: 0,
 		});
 	}
@@ -122,55 +121,9 @@ pub fn refresh(now: u64) -> Result<bool, Error> {
 	// The time is kept first: if the system has nothing to give, it is
 	// not asked again until the time comes round.
 	shared.mixed = now;
-	shared.rng.mix(&seed()?);
+	shared.rng.mix(&platform::seed()?);
 	Ok(true)
 }
-
-/// A seed from the system: what `/dev/urandom` gives.
-#[cfg(unix)]
-fn seed() -> Result<[u8; KEY_LEN], Error> {
-	use std::fs::File;
-	use std::io::Read;
-
-	let mut seed = [0; KEY_LEN];
-	File::open("/dev/urandom")?.read_exact(&mut seed)?;
-	Ok(seed)
-}
-
-/// A seed from the system: what `BCryptGenRandom` gives, from the
-/// generator that the system prefers.
-#[cfg(windows)]
-fn seed() -> Result<[u8; KEY_LEN], Error> {
-	#[link(name = "bcrypt")]
-	unsafe extern "system" {
-		fn BCryptGenRandom(algorithm: *mut u8, buffer: *mut u8, len: u32, flags: u32) -> i32;
-	}
-	/// No algorithm is named: the one the system prefers is used.
-	const USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-
-	let mut seed = [0u8; KEY_LEN];
-	// SAFETY: the buffer is `seed`, which is there for the whole of the
-	// call and is as long as the length that is given with it; and no
-	// algorithm is to be given when the flag is the one that is.
-	let status = unsafe {
-		BCryptGenRandom(
-			std::ptr::null_mut(),
-			seed.as_mut_ptr(),
-			KEY_LEN as u32,
-			USE_SYSTEM_PREFERRED_RNG,
-		)
-	};
-	// What is not below zero is success.
-	if status < 0 {
-		// The status is not a number that the rest of the system knows
-		// an error by: what is told is that it failed.
-		return Err(Code::Io(std::io::ErrorKind::Other).into());
-	}
-	Ok(seed)
-}
-
-#[cfg(not(any(unix, windows)))]
-compile_error!("random.rs: there is no seed() for this system yet");
 
 #[cfg(test)]
 mod test {

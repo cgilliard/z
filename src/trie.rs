@@ -858,7 +858,7 @@ fn check<C: Cells>(
 mod test {
 	use crate::blake3;
 	use crate::error::Code;
-	use crate::file::FileExt;
+	use crate::platform::FileExt;
 	use crate::store::{CELL_LEN, FIRST_CELL, Store};
 	use crate::trie::{MAX_KEY_LEN, MAX_NEAR_LEN, Node, Root, Verified, diverge, symbol};
 	use std::collections::BTreeMap;

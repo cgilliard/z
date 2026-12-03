@@ -32,7 +32,13 @@ pub fn commas(n: u64) -> String {
 
 /// `bytes` in hexadecimal, two digits to a byte: `0a1bff`.
 pub fn hex(bytes: &[u8]) -> String {
-	bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
+	const DIGITS: &[u8; 16] = b"0123456789abcdef";
+	let mut s = String::with_capacity(bytes.len() * 2);
+	for byte in bytes {
+		s.push(DIGITS[(byte >> 4) as usize] as char);
+		s.push(DIGITS[(byte & 0x0f) as usize] as char);
+	}
+	s
 }
 
 /// A time of `millis` milliseconds in the greatest unit it fills, to two
@@ -95,6 +101,10 @@ mod test {
 	fn display_hex() {
 		assert_eq!(hex(&[]), "");
 		assert_eq!(hex(&[0x0a, 0x1b, 0xff, 0x00]), "0a1bff00");
+		// Every byte, as the formatter of the language writes it.
+		let all: Vec<u8> = (0..=255).collect();
+		let expected: String = all.iter().map(|byte| format!("{:02x}", byte)).collect();
+		assert_eq!(hex(&all), expected);
 	}
 
 	#[test]

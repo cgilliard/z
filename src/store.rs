@@ -36,7 +36,7 @@
 
 use crate::blake3;
 use crate::error::{Code, Error};
-use crate::file::{self, FileExt};
+use crate::platform::{self, FileExt};
 use crate::trie::{self, MAX_KEY_LEN, Root, Verified};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
@@ -712,7 +712,7 @@ impl Store {
 			Some(dir) if !dir.as_os_str().is_empty() => dir,
 			_ => Path::new("."),
 		};
-		file::sync_dir(dir)?;
+		platform::sync_dir(dir)?;
 		Ok(())
 	}
 
@@ -1162,7 +1162,7 @@ impl Txn<'_> {
 mod test {
 	use crate::blake3;
 	use crate::error::Code;
-	use crate::file::FileExt;
+	use crate::platform::FileExt;
 	use crate::store::{
 		CELL_LEN, CHECKSUM_AT, CHECKSUM_KEY, FIRST_CELL, HEADER_LEN, META_LEN, META_SPACING, Meta,
 		Store, cells_for,
