@@ -7,11 +7,11 @@
 //! since the node began:
 //!
 //! ```text
-//! 10s ending 15:08:11:      3          3          76.0           1      2          3     3
-//! 10s ending 15:08:21:      0          0          -              1      2          3     3
-//! Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive
-//! [2026-11-24 15:08:21:658] 14,709     14,755     257.1          1      2          3     3
-//! ------------------------------------------------------------------------------------------------
+//! 10s ending 15:08:11:      3          3          76.0           3     3
+//! 10s ending 15:08:21:      0          0          -              3     3
+//! Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
+//! [2026-11-24 15:08:21:658] 14,709     14,755     257.1          3     3
+//! ------------------------------------------------------------------------------
 //! ```
 //!
 //! The counts are apart from the request log, which may leave requests
@@ -32,12 +32,10 @@ pub const INTERVALS: u32 = 6;
 /// The width of what a line begins with: the time, or what it is of.
 const LABEL_WIDTH: usize = 26;
 /// The columns: the name of each, and its width with the space after it.
-const COLUMNS: [(&str, usize); 7] = [
+const COLUMNS: [(&str, usize); 5] = [
 	("Requests", 11),
 	("Packets", 11),
 	("AvgLatency(us)", 15),
-	("HeapMB", 7),
-	("PeakHeapMB", 11),
 	("Peers", 6),
 	("PeersLive", 10),
 ];
@@ -100,9 +98,6 @@ impl Counts {
 /// stand at that moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gauges {
-	/// The bytes allocated, and the most there have been at once.
-	pub heap: u64,
-	pub peak_heap: u64,
 	/// The peers that the node knows of, and those of them that have
 	/// answered since it started.
 	pub peers: u64,
@@ -111,9 +106,7 @@ pub struct Gauges {
 
 /// The values of a line, a column each: of what was counted in some
 /// time, and of how things stood at the end of it.
-fn values(counts: &Counts, gauges: &Gauges) -> [String; 7] {
-	const MB: u64 = 1024 * 1024;
-	let megabytes = |bytes: u64| display::commas((bytes + MB / 2) / MB);
+fn values(counts: &Counts, gauges: &Gauges) -> [String; 5] {
 	// To a tenth of a microsecond; and with no requests, no latency.
 	let latency = match counts.requests {
 		0 => String::from("-"),
@@ -126,8 +119,6 @@ fn values(counts: &Counts, gauges: &Gauges) -> [String; 7] {
 		display::commas(counts.requests),
 		display::commas(counts.packets),
 		latency,
-		megabytes(gauges.heap),
-		megabytes(gauges.peak_heap),
 		display::commas(gauges.peers),
 		display::commas(gauges.peers_live),
 	]
@@ -136,7 +127,7 @@ fn values(counts: &Counts, gauges: &Gauges) -> [String; 7] {
 /// A line of `cells`, a column each, after `label`. Each is as wide as
 /// its column, made up with `fill`, but for the last, which ends the
 /// line.
-fn row(label: &str, cells: &[&str; 7], fill: char) -> String {
+fn row(label: &str, cells: &[&str; 5], fill: char) -> String {
 	let mut line = format!("{:<LABEL_WIDTH$}", label);
 	for (i, (cell, (_, width))) in cells.iter().zip(COLUMNS).enumerate() {
 		line.push_str(cell);
@@ -332,12 +323,8 @@ mod test {
 	use std::time::Duration;
 	use std::{env, fs, thread};
 
-	const MB: u64 = 1024 * 1024;
-
 	fn gauges() -> Gauges {
 		Gauges {
-			heap: 4753 * MB,
-			peak_heap: 9326 * MB,
 			peers: 3,
 			peers_live: 2,
 		}
@@ -366,11 +353,11 @@ mod test {
 			names_line(Duration::from_secs(4 * 3600 + 2 * 60)),
 		];
 		let expected = "\
-[2026-11-24 15:07:21:658] 14,693     14,739     257.4          4,753  9,326      3     2
-------------------------------------------------------------------------------------------------
-10s ending 15:07:31:      5          6          5.4            4,753  9,326      3     2
-10s ending 15:07:41:      0          0          -              4,753  9,326      3     2
-Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive";
+[2026-11-24 15:07:21:658] 14,693     14,739     257.4          3     2
+------------------------------------------------------------------------------
+10s ending 15:07:31:      5          6          5.4            3     2
+10s ending 15:07:41:      0          0          -              3     2
+Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
 		assert_eq!(lines.join("\n"), expected);
 		// The dashes are as wide as the widest of the lines.
 		assert_eq!(spacer().len(), lines[4].len());
@@ -395,17 +382,13 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB
 		assert_eq!(line(&counts(3, 10), &gauges())[2], "3.3");
 		assert_eq!(line(&counts(3, 11), &gauges())[2], "3.7");
 		assert_eq!(line(&counts(2, 2_469_135), &gauges())[2], "1,234,567.5");
-		// Memory is in whole megabytes, to the nearest.
-		let heap = |heap, peak_heap| Gauges {
-			heap,
-			peak_heap,
+		// The peers, with commas between the thousands.
+		let peers = Gauges {
 			peers: 1_000,
 			peers_live: 0,
 		};
-		let found = line(&counts(1, 1), &heap(MB / 2 - 1, MB / 2));
-		assert_eq!(found[3..], ["0", "1", "1,000", "0"]);
-		let found = line(&counts(1, 1), &heap(3 * MB, 1234 * MB + 1));
-		assert_eq!(found[3..5], ["3", "1,234"]);
+		let found = line(&counts(1, 1), &peers);
+		assert_eq!(found[3..], ["1,000", "0"]);
 
 		// A value wider than its column has a space after it still.
 		let wide = Counts {
@@ -500,27 +483,27 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB
 			})
 			.collect();
 		let expected = "\
-Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive
-[time] 0          0          -              4,753  9,326      3     2
-------------------------------------------------------------------------------------------------
-10s ending 15:07:31:      5          6          10.0           4,753  9,326      3     2
-10s ending 15:07:41:      0          0          -              4,753  9,326      3     2
-10s ending 15:07:51:      5          6          10.0           4,753  9,326      3     2
-10s ending 15:08:01:      0          0          -              4,753  9,326      3     2
-10s ending 15:08:11:      5          6          10.0           4,753  9,326      3     2
-10s ending 15:08:21:      0          0          -              4,753  9,326      3     2
-Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive
-[time] 15         18         10.0           4,753  9,326      3     2
-------------------------------------------------------------------------------------------------
-10s ending 15:08:31:      5          6          10.0           4,753  9,326      3     2
-10s ending 15:08:41:      0          0          -              4,753  9,326      3     2
-10s ending 15:08:51:      5          6          10.0           4,753  9,326      3     2
-10s ending 15:09:01:      0          0          -              4,753  9,326      3     2
-10s ending 15:09:11:      5          6          10.0           4,753  9,326      3     2
-10s ending 15:09:21:      0          0          -              4,753  9,326      3     2
-Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive
-[time] 30         36         10.0           4,753  9,326      3     2
-------------------------------------------------------------------------------------------------";
+Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
+[time] 0          0          -              3     2
+------------------------------------------------------------------------------
+10s ending 15:07:31:      5          6          10.0           3     2
+10s ending 15:07:41:      0          0          -              3     2
+10s ending 15:07:51:      5          6          10.0           3     2
+10s ending 15:08:01:      0          0          -              3     2
+10s ending 15:08:11:      5          6          10.0           3     2
+10s ending 15:08:21:      0          0          -              3     2
+Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
+[time] 15         18         10.0           3     2
+------------------------------------------------------------------------------
+10s ending 15:08:31:      5          6          10.0           3     2
+10s ending 15:08:41:      0          0          -              3     2
+10s ending 15:08:51:      5          6          10.0           3     2
+10s ending 15:09:01:      0          0          -              3     2
+10s ending 15:09:11:      5          6          10.0           3     2
+10s ending 15:09:21:      0          0          -              3     2
+Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
+[time] 30         36         10.0           3     2
+------------------------------------------------------------------------------";
 		assert_eq!(lines.join("\n"), expected);
 		let _ = fs::remove_dir_all(&dir);
 	}

@@ -1,7 +1,6 @@
 use crate::config::NodeConfig;
 use crate::display;
 use crate::error::Error;
-use crate::heap;
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Id, Message};
 use crate::peers::{self, Limits, Peer, Peers};
@@ -339,8 +338,6 @@ impl Server {
 			.name(String::from("stat-log"))
 			.spawn(move || {
 				let gauges = || Gauges {
-					heap: heap::current() as u64,
-					peak_heap: heap::peak() as u64,
 					peers: stat_peers.known_len() as u64,
 					peers_live: stat_peers.len() as u64,
 				};
@@ -1601,16 +1598,16 @@ mod test {
 		let lines = lines();
 		assert_eq!(
 			lines[0],
-			"Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive"
+			"Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive"
 		);
 		// Nothing has come in.
 		assert!(lines[1].starts_with('['));
 		let values: Vec<&str> = lines[1][26..].split_whitespace().collect();
-		assert_eq!(values.len(), 7);
+		assert_eq!(values.len(), 5);
 		assert_eq!(values[..3], ["0", "0", "-"]);
 		// The one it was told of is known of, and has not answered.
-		assert_eq!(values[5..], ["1", "0"]);
-		assert_eq!(lines[2], "-".repeat(96));
+		assert_eq!(values[3..], ["1", "0"]);
+		assert_eq!(lines[2], "-".repeat(78));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
