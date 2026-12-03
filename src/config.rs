@@ -1,6 +1,6 @@
 use crate::display;
-use crate::error::Error;
 use std::ffi::{OsStr, OsString};
+use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::path::{Path, PathBuf};
 
@@ -30,6 +30,74 @@ pub const DEFAULT_MAX_PEERS_PER_HOST: usize = 2;
 /// say: port 3737, at every IPv4 address of this machine.
 pub const DEFAULT_LISTENER: SocketAddr =
 	SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 3737));
+
+/// Why the command line, or a file of configuration, gave no
+/// configuration to run by. It is told to whoever started the node, in
+/// their words: so it has what they wrote in it, which an error of the
+/// node itself has not.
+#[derive(Debug)]
+pub enum Usage {
+	/// Not a failure: the help message is asked for.
+	Help,
+	/// Not a failure: the version of the program is asked for.
+	Version,
+	/// An argument that is not known.
+	UnknownArg(String),
+	/// A flag that came without its value.
+	MissingValue(&'static str),
+	/// A flag, and the value it could not take.
+	InvalidValue(&'static str, String),
+	/// A flag, and the directory it needs that is not there.
+	NoDirectory(&'static str, PathBuf),
+	/// The home directory of the user is not known: the environment does
+	/// not say, and no directory was given in its place.
+	NoHome,
+	/// A file of configuration that could not be read, and why.
+	ConfigFile(PathBuf, std::io::Error),
+	/// A file of configuration, the number of a line of it, and what is
+	/// wrong with the option on that line.
+	ConfigLine(PathBuf, usize, Box<Usage>),
+}
+
+impl Usage {
+	/// Whether it is an argument that is not known, on the command line
+	/// or on a line of a file of configuration.
+	pub fn is_unknown_arg(&self) -> bool {
+		match self {
+			Usage::UnknownArg(_) => true,
+			Usage::ConfigLine(_, _, usage) => usage.is_unknown_arg(),
+			_ => false,
+		}
+	}
+}
+
+impl fmt::Display for Usage {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self {
+			Usage::Help => write!(f, "help is asked for"),
+			Usage::Version => write!(f, "the version is asked for"),
+			Usage::UnknownArg(arg) => write!(f, "unknown argument '{}'", arg),
+			Usage::MissingValue(flag) => write!(f, "{} needs a value", flag),
+			Usage::InvalidValue(flag, value) => {
+				write!(f, "invalid value '{}' for {}", value, flag)
+			}
+			Usage::NoDirectory(flag, dir) => {
+				write!(f, "{}: no such directory '{}'", flag, dir.display())
+			}
+			Usage::NoHome => write!(
+				f,
+				"the home directory is not known; give the directories with --logs-path and --data-path"
+			),
+			Usage::ConfigFile(path, err) => {
+				write!(f, "cannot read config file '{}': {}", path.display(), err)
+			}
+			// What is wrong with the line, after where the line is.
+			Usage::ConfigLine(path, line, usage) => {
+				write!(f, "{}:{}: {}", path.display(), line, usage)
+			}
+		}
+	}
+}
 
 /// The cores of this machine: two hardware threads of one core count once.
 /// `None` where the system does not tell, which is anywhere but Linux.
@@ -152,21 +220,21 @@ impl Default for NodeConfig {
 }
 
 /// The value that follows the flag `name`.
-fn value(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<OsString, Error> {
-	args.next().ok_or(Error::MissingValue(name))
+fn value(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<OsString, Usage> {
+	args.next().ok_or(Usage::MissingValue(name))
 }
 
 /// The path that follows the flag `name`.
-fn path(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<PathBuf, Error> {
+fn path(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<PathBuf, Usage> {
 	value(args, name).map(PathBuf::from)
 }
 
 /// The whole number that follows the flag `name`.
-fn number(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<u64, Error> {
+fn number(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<u64, Usage> {
 	let v = value(args, name)?;
 	match v.to_str().and_then(|s| s.parse().ok()) {
 		Some(n) => Ok(n),
-		None => Err(Error::InvalidValue(name, v.to_string_lossy().into_owned())),
+		None => Err(Usage::InvalidValue(name, v.to_string_lossy().into_owned())),
 	}
 }
 
@@ -175,39 +243,39 @@ fn number(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Resu
 fn addr(
 	args: &mut impl Iterator<Item = OsString>,
 	name: &'static str,
-) -> Result<SocketAddr, Error> {
+) -> Result<SocketAddr, Usage> {
 	let v = value(args, name)?;
 	match v.to_str().and_then(|s| s.parse().ok()) {
 		Some(n) => Ok(n),
-		None => Err(Error::InvalidValue(name, v.to_string_lossy().into_owned())),
+		None => Err(Usage::InvalidValue(name, v.to_string_lossy().into_owned())),
 	}
 }
 
 /// The count that follows the flag `name`: a whole number, 1 at the least.
-fn count(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<usize, Error> {
+fn count(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<usize, Usage> {
 	let v = value(args, name)?;
 	match v.to_str().and_then(|s| s.parse().ok()) {
 		Some(n) if n > 0 => Ok(n),
-		_ => Err(Error::InvalidValue(name, v.to_string_lossy().into_owned())),
+		_ => Err(Usage::InvalidValue(name, v.to_string_lossy().into_owned())),
 	}
 }
 
 impl NodeConfig {
 	/// The configuration given on the command line of this process.
-	pub fn from_env() -> Result<Self, Error> {
+	pub fn from_env() -> Result<Self, Usage> {
 		Self::parse(std::env::args_os().skip(1))
 	}
 
 	/// The configuration given by `args`, which are the arguments alone,
 	/// without the name of the program. What is not given keeps its default.
 	/// Where `--help` or `--version` is met, there is no configuration, but
-	/// `Error::Help` or `Error::Version`.
+	/// `Usage::Help` or `Usage::Version`.
 	///
 	/// An argument `@<path>` names a file of configuration. The options of
 	/// the files are taken first, file by file in the order they are named,
 	/// and those of the command line after them, wherever among them the
 	/// files are named: what the command line says overrides the files.
-	pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
+	pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Self, Usage> {
 		let args: Vec<OsString> = args.collect();
 		// The command line is gone over once for the files it names, and so
 		// that what is wrong with it is told before a file is read.
@@ -225,9 +293,9 @@ impl NodeConfig {
 	/// line. The value is the rest of the line, and may have spaces in it.
 	/// A line that is empty is passed over, and so is what follows a `#`
 	/// that begins a line or comes after a space.
-	fn apply_file(&mut self, path: &Path) -> Result<(), Error> {
+	fn apply_file(&mut self, path: &Path) -> Result<(), Usage> {
 		let text = std::fs::read_to_string(path)
-			.map_err(|err| Error::ConfigFile(path.to_path_buf(), err))?;
+			.map_err(|err| Usage::ConfigFile(path.to_path_buf(), err))?;
 		for (number, line) in text.lines().enumerate() {
 			let line = uncommented(line).trim();
 			if line.is_empty() {
@@ -240,14 +308,14 @@ impl NodeConfig {
 			// A file names no other file, and it is not asked for the help
 			// message or the version.
 			let applied = match self.apply(option.into_iter(), false) {
-				Err(Error::Help | Error::Version) => {
+				Err(Usage::Help | Usage::Version) => {
 					let flag = line.split_whitespace().next().unwrap_or(line);
-					Err(Error::UnknownArg(String::from(flag)))
+					Err(Usage::UnknownArg(String::from(flag)))
 				}
 				applied => applied,
 			};
 			if let Err(err) = applied {
-				return Err(Error::ConfigLine(
+				return Err(Usage::ConfigLine(
 					path.to_path_buf(),
 					number + 1,
 					Box::new(err),
@@ -264,7 +332,7 @@ impl NodeConfig {
 		&mut self,
 		mut args: impl Iterator<Item = OsString>,
 		files: bool,
-	) -> Result<Vec<PathBuf>, Error> {
+	) -> Result<Vec<PathBuf>, Usage> {
 		let config = self;
 		let mut named = Vec::new();
 		while let Some(arg) = args.next() {
@@ -321,9 +389,9 @@ impl NodeConfig {
 				Some("--verbose-request-log") => config.verbose_request_log = true,
 				Some("--no-mine") => config.no_mine = true,
 				Some("--debug") => config.debug = true,
-				Some("--help" | "-h") => return Err(Error::Help),
-				Some("--version" | "-v") => return Err(Error::Version),
-				_ => return Err(Error::UnknownArg(arg.to_string_lossy().into_owned())),
+				Some("--help" | "-h") => return Err(Usage::Help),
+				Some("--version" | "-v") => return Err(Usage::Version),
+				_ => return Err(Usage::UnknownArg(arg.to_string_lossy().into_owned())),
 			}
 		}
 		Ok(named)
@@ -369,11 +437,11 @@ fn log_path(given: &Option<PathBuf>, logs_path: &Path, name: &str) -> PathBuf {
 
 /// The directory the logs go in when the command line names none:
 /// `.tabminer` in the home directory of the user.
-pub fn default_logs_path() -> Result<PathBuf, Error> {
+pub fn default_logs_path() -> Result<PathBuf, Usage> {
 	let home = |name: &&str| std::env::var_os(name).filter(|home| !home.is_empty());
 	match HOME.iter().find_map(home) {
 		Some(home) => Ok(PathBuf::from(home).join(".tabminer")),
-		None => Err(Error::NoHome),
+		None => Err(Usage::NoHome),
 	}
 }
 
@@ -407,22 +475,22 @@ fn named_file(arg: &OsStr) -> Option<PathBuf> {
 
 /// The directory that what the node keeps goes in when the command line
 /// names none: the same `.tabminer` as the logs.
-pub fn default_data_path() -> Result<PathBuf, Error> {
+pub fn default_data_path() -> Result<PathBuf, Usage> {
 	default_logs_path()
 }
 
 /// That `dir`, given by the flag `name`, is a directory that exists.
-fn check_dir(name: &'static str, dir: &Path) -> Result<(), Error> {
+fn check_dir(name: &'static str, dir: &Path) -> Result<(), Usage> {
 	if dir.is_dir() {
 		Ok(())
 	} else {
-		Err(Error::NoDirectory(name, dir.to_path_buf()))
+		Err(Usage::NoDirectory(name, dir.to_path_buf()))
 	}
 }
 
 /// That the directory holding `log`, given by the flag `name`, exists.
 /// The log itself need not: it is made when first written to.
-fn check_log(name: &'static str, log: &Option<PathBuf>) -> Result<(), Error> {
+fn check_log(name: &'static str, log: &Option<PathBuf>) -> Result<(), Usage> {
 	let Some(log) = log else {
 		return Ok(());
 	};
@@ -431,12 +499,12 @@ fn check_log(name: &'static str, log: &Option<PathBuf>) -> Result<(), Error> {
 		Some(dir) if dir.as_os_str().is_empty() => check_dir(name, Path::new(".")),
 		Some(dir) => check_dir(name, dir),
 		// No parent: the path is empty or a root, and so names no file.
-		None => Err(Error::NoDirectory(name, log.clone())),
+		None => Err(Usage::NoDirectory(name, log.clone())),
 	}
 }
 
 /// Whether `config` is one the node can run with.
-pub fn check_config(config: &NodeConfig) -> Result<(), Error> {
+pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	if let Some(dir) = &config.logs_path {
 		check_dir("--logs-path", dir)?;
 	}
@@ -516,14 +584,14 @@ pub fn version() -> String {
 
 #[cfg(test)]
 mod test {
+	use crate::config::Usage;
 	use crate::config::{NodeConfig, VERSION, check_config, default_threads, help, version};
-	use crate::error::Error;
 	use std::ffi::OsString;
 	use std::net::SocketAddr;
 	use std::path::{Path, PathBuf};
 	use std::{env, fs};
 
-	fn parse(args: &[&str]) -> Result<NodeConfig, Error> {
+	fn parse(args: &[&str]) -> Result<NodeConfig, Usage> {
 		NodeConfig::parse(args.iter().map(OsString::from))
 	}
 
@@ -566,7 +634,7 @@ mod test {
 	#[test]
 	fn config_missing_value() {
 		let r = parse(&["--main-log"]);
-		assert!(matches!(r, Err(Error::MissingValue("--main-log"))));
+		assert!(matches!(r, Err(Usage::MissingValue("--main-log"))));
 	}
 
 	#[test]
@@ -577,7 +645,7 @@ mod test {
 		assert_eq!(c.logs_path, Some(PathBuf::from("/var/log/tabminer")));
 		assert_eq!(c.main_log, None);
 		let r = parse(&["--logs-path"]);
-		assert!(matches!(r, Err(Error::MissingValue("--logs-path"))));
+		assert!(matches!(r, Err(Usage::MissingValue("--logs-path"))));
 	}
 
 	#[test]
@@ -620,7 +688,7 @@ mod test {
 		let missing = dir.join("missing");
 		c.logs_path = Some(missing.clone());
 		let r = check_config(&c);
-		assert!(matches!(r, Err(Error::NoDirectory("--logs-path", p)) if p == missing));
+		assert!(matches!(r, Err(Usage::NoDirectory("--logs-path", p)) if p == missing));
 
 		// A file is not a directory.
 		let file = dir.join("file");
@@ -628,7 +696,7 @@ mod test {
 		c.logs_path = Some(file);
 		assert!(matches!(
 			check_config(&c),
-			Err(Error::NoDirectory("--logs-path", _))
+			Err(Usage::NoDirectory("--logs-path", _))
 		));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -653,17 +721,17 @@ mod test {
 		let missing = dir.join("missing");
 		c.main_log = Some(missing.join("main.log"));
 		let r = check_config(&c);
-		assert!(matches!(r, Err(Error::NoDirectory("--main-log", p)) if p == missing));
+		assert!(matches!(r, Err(Usage::NoDirectory("--main-log", p)) if p == missing));
 		c.main_log = None;
 
 		c.stat_log = Some(missing.join("stat.log"));
 		let r = check_config(&c);
-		assert!(matches!(r, Err(Error::NoDirectory("--stat-log", _))));
+		assert!(matches!(r, Err(Usage::NoDirectory("--stat-log", _))));
 		c.stat_log = None;
 
 		c.request_log = Some(missing.join("request.log"));
 		let r = check_config(&c);
-		assert!(matches!(r, Err(Error::NoDirectory("--request-log", _))));
+		assert!(matches!(r, Err(Usage::NoDirectory("--request-log", _))));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -714,16 +782,16 @@ mod test {
 	#[test]
 	fn config_invalid_value() {
 		let r = parse(&["--stat-log-max-size", "big"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--stat-log-max-size", v)) if v == "big"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--stat-log-max-size", v)) if v == "big"));
 		let r = parse(&["--main-log-max-age", "-1"]);
 		assert!(matches!(
 			r,
-			Err(Error::InvalidValue("--main-log-max-age", _))
+			Err(Usage::InvalidValue("--main-log-max-age", _))
 		));
 		let r = parse(&["--request-log-max-age"]);
 		assert!(matches!(
 			r,
-			Err(Error::MissingValue("--request-log-max-age"))
+			Err(Usage::MissingValue("--request-log-max-age"))
 		));
 	}
 
@@ -750,14 +818,14 @@ mod test {
 		];
 		for bad in bad {
 			let r = parse(&["--listener", bad]);
-			assert!(matches!(r, Err(Error::InvalidValue("--listener", v)) if v == bad));
+			assert!(matches!(r, Err(Usage::InvalidValue("--listener", v)) if v == bad));
 		}
 		assert!(matches!(
 			parse(&["--listener"]),
-			Err(Error::MissingValue("--listener"))
+			Err(Usage::MissingValue("--listener"))
 		));
 		// The flag it takes the place of is gone.
-		assert!(matches!(parse(&["--port", "1"]), Err(Error::UnknownArg(_))));
+		assert!(matches!(parse(&["--port", "1"]), Err(Usage::UnknownArg(_))));
 	}
 
 	/// A file of configuration in a directory of its own, named for the
@@ -862,47 +930,47 @@ mod test {
 		// A file that is not there.
 		let missing = env::temp_dir().join(test).join("missing.conf");
 		let r = parse(&[&format!("@{}", missing.display())]);
-		assert!(matches!(r, Err(Error::ConfigFile(p, _)) if p == missing));
-		assert!(matches!(parse(&["@"]), Err(Error::ConfigFile(..))));
+		assert!(matches!(r, Err(Usage::ConfigFile(p, _)) if p == missing));
+		assert!(matches!(parse(&["@"]), Err(Usage::ConfigFile(..))));
 
 		// What is wrong with a line is told with the file and the line.
 		let wrong = |text: &str| {
 			let (path, arg) = config_file(test, "wrong.conf", text);
 			match parse(&[&arg]) {
-				Err(Error::ConfigLine(p, line, err)) if p == path => (line, *err),
+				Err(Usage::ConfigLine(p, line, err)) if p == path => (line, *err),
 				r => panic!("{:?}", r),
 			}
 		};
 		let (line, err) = wrong("--debug\n\n# three\n--bogus\n");
 		assert_eq!(line, 4);
-		assert!(matches!(err, Error::UnknownArg(a) if a == "--bogus"));
+		assert!(matches!(err, Usage::UnknownArg(a) if a == "--bogus"));
 		let (line, err) = wrong("--threads\n");
 		assert_eq!(line, 1);
-		assert!(matches!(err, Error::MissingValue("--threads")));
+		assert!(matches!(err, Usage::MissingValue("--threads")));
 		let (line, err) = wrong("--debug\n--threads many\n");
 		assert_eq!(line, 2);
-		assert!(matches!(err, Error::InvalidValue("--threads", v) if v == "many"));
+		assert!(matches!(err, Usage::InvalidValue("--threads", v) if v == "many"));
 		// A flag that takes no value is given none.
 		let (_, err) = wrong("--debug yes\n");
-		assert!(matches!(err, Error::UnknownArg(a) if a == "yes"));
+		assert!(matches!(err, Usage::UnknownArg(a) if a == "yes"));
 		// There is one option to a line, and it begins with its flag.
 		let (_, err) = wrong("--threads 2 --debug\n");
-		assert!(matches!(err, Error::InvalidValue("--threads", v) if v == "2 --debug"));
+		assert!(matches!(err, Usage::InvalidValue("--threads", v) if v == "2 --debug"));
 		let (_, err) = wrong("debug\n");
-		assert!(matches!(err, Error::UnknownArg(a) if a == "debug"));
+		assert!(matches!(err, Usage::UnknownArg(a) if a == "debug"));
 		// A file names no other file, nor asks for help or the version.
 		let (_, err) = wrong("@other.conf\n");
-		assert!(matches!(err, Error::UnknownArg(a) if a == "@other.conf"));
+		assert!(matches!(err, Usage::UnknownArg(a) if a == "@other.conf"));
 		let (_, err) = wrong("--help\n");
-		assert!(matches!(err, Error::UnknownArg(a) if a == "--help"));
+		assert!(matches!(err, Usage::UnknownArg(a) if a == "--help"));
 		let (_, err) = wrong("-v\n");
-		assert!(matches!(err, Error::UnknownArg(a) if a == "-v"));
+		assert!(matches!(err, Usage::UnknownArg(a) if a == "-v"));
 
 		// What is wrong with the command line is told first, and it may
 		// ask for help whatever is in the files.
 		let (_, arg) = config_file(test, "wrong.conf", "--bogus\n");
-		assert!(matches!(parse(&[&arg, "--help"]), Err(Error::Help)));
-		assert!(matches!(parse(&[&arg, "--nope"]), Err(Error::UnknownArg(a)) if a == "--nope"));
+		assert!(matches!(parse(&[&arg, "--help"]), Err(Usage::Help)));
+		assert!(matches!(parse(&[&arg, "--nope"]), Err(Usage::UnknownArg(a)) if a == "--nope"));
 		let _ = fs::remove_dir_all(env::temp_dir().join(test));
 	}
 
@@ -920,11 +988,11 @@ mod test {
 		// There is no listening with no thread.
 		for bad in ["0", "-1", "1.5", "many", ""] {
 			let r = parse(&["--threads", bad]);
-			assert!(matches!(r, Err(Error::InvalidValue("--threads", v)) if v == bad));
+			assert!(matches!(r, Err(Usage::InvalidValue("--threads", v)) if v == bad));
 		}
 		assert!(matches!(
 			parse(&["--threads"]),
-			Err(Error::MissingValue("--threads"))
+			Err(Usage::MissingValue("--threads"))
 		));
 	}
 
@@ -938,34 +1006,34 @@ mod test {
 
 	#[test]
 	fn config_help() {
-		assert!(matches!(parse(&["--help"]), Err(Error::Help)));
-		assert!(matches!(parse(&["--no-mine", "--help"]), Err(Error::Help)));
+		assert!(matches!(parse(&["--help"]), Err(Usage::Help)));
+		assert!(matches!(parse(&["--no-mine", "--help"]), Err(Usage::Help)));
 		// What comes before it is still read.
 		assert!(matches!(
 			parse(&["--bogus", "--help"]),
-			Err(Error::UnknownArg(_))
+			Err(Usage::UnknownArg(_))
 		));
 	}
 
 	#[test]
 	fn config_version() {
-		assert!(matches!(parse(&["--version"]), Err(Error::Version)));
-		assert!(matches!(parse(&["-v"]), Err(Error::Version)));
-		assert!(matches!(parse(&["-h"]), Err(Error::Help)));
-		assert!(matches!(parse(&["--no-mine", "-h"]), Err(Error::Help)));
+		assert!(matches!(parse(&["--version"]), Err(Usage::Version)));
+		assert!(matches!(parse(&["-v"]), Err(Usage::Version)));
+		assert!(matches!(parse(&["-h"]), Err(Usage::Help)));
+		assert!(matches!(parse(&["--no-mine", "-h"]), Err(Usage::Help)));
 		// No other short flag is known, nor the two in capitals.
-		assert!(matches!(parse(&["-V"]), Err(Error::UnknownArg(_))));
-		assert!(matches!(parse(&["-x"]), Err(Error::UnknownArg(_))));
+		assert!(matches!(parse(&["-V"]), Err(Usage::UnknownArg(_))));
+		assert!(matches!(parse(&["-x"]), Err(Usage::UnknownArg(_))));
 		assert!(matches!(
 			parse(&["--no-mine", "--version"]),
-			Err(Error::Version)
+			Err(Usage::Version)
 		));
 		// The first of the two that is met is the one that is answered.
 		assert!(matches!(
 			parse(&["--version", "--help"]),
-			Err(Error::Version)
+			Err(Usage::Version)
 		));
-		assert!(matches!(parse(&["--help", "--version"]), Err(Error::Help)));
+		assert!(matches!(parse(&["--help", "--version"]), Err(Usage::Help)));
 
 		// The version is the one in `Cargo.toml`.
 		let manifest = include_str!("../Cargo.toml");
@@ -1064,11 +1132,11 @@ mod test {
 			};
 			match name {
 				"--help" => {
-					assert!(matches!(r, Err(Error::Help)));
+					assert!(matches!(r, Err(Usage::Help)));
 					assert_eq!(flag[1], "-h");
 				}
 				"--version" => {
-					assert!(matches!(r, Err(Error::Version)));
+					assert!(matches!(r, Err(Usage::Version)));
 					assert_eq!(flag[1], "-v");
 				}
 				name => assert!(r.is_ok(), "{} is not parsed", name),
@@ -1079,7 +1147,7 @@ mod test {
 	#[test]
 	fn config_unknown_arg() {
 		let r = parse(&["--bogus"]);
-		assert!(matches!(r, Err(Error::UnknownArg(a)) if a == "--bogus"));
+		assert!(matches!(r, Err(Usage::UnknownArg(a)) if a == "--bogus"));
 	}
 
 	#[test]
@@ -1095,10 +1163,10 @@ mod test {
 			]
 		);
 		let r = parse(&["--peer", "10.0.0.1"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--peer", v)) if v == "10.0.0.1"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--peer", v)) if v == "10.0.0.1"));
 		assert!(matches!(
 			parse(&["--peer"]),
-			Err(Error::MissingValue("--peer"))
+			Err(Usage::MissingValue("--peer"))
 		));
 
 		// Those of a file, and then those of the command line.
@@ -1147,7 +1215,7 @@ mod test {
 		assert_eq!(c.request_log_queue, 100);
 		// There is room for one at the least.
 		let r = parse(&["--request-log-queue", "0"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--request-log-queue", v)) if v == "0"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--request-log-queue", v)) if v == "0"));
 	}
 
 	#[test]
@@ -1160,7 +1228,7 @@ mod test {
 		);
 		assert_eq!(parse(&["--peer-max-age", "0"]).unwrap().peer_max_age, 0);
 		let r = parse(&["--peer-max-age", "soon"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--peer-max-age", v)) if v == "soon"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--peer-max-age", v)) if v == "soon"));
 	}
 
 	#[test]
@@ -1175,17 +1243,17 @@ mod test {
 		let c = parse(&["--max-peers-per-host", "8"]).unwrap();
 		assert_eq!(c.max_peers_per_host, 8);
 		let r = parse(&["--max-peers-per-host", "0"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--max-peers-per-host", v)) if v == "0"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--max-peers-per-host", v)) if v == "0"));
 		let c = parse(&["--max-unconfirmed-peers", "0"]).unwrap();
 		assert_eq!(c.max_unconfirmed_peers, 0);
 		let r = parse(&["--max-unconfirmed-peers", "-1"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--max-unconfirmed-peers", v)) if v == "-1"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--max-unconfirmed-peers", v)) if v == "-1"));
 		let c = parse(&["--max-live-peers", "8", "--max-stored-peers", "100"]).unwrap();
 		assert_eq!((c.max_live_peers, c.max_stored_peers), (8, 100));
 		// There is room for one peer at the least; the store may have
 		// room for none.
 		let r = parse(&["--max-live-peers", "0"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--max-live-peers", v)) if v == "0"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--max-live-peers", v)) if v == "0"));
 		assert_eq!(
 			parse(&["--max-stored-peers", "0"])
 				.unwrap()
@@ -1193,6 +1261,6 @@ mod test {
 			0
 		);
 		let r = parse(&["--max-stored-peers", "many"]);
-		assert!(matches!(r, Err(Error::InvalidValue("--max-stored-peers", v)) if v == "many"));
+		assert!(matches!(r, Err(Usage::InvalidValue("--max-stored-peers", v)) if v == "many"));
 	}
 }

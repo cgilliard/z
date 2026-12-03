@@ -1,99 +1,202 @@
-#[derive(Debug)]
-pub enum Error {
-	Unimplemented,
+//! What goes wrong, as the node tells of it to itself.
+//!
+//! An error is a code, and no more: what kind of thing went wrong. It
+//! does not say what it went wrong with, the file or the address, as
+//! that is known where the error is handled: what asked for a file to be
+//! opened knows which file it was. So it is what handles an error that
+//! tells of it, and says there what the error does not.
+//!
+//! What an error has besides its code is where in the program it arose,
+//! for whoever is to find the fault: the calls that led there, which are
+//! kept only where the environment asks for them, with `RUST_BACKTRACE`.
+//! Where it does not, an error costs no more than its code.
+
+use std::backtrace::{Backtrace, BacktraceStatus};
+use std::fmt;
+use std::io;
+
+/// What kind of thing went wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Code {
+	/// A file or a directory that is not there.
 	NotFound,
+	/// What the system does not let this program do.
 	PermissionDenied,
-	IO(std::io::Error),
-	/// An argument on the command line that is not known.
-	UnknownArg(String),
-	/// A flag on the command line that came without its value.
-	MissingValue(&'static str),
-	/// A flag on the command line, and the value it could not take.
-	InvalidValue(&'static str, String),
-	/// A flag on the command line, and the directory it needs that is not there.
-	NoDirectory(&'static str, std::path::PathBuf),
-	/// A directory that could not be made, and why.
-	CreateDirectory(std::path::PathBuf, std::io::Error),
-	/// The home directory of the user is not known: the environment does
-	/// not say.
-	NoHome,
-	/// The UDP address the node could not listen on, and why.
-	Listen(std::net::SocketAddr, std::io::Error),
-	/// A file of configuration that could not be read, and why.
-	ConfigFile(std::path::PathBuf, std::io::Error),
-	/// A file of configuration, the number of a line of it, and what is
-	/// wrong with the option on that line.
-	ConfigLine(std::path::PathBuf, usize, Box<Error>),
+	/// Any other failure that the system tells of, by the number that
+	/// the system has for it.
+	Os(i32),
+	/// A failure of reading or of writing that the system has no number
+	/// for: a file that ends before what was to be read from it, say.
+	Io(io::ErrorKind),
 	/// A log that is shared between threads, but was not made with `sync`.
 	LogNotSync,
 	/// A file that is not a store, or is one that is damaged past use.
-	StoreCorrupt(std::path::PathBuf),
-	/// A store, and the version of it, which this program does not know.
-	StoreVersion(std::path::PathBuf, u32),
+	StoreCorrupt,
+	/// A store of a version that this program does not know.
+	StoreVersion,
 	/// A store that is open elsewhere: in another node, most likely.
-	StoreLocked(std::path::PathBuf),
-	/// The length of a key that is too long for the store.
-	StoreKeyLen(usize),
-	/// The length of a value that is too long for the store.
-	StoreValueLen(usize),
-	/// Not a failure: the command line asks for the help message, and so
-	/// gives no configuration to run with.
-	Help,
-	/// Not a failure: the command line asks for the version of the program.
-	Version,
+	StoreLocked,
+	/// A key that is too long for the store.
+	StoreKeyLen,
+	/// A value that is too long for the store.
+	StoreValueLen,
 }
 
-impl From<std::io::Error> for Error {
-	fn from(err: std::io::Error) -> Self {
-		match err.kind() {
-			std::io::ErrorKind::NotFound => Error::NotFound,
-			std::io::ErrorKind::PermissionDenied => Error::PermissionDenied,
-			_ => Error::IO(err),
+impl fmt::Display for Code {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		match self {
+			Code::NotFound => write!(f, "not found"),
+			Code::PermissionDenied => write!(f, "permission denied"),
+			// As the system words it, and with the number.
+			Code::Os(number) => write!(f, "{}", io::Error::from_raw_os_error(*number)),
+			Code::Io(kind) => write!(f, "{}", kind),
+			Code::LogNotSync => write!(f, "the log is not one that threads can share"),
+			Code::StoreCorrupt => write!(f, "not a store, or damaged"),
+			Code::StoreVersion => write!(f, "a store of a version that is not known"),
+			Code::StoreLocked => write!(f, "in use"),
+			Code::StoreKeyLen => write!(f, "the key is too long"),
+			Code::StoreValueLen => write!(f, "the value is too long"),
 		}
 	}
 }
 
-/// The error as the user is told of it.
-impl std::fmt::Display for Error {
-	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-		match self {
-			Error::NotFound => write!(f, "not found"),
-			Error::PermissionDenied => write!(f, "permission denied"),
-			Error::IO(err) => write!(f, "{}", err),
-			Error::UnknownArg(arg) => write!(f, "unknown argument '{}'", arg),
-			Error::MissingValue(flag) => write!(f, "{} needs a value", flag),
-			Error::InvalidValue(flag, value) => {
-				write!(f, "invalid value '{}' for {}", value, flag)
-			}
-			Error::NoDirectory(flag, dir) => {
-				write!(f, "{}: no such directory '{}'", flag, dir.display())
-			}
-			Error::CreateDirectory(dir, err) => {
-				write!(f, "cannot create directory '{}': {}", dir.display(), err)
-			}
-			Error::ConfigFile(path, err) => {
-				write!(f, "cannot read config file '{}': {}", path.display(), err)
-			}
-			// What is wrong with the line, after where the line is.
-			Error::ConfigLine(path, line, err) => {
-				write!(f, "{}:{}: {}", path.display(), line, err)
-			}
-			Error::Listen(addr, err) => write!(f, "cannot listen on udp {}: {}", addr, err),
-			Error::NoHome => write!(
-				f,
-				"the home directory is not known; give the directories with --logs-path and --data-path"
-			),
-			Error::StoreCorrupt(path) => {
-				write!(f, "'{}' is not a store, or is damaged", path.display())
-			}
-			Error::StoreVersion(path, version) => write!(
-				f,
-				"store '{}' is of version {}, which is not known",
-				path.display(),
-				version
-			),
-			Error::StoreLocked(path) => write!(f, "store '{}' is in use", path.display()),
-			err => write!(f, "{:?}", err),
+/// Something that went wrong: what kind of thing, and where in the
+/// program it arose.
+pub struct Error {
+	code: Code,
+	backtrace: Backtrace,
+}
+
+impl Error {
+	/// An error of the kind `code`, which arises here.
+	pub fn new(code: Code) -> Self {
+		Self {
+			code,
+			backtrace: Backtrace::capture(),
 		}
+	}
+
+	/// What kind of thing went wrong.
+	pub fn code(&self) -> Code {
+		self.code
+	}
+
+	/// The calls that led to where the error arose, if they were kept:
+	/// they are where the environment asks for them.
+	pub fn backtrace(&self) -> Option<&Backtrace> {
+		match self.backtrace.status() {
+			BacktraceStatus::Captured => Some(&self.backtrace),
+			_ => None,
+		}
+	}
+}
+
+impl From<Code> for Error {
+	fn from(code: Code) -> Self {
+		Error::new(code)
+	}
+}
+
+impl From<io::Error> for Error {
+	fn from(err: io::Error) -> Self {
+		Error::new(match (err.kind(), err.raw_os_error()) {
+			(io::ErrorKind::NotFound, _) => Code::NotFound,
+			(io::ErrorKind::PermissionDenied, _) => Code::PermissionDenied,
+			(_, Some(number)) => Code::Os(number),
+			(kind, None) => Code::Io(kind),
+		})
+	}
+}
+
+/// The error as it is told of: what kind of thing went wrong. What it
+/// went wrong with is for what handles the error to say.
+impl fmt::Display for Error {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{}", self.code)
+	}
+}
+
+/// The error for whoever is to find the fault: the code, and the calls
+/// that led to where it arose, if they were kept.
+impl fmt::Debug for Error {
+	fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+		write!(f, "{:?}", self.code)?;
+		match self.backtrace() {
+			Some(backtrace) => write!(f, "\n{}", backtrace),
+			None => Ok(()),
+		}
+	}
+}
+
+impl std::error::Error for Error {}
+
+#[cfg(test)]
+mod test {
+	use crate::error::{Code, Error};
+	use std::io;
+
+	#[test]
+	fn error_code() {
+		let err = Error::new(Code::StoreLocked);
+		assert_eq!(err.code(), Code::StoreLocked);
+		let err: Error = Code::StoreCorrupt.into();
+		assert_eq!(err.code(), Code::StoreCorrupt);
+		assert_eq!(err.to_string(), "not a store, or damaged");
+		// Whether the calls are kept is for the environment to say:
+		// where they are, they are told of after the code.
+		let debug = format!("{:?}", err);
+		assert!(debug.starts_with("StoreCorrupt"), "{}", debug);
+		assert_eq!(err.backtrace().is_some(), debug.contains('\n'));
+	}
+
+	#[test]
+	fn error_of_io() {
+		let code = |err: io::Error| Error::from(err).code();
+		assert_eq!(code(io::ErrorKind::NotFound.into()), Code::NotFound);
+		assert_eq!(
+			code(io::ErrorKind::PermissionDenied.into()),
+			Code::PermissionDenied
+		);
+		// What the system has a number for is known by the number,
+		// but for the two that have codes of their own.
+		assert_eq!(code(io::Error::from_raw_os_error(28)), Code::Os(28));
+		let missing = std::fs::File::open("/there/is/no/such/file").unwrap_err();
+		assert_eq!(code(missing), Code::NotFound);
+		// And what it has none for, by the kind.
+		assert_eq!(
+			code(io::ErrorKind::UnexpectedEof.into()),
+			Code::Io(io::ErrorKind::UnexpectedEof)
+		);
+		assert_eq!(
+			code(io::Error::other("what")),
+			Code::Io(io::ErrorKind::Other)
+		);
+	}
+
+	#[test]
+	fn error_display() {
+		let told = |code: Code| Error::new(code).to_string();
+		assert_eq!(told(Code::NotFound), "not found");
+		assert_eq!(told(Code::PermissionDenied), "permission denied");
+		assert_eq!(
+			told(Code::LogNotSync),
+			"the log is not one that threads can share"
+		);
+		assert_eq!(told(Code::StoreCorrupt), "not a store, or damaged");
+		assert_eq!(
+			told(Code::StoreVersion),
+			"a store of a version that is not known"
+		);
+		assert_eq!(told(Code::StoreLocked), "in use");
+		assert_eq!(told(Code::StoreKeyLen), "the key is too long");
+		assert_eq!(told(Code::StoreValueLen), "the value is too long");
+		assert_eq!(
+			told(Code::Io(io::ErrorKind::UnexpectedEof)),
+			"unexpected end of file"
+		);
+		// As the system words it, which is not the same on each.
+		let os = told(Code::Os(28));
+		assert_eq!(os, io::Error::from_raw_os_error(28).to_string());
+		assert!(os.contains("28"), "{}", os);
 	}
 }

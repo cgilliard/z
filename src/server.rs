@@ -94,6 +94,15 @@ impl MainLog {
 		self.told(written);
 	}
 
+	/// Tells in the log and on the standard error of `what` could not be
+	/// done, and that `err` is why, and gives the error back. It is for
+	/// what stops the node: the error says what kind of thing went wrong,
+	/// and it is here, where it is handled, that it is known what with.
+	fn failed(&mut self, what: &str, err: Error) -> Error {
+		self.log_all(&format!("{}: {}", what, err));
+		err
+	}
+
 	/// Tells on the standard error of a line that could not be written,
 	/// if the one before it could, and of one that could, if the one
 	/// before it could not.
@@ -154,12 +163,24 @@ impl Server {
 	/// Starts the node and runs it: opens the main log, the listener and
 	/// the store, makes itself known to its peers, and then waits on the
 	/// listener for ever, with as many threads as the configuration says.
-	/// It returns only on an error.
+	/// It returns only on an error, which it has told of by then, in the
+	/// main log and on the standard error: what could not be done, with
+	/// what, and why. The error itself says only why.
 	pub fn start(&mut self) -> Result<(), Error> {
 		let opened = self.open()?;
+		let running = match self.run(opened) {
+			Ok(running) => running,
+			Err(err) => {
+				let what = "Cannot start the threads of the server";
+				return Err(match &mut self.main_log {
+					Some(log) => log.failed(what, err),
+					None => err,
+				});
+			}
+		};
 		// The threads do not stop but on an error, and the first of them
 		// that does stops the node.
-		match self.run(opened)?.0.recv() {
+		match running.0.recv() {
 			Ok(result) => result,
 			Err(_) => Ok(()),
 		}
@@ -182,11 +203,16 @@ impl Server {
 		main_log.log_all("Server is starting up...");
 		// The store first: the id of the node, which is in it, is written
 		// with the configuration.
-		let mut store = Store::open(&self.data_path.join(STORE_FILE))?;
-		let id = peers::node_id(&mut store)?;
+		let store_path = self.data_path.join(STORE_FILE);
+		let of_store = |what: &str| format!("{} the store '{}'", what, store_path.display());
+		let mut store = Store::open(&store_path)
+			.map_err(|err| main_log.failed(&of_store("Cannot open"), err))?;
+		let id = peers::node_id(&mut store)
+			.map_err(|err| main_log.failed(&of_store("Cannot get the id of the node from"), err))?;
 		// And the peers of the last time the node ran: how many there
 		// are is written with it too.
-		let known = peers::load(&store)?;
+		let known = peers::load(&store)
+			.map_err(|err| main_log.failed(&of_store("Cannot read the peers from"), err))?;
 		let mut known: Vec<(SocketAddr, u64)> = known
 			.into_iter()
 			.map(|(addr, peer)| (addr, peer.last_seen))
@@ -198,18 +224,25 @@ impl Server {
 		if known.len() > most {
 			known.sort_by_key(|&(addr, seen)| (std::cmp::Reverse(seen), addr));
 			let mut txn = store.begin();
+			let mut forgotten = Ok(());
 			for (addr, _) in known.drain(most..) {
-				peers::forget(&mut txn, &addr)?;
+				forgotten = forgotten.and_then(|()| peers::forget(&mut txn, &addr));
 			}
-			txn.commit()?;
+			forgotten
+				.and_then(|()| txn.commit())
+				.map_err(|err| main_log.failed(&of_store("Cannot write to"), err))?;
 		}
 		main_log.log_all_no_header(SPACER);
 		self.log_config(&mut main_log, &id, known.len());
 		main_log.log_all_no_header(SPACER);
 		let addr = self.config.listener;
-		let listener = UdpSocket::bind(addr).map_err(|err| Error::Listen(addr, err))?;
+		let listener = UdpSocket::bind(addr).map_err(|err| {
+			main_log.failed(&format!("Cannot listen on udp {}", addr), err.into())
+		})?;
 		// The cookies of this run are good for this run alone.
-		let peers = Peers::new(id, random::bytes()?)
+		let secret =
+			random::bytes().map_err(|err| main_log.failed("Cannot get random bytes", err))?;
+		let peers = Peers::new(id, secret)
 			.forget_after(self.config.peer_max_age)
 			.with_limits(Limits {
 				live: self.config.max_live_peers,
@@ -253,10 +286,21 @@ impl Server {
 		// The store is the one thread's alone: the others send it what
 		// is to be written, and do not wait for the disk.
 		let writer_stopped = stopped.clone();
+		let mut main_log = self.main_log.as_ref().map(MainLog::share).transpose()?;
+		let store_path = self.data_path.join(STORE_FILE);
 		thread::Builder::new()
 			.name(String::from("writer"))
 			.spawn(move || {
-				let _ = writer_stopped.send(write(store, queue));
+				// What stops it is told of here, where it is known what
+				// it was that could not be written to.
+				let written = write(store, queue).map_err(|err| {
+					let what = format!("Cannot write to the store '{}'", store_path.display());
+					match &mut main_log {
+						Some(log) => log.failed(&what, err),
+						None => err,
+					}
+				});
+				let _ = writer_stopped.send(written);
 			})?;
 		// And so is the request log another's: the threads that listen
 		// hand it each request when it is done with, and do not wait.
@@ -538,11 +582,18 @@ struct Listener {
 
 impl Listener {
 	/// Waits on the socket for ever, and takes each datagram that comes.
-	/// It returns only on an error.
+	/// It returns only on an error, which it tells of first: it is
+	/// here that it is known what could not be done.
 	fn receive(mut self) -> Result<(), Error> {
 		let mut datagram = [0u8; 65_535];
 		loop {
-			self.receive_one(&mut datagram)?;
+			if let Err(err) = self.receive_one(&mut datagram) {
+				let what = format!("{}: cannot receive", self.name);
+				return Err(match &mut self.main_log {
+					Some(log) => log.failed(&what, err),
+					None => err,
+				});
+			}
 		}
 	}
 
@@ -703,7 +754,7 @@ impl Listener {
 mod test {
 	use crate::config::NodeConfig;
 	use crate::display;
-	use crate::error::Error;
+	use crate::error::{Code, Error};
 	use crate::logger::Config;
 	use crate::message::Message;
 	use crate::peers::Peers;
@@ -948,12 +999,23 @@ mod test {
 		let other = fresh("server_listens_other");
 		let mut second = Server::new(config, other.clone(), other.clone());
 		let r = second.open();
-		assert!(matches!(r, Err(Error::Listen(a, _)) if a == addr));
+		// The error says why, as the system has it, and the log and
+		// the standard error what it was that could not be done.
+		assert!(matches!(r, Err(ref err) if matches!(err.code(), Code::Os(_))));
 		assert!(second.main_log.is_none());
+		let s = fs::read_to_string(other.join("main.log")).unwrap();
+		let told = format!("] Cannot listen on udp {}: ", addr);
+		assert_eq!(s.lines().filter(|line| line.contains(&told)).count(), 1);
 
 		// Nor can a store that is open be opened by another node.
 		let mut third = Server::new(local(), other.clone(), dir.clone());
-		assert!(matches!(third.open(), Err(Error::StoreLocked(_))));
+		assert!(matches!(third.open(), Err(ref err) if err.code() == Code::StoreLocked));
+		let s = fs::read_to_string(other.join("main.log")).unwrap();
+		let told = format!(
+			"] Cannot open the store '{}': in use",
+			dir.join("store").display()
+		);
+		assert!(s.lines().any(|line| line.ends_with(&told)), "{}", s);
 		let _ = fs::remove_dir_all(&dir);
 		let _ = fs::remove_dir_all(&other);
 	}

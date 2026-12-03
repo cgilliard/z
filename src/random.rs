@@ -13,6 +13,8 @@
 //! the node cannot work out what was given out before.
 
 use crate::blake3::{self, Hasher, KEY_LEN};
+#[cfg(windows)]
+use crate::error::Code;
 use crate::error::Error;
 use std::sync::{Mutex, MutexGuard};
 
@@ -160,8 +162,9 @@ fn seed() -> Result<[u8; KEY_LEN], Error> {
 	};
 	// What is not below zero is success.
 	if status < 0 {
-		let why = format!("BCryptGenRandom failed: status {:#010x}", status);
-		return Err(std::io::Error::other(why).into());
+		// The status is not a number that the rest of the system knows
+		// an error by: what is told is that it failed.
+		return Err(Code::Io(std::io::ErrorKind::Other).into());
 	}
 	Ok(seed)
 }

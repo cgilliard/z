@@ -35,13 +35,13 @@
 //! that commit, which may still have it.
 
 use crate::blake3;
-use crate::error::Error;
+use crate::error::{Code, Error};
 use crate::file::{self, FileExt};
 use crate::trie::{self, MAX_KEY_LEN, Root, Verified};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// The length of a cell, in bytes.
@@ -317,14 +317,13 @@ impl Free {
 
 	/// The free cells that `meta` has the list of, and how many cells the
 	/// block of the list is.
-	fn load(file: &File, path: &Path, meta: &Meta) -> Result<(Free, u64), Error> {
+	fn load(file: &File, meta: &Meta) -> Result<(Free, u64), Error> {
 		let mut free = Free::default();
 		if meta.free == 0 {
 			return Ok((free, 0));
 		}
-		let corrupt = || Error::StoreCorrupt(path.into());
 		let mut bytes = vec![0; CELL_LEN];
-		read_cells(file, path, meta.cells, meta.free, &mut bytes)?;
+		read_cells(file, meta.cells, meta.free, &mut bytes)?;
 		let u32_at = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
 		let (runs, block_cells) = (u32_at(4) as usize, u32_at(8) as u64);
 		let len = free_block_len(runs);
@@ -333,7 +332,7 @@ impl Free {
 			return Err(corrupt());
 		}
 		bytes.resize(len, 0);
-		read_cells(file, path, meta.cells, meta.free, &mut bytes)?;
+		read_cells(file, meta.cells, meta.free, &mut bytes)?;
 		let (list, checksum) = bytes.split_at(len - blake3::OUT_LEN);
 		if blake3::keyed_hash(FREE_CHECKSUM_KEY, list) != checksum {
 			return Err(corrupt());
@@ -356,12 +355,18 @@ impl Free {
 	}
 }
 
+/// The error for a file that is not a store, or is one that is damaged
+/// past use: for what was read from it and cannot be what a commit wrote.
+pub(crate) fn corrupt() -> Error {
+	Code::StoreCorrupt.into()
+}
+
 /// Fills `buf` from the cells of `file` that begin at `cell`, all of which
 /// must be after the header and before the cell `end`.
-fn read_cells(file: &File, path: &Path, end: u64, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
+fn read_cells(file: &File, end: u64, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
 	// What points outside the cells in use was not written by a commit.
 	if cell < FIRST_CELL || cell.saturating_add(cells_for(buf.len())) > end {
-		return Err(Error::StoreCorrupt(path.into()));
+		return Err(corrupt());
 	}
 	file.read_exact_at(buf, cell * CELL_LEN as u64)?;
 	Ok(())
@@ -407,7 +412,7 @@ fn decode_root(bytes: &[u8]) -> Option<Root> {
 fn table_root<C: Cells>(cells: &C, tables: &Root, name: &[u8]) -> Result<Root, Error> {
 	match trie::get(cells, tables, name)? {
 		None => Ok(Root::EMPTY),
-		Some(bytes) => decode_root(&bytes).ok_or_else(|| cells.corrupt()),
+		Some(bytes) => decode_root(&bytes).ok_or_else(corrupt),
 	}
 }
 
@@ -473,8 +478,6 @@ pub trait Cells {
 	fn read(&self, cell: u64, buf: &mut [u8]) -> Result<(), Error>;
 	/// The cell after the last that can be read.
 	fn end(&self) -> u64;
-	/// The error for cells that do not hold what they should.
-	fn corrupt(&self) -> Error;
 }
 
 impl Cells for Store {
@@ -485,10 +488,6 @@ impl Cells for Store {
 	fn end(&self) -> u64 {
 		self.meta.cells
 	}
-
-	fn corrupt(&self) -> Error {
-		Error::StoreCorrupt(self.shared.path.clone())
-	}
 }
 
 impl Cells for Txn<'_> {
@@ -498,10 +497,6 @@ impl Cells for Txn<'_> {
 
 	fn end(&self) -> u64 {
 		self.meta.cells
-	}
-
-	fn corrupt(&self) -> Error {
-		Error::StoreCorrupt(self.store.shared.path.clone())
 	}
 }
 
@@ -526,7 +521,6 @@ pub struct Store {
 /// What the store and those that read it have between them.
 struct Shared {
 	file: File,
-	path: PathBuf,
 	published: Mutex<Published>,
 }
 
@@ -595,15 +589,11 @@ impl Drop for Snapshot {
 impl Cells for Snapshot {
 	fn read(&self, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
 		let shared = &self.shared;
-		read_cells(&shared.file, &shared.path, self.meta.cells, cell, buf)
+		read_cells(&shared.file, self.meta.cells, cell, buf)
 	}
 
 	fn end(&self) -> u64 {
 		self.meta.cells
-	}
-
-	fn corrupt(&self) -> Error {
-		Error::StoreCorrupt(self.shared.path.clone())
 	}
 }
 
@@ -660,7 +650,7 @@ fn verify_all<C: Cells>(cells: &C, tables: &Root) -> Result<Verified, Error> {
 		true
 	})?;
 	for root in roots {
-		let root = root.ok_or_else(|| cells.corrupt())?;
+		let root = root.ok_or_else(corrupt)?;
 		let table = trie::verify(cells, &root)?;
 		verified.keys += table.keys;
 		verified.cells += table.cells;
@@ -682,18 +672,17 @@ impl Store {
 		};
 		match file.try_lock() {
 			Ok(()) => {}
-			Err(fs::TryLockError::WouldBlock) => return Err(Error::StoreLocked(path.into())),
+			Err(fs::TryLockError::WouldBlock) => return Err(Code::StoreLocked.into()),
 			Err(fs::TryLockError::Error(err)) => return Err(err.into()),
 		}
-		let meta = Self::recover(&file, path)?;
-		let (free, free_list) = Free::load(&file, path, &meta)?;
+		let meta = Self::recover(&file)?;
+		let (free, free_list) = Free::load(&file, &meta)?;
 		let published = Published {
 			meta: meta.clone(),
 			snapshots: BTreeMap::new(),
 		};
 		let shared = Shared {
 			file,
-			path: path.into(),
 			published: Mutex::new(published),
 		};
 		Ok(Self {
@@ -729,7 +718,7 @@ impl Store {
 
 	/// The meta in force in `file`: of the two, the later one that is whole
 	/// and has all its cells in the file.
-	fn recover(file: &File, path: &Path) -> Result<Meta, Error> {
+	fn recover(file: &File) -> Result<Meta, Error> {
 		let len = file.metadata()?.len();
 		let mut found: Option<Meta> = None;
 		let mut version = None;
@@ -759,8 +748,8 @@ impl Store {
 		}
 		match (found, version) {
 			(Some(meta), _) => Ok(meta),
-			(None, Some(version)) => Err(Error::StoreVersion(path.into(), version)),
-			(None, None) => Err(Error::StoreCorrupt(path.into())),
+			(None, Some(_)) => Err(Code::StoreVersion.into()),
+			(None, None) => Err(corrupt()),
 		}
 	}
 
@@ -787,7 +776,7 @@ impl Store {
 	/// Fills `buf` from the cells that begin at `cell`, all of which must
 	/// be after the header and before the cell `end`.
 	fn read_within(&self, end: u64, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
-		read_cells(&self.shared.file, &self.shared.path, end, cell, buf)
+		read_cells(&self.shared.file, end, cell, buf)
 	}
 
 	/// What the cells after the header are used for, as of the last
@@ -994,7 +983,7 @@ impl Txn<'_> {
 	/// Sets the value of `key` in the table `name`.
 	pub fn put(&mut self, name: &str, key: &[u8], value: &[u8]) -> Result<(), Error> {
 		if name.len() > MAX_KEY_LEN {
-			return Err(Error::StoreKeyLen(name.len()));
+			return Err(Code::StoreKeyLen.into());
 		}
 		let root = self.table_root(name)?;
 		let root = trie::put(self, &root, key, value)?;
@@ -1172,7 +1161,7 @@ impl Txn<'_> {
 #[cfg(test)]
 mod test {
 	use crate::blake3;
-	use crate::error::Error;
+	use crate::error::Code;
 	use crate::file::FileExt;
 	use crate::store::{
 		CELL_LEN, CHECKSUM_AT, CHECKSUM_KEY, FIRST_CELL, HEADER_LEN, META_LEN, META_SPACING, Meta,
@@ -1329,7 +1318,7 @@ mod test {
 		// And what it wrote cannot be read: it is no part of the store.
 		assert!(matches!(
 			store.read(cell, &mut buf),
-			Err(Error::StoreCorrupt(_))
+			Err(ref err) if err.code() == Code::StoreCorrupt
 		));
 		drop(store);
 		let mut store = Store::open(&path).unwrap();
@@ -1420,7 +1409,7 @@ mod test {
 		// With the other wrong too, there is no store to open.
 		let at = Meta::offset(2) + CHECKSUM_AT as u64;
 		damage(&path, at, &[bytes[at as usize] ^ 0x01]);
-		assert!(matches!(Store::open(&path), Err(Error::StoreCorrupt(p)) if p == path));
+		assert!(matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1447,7 +1436,7 @@ mod test {
 		for len in [HEADER_LEN, META_SPACING + 100, META_SPACING, 100, 0] {
 			file.set_len(len).unwrap();
 			assert!(
-				matches!(Store::open(&path), Err(Error::StoreCorrupt(_))),
+				matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt),
 				"cut to {}",
 				len
 			);
@@ -1459,7 +1448,7 @@ mod test {
 	fn store_not_a_store() {
 		let (dir, path) = fresh("store_not_a_store");
 		fs::write(&path, vec![b'x'; 3 * HEADER_LEN as usize]).unwrap();
-		assert!(matches!(Store::open(&path), Err(Error::StoreCorrupt(_))));
+		assert!(matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt));
 		// It is left as it was.
 		assert_eq!(
 			fs::read(&path).unwrap(),
@@ -1468,7 +1457,7 @@ mod test {
 
 		// Nor is one made where it cannot be.
 		let missing = dir.join("missing").join("store");
-		assert!(matches!(Store::open(&missing), Err(Error::NotFound)));
+		assert!(matches!(Store::open(&missing), Err(ref err) if err.code() == Code::NotFound));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1485,7 +1474,7 @@ mod test {
 		damage(&path, 0, &bytes);
 		assert!(matches!(
 			Store::open(&path),
-			Err(Error::StoreVersion(p, 2)) if p == path
+			Err(ref err) if err.code() == Code::StoreVersion
 		));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1494,7 +1483,7 @@ mod test {
 	fn store_locked() {
 		let (dir, path) = fresh("store_locked");
 		let store = Store::open(&path).unwrap();
-		assert!(matches!(Store::open(&path), Err(Error::StoreLocked(p)) if p == path));
+		assert!(matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreLocked));
 		drop(store);
 		assert!(Store::open(&path).is_ok());
 		let _ = fs::remove_dir_all(&dir);
@@ -1511,24 +1500,24 @@ mod test {
 		// be read.
 		assert!(matches!(
 			store.read(0, &mut buf),
-			Err(Error::StoreCorrupt(_))
+			Err(ref err) if err.code() == Code::StoreCorrupt
 		));
 		assert!(matches!(
 			store.read(FIRST_CELL - 1, &mut buf),
-			Err(Error::StoreCorrupt(_))
+			Err(ref err) if err.code() == Code::StoreCorrupt
 		));
 		assert!(matches!(
 			store.read(cell + 1, &mut buf),
-			Err(Error::StoreCorrupt(_))
+			Err(ref err) if err.code() == Code::StoreCorrupt
 		));
 		assert!(matches!(
 			store.read(u64::MAX, &mut buf),
-			Err(Error::StoreCorrupt(_))
+			Err(ref err) if err.code() == Code::StoreCorrupt
 		));
 		let mut long = [0; CELL_LEN + 1];
 		assert!(matches!(
 			store.read(cell, &mut long),
-			Err(Error::StoreCorrupt(_))
+			Err(ref err) if err.code() == Code::StoreCorrupt
 		));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1884,7 +1873,7 @@ mod test {
 			let byte = bytes[(block + at) as usize];
 			damage(&path, block + at, &[byte ^ 0x20]);
 			assert!(
-				matches!(Store::open(&path), Err(Error::StoreCorrupt(_))),
+				matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt),
 				"byte {}",
 				at
 			);
@@ -2228,7 +2217,7 @@ mod test {
 		drop(store);
 		// The file is open, and no other may open it, for as long as
 		// there is a reader of it.
-		assert!(matches!(Store::open(&path), Err(Error::StoreLocked(_))));
+		assert!(matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreLocked));
 		drop(reader);
 
 		let mut store = Store::open(&path).unwrap();

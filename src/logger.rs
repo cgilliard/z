@@ -1,4 +1,4 @@
-use crate::error::Error;
+use crate::error::{Code, Error};
 use std::fs::{File, OpenOptions, rename};
 use std::io::Write;
 use std::path::PathBuf;
@@ -130,7 +130,7 @@ impl Logger {
 			Handle::Shared(writer) => Ok(Logger {
 				writer: Handle::Shared(Arc::clone(writer)),
 			}),
-			Handle::Own(_) => Err(Error::LogNotSync),
+			Handle::Own(_) => Err(Code::LogNotSync.into()),
 		}
 	}
 
@@ -297,7 +297,7 @@ impl Writer {
 			Some(file) => {
 				file.write(msg.as_bytes())?;
 			}
-			None => return Err(Error::NotFound),
+			None => return Err(Code::NotFound.into()),
 		}
 		Ok(())
 	}
@@ -324,7 +324,7 @@ impl Writer {
 
 #[cfg(test)]
 mod test {
-	use crate::error::Error;
+	use crate::error::Code;
 	use crate::logger::{Config, Logger};
 	use std::fs::OpenOptions;
 	use std::io::Read;
@@ -385,7 +385,10 @@ mod test {
 		let c = Config::default();
 		assert!(!c.sync);
 		let l = Logger::logger(c);
-		assert!(matches!(l.share(), Err(Error::LogNotSync)));
+		assert_eq!(
+			l.share().err().map(|err| err.code()),
+			Some(Code::LogNotSync)
+		);
 	}
 
 	#[test]

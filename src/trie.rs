@@ -23,8 +23,8 @@
 //! leaf up to the root, and the nodes they take the place of are freed.
 
 use crate::blake3::{self, Hasher};
-use crate::error::Error;
-use crate::store::{CELL_LEN, Cells, FIRST_CELL, Txn, cells_for};
+use crate::error::{Code, Error};
+use crate::store::{CELL_LEN, Cells, FIRST_CELL, Txn, cells_for, corrupt};
 
 /// The longest key, in bytes.
 pub const MAX_KEY_LEN: usize = 1024;
@@ -280,24 +280,24 @@ impl Node {
 		// The depth of a branch, and the length of the key of a leaf.
 		let (short, word) = (u16_at(2), u32_at(4));
 		if bytes[1] != 0 {
-			return Err(cells.corrupt());
+			return Err(corrupt());
 		}
 		let kind = bytes[0];
 		let len = match kind {
 			BRANCH => {
 				let whole = word >> SYMBOLS == 0 && word.count_ones() >= 2;
 				if !whole || short < floor || short > 2 * MAX_KEY_LEN {
-					return Err(cells.corrupt());
+					return Err(corrupt());
 				}
 				HEAD_LEN + CHILD_LEN * word.count_ones() as usize
 			}
 			LEAF if short <= MAX_KEY_LEN => HEAD_LEN + short + word as usize,
 			FAR_LEAF if short <= MAX_KEY_LEN && word == 0 => FAR_HEAD_LEN + short,
-			_ => return Err(cells.corrupt()),
+			_ => return Err(corrupt()),
 		};
 		// The length is looked at before it is trusted with the memory.
 		if cell.saturating_add(cells_for(len)) > cells.end() {
-			return Err(cells.corrupt());
+			return Err(corrupt());
 		}
 		let far = (u64_at(8), u64_at(16));
 		if len > CELL_LEN {
@@ -321,7 +321,7 @@ impl Node {
 				let cells_of = len.div_ceil(CELL_LEN as u64);
 				let within = cell >= FIRST_CELL && cell.saturating_add(cells_of) <= cells.end();
 				if !within || len > MAX_VALUE_LEN as u64 {
-					return Err(cells.corrupt());
+					return Err(corrupt());
 				}
 				let mut hash = [0; blake3::OUT_LEN];
 				hash.copy_from_slice(&bytes[24..FAR_HEAD_LEN]);
@@ -512,10 +512,10 @@ pub fn read<C: Cells>(
 /// the trie that has it.
 pub fn put(txn: &mut Txn, root: &Root, key: &[u8], value: &[u8]) -> Result<Root, Error> {
 	if key.len() > MAX_KEY_LEN {
-		return Err(Error::StoreKeyLen(key.len()));
+		return Err(Code::StoreKeyLen.into());
 	}
 	if value.len() > MAX_VALUE_LEN {
-		return Err(Error::StoreValueLen(value.len()));
+		return Err(Code::StoreValueLen.into());
 	}
 	if root.is_empty() {
 		return write_leaf(txn, key, value, None);
@@ -564,7 +564,7 @@ fn insert(
 			} else {
 				// A key that is like one here beyond this depth has a
 				// child here.
-				return Err(txn.corrupt());
+				return Err(corrupt());
 			}
 			node.free(txn, ptr.cell);
 			let bitmap = bitmap | 1 << slot;
@@ -596,7 +596,7 @@ fn insert(
 		// node, as it is, and the new leaf.
 		_ => {
 			let Some(at) = at else {
-				return Err(txn.corrupt());
+				return Err(corrupt());
 			};
 			let (old, new) = (symbol(near, at), symbol(key, at));
 			let leaf = write_leaf(txn, key, value, None)?;
@@ -805,7 +805,7 @@ fn check<C: Cells>(
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
 	let node = Node::read(cells, ptr.cell, floor)?;
 	if node.hash() != ptr.hash {
-		return Err(cells.corrupt());
+		return Err(corrupt());
 	}
 	verified.cells += node.cells();
 	match node {
@@ -813,7 +813,7 @@ fn check<C: Cells>(
 			if let Some((_, run)) = value.run() {
 				let hash = value.hash();
 				if blake3::hash(&value.load(cells)?) != hash {
-					return Err(cells.corrupt());
+					return Err(corrupt());
 				}
 				verified.cells += run;
 			}
@@ -846,10 +846,10 @@ fn check<C: Cells>(
 					Some((lowest, _)) if fits(&first, &lowest) && fits(&last, &lowest) => {
 						Some((lowest, last))
 					}
-					_ => return Err(cells.corrupt()),
+					_ => return Err(corrupt()),
 				};
 			}
-			ends.ok_or_else(|| cells.corrupt())
+			ends.ok_or_else(corrupt)
 		}
 	}
 }
@@ -857,7 +857,7 @@ fn check<C: Cells>(
 #[cfg(test)]
 mod test {
 	use crate::blake3;
-	use crate::error::Error;
+	use crate::error::Code;
 	use crate::file::FileExt;
 	use crate::store::{CELL_LEN, FIRST_CELL, Store};
 	use crate::trie::{MAX_KEY_LEN, MAX_NEAR_LEN, Node, Root, Verified, diverge, symbol};
@@ -1297,7 +1297,7 @@ mod test {
 		txn.put(T, &key, b"long key").unwrap();
 		assert!(matches!(
 			txn.put(T, &vec![7; MAX_KEY_LEN + 1], b""),
-			Err(Error::StoreKeyLen(len)) if len == MAX_KEY_LEN + 1
+			Err(ref err) if err.code() == Code::StoreKeyLen
 		));
 		txn.commit().unwrap();
 		assert_eq!(store.table(T).unwrap().get(b"long").unwrap(), Some(long));
@@ -1348,7 +1348,7 @@ mod test {
 				let verified = store.verify();
 				file.write_all_at(&byte, at).unwrap();
 				assert!(
-					matches!(verified, Err(Error::StoreCorrupt(_))),
+					matches!(verified, Err(ref err) if err.code() == Code::StoreCorrupt),
 					"byte {} of the node at {}: {:?}",
 					at - start,
 					start,
@@ -1518,7 +1518,7 @@ mod test {
 		file.write_all_at(&[3 ^ 0x40], at).unwrap();
 		let read = store.table(T).unwrap().get(b"key").unwrap().unwrap();
 		assert_ne!(read, value);
-		assert!(matches!(store.verify(), Err(Error::StoreCorrupt(_))));
+		assert!(matches!(store.verify(), Err(ref err) if err.code() == Code::StoreCorrupt));
 		file.write_all_at(&[3], at).unwrap();
 		assert_eq!(store.verify().unwrap().keys, 1);
 		let _ = fs::remove_dir_all(&dir);
