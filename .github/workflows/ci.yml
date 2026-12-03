@@ -61,6 +61,11 @@ jobs:
         run: cargo build --all-targets
       - name: Test
         run: cargo test --all
+      # The tools are a package of their own.
+      - name: Build the tools
+        run: cargo build --all-targets --manifest-path tools/Cargo.toml
+      - name: Test the tools
+        run: cargo test --manifest-path tools/Cargo.toml
 
   format:
     name: format
@@ -82,7 +87,9 @@ jobs:
           rustup default stable
           rustup component add rustfmt
       - name: Format
-        run: cargo fmt --check
+        run: |
+          cargo fmt --check
+          cargo fmt --check --manifest-path tools/Cargo.toml
 
   coverage:
     name: coverage

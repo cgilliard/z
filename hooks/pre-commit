@@ -2,7 +2,11 @@
 # Refuses a commit while the formatting is off. Turned on, once in each
 # clone, with:
 #   git config core.hooksPath hooks
-cargo fmt --check >/dev/null 2>&1 || {
-	echo "Formatting is off: run 'cargo fmt' and stage the result." >&2
+{
+	cargo fmt --check &&
+		cargo fmt --check --manifest-path tools/Cargo.toml
+} >/dev/null 2>&1 || {
+	echo "Formatting is off: run 'cargo fmt', and the same with" >&2
+	echo "'--manifest-path tools/Cargo.toml', and stage the result." >&2
 	exit 1
 }

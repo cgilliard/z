@@ -1,0 +1,16 @@
+# The tools that go with the node. They are a package of their own, so
+# that the node's is not cluttered with them: each tool is a [[bin]] here.
+[package]
+name = "tabminer-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Nothing but the node itself, and so the standard library.
+[dependencies]
+tabminer = { path = ".." }
+
+# Sends the requests of a request log to a node.
+[[bin]]
+name = "tabreplay"
+path = "replay.rs"
