@@ -1525,7 +1525,10 @@ mod test {
 		let node = UdpSocket::bind("127.0.0.1:0").unwrap();
 		node.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 		let target = node.local_addr().unwrap();
-		const REQUESTS: usize = 40 * 2 * 3;
+		// Few enough that they all wait in the socket of what is to be
+		// the node if its thread is not run while they are sent: more
+		// than the socket has room for are dropped, and never come.
+		const REQUESTS: usize = 8 * 2 * 3;
 		let listener = thread::spawn(move || {
 			let mut received = Vec::new();
 			let mut datagram = [0u8; 2048];
@@ -1546,12 +1549,12 @@ mod test {
 			received
 		});
 
-		// Forty addresses, each with a HELLO and then a datagram that is
+		// Eight addresses, each with a HELLO and then a datagram that is
 		// not a message and has the number of the address in it.
 		let dir = fresh("run_many");
 		let log = dir.join("request.log");
 		let mut text = String::new();
-		for n in 0..40u8 {
+		for n in 0..8u8 {
 			text.push_str(&format!(
 				"[2026-10-17 19:49:31:000] 10.0.0.{n}:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0\n\
 				 [2026-10-17 19:49:31:000] 10.0.0.{n}:3737 invalid(too short) 1 -> none 1us \
@@ -1584,7 +1587,7 @@ mod test {
 		}
 		// Each address was sent three times, and by one socket: the
 		// log is dealt out the same way each time it is sent.
-		for n in 0..40u8 {
+		for n in 0..8u8 {
 			let of: Vec<SocketAddr> = received
 				.iter()
 				.filter(|(_, bytes)| *bytes == [n])
@@ -1594,13 +1597,13 @@ mod test {
 			assert!(of.iter().all(|from| *from == of[0]), "{}", n);
 		}
 		let lines: Vec<&str> = out.lines().collect();
-		assert!(lines[1].starts_with("Sent 240 requests in 0."), "{}", out);
+		assert!(lines[1].starts_with("Sent 48 requests in 0."), "{}", out);
 		assert!(lines[1].ends_with(" from 4 sockets"), "{}", out);
 		let row =
 			|line: &str| -> Vec<String> { line.split_whitespace().map(String::from).collect() };
-		assert_eq!(row(lines[3])[..3], ["HELLO", "120", "120"]);
-		assert_eq!(row(lines[4]), ["invalid", "120", "-", "-"]);
-		assert_eq!(row(lines[5])[..3], ["Total", "240", "120"]);
+		assert_eq!(row(lines[3])[..3], ["HELLO", "24", "24"]);
+		assert_eq!(row(lines[4]), ["invalid", "24", "-", "-"]);
+		assert_eq!(row(lines[5])[..3], ["Total", "48", "24"]);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

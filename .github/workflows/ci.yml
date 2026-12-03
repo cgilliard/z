@@ -17,6 +17,9 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
+  # A test that fails tells where: the calls that led to the panic, and
+  # to each error of the node's own, are written out in full.
+  RUST_BACKTRACE: full
 
 # The same shell on every system: Windows has it too.
 defaults:
