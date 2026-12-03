@@ -17,6 +17,11 @@
 //! up where it has only what kind of message it was. A datagram that
 //! was not a message is sent as it was, or as that many zero bytes.
 //!
+//! The cookie that a message gives the node is the tool's own as well:
+//! it is made of the time that the message is sent. The node sends it
+//! back as the echo of its answer, where it answers with a message that
+//! has one, and by it the tool knows how long the answer took.
+//!
 //! The tool sends what the log says and no more: it does not answer the
 //! node, but for keeping its cookies.
 
@@ -25,6 +30,9 @@ use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use tabminer::blake3;
 use tabminer::display;
@@ -34,6 +42,47 @@ use tabminer::random;
 /// How long a socket waits, when it has said HELLO to the node before
 /// the first request is sent, for the node to answer.
 const GREETING_WAIT: Duration = Duration::from_secs(1);
+
+/// How long a socket must be quiet, when all is sent, for the node to
+/// be taken to have sent all its answers.
+const QUIET: Duration = Duration::from_millis(100);
+
+/// The kinds of message that the node answers with a message that has
+/// an echo, and the kind that it answers with. Only for these is it
+/// known which answer is to which request, and so how long it took.
+const ANSWERED: [(&str, &str); 3] = [
+	("HELLO", "HELLO_ACK"),
+	("HELLO_ACK", "GET_PEERS"),
+	("PING", "PONG"),
+];
+
+/// What the cookies of the tool end with, by which it knows them.
+const MARK: &[u8; 7] = b"tabrply";
+
+/// The cookie for a message of the kind `kind` that is sent at `at`,
+/// which is how long it is since the tool began.
+fn marked(kind: &str, at: Duration) -> Cookie {
+	let known = ANSWERED.iter().position(|(request, _)| *request == kind);
+	let mut cookie = [0; 16];
+	cookie[..8].copy_from_slice(&(at.as_nanos() as u64).to_be_bytes());
+	cookie[8] = known.map_or(u8::MAX, |known| known as u8);
+	cookie[9..].copy_from_slice(MARK);
+	cookie
+}
+
+/// Which of the kinds that are answered the message that `cookie` was
+/// made for is, and when it was sent: none if it is not a cookie of the
+/// tool's, or is of a message of another kind.
+fn mark_of(cookie: &Cookie) -> Option<(usize, Duration)> {
+	let known = cookie[8] as usize;
+	if cookie[9..] != MARK[..] || known >= ANSWERED.len() {
+		return None;
+	}
+	let nanos = u64::from_be_bytes([
+		cookie[0], cookie[1], cookie[2], cookie[3], cookie[4], cookie[5], cookie[6], cookie[7],
+	]);
+	Some((known, Duration::from_nanos(nanos)))
+}
 
 const USAGE: &str = "\
 Usage: tabreplay <request.log> <addr:port> [OPTIONS]
@@ -256,13 +305,21 @@ fn cookie_of(message: &Message) -> Option<Cookie> {
 	}
 }
 
-/// What one socket is to the node: a peer, with an id, a cookie that it
-/// gives the node, and the last cookie that the node gave it.
+/// The cookie that the message sends back, if it sends one back.
+fn echo_of(message: &Message) -> Option<Cookie> {
+	match message {
+		Message::HelloAck { echo, .. }
+		| Message::GetPeers { echo, .. }
+		| Message::Ping { echo, .. }
+		| Message::Pong { echo, .. } => Some(*echo),
+		Message::Hello { .. } | Message::Peers { .. } => None,
+	}
+}
+
+/// What one socket is to the node: a peer, with an id.
 #[derive(Clone, Debug)]
 struct Sender {
 	id: Id,
-	cookie: Cookie,
-	echo: Cookie,
 	keep_ids: bool,
 	keep_peers: bool,
 }
@@ -277,21 +334,20 @@ impl Sender {
 	}
 
 	/// The message `logged`, which is one that the log has the bytes of,
-	/// as this socket sends it: with the cookie that the node gave the
-	/// socket for the echo.
-	fn adapted(&self, logged: Message) -> Message {
-		let echo = self.echo;
+	/// as this socket sends it: with `echo`, the cookie that the node
+	/// gave the socket, for the echo, and `cookie` for the cookie.
+	fn adapted(&self, logged: Message, echo: Cookie, cookie: Cookie) -> Message {
 		match logged {
-			Message::Hello { id, cookie } => Message::Hello {
+			Message::Hello { id, .. } => Message::Hello {
 				id: self.id(id),
 				cookie,
 			},
-			Message::HelloAck { id, cookie, .. } => Message::HelloAck {
+			Message::HelloAck { id, .. } => Message::HelloAck {
 				id: self.id(id),
 				echo,
 				cookie,
 			},
-			Message::GetPeers { id, cookie, .. } => Message::GetPeers {
+			Message::GetPeers { id, .. } => Message::GetPeers {
 				id: self.id(id),
 				echo,
 				cookie,
@@ -303,15 +359,15 @@ impl Sender {
 					.map(|peer| stand_in(&message::encode_addr(peer)))
 					.collect(),
 			},
-			Message::Ping { cookie, .. } => Message::Ping { cookie, echo },
-			Message::Pong { cookie, .. } => Message::Pong { echo, cookie },
+			Message::Ping { .. } => Message::Ping { cookie, echo },
+			Message::Pong { .. } => Message::Pong { echo, cookie },
 		}
 	}
 
 	/// A message of the kind that `event` was, for one that the log has
 	/// no bytes of: none if it was not a message.
-	fn made(&self, event: &Event) -> Option<Message> {
-		let (id, cookie, echo) = (self.id, self.cookie, self.echo);
+	fn made(&self, event: &Event, echo: Cookie, cookie: Cookie) -> Option<Message> {
+		let id = self.id;
 		Some(match event.kind.as_str() {
 			"HELLO" => Message::Hello { id, cookie },
 			"HELLO_ACK" => Message::HelloAck { id, echo, cookie },
@@ -331,34 +387,79 @@ impl Sender {
 		})
 	}
 
-	/// The datagram to send for `event`.
-	fn datagram(&self, event: &Event) -> Vec<u8> {
+	/// The datagram to send for `event`, with `echo` for the echo of the
+	/// message, if it is one that has an echo, and `cookie` for its
+	/// cookie.
+	fn datagram(&self, event: &Event, echo: Cookie, cookie: Cookie) -> Vec<u8> {
 		match &event.data {
 			Some(data) => match Message::decode(data) {
-				Ok(logged) => self.adapted(logged).encode(),
+				Ok(logged) => self.adapted(logged, echo, cookie).encode(),
 				// What was not a message is sent as it was.
 				Err(_) => data.clone(),
 			},
-			None => match self.made(event) {
+			None => match self.made(event, echo, cookie) {
 				Some(message) => message.encode(),
 				None => vec![0; event.len],
 			},
 		}
 	}
+}
 
-	/// Takes note of the datagram `bytes` that the node sent: of the
-	/// cookie it gives, if it is a message that gives one.
-	fn heard(&mut self, bytes: &[u8]) {
-		if let Some(cookie) = Message::decode(bytes).ok().as_ref().and_then(cookie_of) {
+/// What a socket has had from the node.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Heard {
+	/// The last cookie that the node gave the socket.
+	echo: Cookie,
+	/// For each of the kinds of `ANSWERED`, how many requests the node
+	/// answered, and how long the answers took in all.
+	answered: [u64; ANSWERED.len()],
+	waited: [Duration; ANSWERED.len()],
+}
+
+impl Heard {
+	/// Takes note of the datagram `bytes` that the node sent and that
+	/// came at `at`, which is how long it was since the tool began: of
+	/// the cookie it gives, if it is a message that gives one, and of
+	/// how long it took, if it is the answer to a request.
+	fn hear(&mut self, bytes: &[u8], at: Duration) {
+		let Ok(message) = Message::decode(bytes) else {
+			return;
+		};
+		if let Some(cookie) = cookie_of(&message) {
 			self.echo = cookie;
+		}
+		// The node sends the cookies of the tool back in what it sends
+		// of its own accord too: only a message of the kind that the
+		// request is answered with is the answer to it.
+		if let Some((known, sent)) = echo_of(&message).as_ref().and_then(mark_of)
+			&& ANSWERED[known].1 == message.name()
+		{
+			self.answered[known] += 1;
+			self.waited[known] += at.saturating_sub(sent);
+		}
+	}
+
+	/// Adds what `other` has had to this.
+	fn add(&mut self, other: &Heard) {
+		for known in 0..ANSWERED.len() {
+			self.answered[known] += other.answered[known];
+			self.waited[known] += other.waited[known];
 		}
 	}
 }
 
-/// A socket, and what it is to the node.
+/// A socket, what it is to the node, and what it has had from it, which
+/// the thread that listens on the socket keeps.
 struct Connection {
-	socket: UdpSocket,
+	socket: Arc<UdpSocket>,
 	sender: Sender,
+	heard: Arc<Mutex<Heard>>,
+}
+
+/// What a socket has had, for one thread at a time: it is taken even
+/// from a thread that died with it.
+fn locked(heard: &Mutex<Heard>) -> MutexGuard<'_, Heard> {
+	heard.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 impl Connection {
@@ -372,26 +473,26 @@ impl Connection {
 			.map_err(|err| format!("cannot open a socket: {}", err))?;
 		let random = |err| format!("cannot get random bytes: {}", err);
 		Ok(Connection {
-			socket,
+			socket: Arc::new(socket),
 			sender: Sender {
 				id: random::bytes().map_err(random)?,
-				cookie: random::bytes().map_err(random)?,
-				echo: [0; 16],
 				keep_ids: options.keep_ids,
 				keep_peers: options.keep_peers,
 			},
+			heard: Arc::new(Mutex::new(Heard::default())),
 		})
 	}
 
 	/// Says HELLO to the node at `target` and waits a while for it to
 	/// answer, so that the socket has a cookie of the node's before the
 	/// first request is sent. Whether the node answered is returned.
-	/// After this the socket is not waited on again.
 	fn greet(&mut self, target: &SocketAddr) -> Result<bool, String> {
 		let failed = |err| format!("cannot use a socket: {}", err);
+		// It is not one of the requests of the log, and how long the
+		// answer takes is not kept.
 		let hello = Message::Hello {
 			id: self.sender.id,
-			cookie: self.sender.cookie,
+			cookie: marked("", Duration::ZERO),
 		};
 		self.socket
 			.send_to(&hello.encode(), target)
@@ -402,34 +503,47 @@ impl Connection {
 		let mut datagram = [0u8; 2048];
 		let answered = match self.socket.recv_from(&mut datagram) {
 			Ok((len, from)) if message::canonical(from) == message::canonical(*target) => {
-				self.sender.heard(&datagram[..len]);
+				locked(&self.heard).hear(&datagram[..len], Duration::ZERO);
 				true
 			}
 			_ => false,
 		};
-		self.socket.set_nonblocking(true).map_err(failed)?;
+		self.socket.set_read_timeout(Some(QUIET)).map_err(failed)?;
 		Ok(answered)
 	}
 
-	/// Takes what the node at `target` has sent to the socket since it
-	/// was last looked at, without waiting for more, and returns how
-	/// many datagrams there were.
-	fn drain(&mut self, target: &SocketAddr) -> u64 {
-		let mut datagram = [0u8; 2048];
-		let mut count = 0;
-		loop {
-			match self.socket.recv_from(&mut datagram) {
-				Ok((len, from)) if message::canonical(from) == message::canonical(*target) => {
-					self.sender.heard(&datagram[..len]);
-					count += 1;
+	/// Starts the thread that takes what the node at `target` sends to
+	/// the socket, as it comes, so that when it came is known. `began`
+	/// is when the tool began. The thread goes on until `done` is set
+	/// and the socket has been quiet for a while.
+	fn listen(&self, target: SocketAddr, began: Instant, done: Arc<AtomicBool>) -> JoinHandle<()> {
+		let socket = Arc::clone(&self.socket);
+		let heard = Arc::clone(&self.heard);
+		let target = message::canonical(target);
+		thread::spawn(move || {
+			let mut datagram = [0u8; 2048];
+			loop {
+				match socket.recv_from(&mut datagram) {
+					Ok((len, from)) if message::canonical(from) == target => {
+						let at = began.elapsed();
+						locked(&heard).hear(&datagram[..len], at);
+					}
+					// From another, or of a datagram that found nobody
+					// to take it: there may be more to take.
+					Ok(_) => {}
+					Err(err) if err.kind() == ErrorKind::ConnectionReset => {}
+					// Nothing came for a while.
+					Err(err)
+						if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+					{
+						if done.load(Ordering::Relaxed) {
+							return;
+						}
+					}
+					Err(_) => return,
 				}
-				// From another, or of a datagram that found nobody to
-				// take it: there may be more to take.
-				Ok(_) => {}
-				Err(err) if err.kind() == ErrorKind::ConnectionReset => {}
-				Err(_) => return count,
 			}
-		}
+		})
 	}
 }
 
@@ -440,21 +554,38 @@ struct Tally {
 	sent: BTreeMap<String, u64>,
 	/// How many could not be sent.
 	failed: u64,
-	/// How many datagrams the node sent back.
-	replies: u64,
+	/// What the node sent back, to all the sockets.
+	heard: Heard,
 }
 
 /// Sends each of `events` to the node from the one of `connections`
-/// that it falls to, one after another without waiting.
-fn pass(events: &[Event], connections: &mut [Connection], options: &Options, tally: &mut Tally) {
+/// that it falls to, one after another without waiting. `began` is when
+/// the tool began.
+fn pass(
+	events: &[Event],
+	connections: &[Connection],
+	options: &Options,
+	began: Instant,
+	tally: &mut Tally,
+) {
 	for event in events {
-		let connection = &mut connections[connection(&event.from, options.connections)];
-		tally.replies += connection.drain(&options.target);
-		let datagram = connection.sender.datagram(event);
+		let connection = &connections[connection(&event.from, options.connections)];
+		let echo = locked(&connection.heard).echo;
+		let cookie = marked(&event.kind, began.elapsed());
+		let datagram = connection.sender.datagram(event, echo, cookie);
 		match connection.socket.send_to(&datagram, options.target) {
 			Ok(_) => *tally.sent.entry(event.kind.clone()).or_default() += 1,
 			Err(_) => tally.failed += 1,
 		}
+	}
+}
+
+/// How long each of `answered` answers took, in microseconds, where
+/// they took `waited` in all: `-` where there were none.
+fn average(waited: Duration, answered: u64) -> String {
+	match answered {
+		0 => String::from("-"),
+		_ => display::commas((waited.as_micros() / answered as u128) as u64),
 	}
 }
 
@@ -473,15 +604,41 @@ fn summary(tally: &Tally, elapsed: Duration, connections: usize) -> String {
 		display::commas(rate),
 		display::commas(connections as u64),
 	);
+	let row = |kind: &str, sent: &str, answered: &str, latency: &str| {
+		format!(
+			"  {:<10} {:>12} {:>12} {:>15}\n",
+			kind, sent, answered, latency
+		)
+	};
+	s.push_str(&row("Request", "Sent", "Answered", "AvgLatency(us)"));
 	for (kind, count) in &tally.sent {
-		s.push_str(&format!("  {:<10} {}\n", kind, display::commas(*count)));
+		let known = ANSWERED.iter().position(|(request, _)| request == kind);
+		// Where it is not known which answer is to which request, or
+		// there was no answer, there is no time to tell of.
+		let (answered, latency) = match known {
+			None => (String::from("-"), String::from("-")),
+			Some(known) => {
+				let answered = tally.heard.answered[known];
+				let latency = average(tally.heard.waited[known], answered);
+				(display::commas(answered), latency)
+			}
+		};
+		s.push_str(&row(kind, &display::commas(*count), &answered, &latency));
 	}
+	// And all of them together: the time is that of all the answers
+	// that it is known for.
+	let answered: u64 = tally.heard.answered.iter().sum();
+	let waited: Duration = tally.heard.waited.iter().sum();
+	s.push_str(&row(
+		"Total",
+		&display::commas(sent),
+		&display::commas(answered),
+		&average(waited, answered),
+	));
 	if tally.failed > 0 {
 		let failed = display::commas(tally.failed);
 		s.push_str(&format!("Could not be sent: {}\n", failed));
 	}
-	let replies = display::commas(tally.replies);
-	s.push_str(&format!("Datagrams from the node: {}\n", replies));
 	s
 }
 
@@ -518,16 +675,28 @@ fn run(options: &Options, out: &mut impl Write) -> Result<(), String> {
 			options.connections
 		);
 	}
+	// What the node sends back is taken as it comes, by a thread to a
+	// socket, so that how long each answer took is known.
+	let began = Instant::now();
+	let done = Arc::new(AtomicBool::new(false));
+	let listeners: Vec<JoinHandle<()>> = connections
+		.iter()
+		.map(|connection| connection.listen(target, began, Arc::clone(&done)))
+		.collect();
 	let mut tally = Tally::default();
 	let started = Instant::now();
 	for _ in 0..options.passes {
-		pass(&events, &mut connections, options, &mut tally);
+		pass(&events, &connections, options, began, &mut tally);
 	}
 	let elapsed = started.elapsed();
-	// What the node sent back to the last of the requests is not waited
-	// for: what is here by now is counted.
-	for connection in &mut connections {
-		tally.replies += connection.drain(&target);
+	// The answers to the last of the requests are waited for: until
+	// the sockets have been quiet for a while.
+	done.store(true, Ordering::Relaxed);
+	for listener in listeners {
+		let _ = listener.join();
+	}
+	for connection in &connections {
+		tally.heard.add(&locked(&connection.heard));
 	}
 	let told = summary(&tally, elapsed, options.connections);
 	let _ = write!(out, "{}", told);
@@ -559,7 +728,6 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use std::thread;
 	use tabminer::logger::Moment;
 
 	fn options(args: &[&str]) -> Result<Options, NoOptions> {
@@ -576,8 +744,6 @@ mod test {
 	fn sender() -> Sender {
 		Sender {
 			id: [1; 32],
-			cookie: [2; 16],
-			echo: [3; 16],
 			keep_ids: false,
 			keep_peers: false,
 		}
@@ -750,12 +916,37 @@ mod test {
 	}
 
 	#[test]
+	fn replay_marked() {
+		// A cookie of the tool's says what kind of message it was made
+		// for, if that is a kind that is answered, and when.
+		let at = Duration::from_nanos(123_456_789_012);
+		for (known, (request, _)) in ANSWERED.iter().enumerate() {
+			assert_eq!(mark_of(&marked(request, at)), Some((known, at)));
+		}
+		assert_eq!(
+			mark_of(&marked("HELLO", Duration::ZERO)),
+			Some((0, Duration::ZERO))
+		);
+		assert_ne!(marked("HELLO", at), marked("PING", at));
+		assert_ne!(marked("HELLO", at), marked("HELLO", Duration::ZERO));
+		for kind in ["GET_PEERS", "PEERS", "PONG", "invalid", ""] {
+			assert_eq!(mark_of(&marked(kind, at)), None, "{}", kind);
+		}
+		// Other cookies are not taken for the tool's.
+		assert_eq!(mark_of(&[0; 16]), None);
+		assert_eq!(mark_of(&[b't'; 16]), None);
+		let mut other = marked("HELLO", at);
+		other[15] ^= 1;
+		assert_eq!(mark_of(&other), None);
+	}
+
+	#[test]
 	fn replay_made() {
 		// With no bytes in the log, a message of the kind is made up.
 		let s = sender();
-		let (id, cookie, echo) = (s.id, s.cookie, s.echo);
+		let (id, cookie, echo) = (s.id, [2; 16], [3; 16]);
 		let made = |kind: &str, len: usize| {
-			let datagram = s.datagram(&logged(kind, len, None));
+			let datagram = s.datagram(&logged(kind, len, None), echo, cookie);
 			Message::decode(&datagram).unwrap()
 		};
 		assert_eq!(made("HELLO", 54), Message::Hello { id, cookie });
@@ -777,13 +968,14 @@ mod test {
 			assert_eq!(peers.len(), count, "{}", len);
 			assert!(peers.iter().all(|peer| peer.ip().is_loopback()));
 			if count == 3 {
-				assert_eq!(s.datagram(&logged("PEERS", len, None)).len(), len);
+				let datagram = s.datagram(&logged("PEERS", len, None), echo, cookie);
+				assert_eq!(datagram.len(), len);
 				assert_ne!(peers[0], peers[1]);
 			}
 		}
 		// What was not a message is that many bytes that are not one.
 		for kind in ["invalid", "SOMETHING_NEW"] {
-			let datagram = s.datagram(&logged(kind, 9, None));
+			let datagram = s.datagram(&logged(kind, 9, None), echo, cookie);
 			assert_eq!(datagram, vec![0; 9]);
 			assert!(Message::decode(&datagram).is_err());
 		}
@@ -793,38 +985,45 @@ mod test {
 	fn replay_adapted() {
 		// With the bytes in the log, the message is as it was but for
 		// the echo, which is the cookie that the node gave the socket,
-		// the id, and the addresses of PEERS.
+		// the cookie, which is the tool's, the id, and the addresses of
+		// PEERS.
 		let mut s = sender();
-		let echo = s.echo;
-		let (id, cookie, old) = ([7; 32], [8; 16], [9; 16]);
+		let (echo, cookie) = ([3; 16], [2; 16]);
+		let (id, was, old) = ([7; 32], [8; 16], [9; 16]);
 		let real: SocketAddr = "8.8.8.8:53".parse().unwrap();
 		let sent = |s: &Sender, message: &Message| {
 			let event = logged(message.name(), 0, Some(message.encode()));
-			Message::decode(&s.datagram(&event)).unwrap()
+			Message::decode(&s.datagram(&event, echo, cookie)).unwrap()
 		};
-		let hello = Message::Hello { id, cookie };
+		let hello = Message::Hello { id, cookie: was };
 		let ack = Message::HelloAck {
 			id,
 			echo: old,
-			cookie,
+			cookie: was,
 		};
 		let get = Message::GetPeers {
 			id,
 			echo: old,
-			cookie,
+			cookie: was,
 		};
-		let ping = Message::Ping { cookie, echo: old };
-		let pong = Message::Pong { echo: old, cookie };
+		let ping = Message::Ping {
+			cookie: was,
+			echo: old,
+		};
+		let pong = Message::Pong {
+			echo: old,
+			cookie: was,
+		};
 		let peers = Message::Peers {
 			peers: vec![real, real, "[2001:db8::1]:1".parse().unwrap()],
 		};
 
-		assert_eq!(sent(&s, &hello), Message::Hello { id: s.id, cookie });
-		let id_now = s.id;
+		let own = s.id;
+		assert_eq!(sent(&s, &hello), Message::Hello { id: own, cookie });
 		assert_eq!(
 			sent(&s, &ack),
 			Message::HelloAck {
-				id: id_now,
+				id: own,
 				echo,
 				cookie
 			}
@@ -832,7 +1031,7 @@ mod test {
 		assert_eq!(
 			sent(&s, &get),
 			Message::GetPeers {
-				id: id_now,
+				id: own,
 				echo,
 				cookie
 			}
@@ -848,26 +1047,27 @@ mod test {
 		assert_ne!(stood[0], stood[2]);
 
 		// The ids and the addresses of the log are sent where they are
-		// asked for. The echo is still the socket's.
+		// asked for. The echo and the cookie are still the socket's.
 		s.keep_ids = true;
 		s.keep_peers = true;
-		assert_eq!(sent(&s, &hello), hello);
+		assert_eq!(sent(&s, &hello), Message::Hello { id, cookie });
 		assert_eq!(sent(&s, &ack), Message::HelloAck { id, echo, cookie });
 		assert_eq!(sent(&s, &get), Message::GetPeers { id, echo, cookie });
 		assert_eq!(sent(&s, &peers), peers);
 
 		// What was not a message is sent as it was.
 		let junk = logged("invalid", 5, Some(b"hello".to_vec()));
-		assert_eq!(s.datagram(&junk), b"hello");
+		assert_eq!(s.datagram(&junk, echo, cookie), b"hello");
 	}
 
 	#[test]
 	fn replay_heard() {
-		let mut s = sender();
-		s.heard(b"junk");
-		assert_eq!(s.echo, [3; 16]);
-		s.heard(&Message::Peers { peers: vec![] }.encode());
-		assert_eq!(s.echo, [3; 16]);
+		// The last cookie that the node gave is kept.
+		let mut heard = Heard::default();
+		let at = Duration::from_millis(5);
+		heard.hear(b"junk", at);
+		heard.hear(&Message::Peers { peers: vec![] }.encode(), at);
+		assert_eq!(heard.echo, [0; 16]);
 		let cookie = |n: u8| [n; 16];
 		let messages = [
 			Message::Hello {
@@ -894,33 +1094,88 @@ mod test {
 			},
 		];
 		for (n, message) in messages.iter().enumerate() {
-			s.heard(&message.encode());
-			assert_eq!(s.echo, cookie(10 + n as u8));
+			heard.hear(&message.encode(), at);
+			assert_eq!(heard.echo, cookie(10 + n as u8));
 		}
+		// None of them was the answer to a request of the tool's.
+		assert_eq!(heard.answered, [0; 3]);
+		assert_eq!(heard.waited, [Duration::ZERO; 3]);
+	}
+
+	#[test]
+	fn replay_latency() {
+		// An answer that echoes a cookie of the tool's took as long as
+		// it is since the cookie was made.
+		let ms = Duration::from_millis;
+		let mut heard = Heard::default();
+		let (id, cookie) = ([0; 32], [1; 16]);
+		let ack = |echo| Message::HelloAck { id, echo, cookie }.encode();
+		let get = |echo| Message::GetPeers { id, echo, cookie }.encode();
+		let pong = |echo| Message::Pong { echo, cookie }.encode();
+		let ping = |echo| Message::Ping { cookie, echo }.encode();
+		heard.hear(&ack(marked("HELLO", ms(10))), ms(12));
+		heard.hear(&ack(marked("HELLO", ms(20))), ms(26));
+		heard.hear(&get(marked("HELLO_ACK", ms(30))), ms(31));
+		heard.hear(&pong(marked("PING", ms(40))), ms(47));
+		assert_eq!(heard.answered, [2, 1, 1]);
+		assert_eq!(heard.waited, [ms(8), ms(1), ms(7)]);
+
+		// What the node sends of its own accord with a cookie of the
+		// tool's is not the answer to the request the cookie was for:
+		// a PING, which echoes the last cookie it was given, and a
+		// GET_PEERS or a PONG with the cookie of a HELLO.
+		heard.hear(&ping(marked("PING", ms(40))), ms(90));
+		heard.hear(&ping(marked("HELLO", ms(40))), ms(90));
+		heard.hear(&get(marked("HELLO", ms(40))), ms(90));
+		heard.hear(&pong(marked("HELLO", ms(40))), ms(90));
+		// Nor is an answer to what is not a request of the log.
+		heard.hear(&ack(marked("", ms(40))), ms(90));
+		heard.hear(&ack([5; 16]), ms(90));
+		// An answer that seems to come before the request took no time.
+		heard.hear(&pong(marked("PING", ms(100))), ms(90));
+		assert_eq!(heard.answered, [2, 1, 2]);
+		assert_eq!(heard.waited, [ms(8), ms(1), ms(7)]);
+
+		let mut all = Heard::default();
+		all.add(&heard);
+		all.add(&heard);
+		assert_eq!(all.answered, [4, 2, 4]);
+		assert_eq!(all.waited, [ms(16), ms(2), ms(14)]);
 	}
 
 	#[test]
 	fn replay_summary() {
 		let mut tally = Tally::default();
-		tally.sent.insert(String::from("HELLO"), 1500);
-		tally.sent.insert(String::from("invalid"), 2);
-		tally.replies = 1499;
+		for (kind, count) in [
+			("HELLO", 1500),
+			("GET_PEERS", 20),
+			("PING", 7),
+			("invalid", 2),
+		] {
+			tally.sent.insert(String::from(kind), count);
+		}
+		tally.heard.answered = [1000, 0, 5];
+		tally.heard.waited[0] = Duration::from_micros(2_345_678);
+		tally.heard.waited[2] = Duration::from_micros(500);
 		assert_eq!(
 			summary(&tally, Duration::from_millis(2500), 2),
-			"Sent 1,502 requests in 2.500 sec (601 /sec) from 2 sockets\n\
-			 \x20 HELLO      1,500\n\
-			 \x20 invalid    2\n\
-			 Datagrams from the node: 1,499\n"
+			"Sent 1,529 requests in 2.500 sec (612 /sec) from 2 sockets\n\
+			 \x20 Request            Sent     Answered  AvgLatency(us)\n\
+			 \x20 GET_PEERS            20            -               -\n\
+			 \x20 HELLO             1,500        1,000           2,345\n\
+			 \x20 PING                  7            5             100\n\
+			 \x20 invalid               2            -               -\n\
+			 \x20 Total             1,529        1,005           2,334\n"
 		);
 		tally.failed = 3;
-		assert_eq!(
-			summary(&tally, Duration::ZERO, 1),
-			"Sent 1,502 requests in 0.000 sec (0 /sec) from 1 sockets\n\
-			 \x20 HELLO      1,500\n\
-			 \x20 invalid    2\n\
-			 Could not be sent: 3\n\
-			 Datagrams from the node: 1,499\n"
-		);
+		let told = summary(&tally, Duration::ZERO, 1);
+		assert!(told.starts_with("Sent 1,529 requests in 0.000 sec (0 /sec) from 1 sockets\n"));
+		assert!(told.ends_with("Could not be sent: 3\n"));
+		// With no answers, there is no time to tell of.
+		tally.heard = Heard::default();
+		let told = summary(&tally, Duration::ZERO, 1);
+		let total = "  Total             1,529            0               -\n";
+		assert!(told.contains(total), "{}", told);
 	}
 
 	/// A scratch directory of the test `name`.
@@ -933,8 +1188,8 @@ mod test {
 
 	#[test]
 	fn replay_run() {
-		// Something to be the node: it answers HELLO as a node does,
-		// with a cookie, and keeps what it is sent.
+		// Something to be the node: it answers HELLO and PING as a node
+		// does, with a cookie, and keeps what it is sent.
 		let node = UdpSocket::bind("127.0.0.1:0").unwrap();
 		node.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
 		let target = node.local_addr().unwrap();
@@ -954,6 +1209,13 @@ mod test {
 						cookie: given,
 					};
 					node.send_to(&ack.encode(), from).unwrap();
+				}
+				if let Ok(Message::Ping { cookie, .. }) = Message::decode(&bytes) {
+					let pong = Message::Pong {
+						echo: cookie,
+						cookie: given,
+					};
+					node.send_to(&pong.encode(), from).unwrap();
 				}
 				received.push((from, bytes));
 			}
@@ -989,33 +1251,36 @@ mod test {
 		// All from the one socket, and in the order of the log.
 		assert!(received.iter().all(|(from, _)| *from == received[0].0));
 		let message = |n: usize| Message::decode(&received[n].1).unwrap();
-		let Message::Hello { id, cookie } = message(0) else {
+		let Message::Hello { id, .. } = message(0) else {
 			panic!("not greeted");
 		};
-		assert_eq!(message(1), Message::Hello { id, cookie });
+		// The cookie of each is one that the tool knows the time by,
+		// where it is of a kind that is answered.
+		let Message::Hello { id: again, cookie } = message(1) else {
+			panic!("not HELLO");
+		};
+		assert_eq!(again, id);
+		assert_eq!(mark_of(&cookie).unwrap().0, 0);
 		// What needs an echo has the cookie that the node gave.
-		assert_eq!(
-			message(2),
-			Message::GetPeers {
-				id,
-				echo: given,
-				cookie
-			}
-		);
+		let Message::GetPeers {
+			id: again, echo, ..
+		} = message(2)
+		else {
+			panic!("not GET_PEERS");
+		};
+		assert_eq!((again, echo), (id, given));
 		assert_eq!(received[3].1, b"hello");
-		assert_eq!(
-			message(4),
-			Message::Ping {
-				cookie: [6; 16],
-				echo: given
-			}
-		);
+		let Message::Ping { cookie, echo } = message(4) else {
+			panic!("not PING");
+		};
+		assert_eq!(echo, given);
+		assert_eq!(mark_of(&cookie).unwrap().0, 2);
 		let Message::Peers { peers } = message(5) else {
 			panic!("not PEERS");
 		};
 		assert_eq!(peers.len(), 2);
 		// And all of it again, the log being sent twice.
-		assert_eq!(message(6), Message::Hello { id, cookie });
+		assert_eq!(message(6).name(), "HELLO");
 		assert_eq!(received[8].1, b"hello");
 		assert_eq!(message(10), message(5));
 
@@ -1027,17 +1292,23 @@ mod test {
 		assert!(lines[1].starts_with("Sent 10 requests in 0."), "{}", out);
 		assert!(lines[1].ends_with(" from 1 sockets"), "{}", out);
 		assert_eq!(
-			lines[2..6],
-			[
-				"  GET_PEERS  2",
-				"  HELLO      2",
-				"  PEERS      2",
-				"  PING       2"
-			]
+			lines[2],
+			"  Request            Sent     Answered  AvgLatency(us)"
 		);
-		assert_eq!(lines[6], "  invalid    2");
-		assert!(lines[7].starts_with("Datagrams from the node: "), "{}", out);
-		assert_eq!(lines.len(), 8);
+		// The two kinds that were answered have how long it took.
+		let row =
+			|line: &str| -> Vec<String> { line.split_whitespace().map(String::from).collect() };
+		assert_eq!(row(lines[3]), ["GET_PEERS", "2", "-", "-"]);
+		assert_eq!(row(lines[4])[..3], ["HELLO", "2", "2"]);
+		assert_eq!(row(lines[5]), ["PEERS", "2", "-", "-"]);
+		assert_eq!(row(lines[6])[..3], ["PING", "2", "2"]);
+		assert_eq!(row(lines[7]), ["invalid", "2", "-", "-"]);
+		for line in [lines[4], lines[6]] {
+			let latency = row(line)[3].replace(',', "");
+			assert!(latency.parse::<u64>().is_ok(), "{}", out);
+		}
+		assert_eq!(row(lines[8])[..3], ["Total", "10", "4"]);
+		assert_eq!(lines.len(), 9);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

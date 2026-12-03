@@ -481,7 +481,6 @@ Logging options:
   --request-log-max-age <ms>      Rotate it at this age; 0 for never [default: {age}]
   --request-log-max-size <bytes>  Rotate it at this size; 0 for never [default: {size}]
   --request-log-queue <n>         Requests that may wait to be logged [default: {queue}]
-  --verbose-request-log           Log the bytes of each datagram in the request log too
 
 Networking options:
   --listener <addr:port>          UDP address to listen on [default: {listener}]
@@ -494,10 +493,13 @@ Networking options:
   --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: {unconfirmed}]
   --max-peers-per-host <n>        Most peers at once at one IP address [default: {per_host}]
 
+Debugging options:
+  --debug                         Log each datagram to the main log and to stderr
+  --verbose-request-log           Log the bytes of each datagram in the request log too
+
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
-  --debug                         Log each datagram to the main log and to stderr
   --help, -h                      Print this message and exit
   --version, -v                   Print the version and exit
 "
@@ -982,50 +984,57 @@ mod test {
 			lines[17],
 			"  --request-log-queue <n>         Requests that may wait to be logged [default: 8,192]"
 		);
+		assert_eq!(lines[19], "Networking options:");
+		assert!(lines[22].starts_with("  --peer <addr:port> "));
 		assert_eq!(
-			lines[18],
-			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
-		);
-		assert_eq!(lines[20], "Networking options:");
-		assert!(lines[23].starts_with("  --peer <addr:port> "));
-		assert_eq!(
-			lines[24],
+			lines[23],
 			"  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: 24 hr]"
 		);
 		assert_eq!(
-			lines[25],
+			lines[24],
 			"  --max-live-peers <n>            Most peers at once [default: 256]"
 		);
 		assert_eq!(
-			lines[26],
+			lines[25],
 			"  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: 16]"
 		);
 		assert_eq!(
-			lines[27],
+			lines[26],
 			"  --max-stored-peers <n>          Most peers remembered in the store [default: 4,096]"
 		);
 		assert_eq!(
-			lines[28],
+			lines[27],
 			"  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: 1,024]"
 		);
 		assert_eq!(
-			lines[29],
+			lines[28],
 			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
 		);
-		assert_eq!(lines[30], "");
-		assert_eq!(lines[31], "General node configuration options:");
-		assert!(lines[32].starts_with("  --data-path <dir> "));
-		assert!(lines[33].starts_with("  --no-mine "));
-		assert_eq!(lines.len(), 37);
+		assert_eq!(lines[29], "");
+		assert_eq!(lines[30], "Debugging options:");
 		assert_eq!(
-			lines[22],
+			lines[31],
+			"  --debug                         Log each datagram to the main log and to stderr"
+		);
+		assert_eq!(
+			lines[32],
+			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
+		);
+		assert_eq!(lines[33], "");
+		assert_eq!(lines[34], "General node configuration options:");
+		assert!(lines[35].starts_with("  --data-path <dir> "));
+		assert!(lines[36].starts_with("  --no-mine "));
+		assert!(lines[37].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 39);
+		assert_eq!(
+			lines[21],
 			format!(
 				"  --threads <n>                   Threads that listen [default: one per core, {} here]",
 				default_threads()
 			)
 		);
 		assert_eq!(
-			lines[21],
+			lines[20],
 			"  --listener <addr:port>          UDP address to listen on [default: 0.0.0.0:3737]"
 		);
 		assert!(s.ends_with("Print the version and exit\n"));

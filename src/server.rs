@@ -9,7 +9,7 @@ use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, IsTerminal};
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -73,6 +73,12 @@ impl MainLog {
 	/// Writes `msg` to the log, with the time.
 	fn log(&mut self, msg: &str) {
 		let written = self.log.log(msg);
+		self.told(written);
+	}
+
+	/// Writes `msg` to the log, as it is.
+	fn log_no_header(&mut self, msg: &str) {
+		let written = self.log.log_no_header(msg);
 		self.told(written);
 	}
 
@@ -372,7 +378,6 @@ impl Server {
 				"request_log_queue",
 				display::commas(c.request_log_queue as u64),
 			),
-			("verbose_request_log", c.verbose_request_log.to_string()),
 			("listener", c.listener.to_string()),
 			("threads", display::commas(c.threads as u64)),
 			("peers", peers),
@@ -398,8 +403,25 @@ impl Server {
 			),
 			("data_path", quoted(&self.data_path)),
 			("no_mine", c.no_mine.to_string()),
-			("debug", c.debug.to_string()),
 		]
+	}
+
+	/// What is told, after the configuration, of each option that is
+	/// set and is for finding faults only. One that is not set is not
+	/// told of.
+	fn warnings(&self) -> Vec<String> {
+		let set = [
+			("--debug", self.config.debug),
+			("--verbose-request-log", self.config.verbose_request_log),
+		];
+		let warning = |flag: &str| {
+			format!(
+				"{}: {} set. Must not be set in a production environment.",
+				WARNING, flag
+			)
+		};
+		let set = set.iter().filter(|(_, set)| *set);
+		set.map(|(flag, _)| warning(flag)).collect()
 	}
 
 	/// Writes the configuration to `log` and to the standard error, a
@@ -417,6 +439,16 @@ impl Server {
 			let name = format!("{}:", name);
 			log.log_all(&format!("{:<width$} {}", name, value));
 		}
+		// The warnings are as they are, with no time before them. The
+		// log has them plain: only the standard error has the colour.
+		let colour = coloured(
+			std::env::var_os("NO_COLOR"),
+			std::io::stderr().is_terminal(),
+		);
+		for warning in self.warnings() {
+			log.log_no_header(&warning);
+			logger::to_stderr(&format!("{}\n", painted(&warning, colour)));
+		}
 	}
 
 	/// The configuration this server runs by.
@@ -432,6 +464,26 @@ impl Server {
 	/// The directory that what the node keeps goes in.
 	pub fn data_path(&self) -> &Path {
 		&self.data_path
+	}
+}
+
+/// What a warning begins with.
+const WARNING: &str = "WARNING";
+
+/// Whether what is written to the standard error is to have colour:
+/// not where the environment has `NO_COLOR`, which is `no_color`, set to
+/// anything, and not where the standard error is not a terminal, as
+/// when it goes to a file.
+fn coloured(no_color: Option<std::ffi::OsString>, terminal: bool) -> bool {
+	terminal && no_color.is_none_or(|set| set.is_empty())
+}
+
+/// The warning `warning` as the standard error has it: with what it
+/// begins with in red, where `colour` is set.
+fn painted(warning: &str, colour: bool) -> String {
+	match warning.strip_prefix(WARNING) {
+		Some(rest) if colour => format!("\x1b[31m{}\x1b[0m{}", WARNING, rest),
+		_ => String::from(warning),
 	}
 }
 
@@ -657,7 +709,7 @@ mod test {
 	use crate::peers::Peers;
 	use crate::peers::{self, Peer};
 	use crate::request;
-	use crate::server::{Listener, MainLog, Server, Update, write};
+	use crate::server::{Listener, MainLog, Server, Update, coloured, painted, write};
 	use crate::stats::Stats;
 	use crate::store::Store;
 	use std::net::{SocketAddr, UdpSocket};
@@ -769,17 +821,17 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 30);
+		assert_eq!(lines.len(), 28);
 		assert!(lines[0].ends_with("] Server is starting up..."));
 		let id = display::hex(opened.peers.id());
 		assert_eq!(id.len(), 64);
 		// The first half of the id of the node is with the configuration.
 		assert!(lines[2].ends_with(&format!("] node_id:               {}", &id[..32])));
-		assert!(lines[29].ends_with("] Server is ready!"));
+		assert!(lines[27].ends_with("] Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[28], "-".repeat(100));
+		assert_eq!(lines[26], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -806,11 +858,13 @@ mod test {
 		assert!(has(String::from("] request_log_max_age:   none")));
 		assert!(has(String::from("] request_log_max_size:  none")));
 		assert!(has(String::from("] request_log_queue:     8,192")));
-		assert!(has(String::from("] verbose_request_log:   false")));
 		assert!(has(String::from("] stat_log_max_age:      1 hr")));
 		assert!(has(String::from("] stat_log_max_size:     1 MiB")));
 		assert!(has(String::from("] no_mine:               true")));
-		assert!(has(String::from("] debug:                 false")));
+		// The options for finding faults are told of only when set.
+		assert!(!s.contains("WARNING"));
+		assert!(!s.contains("] debug:"));
+		assert!(!s.contains("] verbose_request_log:"));
 		assert!(has(String::from("] threads:               3")));
 		assert!(has(String::from("] peers:                 none")));
 		assert!(has(String::from("] known_peers:           0")));
@@ -821,7 +875,7 @@ mod test {
 		assert!(has(String::from("] max_peers_per_host:    2")));
 		assert!(has(String::from("] max_outbound_peers:    16")));
 		// After a header of 26 bytes and a name padded to 22, with a space.
-		for line in &lines[2..27] {
+		for line in &lines[2..26] {
 			assert_eq!(line.as_bytes()[48], b' ');
 			assert_ne!(line.as_bytes()[49], b' ');
 		}
@@ -1208,6 +1262,57 @@ mod test {
 	}
 
 	#[test]
+	fn server_warnings() {
+		// Each option for finding faults that is set is told of at the
+		// end of the configuration, and in the place of a setting.
+		let dir = fresh("server_warnings");
+		fs::create_dir_all(&dir).unwrap();
+		let warning = |flag: &str| {
+			format!(
+				"WARNING: {} set. Must not be set in a production environment.",
+				flag
+			)
+		};
+		let mut config = local();
+		let server = Server::new(config.clone(), dir.clone(), dir.clone());
+		assert_eq!(server.warnings(), Vec::<String>::new());
+		config.debug = true;
+		let server = Server::new(config.clone(), dir.clone(), dir.clone());
+		assert_eq!(server.warnings(), [warning("--debug")]);
+		config.verbose_request_log = true;
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let both = [warning("--debug"), warning("--verbose-request-log")];
+		assert_eq!(server.warnings(), both);
+
+		let _opened = server.open().unwrap();
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		let lines: Vec<&str> = s.lines().collect();
+		// After the last of the settings, and before the line of dashes.
+		assert!(lines[25].contains("] no_mine: "), "{}", s);
+		// As they are, with no time before them, and with no colour.
+		assert_eq!(lines[26], both[0]);
+		assert_eq!(lines[27], both[1]);
+		assert!(!s.contains('\x1b'));
+
+		// On the standard error the first word is red, unless colour
+		// is not wanted or it is not a terminal.
+		assert_eq!(
+			painted(&both[0], true),
+			"\x1b[31mWARNING\x1b[0m: --debug set. Must not be set in a production environment."
+		);
+		assert_eq!(painted(&both[0], false), both[0]);
+		assert_eq!(painted("other", true), "other");
+		assert!(coloured(None, true));
+		assert!(coloured(Some("".into()), true));
+		assert!(!coloured(Some("1".into()), true));
+		assert!(!coloured(None, false));
+		assert!(!coloured(Some("1".into()), false));
+		assert_eq!(lines[28], "-".repeat(100));
+		assert!(!s.contains("] debug:"));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn server_verbose_request_log() {
 		// Where it is asked for, each line of the request log ends with
 		// the bytes of the datagram, whether it is a message or not.
@@ -1240,7 +1345,10 @@ mod test {
 		);
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
-		assert!(s.contains("] verbose_request_log:   true\n"), "{}", s);
+		let warning =
+			"\nWARNING: --verbose-request-log set. Must not be set in a production environment.\n";
+		assert!(s.contains(warning), "{}", s);
+		assert!(!s.contains("--debug set"), "{}", s);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
