@@ -7,7 +7,7 @@ use crate::message::{self, Id, Message};
 use crate::peers::{self, Limits, Peer, Peers};
 use crate::random;
 use crate::request::{self, Proved, Request, Requests};
-use crate::stats::{self, Gauges, Schedule, Stats};
+use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
@@ -292,7 +292,7 @@ impl Server {
 					peers: stat_peers.known_len() as u64,
 					peers_live: stat_peers.len() as u64,
 				};
-				stats::write(stat_log, &stat_stats, gauges, Schedule::default(), |told| {
+				stats::write(stat_log, &stat_stats, gauges, |told| {
 					if let Some(log) = &mut main_log {
 						log.log(&told);
 					}
@@ -1065,36 +1065,70 @@ mod test {
 		txn.commit().unwrap();
 		drop(store);
 
+		// No thread of the server runs: what its threads do is done here,
+		// a step at a time, so that nothing is waited for.
 		let mut server = Server::new(local(), dir.clone(), dir.clone());
 		let opened = server.open().unwrap();
 		assert_eq!(opened.peers.known_len(), 1);
 		// It is not a peer until it answers.
 		assert!(opened.peers.is_empty());
-		let addr = opened.listener.local_addr().unwrap();
-		let (stopped, peers) = server.run(opened).unwrap();
-		let running = Running { stopped, peers };
+		let (mut listener, queue) = by_hand(&mut server, opened);
+		let addr = listener.socket.local_addr().unwrap();
 		let mut datagram = [0u8; 100];
+
+		// The first tick tries it.
+		let now = super::now();
+		listener.tick(now);
 		let (len, from) = peer.recv_from(&mut datagram).unwrap();
 		assert_eq!(from, addr);
 		let Message::Hello { id, cookie } = Message::decode(&datagram[..len]).unwrap() else {
 			panic!("not a HELLO");
 		};
-		assert_eq!(id, *running.peers.id());
+		assert_eq!(id, *listener.peers.id());
+		// And it is not tried again in the same second.
+		listener.tick(now + 500);
 
-		// It answers, and is one.
+		// It answers, and is a peer; and is put in the store anew.
 		let ack = Message::HelloAck {
 			id: [5; 32],
 			echo: cookie,
 			cookie: [0; 16],
 		};
 		peer.send_to(&ack.encode(), addr).unwrap();
+		listener.receive_one(&mut [0u8; 100]).unwrap();
 		let (len, _) = peer.recv_from(&mut datagram).unwrap();
 		let get = Message::decode(&datagram[..len]).unwrap();
 		assert!(matches!(get, Message::GetPeers { echo, .. } if echo == [0; 16]));
-		assert!(wait(|| running.peers.len() == 1));
-		assert_eq!(running.peers.peers()[0].0, peer_addr);
-		assert_eq!(running.peers.peers()[0].1.id, [5; 32]);
+		assert_eq!(listener.peers.len(), 1);
+		assert_eq!(listener.peers.peers()[0].0, peer_addr);
+		assert_eq!(listener.peers.peers()[0].1.id, [5; 32]);
+		assert!(matches!(queue.try_recv(), Ok(Update::Peer(addr, _)) if addr == peer_addr));
+		assert!(queue.try_recv().is_err());
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// What the threads of `server` do, to be done by a test a step at a
+	/// time, with no thread of the server running: a listener on the
+	/// socket of `opened`, and what it hands to be put in the store.
+	fn by_hand(server: &mut Server, opened: super::Opened) -> (Listener, mpsc::Receiver<Update>) {
+		// Were a datagram lost, the test would fail and not wait for ever.
+		let timeout = Some(Duration::from_secs(5));
+		opened.listener.set_read_timeout(timeout).unwrap();
+		let (updates, queue) = mpsc::channel();
+		let (requests, _) = request::channel(100);
+		let listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: server.main_log.take(),
+			debug: false,
+		};
+		(listener, queue)
 	}
 
 	#[test]
@@ -1446,7 +1480,10 @@ mod test {
 		assert!(matches!(queue.try_recv(), Ok(Update::Peer(addr, _)) if addr == peer_addr));
 
 		// Nothing more is sent until it has been quiet for a while. Then
-		// it is sent PING three times, and answers none of them.
+		// it is sent PING three times, and answers none of them. How long
+		// it has been quiet is counted from when its answer was taken,
+		// which is a little after the tick that tried it.
+		let start = listener.peers.peers()[0].1.last_seen;
 		peer.set_nonblocking(true).unwrap();
 		for second in 1..30 {
 			listener.tick(start + second * 1000);

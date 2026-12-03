@@ -2287,12 +2287,17 @@ mod test {
 		}
 		txn.commit().unwrap();
 		let done = Arc::new(AtomicBool::new(false));
+		let (ready, readied) = std::sync::mpsc::channel();
 		let readers: Vec<_> = (0..3)
 			.map(|_| {
 				let (reader, done) = (store.reader(), Arc::clone(&done));
+				let ready = ready.clone();
 				std::thread::spawn(move || {
 					let mut seen = Vec::new();
-					while !done.load(Ordering::Relaxed) {
+					// Once at the least, and then until it is told to
+					// stop: it is not for the test to say how soon a
+					// thread comes to run.
+					loop {
 						let snapshot = reader.snapshot();
 						let table = snapshot.table(T).unwrap();
 						let mut values = Vec::new();
@@ -2306,11 +2311,23 @@ mod test {
 						assert!(values.iter().all(|value| *value == values[0]));
 						assert_eq!(values[0], [snapshot.meta().txn as u8 - 1; 20]);
 						seen.push(snapshot.meta().txn);
+						// After the first, the thread that writes is told
+						// that this one reads.
+						if seen.len() == 1 {
+							ready.send(()).unwrap();
+						}
+						if done.load(Ordering::Relaxed) {
+							break;
+						}
 					}
 					seen
 				})
 			})
 			.collect();
+		// Nothing is written until all of them read.
+		for _ in 0..3 {
+			readied.recv().unwrap();
+		}
 		for round in 1..150u8 {
 			let mut txn = store.begin();
 			for n in 0..30 {

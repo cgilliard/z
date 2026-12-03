@@ -200,31 +200,10 @@ fn now() -> u64 {
 	since.map_or(0, |since| since.as_millis() as u64)
 }
 
-/// How the log of statistics is written: how long the time is that a
-/// line tells of, and how many such lines there are before the line for
-/// all the time.
-pub struct Schedule {
-	pub interval: Duration,
-	pub intervals: u32,
-	/// How many lines for all the time are written before the writing
-	/// stops: none, for a node, which does not stop.
-	pub blocks: Option<u32>,
-}
-
-impl Default for Schedule {
-	fn default() -> Self {
-		Self {
-			interval: INTERVAL,
-			intervals: INTERVALS,
-			blocks: None,
-		}
-	}
-}
-
 /// What the thread that writes the log of statistics does: writes to
 /// `log` the names of the columns and a line for all the time, and then
-/// by `schedule` a line for each interval, with the names and the line
-/// for all the time again after each so many. The counts are those of
+/// every ten seconds a line for that time, with the names and the line
+/// for all the time again after each six. The counts are those of
 /// `stats`, and `gauges` is asked how things stand as each line is
 /// written.
 ///
@@ -232,51 +211,114 @@ impl Default for Schedule {
 /// that begins, and why, and is told again when the log can be written
 /// once more.
 pub fn write(
-	mut log: Logger,
+	log: Logger,
 	stats: &Stats,
 	gauges: impl Fn() -> Gauges,
-	schedule: Schedule,
 	mut tell: impl FnMut(String),
 ) {
 	let started = Instant::now();
-	let mut failing = false;
-	let mut told = |written: Result<(), Error>| match written {
-		Err(err) if !failing => {
-			failing = true;
-			tell(format!("Stat log cannot be written: {}", err));
-		}
-		Ok(()) if failing => {
-			failing = false;
-			tell(String::from("Stat log is written again"));
-		}
-		_ => {}
-	};
-	let total = |log: &mut Logger| -> Result<(), Error> {
-		log.log_no_header(&names_line(started.elapsed()))?;
-		log.log(&total_line(&stats.counts(), &gauges()))?;
-		log.log_no_header(&spacer())
-	};
-	told(total(&mut log));
-	// The first interval is from when the node began.
-	let mut last = Counts::default();
-	let mut intervals = 0;
-	let mut blocks = 0;
-	while schedule.blocks.is_none_or(|limit| blocks < limit) {
+	let mut writer = Writer::new(log);
+	writer.total(Duration::ZERO, &stats.counts(), &gauges(), &mut tell);
+	for interval in 1.. {
 		// Each interval ends when it should by the time the node began,
 		// however long the writing of the one before it took.
-		intervals += 1;
-		let end = started + schedule.interval * intervals;
+		let end = started + INTERVAL * interval;
 		thread::sleep(end.saturating_duration_since(Instant::now()));
-		let counts = stats.counts();
-		let secs = schedule.interval.as_secs();
-		let line = interval_line(secs, now(), &counts.since(&last), &gauges());
-		last = counts;
-		let mut written = log.log_no_header(&line);
-		if intervals % schedule.intervals == 0 {
-			written = written.and(total(&mut log));
-			blocks += 1;
+		let at = When {
+			ended: now(),
+			uptime: started.elapsed(),
+		};
+		writer.interval(&at, &stats.counts(), &gauges(), &mut tell);
+	}
+}
+
+/// When a line is written: the time, in milliseconds since the start of
+/// 1970, and how long the node has run.
+struct When {
+	ended: u64,
+	uptime: Duration,
+}
+
+/// The log of statistics, and how the writing of it stands. It has no
+/// clock, and waits for nothing: it is told the time when it is told to
+/// write.
+struct Writer {
+	log: Logger,
+	/// Whether the last line could not be written.
+	failing: bool,
+	/// The counts as they were when the last line for an interval was
+	/// written: nothing, before the first, which is from when the node
+	/// began.
+	last: Counts,
+	/// How many lines for intervals have been written.
+	intervals: u32,
+}
+
+impl Writer {
+	fn new(log: Logger) -> Self {
+		Self {
+			log,
+			failing: false,
+			last: Counts::default(),
+			intervals: 0,
 		}
-		told(written);
+	}
+
+	/// Writes the line for the interval that has just ended at `at`,
+	/// `counts` being the counts as they are then, and after each so
+	/// many of them, the names of the columns and the line for all the
+	/// time.
+	fn interval(
+		&mut self,
+		at: &When,
+		counts: &Counts,
+		gauges: &Gauges,
+		tell: &mut impl FnMut(String),
+	) {
+		let secs = INTERVAL.as_secs();
+		let line = interval_line(secs, at.ended, &counts.since(&self.last), gauges);
+		self.last = *counts;
+		self.intervals += 1;
+		let written = self.log.log_no_header(&line);
+		self.told(written, tell);
+		if self.intervals % INTERVALS == 0 {
+			self.total(at.uptime, counts, gauges, tell);
+		}
+	}
+
+	/// Writes the names of the columns, the line for all the time, and
+	/// the line of dashes under it.
+	fn total(
+		&mut self,
+		uptime: Duration,
+		counts: &Counts,
+		gauges: &Gauges,
+		tell: &mut impl FnMut(String),
+	) {
+		let mut written = self.log.log_no_header(&names_line(uptime));
+		if written.is_ok() {
+			written = self.log.log(&total_line(counts, gauges));
+		}
+		if written.is_ok() {
+			written = self.log.log_no_header(&spacer());
+		}
+		self.told(written, tell);
+	}
+
+	/// Tells of a line that could not be written, if the one before it
+	/// could, and of one that could, if the one before it could not.
+	fn told(&mut self, written: Result<(), Error>, tell: &mut impl FnMut(String)) {
+		match written {
+			Err(err) if !self.failing => {
+				self.failing = true;
+				tell(format!("Stat log cannot be written: {}", err));
+			}
+			Ok(()) if self.failing => {
+				self.failing = false;
+				tell(String::from("Stat log is written again"));
+			}
+			_ => {}
+		}
 	}
 }
 
@@ -284,10 +326,9 @@ pub fn write(
 mod test {
 	use crate::logger::{Config, Logger};
 	use crate::stats::{
-		Counts, Gauges, Schedule, Stats, interval_line, names_line, spacer, total_line, write,
+		Counts, Gauges, Stats, When, Writer, interval_line, names_line, spacer, total_line,
 	};
 	use std::sync::Arc;
-	use std::sync::mpsc;
 	use std::time::Duration;
 	use std::{env, fs, thread};
 
@@ -422,57 +463,65 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB
 
 	#[test]
 	fn stats_written() {
+		// The log as it is written over two minutes, at times of the
+		// test's own choosing: nothing here waits.
 		let dir = env::temp_dir().join("stats_written");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("stat.log");
-		let log = Logger::logger(Config {
-			path: path.clone(),
-			max_age: 0,
-			max_size: 0,
-			sync: false,
-		});
-		// Three intervals to a line for all the time, and two of those.
-		let schedule = Schedule {
-			interval: Duration::from_millis(20),
-			intervals: 3,
-			blocks: Some(2),
-		};
-		let stats = Stats::default();
-		for _ in 0..5 {
-			stats.packet();
-			stats.request(Duration::from_micros(10));
+		let mut writer = Writer::new(logger(&path));
+		let mut tell = |told: String| panic!("{}", told);
+		// The node begins at 15:07:21 of some day.
+		let began = (20 * 86_400 + 15 * 3600 + 7 * 60 + 21) * 1000;
+		let mut counts = Counts::default();
+		writer.total(Duration::ZERO, &counts, &gauges(), &mut tell);
+		for interval in 1..=12u64 {
+			// Five requests in the first ten seconds, of 10 microseconds
+			// each; none in the second; and so on, by turns.
+			if interval % 2 == 1 {
+				counts.requests += 5;
+				counts.packets += 6;
+				counts.latency += 50;
+			}
+			let at = When {
+				ended: began + interval * 10_000,
+				uptime: Duration::from_secs(interval * 10),
+			};
+			writer.interval(&at, &counts, &gauges(), &mut tell);
 		}
-		write(log, &stats, gauges, schedule, |told| panic!("{}", told));
 
 		let s = fs::read_to_string(&path).unwrap();
-		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 3 + 2 * (3 + 3));
-		let names = "Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive";
-		let values = "4,753  9,326      3     2";
-		// It begins with the names and what there is so far.
-		assert!(lines[0].starts_with("Uptime: 0:00:00           Requests___"));
-		assert!(lines[1].starts_with('['));
-		let total = format!("] 5          5          10.0           {}", values);
-		assert!(lines[1].ends_with(&total), "{}", lines[1]);
-		assert_eq!(lines[2], "-".repeat(96));
-		for block in 0..2 {
-			let at = 3 + block * 6;
-			// The first interval has what was counted before it, and the
-			// others nothing.
-			for (i, line) in lines[at..at + 3].iter().enumerate() {
-				assert!(line.starts_with("0s ending "), "{}", line);
-				let counted = match (block, i) {
-					(0, 0) => "5          5          10.0           ",
-					_ => "0          0          -              ",
-				};
-				assert_eq!(line[26..], format!("{}{}", counted, values));
-			}
-			assert!(lines[at + 3].starts_with("Uptime: 0:00:00   "));
-			assert!(lines[at + 3].ends_with(names));
-			assert!(lines[at + 4].ends_with(&total), "{}", lines[at + 4]);
-			assert_eq!(lines[at + 5], "-".repeat(96));
-		}
+		// The lines that the log puts the time before, without it.
+		let lines: Vec<String> = s
+			.lines()
+			.map(|line| match line.strip_prefix('[') {
+				Some(rest) => format!("[time] {}", &rest[25..]),
+				None => String::from(line),
+			})
+			.collect();
+		let expected = "\
+Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive
+[time] 0          0          -              4,753  9,326      3     2
+------------------------------------------------------------------------------------------------
+10s ending 15:07:31:      5          6          10.0           4,753  9,326      3     2
+10s ending 15:07:41:      0          0          -              4,753  9,326      3     2
+10s ending 15:07:51:      5          6          10.0           4,753  9,326      3     2
+10s ending 15:08:01:      0          0          -              4,753  9,326      3     2
+10s ending 15:08:11:      5          6          10.0           4,753  9,326      3     2
+10s ending 15:08:21:      0          0          -              4,753  9,326      3     2
+Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive
+[time] 15         18         10.0           4,753  9,326      3     2
+------------------------------------------------------------------------------------------------
+10s ending 15:08:31:      5          6          10.0           4,753  9,326      3     2
+10s ending 15:08:41:      0          0          -              4,753  9,326      3     2
+10s ending 15:08:51:      5          6          10.0           4,753  9,326      3     2
+10s ending 15:09:01:      0          0          -              4,753  9,326      3     2
+10s ending 15:09:11:      5          6          10.0           4,753  9,326      3     2
+10s ending 15:09:21:      0          0          -              4,753  9,326      3     2
+Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive
+[time] 30         36         10.0           4,753  9,326      3     2
+------------------------------------------------------------------------------------------------";
+		assert_eq!(lines.join("\n"), expected);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -483,41 +532,57 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB
 		let dir = env::temp_dir().join("stats_log_fails");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
+		// The directory of the log is not there.
 		let path = dir.join("missing").join("stat.log");
-		let log = Logger::logger(Config {
-			path: path.clone(),
+		let mut writer = Writer::new(logger(&path));
+		let mut told = Vec::new();
+		let counts = Counts::default();
+		let at = |interval: u64| When {
+			ended: interval * 10_000,
+			uptime: Duration::from_secs(interval * 10),
+		};
+		writer.total(Duration::ZERO, &counts, &gauges(), &mut |line| {
+			told.push(line)
+		});
+		assert_eq!(told.len(), 1);
+		assert!(
+			told[0].starts_with("Stat log cannot be written: "),
+			"{}",
+			told[0]
+		);
+		for interval in 1..=7 {
+			writer.interval(&at(interval), &counts, &gauges(), &mut |line| {
+				told.push(line)
+			});
+		}
+		assert_eq!(told.len(), 1);
+
+		// Now it is.
+		fs::create_dir_all(dir.join("missing")).unwrap();
+		writer.interval(&at(8), &counts, &gauges(), &mut |line| told.push(line));
+		assert_eq!(told[1..], ["Stat log is written again"]);
+		for interval in 9..=12 {
+			writer.interval(&at(interval), &counts, &gauges(), &mut |line| {
+				told.push(line)
+			});
+		}
+		assert_eq!(told.len(), 2);
+		// What was written since: five intervals, and after the twelfth
+		// the names, the line for all the time, and the dashes.
+		let s = fs::read_to_string(&path).unwrap();
+		let lines: Vec<&str> = s.lines().collect();
+		assert_eq!(lines.len(), 8);
+		assert!(lines[0].starts_with("10s ending 00:01:20: "));
+		assert!(lines[5].starts_with("Uptime: 0:02:00   "));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	fn logger(path: &std::path::Path) -> Logger {
+		Logger::logger(Config {
+			path: path.to_path_buf(),
 			max_age: 0,
 			max_size: 0,
 			sync: false,
-		});
-		let schedule = Schedule {
-			interval: Duration::from_millis(20),
-			intervals: 2,
-			blocks: Some(3),
-		};
-		let (tell, told) = mpsc::channel();
-		let made = dir.join("missing");
-		let writer = thread::spawn(move || {
-			let stats = Stats::default();
-			write(log, &stats, gauges, schedule, |line| {
-				tell.send(line).unwrap()
-			});
-		});
-		let wait = Duration::from_secs(5);
-		let first = told.recv_timeout(wait).unwrap();
-		assert!(
-			first.starts_with("Stat log cannot be written: "),
-			"{}",
-			first
-		);
-		fs::create_dir_all(&made).unwrap();
-		assert_eq!(
-			told.recv_timeout(wait).unwrap(),
-			"Stat log is written again"
-		);
-		writer.join().unwrap();
-		assert!(told.try_recv().is_err());
-		assert!(fs::read_to_string(&path).unwrap().lines().count() >= 4);
-		let _ = fs::remove_dir_all(&dir);
+		})
 	}
 }
