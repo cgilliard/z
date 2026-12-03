@@ -283,7 +283,9 @@ impl Writer {
 	}
 
 	fn log_stderr(&mut self, msg: &str) -> Result<(), Error> {
-		eprint!("{}", msg);
+		// A standard error that cannot be written to is not told of:
+		// there is nowhere to tell it.
+		let _ = std::io::stderr().write_all(msg.as_bytes());
 		Ok(())
 	}
 

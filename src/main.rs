@@ -38,39 +38,6 @@ const EXIT_USAGE: u8 = 2;
 /// The exit code for every other failure.
 const EXIT_FAILURE: u8 = 1;
 
-/// What is told of `err` to the user.
-fn message(err: &Error) -> String {
-	match err {
-		Error::UnknownArg(arg) => format!("unknown argument '{}'", arg),
-		Error::MissingValue(flag) => format!("{} needs a value", flag),
-		Error::InvalidValue(flag, value) => format!("invalid value '{}' for {}", value, flag),
-		Error::NoDirectory(flag, dir) => {
-			format!("{}: no such directory '{}'", flag, dir.display())
-		}
-		Error::ConfigFile(path, err) => {
-			format!("cannot read config file '{}': {}", path.display(), err)
-		}
-		// What is wrong with the line, after where the line is.
-		Error::ConfigLine(path, line, err) => {
-			format!("{}:{}: {}", path.display(), line, message(err))
-		}
-		Error::Listen(addr, err) => format!("cannot listen on udp {}: {}", addr, err),
-		Error::NoHome => {
-			String::from("HOME is not set; give the directories with --logs-path and --data-path")
-		}
-		Error::StoreCorrupt(path) => format!("'{}' is not a store, or is damaged", path.display()),
-		Error::StoreVersion(path, version) => {
-			format!(
-				"store '{}' is of version {}, which is not known",
-				path.display(),
-				version
-			)
-		}
-		Error::StoreLocked(path) => format!("store '{}' is in use", path.display()),
-		err => format!("{:?}", err),
-	}
-}
-
 fn main() -> ExitCode {
 	match run() {
 		Ok(()) => ExitCode::SUCCESS,
@@ -84,7 +51,7 @@ fn main() -> ExitCode {
 			ExitCode::SUCCESS
 		}
 		Err(err) => {
-			eprintln!("tabminer: {}", message(&err));
+			eprintln!("tabminer: {}", err);
 			if let Error::UnknownArg(_) = err {
 				eprintln!("Try 'tabminer --help' for more information.");
 			}

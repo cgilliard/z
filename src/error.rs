@@ -49,3 +49,45 @@ impl From<std::io::Error> for Error {
 		}
 	}
 }
+
+/// The error as the user is told of it.
+impl std::fmt::Display for Error {
+	fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+		match self {
+			Error::NotFound => write!(f, "not found"),
+			Error::PermissionDenied => write!(f, "permission denied"),
+			Error::IO(err) => write!(f, "{}", err),
+			Error::UnknownArg(arg) => write!(f, "unknown argument '{}'", arg),
+			Error::MissingValue(flag) => write!(f, "{} needs a value", flag),
+			Error::InvalidValue(flag, value) => {
+				write!(f, "invalid value '{}' for {}", value, flag)
+			}
+			Error::NoDirectory(flag, dir) => {
+				write!(f, "{}: no such directory '{}'", flag, dir.display())
+			}
+			Error::ConfigFile(path, err) => {
+				write!(f, "cannot read config file '{}': {}", path.display(), err)
+			}
+			// What is wrong with the line, after where the line is.
+			Error::ConfigLine(path, line, err) => {
+				write!(f, "{}:{}: {}", path.display(), line, err)
+			}
+			Error::Listen(addr, err) => write!(f, "cannot listen on udp {}: {}", addr, err),
+			Error::NoHome => write!(
+				f,
+				"HOME is not set; give the directories with --logs-path and --data-path"
+			),
+			Error::StoreCorrupt(path) => {
+				write!(f, "'{}' is not a store, or is damaged", path.display())
+			}
+			Error::StoreVersion(path, version) => write!(
+				f,
+				"store '{}' is of version {}, which is not known",
+				path.display(),
+				version
+			),
+			Error::StoreLocked(path) => write!(f, "store '{}' is in use", path.display()),
+			err => write!(f, "{:?}", err),
+		}
+	}
+}

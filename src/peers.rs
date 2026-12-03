@@ -73,6 +73,10 @@ pub struct Peers {
 #[derive(Default)]
 struct State {
 	peers: HashMap<SocketAddr, Peer>,
+	/// The addresses of all the peers that are known of: those above,
+	/// and those that the store had when the node started, which are not
+	/// peers again until they answer.
+	known: HashSet<SocketAddr>,
 	/// The peers that have been asked for the peers they know and have
 	/// not yet answered: an answer from any other is not taken.
 	asked: HashSet<SocketAddr>,
@@ -102,7 +106,21 @@ impl Peers {
 			.collect()
 	}
 
-	/// How many peers there are.
+	/// Notes `addrs` as the addresses of peers that are known of from
+	/// before the node started.
+	pub fn know(&self, addrs: &[SocketAddr]) {
+		let mut state = self.state.lock().unwrap();
+		state.known.extend(addrs);
+	}
+
+	/// How many peers are known of: those that have answered since the
+	/// node started, and those from before that have not.
+	pub fn known_len(&self) -> usize {
+		self.state.lock().unwrap().known.len()
+	}
+
+	/// How many peers there are: those that have answered since the node
+	/// started.
 	pub fn len(&self) -> usize {
 		self.state.lock().unwrap().peers.len()
 	}
@@ -202,6 +220,7 @@ impl Peers {
 		}
 		let peer = Peer { id, last_seen: now };
 		state.peers.insert(addr, peer.clone());
+		state.known.insert(addr);
 		if ask {
 			state.asked.insert(addr);
 		}
@@ -384,6 +403,23 @@ mod test {
 			]
 		);
 		assert_eq!((a.len(), b.len()), (1, 1));
+	}
+
+	#[test]
+	fn peers_known() {
+		// Those from before the node started are known of, and are not
+		// peers until they answer.
+		let (a, b) = (node(1), node(2));
+		assert_eq!((a.known_len(), a.len()), (0, 0));
+		a.know(&[addr(2), addr(3), addr(2)]);
+		assert_eq!((a.known_len(), a.len()), (2, 0));
+		carry(&[(1, &a), (2, &b)], 1, addr(2), a.hello(&addr(2), NOW));
+		assert_eq!((a.known_len(), a.len()), (2, 1));
+		// One that was not known of is, once it has answered.
+		let c = node(4);
+		carry(&[(1, &a), (4, &c)], 1, addr(4), a.hello(&addr(4), NOW));
+		assert_eq!((a.known_len(), a.len()), (3, 2));
+		assert_eq!((c.known_len(), c.len()), (1, 1));
 	}
 
 	#[test]

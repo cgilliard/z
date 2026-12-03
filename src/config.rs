@@ -11,6 +11,8 @@ pub const DEFAULT_LOG_MAX_AGE: u64 = 60 * 60 * 1000;
 /// How large a log grows before it is rotated, when the command line does
 /// not say: a mebibyte, in bytes.
 pub const DEFAULT_LOG_MAX_SIZE: u64 = 1024 * 1024;
+/// How many requests may wait to be written to the request log, by default.
+pub const DEFAULT_REQUEST_LOG_QUEUE: usize = 8192;
 /// The UDP address the node listens on, when the command line does not
 /// say: port 3737, at every IPv4 address of this machine.
 pub const DEFAULT_LISTENER: SocketAddr =
@@ -61,6 +63,9 @@ pub struct NodeConfig {
 	pub main_log_max_size: u64,
 	pub stat_log_max_size: u64,
 	pub request_log_max_size: u64,
+	/// How many requests may wait to be written to the request log. One
+	/// that comes when as many are waiting is not logged; 1 at the least.
+	pub request_log_queue: usize,
 	/// The UDP address the node listens on: which of the addresses of this
 	/// machine, and the port.
 	pub listener: SocketAddr,
@@ -73,8 +78,8 @@ pub struct NodeConfig {
 	/// command line does not say.
 	pub data_path: Option<PathBuf>,
 	pub no_mine: bool,
-	/// Whether what the node does is logged as it does it: each datagram
-	/// that is received, and the thread that takes it.
+	/// Whether each datagram that is received or sent is logged, with the
+	/// thread that takes it, in the main log and on the standard error.
 	pub debug: bool,
 }
 
@@ -91,6 +96,7 @@ impl Default for NodeConfig {
 			main_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			stat_log_max_size: DEFAULT_LOG_MAX_SIZE,
 			request_log_max_size: DEFAULT_LOG_MAX_SIZE,
+			request_log_queue: DEFAULT_REQUEST_LOG_QUEUE,
 			listener: DEFAULT_LISTENER,
 			threads: default_threads(),
 			peers: Vec::new(),
@@ -246,6 +252,9 @@ impl NodeConfig {
 				Some("--request-log-max-size") => {
 					config.request_log_max_size = number(a, "--request-log-max-size")?
 				}
+				Some("--request-log-queue") => {
+					config.request_log_queue = count(a, "--request-log-queue")?
+				}
 				Some("--listener") => config.listener = addr(a, "--listener")?,
 				Some("--threads") => config.threads = count(a, "--threads")?,
 				// Each one that is given is one more.
@@ -358,6 +367,7 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Error> {
 pub fn help() -> String {
 	let age = display::age(DEFAULT_LOG_MAX_AGE);
 	let size = display::size(DEFAULT_LOG_MAX_SIZE);
+	let queue = display::commas(DEFAULT_REQUEST_LOG_QUEUE as u64);
 	let listener = DEFAULT_LISTENER;
 	let threads = default_threads();
 	format!(
@@ -379,6 +389,7 @@ Logging options:
   --request-log <file>            Request log file [default: request.log in the logs directory]
   --request-log-max-age <ms>      Rotate it at this age; 0 for never [default: {age}]
   --request-log-max-size <bytes>  Rotate it at this size; 0 for never [default: {size}]
+  --request-log-queue <n>         Requests that may wait to be logged [default: {queue}]
 
 Networking options:
   --listener <addr:port>          UDP address to listen on [default: {listener}]
@@ -388,7 +399,7 @@ Networking options:
 General node configuration options:
   --data-path <dir>               Directory for the store; must exist [default: ~/.tabminer]
   --no-mine                       Run the node without mining
-  --debug                         Log each datagram received and the thread that takes it
+  --debug                         Log each datagram to the main log and to stderr
   --help, -h                      Print this message and exit
   --version, -v                   Print the version and exit
 "
@@ -869,22 +880,26 @@ mod test {
 		assert_eq!(lines[0], "Usage: tabminer [@<file>]... [OPTIONS]");
 		assert!(lines[2].starts_with("Options are also read from each @<file>"));
 		assert_eq!(lines[6], "Logging options:");
-		assert_eq!(lines[18], "Networking options:");
-		assert!(lines[21].starts_with("  --peer <addr:port> "));
-		assert_eq!(lines[22], "");
-		assert_eq!(lines[23], "General node configuration options:");
-		assert!(lines[24].starts_with("  --data-path <dir> "));
-		assert!(lines[25].starts_with("  --no-mine "));
-		assert_eq!(lines.len(), 29);
 		assert_eq!(
-			lines[20],
+			lines[17],
+			"  --request-log-queue <n>         Requests that may wait to be logged [default: 8,192]"
+		);
+		assert_eq!(lines[19], "Networking options:");
+		assert!(lines[22].starts_with("  --peer <addr:port> "));
+		assert_eq!(lines[23], "");
+		assert_eq!(lines[24], "General node configuration options:");
+		assert!(lines[25].starts_with("  --data-path <dir> "));
+		assert!(lines[26].starts_with("  --no-mine "));
+		assert_eq!(lines.len(), 30);
+		assert_eq!(
+			lines[21],
 			format!(
 				"  --threads <n>                   Threads that listen [default: one per core, {} here]",
 				default_threads()
 			)
 		);
 		assert_eq!(
-			lines[19],
+			lines[20],
 			"  --listener <addr:port>          UDP address to listen on [default: 0.0.0.0:3737]"
 		);
 		assert!(s.ends_with("Print the version and exit\n"));
@@ -903,7 +918,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 18);
+		assert_eq!(flags.len(), 19);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -981,5 +996,15 @@ mod test {
 		let r = check_config(&c);
 		assert!(matches!(r, Err(Error::NoDirectory("--data-path", d)) if d == dir.join("missing")));
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn config_request_log_queue() {
+		assert_eq!(parse(&[]).unwrap().request_log_queue, 8192);
+		let c = parse(&["--request-log-queue", "100"]).unwrap();
+		assert_eq!(c.request_log_queue, 100);
+		// There is room for one at the least.
+		let r = parse(&["--request-log-queue", "0"]);
+		assert!(matches!(r, Err(Error::InvalidValue("--request-log-queue", v)) if v == "0"));
 	}
 }

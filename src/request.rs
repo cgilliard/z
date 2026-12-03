@@ -1,0 +1,531 @@
+//! A request: a datagram that came in, from when it is taken off the
+//! socket to when all that it called for is done, and the log of them.
+//!
+//! The thread that takes a datagram makes a `Request` for it and notes on
+//! it what the datagram was and what was done about it. When it is done
+//! with, the request is handed to the one thread that writes the request
+//! log, a line to a request, so that the threads that listen never wait
+//! for the disk. They do not wait for that thread either: no more than a
+//! set number of requests wait to be logged, and one that comes when as
+//! many are waiting is not logged, but counted, and the count is logged.
+
+use crate::display;
+use crate::logger::Logger;
+use crate::message::Invalid;
+use std::net::SocketAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::time::{Duration, Instant};
+
+/// Whether the node that sent a request was made a peer by it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proved {
+	/// It was not a peer until this request.
+	New,
+	/// It was a peer already, and is seen again.
+	Seen,
+}
+
+/// One datagram that came in, and what was done about it.
+#[derive(Clone, Debug)]
+pub struct Request {
+	/// The number of the thread that took it.
+	pub thread: usize,
+	/// Where it came from.
+	pub from: SocketAddr,
+	/// Its length, in bytes.
+	pub len: usize,
+	/// The kind of message it is, or why it is not one.
+	pub kind: Result<&'static str, Invalid>,
+	/// The kind of the messages sent on account of it: they are all of
+	/// one kind.
+	pub reply: Option<&'static str>,
+	/// How many of them were sent, and how many bytes in all.
+	pub replies: usize,
+	pub reply_bytes: usize,
+	/// Whether it showed the node that sent it to be at its address.
+	pub proved: Option<Proved>,
+	/// When it was taken off the socket.
+	started: Instant,
+	/// How long it was from then until it was done with.
+	pub elapsed: Duration,
+}
+
+impl Request {
+	/// A request for a datagram of `len` bytes that the thread numbered
+	/// `thread` has just taken, from `from`. Until it is known to be a
+	/// message, it is one that is too short to be.
+	pub fn new(thread: usize, from: SocketAddr, len: usize) -> Self {
+		Self {
+			thread,
+			from,
+			len,
+			kind: Err(Invalid::Short),
+			reply: None,
+			replies: 0,
+			reply_bytes: 0,
+			proved: None,
+			started: Instant::now(),
+			elapsed: Duration::ZERO,
+		}
+	}
+
+	/// Notes that a message of the kind `kind`, of `bytes` bytes, was
+	/// sent on account of this request.
+	pub fn replied(&mut self, kind: &'static str, bytes: usize) {
+		self.reply = Some(kind);
+		self.replies += 1;
+		self.reply_bytes += bytes;
+	}
+
+	/// Notes that all that this request called for is done.
+	pub fn done(&mut self) {
+		self.elapsed = self.started.elapsed();
+	}
+
+	/// The line of the request log for this request: where it came from,
+	/// what it was and its length, what was sent on account of it and the
+	/// length of that, how long it took in microseconds, and the thread.
+	///
+	/// ```text
+	/// 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0
+	/// 10.0.0.7:3737 GET_PEERS 54 -> PEERS 43 20us thread=1 peer=new
+	/// 10.0.0.7:3737 PEERS 61 -> HELLO x3 162 31us thread=0
+	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3
+	/// ```
+	pub fn line(&self) -> String {
+		let kind = match &self.kind {
+			Ok(kind) => String::from(*kind),
+			Err(why) => format!("invalid({})", why),
+		};
+		let reply = match (self.reply, self.replies) {
+			(None, _) | (_, 0) => String::from("none"),
+			(Some(reply), 1) => format!("{} {}", reply, display::commas(self.reply_bytes as u64)),
+			(Some(reply), replies) => format!(
+				"{} x{} {}",
+				reply,
+				display::commas(replies as u64),
+				display::commas(self.reply_bytes as u64)
+			),
+		};
+		let proved = match self.proved {
+			None => "",
+			Some(Proved::New) => " peer=new",
+			Some(Proved::Seen) => " peer=seen",
+		};
+		format!(
+			"{} {} {} -> {} {}us thread={}{}",
+			self.from,
+			kind,
+			display::commas(self.len as u64),
+			reply,
+			display::commas(self.elapsed.as_micros() as u64),
+			self.thread,
+			proved
+		)
+	}
+}
+
+/// Where the threads that listen hand their requests to be logged. Each
+/// thread has one of its own, made with `clone`.
+#[derive(Clone)]
+pub struct Requests {
+	queue: SyncSender<Request>,
+	/// How many requests were not logged, there being no room, since
+	/// that was last written to the log.
+	dropped: Arc<AtomicU64>,
+}
+
+/// What the thread that writes the request log takes requests from.
+pub struct Queue {
+	queue: Receiver<Request>,
+	dropped: Arc<AtomicU64>,
+}
+
+/// A way for requests to be logged, on which no more than `size` wait:
+/// what they are handed to, and what they are taken from.
+pub fn channel(size: usize) -> (Requests, Queue) {
+	let (sender, receiver) = mpsc::sync_channel(size);
+	let dropped = Arc::new(AtomicU64::new(0));
+	let requests = Requests {
+		queue: sender,
+		dropped: Arc::clone(&dropped),
+	};
+	let queue = Queue {
+		queue: receiver,
+		dropped,
+	};
+	(requests, queue)
+}
+
+impl Requests {
+	/// Hands `request` over to be logged, without waiting: if as many
+	/// wait already as may, it is counted and not logged.
+	pub fn log(&self, request: Request) {
+		match self.queue.try_send(request) {
+			Ok(()) => {}
+			Err(TrySendError::Full(_)) => {
+				self.dropped.fetch_add(1, Ordering::Relaxed);
+			}
+			// With no thread that writes the log, the node is stopping.
+			Err(TrySendError::Disconnected(_)) => {}
+		}
+	}
+}
+
+impl Queue {
+	/// What the thread that writes the request log does: writes a line to
+	/// `log` for each request that is handed over, for as long as there
+	/// are threads to hand them over, and a line for those that there
+	/// was no room for, when there are any.
+	///
+	/// `tell` is told of what goes wrong. That there was no room for
+	/// requests, and for how many, it is told when that happens, and
+	/// while it goes on happening, no more than once a second. A line
+	/// that cannot be written does not stop the thread: `tell` is told
+	/// when that begins, and why, and is told again when the log can be
+	/// written once more, with how many requests were not logged.
+	pub fn write(self, mut log: Logger, mut tell: impl FnMut(String)) {
+		// Whether the last line could not be written, and how many
+		// requests have not been since one could.
+		let mut failing = false;
+		let mut lost = 0;
+		let mut full = Full::default();
+		while let Ok(request) = self.queue.recv() {
+			let dropped = self.dropped.swap(0, Ordering::Relaxed);
+			if let Some(count) = full.note(dropped, Instant::now()) {
+				tell(full_line(count));
+			}
+			let mut written = log.log(&request.line());
+			match written {
+				Err(_) => lost += 1 + dropped,
+				Ok(()) if dropped > 0 => {
+					written = log.log(&not_logged(dropped));
+					if written.is_err() {
+						lost += dropped;
+					}
+				}
+				Ok(()) => {}
+			}
+			match written {
+				Err(err) if !failing => {
+					failing = true;
+					tell(format!("Request log cannot be written: {}", err));
+				}
+				Err(_) => {}
+				Ok(()) if failing => {
+					failing = false;
+					tell(format!(
+						"Request log is written again: {}",
+						not_logged(lost)
+					));
+					let _ = log.log(&not_logged(lost));
+					lost = 0;
+				}
+				Ok(()) => {}
+			}
+		}
+		let dropped = self.dropped.swap(0, Ordering::Relaxed);
+		if dropped > 0 {
+			let _ = log.log(&not_logged(dropped));
+		}
+		// What has not been told of yet is told of now.
+		if full.count + dropped > 0 {
+			tell(full_line(full.count + dropped));
+		}
+	}
+}
+
+/// How often, at the most, it is told that there was no room for
+/// requests to wait to be logged.
+const FULL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// The requests that there was no room for and that have not been told
+/// of, and when those before them were.
+#[derive(Default)]
+struct Full {
+	count: u64,
+	told: Option<Instant>,
+}
+
+impl Full {
+	/// Notes that at the time `now` there had been no room for `dropped`
+	/// more requests. Returns how many are to be told of now, if any are:
+	/// all that have not been, unless some were told of too lately.
+	fn note(&mut self, dropped: u64, now: Instant) -> Option<u64> {
+		self.count += dropped;
+		let lately = self
+			.told
+			.is_some_and(|told| now.saturating_duration_since(told) < FULL_INTERVAL);
+		if self.count == 0 || lately {
+			return None;
+		}
+		self.told = Some(now);
+		Some(std::mem::take(&mut self.count))
+	}
+}
+
+/// What is told of `count` requests that there was no room for.
+fn full_line(count: u64) -> String {
+	format!("Request log queue was full: {}", not_logged(count))
+}
+
+/// The line that tells of `count` requests that were not logged.
+fn not_logged(count: u64) -> String {
+	match count {
+		1 => String::from("1 request not logged"),
+		count => format!("{} requests not logged", display::commas(count)),
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use crate::logger::{Config, Logger};
+	use crate::message::Invalid;
+	use crate::request::{Full, Proved, Request, channel};
+	use std::net::SocketAddr;
+	use std::path::Path;
+	use std::sync::mpsc;
+	use std::time::{Duration, Instant};
+	use std::{env, fs, thread};
+
+	fn request(thread: usize) -> Request {
+		let from: SocketAddr = "10.0.0.7:3737".parse().unwrap();
+		let mut request = Request::new(thread, from, 54);
+		request.kind = Ok("HELLO");
+		request
+	}
+
+	/// The lines of the log at `path`, each without its header.
+	fn lines(path: &Path) -> Vec<String> {
+		let s = fs::read_to_string(path).unwrap();
+		s.lines()
+			.map(|line| String::from(line.split_once("] ").unwrap().1))
+			.collect()
+	}
+
+	fn logger(path: &Path) -> Logger {
+		Logger::logger(Config {
+			path: path.to_path_buf(),
+			max_age: 0,
+			max_size: 0,
+			sync: false,
+		})
+	}
+
+	#[test]
+	fn request_line() {
+		let mut r = request(0);
+		r.replied("HELLO_ACK", 70);
+		r.elapsed = Duration::from_micros(12);
+		assert_eq!(
+			r.line(),
+			"10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0"
+		);
+
+		let mut r = request(1);
+		r.kind = Ok("GET_PEERS");
+		r.replied("PEERS", 43);
+		r.proved = Some(Proved::New);
+		r.elapsed = Duration::from_micros(20);
+		assert_eq!(
+			r.line(),
+			"10.0.0.7:3737 GET_PEERS 54 -> PEERS 43 20us thread=1 peer=new"
+		);
+		r.proved = Some(Proved::Seen);
+		assert!(r.line().ends_with(" thread=1 peer=seen"));
+
+		// Many sent on account of one.
+		let mut r = request(0);
+		r.kind = Ok("PEERS");
+		r.len = 1159;
+		for _ in 0..64 {
+			r.replied("HELLO", 54);
+		}
+		r.elapsed = Duration::from_millis(1234);
+		assert_eq!(
+			r.line(),
+			"10.0.0.7:3737 PEERS 1,159 -> HELLO x64 3,456 1,234,000us thread=0"
+		);
+
+		// Nothing sent, and a datagram that is not a message.
+		let r = request(2);
+		assert_eq!(r.line(), "10.0.0.7:3737 HELLO 54 -> none 0us thread=2");
+		let from: SocketAddr = "[2001:db8::7]:80".parse().unwrap();
+		let mut r = Request::new(3, from, 5);
+		assert_eq!(
+			r.line(),
+			"[2001:db8::7]:80 invalid(too short) 5 -> none 0us thread=3"
+		);
+		r.kind = Err(Invalid::Version(2));
+		assert!(r.line().contains(" invalid(version 2 is not known) 5 "));
+	}
+
+	#[test]
+	fn request_elapsed() {
+		let mut r = request(0);
+		assert_eq!(r.elapsed, Duration::ZERO);
+		thread::sleep(Duration::from_millis(2));
+		r.done();
+		assert!(r.elapsed >= Duration::from_millis(2));
+		assert!(r.elapsed < Duration::from_secs(5));
+	}
+
+	#[test]
+	fn request_logged() {
+		let dir = env::temp_dir().join("request_logged");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("request.log");
+
+		// From two threads, each by a handle of its own.
+		let (requests, queue) = channel(100);
+		let log = logger(&path);
+		let writer = thread::spawn(move || queue.write(log, |told| panic!("{}", told)));
+		let other = requests.clone();
+		let sender = thread::spawn(move || {
+			for _ in 0..20 {
+				other.log(request(1));
+			}
+		});
+		for _ in 0..20 {
+			requests.log(request(0));
+		}
+		sender.join().unwrap();
+		// With no thread left to hand requests over, it is done.
+		drop(requests);
+		writer.join().unwrap();
+
+		let lines = lines(&path);
+		assert_eq!(lines.len(), 40);
+		for thread in 0..2 {
+			let line = format!("10.0.0.7:3737 HELLO 54 -> none 0us thread={}", thread);
+			assert_eq!(lines.iter().filter(|l| **l == line).count(), 20);
+		}
+		// Each line has the time it was written before it.
+		let s = fs::read_to_string(&path).unwrap();
+		assert!(s.lines().all(|line| line.starts_with('[')));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn request_dropped() {
+		let dir = env::temp_dir().join("request_dropped");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("request.log");
+
+		// No thread writes yet, and there is room for three: the fourth
+		// and those after it are not kept, and nothing waits for room.
+		let (requests, queue) = channel(3);
+		for thread in 0..10 {
+			requests.log(request(thread));
+		}
+		drop(requests);
+		let mut told = Vec::new();
+		queue.write(logger(&path), |line| told.push(line));
+		// The first three, and how many there were no room for.
+		let found = lines(&path);
+		assert_eq!(found.len(), 4);
+		assert!(found[0].ends_with(" thread=0"));
+		assert_eq!(found[1], "7 requests not logged");
+		assert!(found[2].ends_with(" thread=1"));
+		assert!(found[3].ends_with(" thread=2"));
+		// And it is told of, once.
+		assert_eq!(told, ["Request log queue was full: 7 requests not logged"]);
+
+		// One, and none.
+		let path = dir.join("one.log");
+		let (requests, queue) = channel(1);
+		requests.log(request(0));
+		requests.log(request(1));
+		drop(requests);
+		let mut told = Vec::new();
+		queue.write(logger(&path), |line| told.push(line));
+		assert_eq!(lines(&path)[1], "1 request not logged");
+		assert_eq!(lines(&path).len(), 2);
+		assert_eq!(told, ["Request log queue was full: 1 request not logged"]);
+
+		let path = dir.join("none.log");
+		let (requests, queue) = channel(5);
+		requests.log(request(0));
+		drop(requests);
+		let mut told = Vec::new();
+		queue.write(logger(&path), |line| told.push(line));
+		assert_eq!(lines(&path).len(), 1);
+		assert_eq!(told, Vec::<String>::new());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn request_log_fails() {
+		// A request log that cannot be written is told of, once, and the
+		// requests go on being taken. When it can be written again, that
+		// is told of too, with how many requests were not logged.
+		let dir = env::temp_dir().join("request_log_fails");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		// The directory of the log is not there.
+		let path = dir.join("missing").join("request.log");
+		let (requests, queue) = channel(100);
+		let log = logger(&path);
+		let (tell, told) = mpsc::channel();
+		let writer = thread::spawn(move || queue.write(log, |line| tell.send(line).unwrap()));
+		let wait = Duration::from_secs(5);
+
+		for thread in 0..3 {
+			requests.log(request(thread));
+		}
+		let first = told.recv_timeout(wait).unwrap();
+		assert!(
+			first.starts_with("Request log cannot be written: "),
+			"{}",
+			first
+		);
+
+		// Now it is.
+		fs::create_dir_all(dir.join("missing")).unwrap();
+		requests.log(request(3));
+		let second = told.recv_timeout(wait).unwrap();
+		assert_eq!(
+			second,
+			"Request log is written again: 3 requests not logged"
+		);
+		requests.log(request(4));
+		drop(requests);
+		writer.join().unwrap();
+		// Nothing more was told.
+		assert!(told.try_recv().is_err());
+
+		let found = lines(&path);
+		assert_eq!(found.len(), 3);
+		assert!(found[0].ends_with(" thread=3"));
+		assert_eq!(found[1], "3 requests not logged");
+		assert!(found[2].ends_with(" thread=4"));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn request_full_told() {
+		// That there was no room is told of at once, and then, while
+		// there goes on being none, no more than once a second.
+		let start = Instant::now();
+		let at = |millis: u64| start + Duration::from_millis(millis);
+		let mut full = Full::default();
+		assert_eq!(full.note(0, at(0)), None);
+		assert_eq!(full.note(3, at(10)), Some(3));
+		assert_eq!(full.note(5, at(20)), None);
+		assert_eq!(full.note(0, at(500)), None);
+		assert_eq!(full.note(2, at(1009)), None);
+		// A second after the last time, all that came since.
+		assert_eq!(full.note(1, at(1010)), Some(8));
+		assert_eq!(full.note(0, at(5000)), None);
+		// Long after, at once again.
+		assert_eq!(full.note(4, at(9000)), Some(4));
+		assert_eq!(full.note(4, at(9001)), None);
+		// What waits is told of when a second has gone by, with no more
+		// to add to it.
+		assert_eq!(full.note(0, at(10_000)), Some(4));
+	}
+}

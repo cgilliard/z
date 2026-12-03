@@ -1,14 +1,19 @@
 use crate::config::NodeConfig;
 use crate::display;
 use crate::error::Error;
+use crate::heap;
 use crate::logger::{Config, Logger};
 use crate::message::{self, Id, Message};
 use crate::peers::{self, Peer, Peers};
 use crate::random;
+use crate::request::{self, Proved, Request, Requests};
+use crate::stats::{self, Gauges, Schedule, Stats};
 use crate::store::Store;
+use std::io::Write;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -28,7 +33,77 @@ pub struct Server {
 	data_path: PathBuf,
 	/// The main log, once the server is started. The threads of the server
 	/// share it, each by a logger of its own.
-	main_log: Option<Logger>,
+	main_log: Option<MainLog>,
+}
+
+/// The main log, as the server writes to it. What the node tells of
+/// itself goes to the file of the log alone. What it logs of each
+/// datagram, where `debug` is set, goes to the standard error as well.
+///
+/// A line that cannot be written to the file is no error of the node,
+/// which goes on: it is told of on the standard error, once, and so is
+/// the log being written again.
+struct MainLog {
+	log: Logger,
+	path: PathBuf,
+	/// Whether the last line could not be written, by any of the loggers
+	/// that share the log.
+	failing: Arc<AtomicBool>,
+}
+
+impl MainLog {
+	fn new(config: Config) -> Self {
+		Self {
+			path: config.path.clone(),
+			log: Logger::logger(config),
+			failing: Arc::new(AtomicBool::new(false)),
+		}
+	}
+
+	/// Another logger to the same file, for another thread.
+	fn share(&self) -> Result<Self, Error> {
+		Ok(Self {
+			log: self.log.share()?,
+			path: self.path.clone(),
+			failing: Arc::clone(&self.failing),
+		})
+	}
+
+	/// Writes `msg` to the log, with the time.
+	fn log(&mut self, msg: &str) {
+		let written = self.log.log(msg);
+		self.told(written);
+	}
+
+	/// Writes `msg` to the log, as it is.
+	fn log_no_header(&mut self, msg: &str) {
+		let written = self.log.log_no_header(msg);
+		self.told(written);
+	}
+
+	/// Writes `msg` to the log and to the standard error, with the time.
+	fn log_all(&mut self, msg: &str) {
+		let written = self.log.log_all(msg);
+		self.told(written);
+	}
+
+	/// Tells on the standard error of a line that could not be written,
+	/// if the one before it could, and of one that could, if the one
+	/// before it could not.
+	fn told(&self, written: Result<(), Error>) {
+		let path = self.path.display();
+		let told = match written {
+			Err(err) if !self.failing.swap(true, Ordering::Relaxed) => {
+				format!("tabminer: cannot write to the main log '{}': {}", path, err)
+			}
+			Ok(()) if self.failing.swap(false, Ordering::Relaxed) => {
+				format!("tabminer: the main log '{}' is written again", path)
+			}
+			_ => return,
+		};
+		// And if that cannot be written either, there is no more to do.
+		let _ = writeln!(std::io::stderr(), "{}", told);
+	}
 }
 
 /// What a server that is open has to run with.
@@ -84,28 +159,30 @@ impl Server {
 	/// listener, a UDP socket at the address and port of the
 	/// configuration, and the store.
 	fn open(&mut self) -> Result<Opened, Error> {
-		let mut main_log = Logger::logger(Config {
+		let main_log = Config {
 			path: self.config.main_log_path(&self.logs_path),
 			max_age: self.config.main_log_max_age,
 			max_size: self.config.main_log_max_size,
 			// The threads of the server all write to it.
 			sync: true,
-		});
-		main_log.log_all("Server is starting up...")?;
+		};
+		let mut main_log = MainLog::new(main_log);
+		main_log.log("Server is starting up...");
 		// The store first: the id of the node, which is in it, is written
 		// with the configuration.
 		let mut store = Store::open(&self.data_path.join(STORE_FILE))?;
 		let id = peers::node_id(&mut store)?;
-		main_log.log_all_no_header(SPACER)?;
-		self.log_config(&mut main_log, &id)?;
-		main_log.log_all_no_header(SPACER)?;
+		main_log.log_no_header(SPACER);
+		self.log_config(&mut main_log, &id);
+		main_log.log_no_header(SPACER);
 		let addr = self.config.listener;
 		let listener = UdpSocket::bind(addr).map_err(|err| Error::Listen(addr, err))?;
 		let known = peers::load(&store)?;
-		let known = known.into_iter().map(|(addr, _)| addr).collect();
+		let known: Vec<SocketAddr> = known.into_iter().map(|(addr, _)| addr).collect();
 		// The cookies of this run are good for this run alone.
 		let peers = Peers::new(id, random::bytes()?);
-		main_log.log_all("Server is ready!")?;
+		peers.know(&known);
+		main_log.log("Server is ready!");
 		self.main_log = Some(main_log);
 		Ok(Opened {
 			listener,
@@ -138,19 +215,69 @@ impl Server {
 			.spawn(move || {
 				let _ = writer_stopped.send(write(store, queue));
 			})?;
-		let link = |name: String| -> Result<Listener, Error> {
+		// And so is the request log another's: the threads that listen
+		// hand it each request when it is done with, and do not wait.
+		let (requests, queue) = request::channel(self.config.request_log_queue);
+		let request_log = Logger::logger(Config {
+			path: self.config.request_log_path(&self.logs_path),
+			max_age: self.config.request_log_max_age,
+			max_size: self.config.request_log_max_size,
+			// The one thread writes to it.
+			sync: false,
+		});
+		// What it cannot write, it tells of in the main log.
+		let mut main_log = self.main_log.as_ref().map(MainLog::share).transpose()?;
+		thread::Builder::new()
+			.name(String::from("request-log"))
+			.spawn(move || {
+				queue.write(request_log, |told| {
+					if let Some(log) = &mut main_log {
+						log.log(&told);
+					}
+				});
+			})?;
+		// And the log of statistics a third's, which wakes to write a
+		// line of what the others have counted.
+		let counted = Arc::new(Stats::default());
+		let stat_log = Logger::logger(Config {
+			path: self.config.stat_log_path(&self.logs_path),
+			max_age: self.config.stat_log_max_age,
+			max_size: self.config.stat_log_max_size,
+			sync: false,
+		});
+		let (stat_stats, stat_peers) = (Arc::clone(&counted), Arc::clone(&peers));
+		let mut main_log = self.main_log.as_ref().map(MainLog::share).transpose()?;
+		thread::Builder::new()
+			.name(String::from("stat-log"))
+			.spawn(move || {
+				let gauges = || Gauges {
+					heap: heap::current() as u64,
+					peak_heap: heap::peak() as u64,
+					peers: stat_peers.known_len() as u64,
+					peers_live: stat_peers.len() as u64,
+				};
+				stats::write(stat_log, &stat_stats, gauges, Schedule::default(), |told| {
+					if let Some(log) = &mut main_log {
+						log.log(&told);
+					}
+				});
+			})?;
+		let link = |name: String, thread: usize| -> Result<Listener, Error> {
 			Ok(Listener {
 				name,
+				thread,
+				stats: Arc::clone(&counted),
+				requests: requests.clone(),
 				socket: Arc::clone(&listener),
 				peers: Arc::clone(&peers),
 				updates: updates.clone(),
 				// Each thread has a logger of its own to the main log.
-				main_log: self.main_log.as_ref().map(Logger::share).transpose()?,
+				main_log: self.main_log.as_ref().map(MainLog::share).transpose()?,
 				debug: self.config.debug,
 			})
 		};
 		for thread in 0..self.config.threads {
-			let listener = link(format!("thread {}", thread))?;
+			let listener = link(format!("thread {}", thread), thread)?;
 			let stopped = stopped.clone();
 			thread::Builder::new()
 				.name(format!("listener-{}", thread))
@@ -159,12 +286,12 @@ impl Server {
 				})?;
 		}
 		// The answers, when they come, are taken by the threads above.
-		let mut main = link(String::from("main"))?;
+		let mut main = link(String::from("main"), self.config.threads)?;
 		let mut greeted: Vec<SocketAddr> = Vec::new();
 		for addr in self.config.peers.iter().chain(&known) {
 			let addr = message::canonical(*addr);
 			if !greeted.contains(&addr) {
-				main.send(addr, &peers.hello(&addr, now()))?;
+				main.send(addr, &peers.hello(&addr, now()));
 				greeted.push(addr);
 			}
 		}
@@ -205,6 +332,10 @@ impl Server {
 			("request_log", quoted(&c.request_log_path(dir))),
 			("request_log_max_age", max_age(c.request_log_max_age)),
 			("request_log_max_size", max_size(c.request_log_max_size)),
+			(
+				"request_log_queue",
+				display::commas(c.request_log_queue as u64),
+			),
 			("listener", c.listener.to_string()),
 			("threads", display::commas(c.threads as u64)),
 			("peers", peers),
@@ -214,9 +345,9 @@ impl Server {
 		]
 	}
 
-	/// Writes the configuration to `log` and to the standard error, a
+	/// Writes the configuration to `log`, a
 	/// setting to a line, with the values in one column.
-	fn log_config(&self, log: &mut Logger, id: &Id) -> Result<(), Error> {
+	fn log_config(&self, log: &mut MainLog, id: &Id) {
 		let settings = self.settings(id);
 		// The longest name and its colon set where the values begin.
 		let width = settings
@@ -227,9 +358,8 @@ impl Server {
 			+ 1;
 		for (name, value) in &settings {
 			let name = format!("{}:", name);
-			log.log_all(&format!("{:<width$} {}", name, value))?;
+			log.log(&format!("{:<width$} {}", name, value));
 		}
-		Ok(())
 	}
 
 	/// The configuration this server runs by.
@@ -273,14 +403,21 @@ fn write(mut store: Store, updates: Receiver<Update>) -> Result<(), Error> {
 
 /// What a thread has to take datagrams from the socket and to send them.
 struct Listener {
-	/// What the thread is called in the log.
+	/// What the thread is called in the main log.
 	name: String,
+	/// The number of the thread, as the request log has it.
+	thread: usize,
 	socket: Arc<UdpSocket>,
 	peers: Arc<Peers>,
 	/// Where what is to be put in the store is sent.
 	updates: Sender<Update>,
-	main_log: Option<Logger>,
-	/// Whether each datagram that is received or sent is logged.
+	/// Where each request is handed to be logged when it is done with.
+	requests: Requests,
+	/// Where what the thread does is counted.
+	stats: Arc<Stats>,
+	main_log: Option<MainLog>,
+	/// Whether each datagram that is received or sent is logged in the
+	/// main log, and so on the standard error.
 	debug: bool,
 }
 
@@ -295,25 +432,46 @@ impl Listener {
 	}
 
 	/// Waits on the socket for one datagram, which is read into
-	/// `datagram`, and does what the message in it calls for.
+	/// `datagram`, does what the message in it calls for, and hands the
+	/// request that it was to the request log.
 	fn receive_one(&mut self, datagram: &mut [u8]) -> Result<(), Error> {
 		let (len, from) = self.socket.recv_from(datagram)?;
+		self.stats.packet();
 		let from = message::canonical(from);
-		let message = match Message::decode(&datagram[..len]) {
+		let mut request = Request::new(self.thread, from, len);
+		self.take(&mut request, &datagram[..len]);
+		request.done();
+		// Counted whether or not there is room for it to be logged.
+		self.stats.request(request.elapsed);
+		self.requests.log(request);
+		Ok(())
+	}
+
+	/// Does what the datagram `bytes` calls for, and notes on `request`,
+	/// which is the request for it, what it was and what was done.
+	fn take(&mut self, request: &mut Request, bytes: &[u8]) {
+		let from = request.from;
+		let message = match Message::decode(bytes) {
 			Ok(message) => message,
 			Err(why) => {
-				let bytes = display::commas(len as u64);
-				return self.log_debug(|| {
-					format!("{} bytes from {}: not a message: {}", bytes, from, why)
-				});
+				request.kind = Err(why);
+				let bytes = display::commas(bytes.len() as u64);
+				self.log_debug(|| format!("{} bytes from {}: not a message: {}", bytes, from, why));
+				return;
 			}
 		};
-		self.log_debug(|| format!("{} from {}", message.name(), from))?;
+		request.kind = Ok(message.name());
+		self.log_debug(|| format!("{} from {}", message.name(), from));
 		let outcome = self.peers.handle(from, message, now());
 		if let Some(confirmed) = outcome.confirmed {
+			request.proved = Some(if confirmed.new {
+				Proved::New
+			} else {
+				Proved::Seen
+			});
 			if let (true, Some(log)) = (confirmed.new, &mut self.main_log) {
 				let id = display::hex(&confirmed.peer.id[..8]);
-				log.log_all(&format!("Peer {} connected: node {}", confirmed.addr, id))?;
+				log.log(&format!("Peer {} connected: node {}", confirmed.addr, id));
 			}
 			// With no thread that writes, the node is stopping.
 			let _ = self
@@ -321,30 +479,34 @@ impl Listener {
 				.send(Update::Peer(confirmed.addr, confirmed.peer));
 		}
 		for (to, message) in &outcome.send {
-			self.send(*to, message)?;
+			if let Some(bytes) = self.send(*to, message) {
+				request.replied(message.name(), bytes);
+			}
 		}
-		Ok(())
 	}
 
-	/// Sends `message` to the node at `to`. That it cannot be sent there
-	/// is no error of this node: it is logged, where `debug` is set, and
-	/// no more.
-	fn send(&mut self, to: SocketAddr, message: &Message) -> Result<(), Error> {
+	/// Sends `message` to the node at `to`, and returns how many bytes
+	/// were sent. That it cannot be sent there is no error of this node:
+	/// it is logged, where `debug` is set, and nothing is returned.
+	fn send(&mut self, to: SocketAddr, message: &Message) -> Option<usize> {
 		match self.socket.send_to(&message.encode(), to) {
-			Ok(_) => self.log_debug(|| format!("{} to {}", message.name(), to)),
+			Ok(bytes) => {
+				self.log_debug(|| format!("{} to {}", message.name(), to));
+				Some(bytes)
+			}
 			Err(err) => {
-				self.log_debug(|| format!("{} to {} not sent: {}", message.name(), to, err))
+				self.log_debug(|| format!("{} to {} not sent: {}", message.name(), to, err));
+				None
 			}
 		}
 	}
 
 	/// Where `debug` is set, writes the line that `text` makes to the
 	/// main log, after the name of the thread.
-	fn log_debug(&mut self, text: impl FnOnce() -> String) -> Result<(), Error> {
+	fn log_debug(&mut self, text: impl FnOnce() -> String) {
 		if let (true, Some(log)) = (self.debug, &mut self.main_log) {
-			log.log_all(&format!("{}: {}", self.name, text()))?;
+			log.log_all(&format!("{}: {}", self.name, text()));
 		}
-		Ok(())
 	}
 }
 
@@ -353,14 +515,18 @@ mod test {
 	use crate::config::NodeConfig;
 	use crate::display;
 	use crate::error::Error;
+	use crate::logger::Config;
 	use crate::message::Message;
 	use crate::peers::Peers;
 	use crate::peers::{self, Peer};
-	use crate::server::{Listener, Server, Update, write};
+	use crate::request;
+	use crate::server::{Listener, MainLog, Server, Update, write};
+	use crate::stats::Stats;
 	use crate::store::Store;
 	use std::net::{SocketAddr, UdpSocket};
 	use std::path::{Path, PathBuf};
 	use std::sync::Arc;
+	use std::sync::atomic::Ordering;
 	use std::sync::mpsc;
 	use std::thread::{self, sleep};
 	use std::time::{Duration, Instant};
@@ -464,17 +630,17 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 21);
+		assert_eq!(lines.len(), 22);
 		assert!(lines[0].ends_with("] Server is starting up..."));
 		let id = display::hex(opened.peers.id());
 		assert_eq!(id.len(), 64);
 		// The first half of the id of the node is with the configuration.
 		assert!(lines[2].ends_with(&format!("] node_id:              {}", &id[..32])));
-		assert!(lines[20].ends_with("] Server is ready!"));
+		assert!(lines[21].ends_with("] Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[19], "-".repeat(100));
+		assert_eq!(lines[20], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -497,6 +663,7 @@ mod test {
 		assert!(has(String::from("] main_log_max_size:    976.56 KiB")));
 		assert!(has(String::from("] request_log_max_age:  none")));
 		assert!(has(String::from("] request_log_max_size: none")));
+		assert!(has(String::from("] request_log_queue:    8,192")));
 		assert!(has(String::from("] stat_log_max_age:     1 hr")));
 		assert!(has(String::from("] stat_log_max_size:    1 MiB")));
 		assert!(has(String::from("] no_mine:              true")));
@@ -504,7 +671,7 @@ mod test {
 		assert!(has(String::from("] threads:              3")));
 		assert!(has(String::from("] peers:                none")));
 		// After a header of 26 bytes and a name padded to 21, with a space.
-		for line in &lines[2..19] {
+		for line in &lines[2..20] {
 			assert_eq!(line.as_bytes()[47], b' ');
 			assert_ne!(line.as_bytes()[48], b' ');
 		}
@@ -647,8 +814,12 @@ mod test {
 		// so that each is known to be taken when the log is looked at.
 		// Without `debug`, nothing is logged for them.
 		let (updates, _queue) = mpsc::channel();
+		let (requests, _requests_queue) = request::channel(100);
 		let mut listener = Listener {
 			name: String::from("thread 7"),
+			thread: 7,
+			requests,
+			stats: Arc::new(Stats::default()),
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
@@ -834,6 +1005,252 @@ mod test {
 		// A hundred peers, and the id of no node: this store was never
 		// a server's.
 		assert_eq!(store.verify().unwrap().keys, 100);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// The lines of the request log in `dir`, each without its header.
+	fn requests(dir: &Path) -> Vec<String> {
+		let s = fs::read_to_string(dir.join("request.log")).unwrap_or_default();
+		s.lines()
+			.filter_map(|line| line.split_once("] "))
+			.map(|(_, rest)| String::from(rest))
+			.collect()
+	}
+
+	#[test]
+	fn server_request_log() {
+		// Every datagram that comes in is a line of the request log,
+		// whether it is a message or not, and with no `debug`.
+		let dir = fresh("server_request_log");
+		let (_server, running, addr) = node(&dir, &[]);
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender
+			.set_read_timeout(Some(Duration::from_secs(5)))
+			.unwrap();
+		let from = sender.local_addr().unwrap();
+		let mut datagram = [0u8; 100];
+
+		sender.send_to(b"hello", addr).unwrap();
+		assert!(wait(|| requests(&dir).len() == 1));
+		let hello = Message::Hello {
+			id: [9; 32],
+			cookie: [8; 16],
+		};
+		sender.send_to(&hello.encode(), addr).unwrap();
+		let (len, _) = sender.recv_from(&mut datagram).unwrap();
+		let Message::HelloAck { cookie, .. } = Message::decode(&datagram[..len]).unwrap() else {
+			panic!("not a HELLO_ACK");
+		};
+		assert!(wait(|| requests(&dir).len() == 2));
+		let get = Message::GetPeers {
+			id: [9; 32],
+			echo: cookie,
+		};
+		// One at a time: two threads listen, and the lines are in the
+		// order that the requests were done with.
+		sender.send_to(&get.encode(), addr).unwrap();
+		assert!(wait(|| requests(&dir).len() == 3));
+		sender.send_to(&get.encode(), addr).unwrap();
+		assert!(wait(|| requests(&dir).len() == 4));
+		assert_eq!(running.peers.len(), 1);
+
+		// `127.0.0.1:40000 HELLO 54 -> HELLO_ACK 70 12us thread=0`, but
+		// for the time it took and the thread that took it.
+		let lines: Vec<String> = requests(&dir)
+			.iter()
+			.map(|line| {
+				let (before, after) = line.split_once("us thread=").unwrap();
+				let (before, micros) = before.rsplit_once(' ').unwrap();
+				assert!(micros.replace(',', "").parse::<u64>().is_ok(), "{}", line);
+				let (thread, after) = after.split_at(1);
+				assert!(thread.parse::<usize>().unwrap() < 2, "{}", line);
+				format!("{}{}", before, after)
+			})
+			.collect();
+		assert_eq!(
+			lines,
+			[
+				format!("{} invalid(too short) 5 -> none", from),
+				format!("{} HELLO 54 -> HELLO_ACK 70", from),
+				format!("{} GET_PEERS 54 -> PEERS 7 peer=new", from),
+				format!("{} GET_PEERS 54 -> PEERS 7 peer=seen", from),
+			]
+		);
+		// None of it is in the main log.
+		assert!(datagrams(&dir.join("main.log")).is_empty());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_main_log_fails() {
+		// A main log that cannot be written does not stop the node, nor
+		// keep it from starting.
+		let dir = fresh("server_main_log_fails");
+		let logs = dir.join("missing");
+		let config = Config {
+			path: logs.join("main.log"),
+			max_age: 0,
+			max_size: 0,
+			sync: true,
+		};
+		let mut log = MainLog::new(config);
+		let mut shared = log.share().unwrap();
+		assert!(!log.failing.load(Ordering::Relaxed));
+		log.log("lost");
+		log.log_no_header("lost");
+		// That it could not be written is known to all that share it.
+		assert!(shared.failing.load(Ordering::Relaxed));
+		shared.log("lost");
+		assert!(!logs.exists());
+		// Once it can be, it is.
+		fs::create_dir_all(&logs).unwrap();
+		shared.log("kept");
+		assert!(!log.failing.load(Ordering::Relaxed));
+		log.log_no_header("and this");
+		let s = fs::read_to_string(logs.join("main.log")).unwrap();
+		let lines: Vec<&str> = s.lines().collect();
+		assert_eq!(lines.len(), 2);
+		assert!(lines[0].ends_with("] kept"));
+		assert_eq!(lines[1], "and this");
+
+		// A server whose main log has no directory to be in starts, and
+		// answers.
+		let mut config = local();
+		config.main_log = Some(dir.join("nowhere").join("main.log"));
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		let (stopped, _peers) = server.run(opened).unwrap();
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender
+			.set_read_timeout(Some(Duration::from_secs(5)))
+			.unwrap();
+		let hello = Message::Hello {
+			id: [9; 32],
+			cookie: [8; 16],
+		};
+		let mut datagram = [0u8; 100];
+		for _ in 0..3 {
+			sender.send_to(&hello.encode(), addr).unwrap();
+			let (len, _) = sender.recv_from(&mut datagram).unwrap();
+			assert_eq!(
+				Message::decode(&datagram[..len]).unwrap().name(),
+				"HELLO_ACK"
+			);
+		}
+		assert!(stopped.try_recv().is_err());
+		assert!(!dir.join("nowhere").exists());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_request_log_fails() {
+		// A request log that cannot be written does not stop the node:
+		// it is told of in the main log, once, and requests are answered.
+		let dir = fresh("server_request_log_fails");
+		let mut config = local();
+		config.request_log = Some(dir.join("nowhere").join("request.log"));
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		let (stopped, _peers) = server.run(opened).unwrap();
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender
+			.set_read_timeout(Some(Duration::from_secs(5)))
+			.unwrap();
+		let hello = Message::Hello {
+			id: [9; 32],
+			cookie: [8; 16],
+		};
+		let mut datagram = [0u8; 100];
+		for _ in 0..5 {
+			sender.send_to(&hello.encode(), addr).unwrap();
+			let (len, _) = sender.recv_from(&mut datagram).unwrap();
+			assert_eq!(
+				Message::decode(&datagram[..len]).unwrap().name(),
+				"HELLO_ACK"
+			);
+		}
+		let told = |text: &str| {
+			let s = fs::read_to_string(dir.join("main.log")).unwrap();
+			s.lines().filter(|line| line.contains(text)).count()
+		};
+		assert!(wait(|| told("] Request log cannot be written: ") == 1));
+
+		// When it can be written, that is told of too.
+		fs::create_dir_all(dir.join("nowhere")).unwrap();
+		sender.send_to(&hello.encode(), addr).unwrap();
+		assert!(wait(|| told(
+			"] Request log is written again: 5 requests not logged"
+		) == 1));
+		assert_eq!(told("] Request log cannot be written: "), 1);
+		assert!(stopped.try_recv().is_err());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_stat_log() {
+		// A node that runs has a log of statistics, which begins with
+		// the names of the columns and a line for what there is so far.
+		let dir = fresh("server_stat_log");
+		let (_server, _running, _addr) = node(&dir, &["127.0.0.1:9".parse().unwrap()]);
+		let log = dir.join("stat.log");
+		let lines = || -> Vec<String> {
+			let s = fs::read_to_string(&log).unwrap_or_default();
+			s.lines().map(String::from).collect()
+		};
+		assert!(wait(|| lines().len() == 3));
+		let lines = lines();
+		assert_eq!(
+			lines[0],
+			"Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_HeapMB_PeakHeapMB_Peers_PeersLive"
+		);
+		// Nothing has come in, and there are no peers.
+		assert!(lines[1].starts_with('['));
+		let values: Vec<&str> = lines[1][26..].split_whitespace().collect();
+		assert_eq!(values.len(), 7);
+		assert_eq!(values[..3], ["0", "0", "-"]);
+		assert_eq!(values[5..], ["0", "0"]);
+		assert_eq!(lines[2], "-".repeat(96));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_counts() {
+		// Each datagram that is taken is counted, and how long it took.
+		let dir = fresh("server_counts");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		opened
+			.listener
+			.set_read_timeout(Some(Duration::from_secs(5)))
+			.unwrap();
+		let (updates, _queue) = mpsc::channel();
+		// With room for one request to wait to be logged.
+		let (requests, _requests_queue) = request::channel(1);
+		let stats = Arc::new(Stats::default());
+		let mut listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::clone(&stats),
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: None,
+			debug: false,
+		};
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let mut datagram = [0u8; 100];
+		for _ in 0..10 {
+			sender.send_to(b"hello", addr).unwrap();
+			listener.receive_one(&mut datagram).unwrap();
+		}
+		// All ten, though nine of them were not logged.
+		let counts = stats.counts();
+		assert_eq!((counts.packets, counts.requests), (10, 10));
+		assert!(counts.latency < 5_000_000);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }
