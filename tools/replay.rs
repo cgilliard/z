@@ -1,5 +1,7 @@
-//! `tabreplay`: sends the requests of a request log to a node, each at
-//! the time it has in the log, to see how the node bears the load.
+//! `tabreplay`: sends the requests of a request log to a node, one
+//! after another as fast as they can be sent, to see how the node bears
+//! the load. When they were sent to the node that wrote the log is not
+//! kept to.
 //!
 //! The requests are sent from a few sockets, each of which is one peer
 //! to the node: every address in the log is given to one of them, and
@@ -23,7 +25,6 @@ use std::io::{ErrorKind, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::process::ExitCode;
-use std::thread;
 use std::time::{Duration, Instant};
 use tabminer::blake3;
 use tabminer::display;
@@ -37,13 +38,12 @@ const GREETING_WAIT: Duration = Duration::from_secs(1);
 const USAGE: &str = "\
 Usage: tabreplay <request.log> <addr:port> [OPTIONS]
 
-Sends the requests of a request log to the node at <addr:port>, each at
-the time it has in the log.
+Sends the requests of a request log to the node at <addr:port>, as fast
+as they can be sent.
 
 Options:
   --connections <n>  Sockets to send from, each one a peer to the node [default: 2]
-  --speed <x>        How many times faster than the log to send [default: 1]
-  --loop             Start again at the end of the log, until stopped
+  --loop <n>         How many times to send the whole log [default: 1]
   --keep-ids         Send the node ids the log has, not one to a socket
   --keep-peers       Send the addresses that PEERS messages have in the log
   -h, --help         Print help
@@ -55,8 +55,8 @@ struct Options {
 	log: PathBuf,
 	target: SocketAddr,
 	connections: usize,
-	speed: f64,
-	looping: bool,
+	/// How many times the whole log is sent.
+	passes: u64,
 	keep_ids: bool,
 	keep_peers: bool,
 }
@@ -77,8 +77,8 @@ impl Options {
 		let wrong = |why: String| NoOptions::Wrong(why);
 		let mut places = Vec::new();
 		let mut connections = 2;
-		let mut speed = 1.0;
-		let (mut looping, mut keep_ids, mut keep_peers) = (false, false, false);
+		let mut passes = 1;
+		let (mut keep_ids, mut keep_peers) = (false, false);
 		while let Some(arg) = args.next() {
 			let mut value = |flag: &str| {
 				args.next()
@@ -98,14 +98,13 @@ impl Options {
 						}
 					};
 				}
-				"--speed" => {
-					let given = value("--speed")?;
-					speed = match given.parse::<f64>() {
-						Ok(x) if x.is_finite() && x > 0.0 => x,
-						_ => return Err(wrong(format!("invalid value '{}' for --speed", given))),
+				"--loop" => {
+					let given = value("--loop")?;
+					passes = match given.parse() {
+						Ok(n) if n > 0 => n,
+						_ => return Err(wrong(format!("invalid value '{}' for --loop", given))),
 					};
 				}
-				"--loop" => looping = true,
 				"--keep-ids" => keep_ids = true,
 				"--keep-peers" => keep_peers = true,
 				flag if flag.starts_with('-') => {
@@ -126,8 +125,7 @@ impl Options {
 			log: PathBuf::from(log),
 			target,
 			connections,
-			speed,
-			looping,
+			passes,
 			keep_ids,
 			keep_peers,
 		})
@@ -137,9 +135,6 @@ impl Options {
 /// One request of the log.
 #[derive(Clone, Debug, PartialEq)]
 struct Event {
-	/// When its line was written, in milliseconds since the start of
-	/// 1970.
-	at: u64,
 	/// Where it came from.
 	from: SocketAddr,
 	/// The kind of message it was, as the log names it: `invalid` for
@@ -197,7 +192,8 @@ fn unhex(hex: &str) -> Option<Vec<u8>> {
 /// [2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0 data=5441
 /// ```
 fn event(line: &str) -> Option<Event> {
-	let (at, rest) = stamp(line)?;
+	// When it was written is not kept: only that it is a line of a log.
+	let (_, rest) = stamp(line)?;
 	let (request, done) = rest.split_once(" -> ")?;
 	let (from, request) = request.split_once(' ')?;
 	let (kind, len) = request.rsplit_once(' ')?;
@@ -210,7 +206,6 @@ fn event(line: &str) -> Option<Event> {
 		None => None,
 	};
 	Some(Event {
-		at,
 		from: from.parse().ok()?,
 		kind: String::from(kind),
 		len: len.replace(',', "").parse().ok()?,
@@ -438,7 +433,7 @@ impl Connection {
 	}
 }
 
-/// What was done in one pass over the log.
+/// What was done in all the passes over the log.
 #[derive(Debug, Default, PartialEq)]
 struct Tally {
 	/// How many datagrams were sent, by the kind of message.
@@ -449,22 +444,10 @@ struct Tally {
 	replies: u64,
 }
 
-/// How long after the first request of a log the one written at `at` is
-/// sent, where the first was written at `first`, at `speed` times the
-/// speed of the log.
-fn due(first: u64, at: u64, speed: f64) -> Duration {
-	Duration::from_secs_f64(at.saturating_sub(first) as f64 / 1000.0 / speed)
-}
-
 /// Sends each of `events` to the node from the one of `connections`
-/// that it falls to, at the time it is due.
-fn pass(events: &[Event], connections: &mut [Connection], options: &Options) -> Tally {
-	let mut tally = Tally::default();
-	let started = Instant::now();
-	let first = events.first().map_or(0, |event| event.at);
+/// that it falls to, one after another without waiting.
+fn pass(events: &[Event], connections: &mut [Connection], options: &Options, tally: &mut Tally) {
 	for event in events {
-		let at = started + due(first, event.at, options.speed);
-		thread::sleep(at.saturating_duration_since(Instant::now()));
 		let connection = &mut connections[connection(&event.from, options.connections)];
 		tally.replies += connection.drain(&options.target);
 		let datagram = connection.sender.datagram(event);
@@ -473,10 +456,9 @@ fn pass(events: &[Event], connections: &mut [Connection], options: &Options) -> 
 			Err(_) => tally.failed += 1,
 		}
 	}
-	tally
 }
 
-/// What is told of a pass that took `elapsed`.
+/// What is told when all is sent, which took `elapsed`.
 fn summary(tally: &Tally, elapsed: Duration, connections: usize) -> String {
 	let sent: u64 = tally.sent.values().sum();
 	let seconds = elapsed.as_secs_f64();
@@ -485,7 +467,7 @@ fn summary(tally: &Tally, elapsed: Duration, connections: usize) -> String {
 		false => 0,
 	};
 	let mut s = format!(
-		"Sent {} requests in {:.1} sec ({} /sec) from {} sockets\n",
+		"Sent {} requests in {:.3} sec ({} /sec) from {} sockets\n",
 		display::commas(sent),
 		seconds,
 		display::commas(rate),
@@ -536,20 +518,20 @@ fn run(options: &Options, out: &mut impl Write) -> Result<(), String> {
 			options.connections
 		);
 	}
-	loop {
-		let started = Instant::now();
-		let mut tally = pass(&events, &mut connections, options);
-		// What the node sent back to the last of the requests is not
-		// waited for: what is here by now is counted.
-		for connection in &mut connections {
-			tally.replies += connection.drain(&target);
-		}
-		let told = summary(&tally, started.elapsed(), options.connections);
-		let _ = write!(out, "{}", told);
-		if !options.looping {
-			return Ok(());
-		}
+	let mut tally = Tally::default();
+	let started = Instant::now();
+	for _ in 0..options.passes {
+		pass(&events, &mut connections, options, &mut tally);
 	}
+	let elapsed = started.elapsed();
+	// What the node sent back to the last of the requests is not waited
+	// for: what is here by now is counted.
+	for connection in &mut connections {
+		tally.replies += connection.drain(&target);
+	}
+	let told = summary(&tally, elapsed, options.connections);
+	let _ = write!(out, "{}", told);
+	Ok(())
 }
 
 fn main() -> ExitCode {
@@ -577,6 +559,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod test {
 	use super::*;
+	use std::thread;
 	use tabminer::logger::Moment;
 
 	fn options(args: &[&str]) -> Result<Options, NoOptions> {
@@ -602,7 +585,6 @@ mod test {
 
 	fn logged(kind: &str, len: usize, data: Option<Vec<u8>>) -> Event {
 		Event {
-			at: 0,
 			from: "10.0.0.7:3737".parse().unwrap(),
 			kind: String::from(kind),
 			len,
@@ -615,14 +597,13 @@ mod test {
 		let o = options(&["request.log", "127.0.0.1:3737"]).unwrap();
 		assert_eq!(o.log, PathBuf::from("request.log"));
 		assert_eq!(o.target, "127.0.0.1:3737".parse().unwrap());
-		assert_eq!((o.connections, o.speed), (2, 1.0));
-		assert!(!o.looping && !o.keep_ids && !o.keep_peers);
+		assert_eq!(o.connections, 2);
+		assert!(o.passes == 1 && !o.keep_ids && !o.keep_peers);
 
 		let o = options(&[
-			"--speed",
-			"2.5",
 			"a.log",
 			"--loop",
+			"3",
 			"--connections",
 			"7",
 			"[::1]:9",
@@ -632,8 +613,8 @@ mod test {
 		.unwrap();
 		assert_eq!(o.log, PathBuf::from("a.log"));
 		assert_eq!(o.target, "[::1]:9".parse().unwrap());
-		assert_eq!((o.connections, o.speed), (7, 2.5));
-		assert!(o.looping && o.keep_ids && o.keep_peers);
+		assert_eq!(o.connections, 7);
+		assert!(o.passes == 3 && o.keep_ids && o.keep_peers);
 
 		assert_eq!(options(&["--help"]), Err(NoOptions::Help));
 		assert_eq!(options(&["a", "-h", "--bogus"]), Err(NoOptions::Help));
@@ -647,11 +628,12 @@ mod test {
 		assert_eq!(wrong(&["a.log", "1.2.3.4:5", "more"]), places);
 		assert_eq!(wrong(&["a.log", "nowhere"]), "invalid address 'nowhere'");
 		assert_eq!(wrong(&["--bogus"]), "unknown argument '--bogus'");
-		assert_eq!(wrong(&["--speed"]), "--speed needs a value");
+		assert_eq!(wrong(&["--speed", "2"]), "unknown argument '--speed'");
 		assert_eq!(wrong(&["--connections"]), "--connections needs a value");
-		for speed in ["0", "-1", "fast", "inf", "NaN"] {
-			let why = format!("invalid value '{}' for --speed", speed);
-			assert_eq!(wrong(&["--speed", speed]), why);
+		assert_eq!(wrong(&["--loop"]), "--loop needs a value");
+		for passes in ["0", "-1", "ever", "1.5"] {
+			let why = format!("invalid value '{}' for --loop", passes);
+			assert_eq!(wrong(&["--loop", passes]), why);
 		}
 		for connections in ["0", "-1", "many", "1.5"] {
 			let why = format!("invalid value '{}' for --connections", connections);
@@ -710,23 +692,13 @@ mod test {
 
 	#[test]
 	fn replay_event() {
-		let at = stamp("[2026-10-17 19:49:31:471] x").unwrap().0;
 		let line = "[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 54 -> HELLO_ACK 70 12us thread=0";
-		assert_eq!(
-			event(line),
-			Some(Event {
-				at,
-				..logged("HELLO", 54, None)
-			})
-		);
+		assert_eq!(event(line), Some(logged("HELLO", 54, None)));
 		let line = "[2026-10-17 19:49:31:471] 10.0.0.7:3737 invalid(too short) 5 -> none 1us \
 		            thread=3 data=68656c6c6f";
 		assert_eq!(
 			event(line),
-			Some(Event {
-				at,
-				..logged("invalid", 5, Some(b"hello".to_vec()))
-			})
+			Some(logged("invalid", 5, Some(b"hello".to_vec())))
 		);
 		let line = "[2026-10-17 19:49:31:471] [::1]:9 PEERS 1,159 -> HELLO x3 162 31us thread=0 \
 		            peer=seen data=";
@@ -928,16 +900,6 @@ mod test {
 	}
 
 	#[test]
-	fn replay_due() {
-		assert_eq!(due(1000, 1000, 1.0), Duration::ZERO);
-		assert_eq!(due(1000, 3500, 1.0), Duration::from_millis(2500));
-		assert_eq!(due(1000, 3500, 10.0), Duration::from_millis(250));
-		assert_eq!(due(1000, 3000, 0.5), Duration::from_secs(4));
-		// A line that was written before the first is sent at once.
-		assert_eq!(due(1000, 900, 1.0), Duration::ZERO);
-	}
-
-	#[test]
 	fn replay_summary() {
 		let mut tally = Tally::default();
 		tally.sent.insert(String::from("HELLO"), 1500);
@@ -945,7 +907,7 @@ mod test {
 		tally.replies = 1499;
 		assert_eq!(
 			summary(&tally, Duration::from_millis(2500), 2),
-			"Sent 1,502 requests in 2.5 sec (601 /sec) from 2 sockets\n\
+			"Sent 1,502 requests in 2.500 sec (601 /sec) from 2 sockets\n\
 			 \x20 HELLO      1,500\n\
 			 \x20 invalid    2\n\
 			 Datagrams from the node: 1,499\n"
@@ -953,7 +915,7 @@ mod test {
 		tally.failed = 3;
 		assert_eq!(
 			summary(&tally, Duration::ZERO, 1),
-			"Sent 1,502 requests in 0.0 sec (0 /sec) from 1 sockets\n\
+			"Sent 1,502 requests in 0.000 sec (0 /sec) from 1 sockets\n\
 			 \x20 HELLO      1,500\n\
 			 \x20 invalid    2\n\
 			 Could not be sent: 3\n\
@@ -980,8 +942,9 @@ mod test {
 		let listener = thread::spawn(move || {
 			let mut received = Vec::new();
 			let mut datagram = [0u8; 2048];
-			// One HELLO to greet, and the five requests of the log.
-			while received.len() < 6 {
+			// One HELLO to greet, and the five requests of the log,
+			// twice over.
+			while received.len() < 11 {
 				let (len, from) = node.recv_from(&mut datagram).unwrap();
 				let bytes = datagram[..len].to_vec();
 				if let Ok(Message::Hello { cookie, .. }) = Message::decode(&bytes) {
@@ -1017,6 +980,7 @@ mod test {
 
 		let mut options = options(&[log.to_str().unwrap(), &target.to_string()]).unwrap();
 		options.connections = 1;
+		options.passes = 2;
 		let mut out = Vec::new();
 		run(&options, &mut out).unwrap();
 		let out = String::from_utf8(out).unwrap();
@@ -1050,24 +1014,28 @@ mod test {
 			panic!("not PEERS");
 		};
 		assert_eq!(peers.len(), 2);
+		// And all of it again, the log being sent twice.
+		assert_eq!(message(6), Message::Hello { id, cookie });
+		assert_eq!(received[8].1, b"hello");
+		assert_eq!(message(10), message(5));
 
 		let lines: Vec<&str> = out.lines().collect();
 		assert_eq!(
 			lines[0],
 			format!("5 requests in {} (1 other lines)", log.display())
 		);
-		assert!(lines[1].starts_with("Sent 5 requests in 0."), "{}", out);
+		assert!(lines[1].starts_with("Sent 10 requests in 0."), "{}", out);
 		assert!(lines[1].ends_with(" from 1 sockets"), "{}", out);
 		assert_eq!(
 			lines[2..6],
 			[
-				"  GET_PEERS  1",
-				"  HELLO      1",
-				"  PEERS      1",
-				"  PING       1"
+				"  GET_PEERS  2",
+				"  HELLO      2",
+				"  PEERS      2",
+				"  PING       2"
 			]
 		);
-		assert_eq!(lines[6], "  invalid    1");
+		assert_eq!(lines[6], "  invalid    2");
 		assert!(lines[7].starts_with("Datagrams from the node: "), "{}", out);
 		assert_eq!(lines.len(), 8);
 		let _ = std::fs::remove_dir_all(&dir);
@@ -1082,8 +1050,7 @@ mod test {
 			log: log.clone(),
 			target: "127.0.0.1:9".parse().unwrap(),
 			connections: 1,
-			speed: 1.0,
-			looping: false,
+			passes: 1,
 			keep_ids: false,
 			keep_peers: false,
 		};
