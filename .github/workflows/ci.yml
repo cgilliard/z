@@ -35,7 +35,14 @@ jobs:
           - name: macos arm64
             os: macos-15
     steps:
-      - uses: actions/checkout@v4
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
       - name: Toolchain
         run: |
           rustup update stable
@@ -50,7 +57,14 @@ jobs:
     name: format
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
       - name: Toolchain
         run: |
           rustup update stable
@@ -63,7 +77,14 @@ jobs:
     name: coverage
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
       - name: Toolchain
         run: |
           rustup update stable
