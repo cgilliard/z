@@ -1,7 +1,8 @@
 use crate::display;
 use crate::error::Error;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 /// How long a log is written to before it is rotated, when the command
@@ -143,9 +144,72 @@ impl NodeConfig {
 	/// without the name of the program. What is not given keeps its default.
 	/// Where `--help` or `--version` is met, there is no configuration, but
 	/// `Error::Help` or `Error::Version`.
-	pub fn parse(mut args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
+	///
+	/// An argument `@<path>` names a file of configuration. The options of
+	/// the files are taken first, file by file in the order they are named,
+	/// and those of the command line after them, wherever among them the
+	/// files are named: what the command line says overrides the files.
+	pub fn parse(args: impl Iterator<Item = OsString>) -> Result<Self, Error> {
+		let args: Vec<OsString> = args.collect();
+		// The command line is gone over once for the files it names, and so
+		// that what is wrong with it is told before a file is read.
+		let files = Self::default().apply(args.iter().cloned(), true)?;
 		let mut config = Self::default();
+		for file in &files {
+			config.apply_file(file)?;
+		}
+		config.apply(args.into_iter(), true)?;
+		Ok(config)
+	}
+
+	/// Takes the options of the file of configuration at `path`: one to a
+	/// line, a flag and then its value where it has one, as on the command
+	/// line. The value is the rest of the line, and may have spaces in it.
+	/// A line that is empty is passed over, and so is what follows a `#`
+	/// that begins a line or comes after a space.
+	fn apply_file(&mut self, path: &Path) -> Result<(), Error> {
+		let text = std::fs::read_to_string(path)
+			.map_err(|err| Error::ConfigFile(path.to_path_buf(), err))?;
+		for (number, line) in text.lines().enumerate() {
+			let line = uncommented(line).trim();
+			if line.is_empty() {
+				continue;
+			}
+			let option = match line.split_once(char::is_whitespace) {
+				Some((flag, value)) => vec![OsString::from(flag), OsString::from(value.trim())],
+				None => vec![OsString::from(line)],
+			};
+			// A file names no other file, and it is not asked for the help
+			// message or the version.
+			let applied = match self.apply(option.into_iter(), false) {
+				Err(Error::Help | Error::Version) => {
+					let flag = line.split_whitespace().next().unwrap_or(line);
+					Err(Error::UnknownArg(String::from(flag)))
+				}
+				applied => applied,
+			};
+			if let Err(err) = applied {
+				return Err(Error::ConfigLine(path.to_path_buf(), number + 1, Box::new(err)));
+			}
+		}
+		Ok(())
+	}
+
+	/// Takes the options in `args`, each over what the configuration has,
+	/// and returns the files of configuration named among them, which are
+	/// not read here. They may be named only where `files` is set.
+	fn apply(
+		&mut self,
+		mut args: impl Iterator<Item = OsString>,
+		files: bool,
+	) -> Result<Vec<PathBuf>, Error> {
+		let config = self;
+		let mut named = Vec::new();
 		while let Some(arg) = args.next() {
+			if let (true, Some(path)) = (files, arg.as_bytes().strip_prefix(b"@")) {
+				named.push(PathBuf::from(OsStr::from_bytes(path)));
+				continue;
+			}
 			let a = &mut args;
 			match arg.to_str() {
 				Some("--logs-path") => config.logs_path = Some(path(a, "--logs-path")?),
@@ -179,7 +243,7 @@ impl NodeConfig {
 				_ => return Err(Error::UnknownArg(arg.to_string_lossy().into_owned())),
 			}
 		}
-		Ok(config)
+		Ok(named)
 	}
 
 	/// Where the main log is written: where the command line says, or else
@@ -197,6 +261,19 @@ impl NodeConfig {
 	pub fn request_log_path(&self, logs_path: &Path) -> PathBuf {
 		log_path(&self.request_log, logs_path, "request.log")
 	}
+}
+
+/// `line` of a file of configuration, without its comment: what follows a
+/// `#` that begins the line or comes after a space.
+fn uncommented(line: &str) -> &str {
+	let mut after_space = true;
+	for (at, c) in line.char_indices() {
+		if c == '#' && after_space {
+			return &line[..at];
+		}
+		after_space = c.is_whitespace();
+	}
+	line
 }
 
 /// The path `given` for a log, or else `name` in `logs_path`.
@@ -261,7 +338,11 @@ pub fn help() -> String {
 	let threads = default_threads();
 	format!(
 		"\
-Usage: tabminer [OPTIONS]
+Usage: tabminer [@<file>]... [OPTIONS]
+
+Options are also read from each @<file>: one to a line, a flag and then its value
+where it has one, as they are written here. A '#' begins a comment. What is given
+here overrides what a file gives, and a later file overrides an earlier one.
 
 Logging options:
   --logs-path <dir>               Directory for the logs; must exist [default: ~/.tabminer]
@@ -538,6 +619,152 @@ mod test {
 		assert!(matches!(parse(&["--port", "1"]), Err(Error::UnknownArg(_))));
 	}
 
+	/// A file of configuration in a directory of its own, named for the
+	/// test, with `text` in it; and the argument that names the file.
+	fn config_file(test: &str, name: &str, text: &str) -> (PathBuf, String) {
+		let dir = env::temp_dir().join(test);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join(name);
+		fs::write(&path, text).unwrap();
+		let arg = format!("@{}", path.display());
+		(path, arg)
+	}
+
+	#[test]
+	fn config_file_options() {
+		let test = "config_file_options";
+		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let text = "\
+# The logs.
+--main-log /tmp/main.log
+--main-log-max-size 4096   # four kibibytes
+
+   --request-log   /tmp/my logs/request#1.log
+--listener 127.0.0.1:4000
+\t--debug\t
+#--no-mine
+";
+		let (_, arg) = config_file(test, "node.conf", text);
+		let c = parse(&[&arg]).unwrap();
+		assert_eq!(c.main_log, Some(PathBuf::from("/tmp/main.log")));
+		assert_eq!(c.main_log_max_size, 4096);
+		// The value is the rest of the line: it may have spaces in it, and
+		// a `#` that no space comes before.
+		assert_eq!(
+			c.request_log,
+			Some(PathBuf::from("/tmp/my logs/request#1.log"))
+		);
+		assert_eq!(c.listener, "127.0.0.1:4000".parse().unwrap());
+		assert!(c.debug);
+		assert!(!c.no_mine);
+		// What the file does not give keeps its default.
+		assert_eq!(c.stat_log, None);
+		assert_eq!(c.main_log_max_age, 3_600_000);
+
+		// A file that is empty, or all comments, gives nothing.
+		let (_, arg) = config_file(test, "empty.conf", "");
+		assert_eq!(parse(&[&arg]).unwrap(), NodeConfig::default());
+		let (_, arg) = config_file(test, "comments.conf", "# one\n\n  # two\n");
+		assert_eq!(parse(&[&arg]).unwrap(), NodeConfig::default());
+		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+	}
+
+	#[test]
+	fn config_file_overridden() {
+		let test = "config_file_overridden";
+		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let (_, first) = config_file(
+			test,
+			"first.conf",
+			"--threads 2\n--main-log /first/main.log\n--stat-log /first/stat.log\n",
+		);
+		let (_, second) = config_file(
+			test,
+			"second.conf",
+			"--threads 3\n--main-log /second/main.log\n--no-mine\n",
+		);
+
+		// A later file overrides an earlier one.
+		let c = parse(&[&first, &second]).unwrap();
+		assert_eq!(c.threads, 3);
+		assert_eq!(c.main_log, Some(PathBuf::from("/second/main.log")));
+		assert_eq!(c.stat_log, Some(PathBuf::from("/first/stat.log")));
+		assert!(c.no_mine);
+		let c = parse(&[&second, &first]).unwrap();
+		assert_eq!(c.threads, 2);
+		assert_eq!(c.main_log, Some(PathBuf::from("/first/main.log")));
+
+		// The command line overrides the files, wherever they are named.
+		for args in [
+			[&first, &second, "--threads", "9"],
+			["--threads", "9", &first, &second],
+			[&first, "--threads", "9", &second],
+		] {
+			let c = parse(&args).unwrap();
+			assert_eq!(c.threads, 9);
+			assert_eq!(c.main_log, Some(PathBuf::from("/second/main.log")));
+			assert!(c.no_mine);
+		}
+
+		// After a flag that takes a value, `@` begins the value, not a file.
+		let c = parse(&["--main-log", "@home.log", &first]).unwrap();
+		assert_eq!(c.main_log, Some(PathBuf::from("@home.log")));
+		assert_eq!(c.threads, 2);
+		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+	}
+
+	#[test]
+	fn config_file_errors() {
+		let test = "config_file_errors";
+		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+
+		// A file that is not there.
+		let missing = env::temp_dir().join(test).join("missing.conf");
+		let r = parse(&[&format!("@{}", missing.display())]);
+		assert!(matches!(r, Err(Error::ConfigFile(p, _)) if p == missing));
+		assert!(matches!(parse(&["@"]), Err(Error::ConfigFile(..))));
+
+		// What is wrong with a line is told with the file and the line.
+		let wrong = |text: &str| {
+			let (path, arg) = config_file(test, "wrong.conf", text);
+			match parse(&[&arg]) {
+				Err(Error::ConfigLine(p, line, err)) if p == path => (line, *err),
+				r => panic!("{:?}", r),
+			}
+		};
+		let (line, err) = wrong("--debug\n\n# three\n--bogus\n");
+		assert_eq!(line, 4);
+		assert!(matches!(err, Error::UnknownArg(a) if a == "--bogus"));
+		let (line, err) = wrong("--threads\n");
+		assert_eq!(line, 1);
+		assert!(matches!(err, Error::MissingValue("--threads")));
+		let (line, err) = wrong("--debug\n--threads many\n");
+		assert_eq!(line, 2);
+		assert!(matches!(err, Error::InvalidValue("--threads", v) if v == "many"));
+		// A flag that takes no value is given none.
+		let (_, err) = wrong("--debug yes\n");
+		assert!(matches!(err, Error::UnknownArg(a) if a == "yes"));
+		// There is one option to a line, and it begins with its flag.
+		let (_, err) = wrong("--threads 2 --debug\n");
+		assert!(matches!(err, Error::InvalidValue("--threads", v) if v == "2 --debug"));
+		let (_, err) = wrong("debug\n");
+		assert!(matches!(err, Error::UnknownArg(a) if a == "debug"));
+		// A file names no other file, nor asks for help or the version.
+		let (_, err) = wrong("@other.conf\n");
+		assert!(matches!(err, Error::UnknownArg(a) if a == "@other.conf"));
+		let (_, err) = wrong("--help\n");
+		assert!(matches!(err, Error::UnknownArg(a) if a == "--help"));
+		let (_, err) = wrong("-v\n");
+		assert!(matches!(err, Error::UnknownArg(a) if a == "-v"));
+
+		// What is wrong with the command line is told first, and it may
+		// ask for help whatever is in the files.
+		let (_, arg) = config_file(test, "wrong.conf", "--bogus\n");
+		assert!(matches!(parse(&[&arg, "--help"]), Err(Error::Help)));
+		assert!(matches!(parse(&[&arg, "--nope"]), Err(Error::UnknownArg(a)) if a == "--nope"));
+		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+	}
+
 	#[test]
 	fn config_threads() {
 		// By default, one to each core, which is no more than one to each
@@ -600,28 +827,29 @@ mod test {
 	fn help_message() {
 		let s = help();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines[0], "Usage: tabminer [OPTIONS]");
-		assert_eq!(lines[2], "Logging options:");
-		assert_eq!(lines[14], "Networking options:");
-		assert_eq!(lines[17], "");
-		assert_eq!(lines[18], "General node configuration options:");
-		assert!(lines[19].starts_with("  --no-mine "));
-		assert_eq!(lines.len(), 23);
+		assert_eq!(lines[0], "Usage: tabminer [@<file>]... [OPTIONS]");
+		assert!(lines[2].starts_with("Options are also read from each @<file>"));
+		assert_eq!(lines[6], "Logging options:");
+		assert_eq!(lines[18], "Networking options:");
+		assert_eq!(lines[21], "");
+		assert_eq!(lines[22], "General node configuration options:");
+		assert!(lines[23].starts_with("  --no-mine "));
+		assert_eq!(lines.len(), 27);
 		assert_eq!(
-			lines[16],
+			lines[20],
 			format!(
 				"  --threads <n>                   Threads that listen [default: one per core, {} here]",
 				default_threads()
 			)
 		);
 		assert_eq!(
-			lines[15],
+			lines[19],
 			"  --listener <addr:port>          UDP address to listen on [default: 0.0.0.0:3737]"
 		);
 		assert!(s.ends_with("Print the version and exit\n"));
 		// The defaults are the ones the configuration has.
-		assert!(lines[5].ends_with("[default: 1 hr]"));
-		assert!(lines[6].ends_with("[default: 1 MiB]"));
+		assert!(lines[9].ends_with("[default: 1 hr]"));
+		assert!(lines[10].ends_with("[default: 1 MiB]"));
 		assert!(lines.iter().all(|line| line.len() <= 100));
 	}
 

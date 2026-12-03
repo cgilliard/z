@@ -16,6 +16,11 @@ pub enum Error {
 	NoHome,
 	/// The UDP address the node could not listen on, and why.
 	Listen(std::net::SocketAddr, std::io::Error),
+	/// A file of configuration that could not be read, and why.
+	ConfigFile(std::path::PathBuf, std::io::Error),
+	/// A file of configuration, the number of a line of it, and what is
+	/// wrong with the option on that line.
+	ConfigLine(std::path::PathBuf, usize, Box<Error>),
 	/// A log that is shared between threads, but was not made with `sync`.
 	LogNotSync,
 	/// Not a failure: the command line asks for the help message, and so

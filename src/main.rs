@@ -21,10 +21,33 @@ fn run() -> Result<(), Error> {
 	server.start()
 }
 
-/// The exit code for a command line that cannot be used.
+/// The exit code for a command line, or a file of configuration, that
+/// cannot be used.
 const EXIT_USAGE: u8 = 2;
 /// The exit code for every other failure.
 const EXIT_FAILURE: u8 = 1;
+
+/// What is told of `err` to the user.
+fn message(err: &Error) -> String {
+	match err {
+		Error::UnknownArg(arg) => format!("unknown argument '{}'", arg),
+		Error::MissingValue(flag) => format!("{} needs a value", flag),
+		Error::InvalidValue(flag, value) => format!("invalid value '{}' for {}", value, flag),
+		Error::NoDirectory(flag, dir) => {
+			format!("{}: no such directory '{}'", flag, dir.display())
+		}
+		Error::ConfigFile(path, err) => {
+			format!("cannot read config file '{}': {}", path.display(), err)
+		}
+		// What is wrong with the line, after where the line is.
+		Error::ConfigLine(path, line, err) => {
+			format!("{}:{}: {}", path.display(), line, message(err))
+		}
+		Error::Listen(addr, err) => format!("cannot listen on udp {}: {}", addr, err),
+		Error::NoHome => String::from("HOME is not set; give the directory with --logs-path"),
+		err => format!("{:?}", err),
+	}
+}
 
 fn main() -> ExitCode {
 	match run() {
@@ -39,33 +62,19 @@ fn main() -> ExitCode {
 			ExitCode::SUCCESS
 		}
 		Err(err) => {
+			eprintln!("tabminer: {}", message(&err));
+			if let Error::UnknownArg(_) = err {
+				eprintln!("Try 'tabminer --help' for more information.");
+			}
 			let code = match err {
 				Error::UnknownArg(_)
 				| Error::MissingValue(_)
 				| Error::InvalidValue(..)
-				| Error::NoDirectory(..) => EXIT_USAGE,
+				| Error::NoDirectory(..)
+				| Error::ConfigFile(..)
+				| Error::ConfigLine(..) => EXIT_USAGE,
 				_ => EXIT_FAILURE,
 			};
-			match err {
-				Error::UnknownArg(arg) => {
-					eprintln!("tabminer: unknown argument '{}'", arg);
-					eprintln!("Try 'tabminer --help' for more information.");
-				}
-				Error::MissingValue(flag) => eprintln!("tabminer: {} needs a value", flag),
-				Error::InvalidValue(flag, value) => {
-					eprintln!("tabminer: invalid value '{}' for {}", value, flag)
-				}
-				Error::NoDirectory(flag, dir) => {
-					eprintln!("tabminer: {}: no such directory '{}'", flag, dir.display())
-				}
-				Error::Listen(addr, err) => {
-					eprintln!("tabminer: cannot listen on udp {}: {}", addr, err)
-				}
-				Error::NoHome => {
-					eprintln!("tabminer: HOME is not set; give the directory with --logs-path")
-				}
-				err => eprintln!("tabminer: {:?}", err),
-			}
 			ExitCode::from(code)
 		}
 	}
