@@ -38,6 +38,16 @@
 //! node at before: those of nodes that came to it, and those that peers
 //! told of, are sought only when there are not enough of the first.
 //!
+//! Two more things are done so that a node is not left with none but
+//! the peers that one party would have it have. The peers that the node
+//! sought and has had longest are its anchors: they are put in the store
+//! as such, and when the node next starts they are sought before any
+//! other, as that is when it has no peers and takes what it finds. And
+//! when there is no room for a node that comes, and those that came
+//! before are crowded in one network, the last of those to come makes
+//! room for it, if the one that comes is from a network with fewer: so
+//! the room for those that come is not all kept by whoever came first.
+//!
 //! Every second the node looks over them all (`tick`). An address that
 //! is due is tried. A peer that has been quiet for a while is sent PING,
 //! and one that does not answer several of those is a peer no more. A
@@ -92,12 +102,15 @@ pub const PINGS: u32 = 3;
 pub const ASK_EVERY: u64 = 300_000;
 /// How often, at the most, it is put in the store that a peer was seen.
 pub const SAVE_EVERY: u64 = 60_000;
+/// How many anchors there are at the most.
+pub const ANCHORS: usize = 2;
 
 /// The table of the store that the peers are kept in, by their addresses.
 const PEERS_TABLE: &str = "peers";
 /// The table of the store that has what the node keeps of itself.
 const NODE_TABLE: &str = "node";
 const NODE_ID_KEY: &[u8] = b"id";
+const ANCHORS_KEY: &[u8] = b"anchors";
 
 /// The kinds of cookie. One of a kind is not taken for one of another.
 /// What goes with a HELLO, and comes back in the answer to it.
@@ -116,6 +129,14 @@ fn network(addr: &SocketAddr) -> Option<[u8; 2]> {
 			Some([ip.octets()[0], ip.octets()[1]])
 		}
 		_ => None,
+	}
+}
+
+/// The 16 bits that `addr` begins with, whatever network it is in.
+fn group(addr: &SocketAddr) -> [u8; 2] {
+	match addr.ip().to_canonical() {
+		IpAddr::V4(ip) => [ip.octets()[0], ip.octets()[1]],
+		IpAddr::V6(_) => [0; 2],
 	}
 }
 
@@ -173,6 +194,9 @@ pub struct Outcome {
 	/// to make room: the one, of those that do not answer, that it is
 	/// longest since it was seen.
 	pub forget: Option<SocketAddr>,
+	/// A peer that came to this node, and is a peer no more, so that
+	/// there is room for the one that has now come.
+	pub dropped: Option<(SocketAddr, Peer)>,
 }
 
 /// What is to be done now that some time has gone by.
@@ -186,6 +210,9 @@ pub struct Tick {
 	/// The addresses that were of peers and have not been seen for so
 	/// long that they are to be taken out of the store.
 	pub forgotten: Vec<SocketAddr>,
+	/// The anchors, if they are not what they were: the store is to
+	/// have these, in the place of those it has.
+	pub anchors: Option<Vec<SocketAddr>>,
 }
 
 /// How many peers there may be.
@@ -250,6 +277,8 @@ struct State {
 	/// that came to be. PEERS is taken from no other, and from each of
 	/// these once.
 	asked: HashMap<SocketAddr, Asked>,
+	/// The anchors, as the store has them.
+	anchors: Vec<SocketAddr>,
 }
 
 impl State {
@@ -262,6 +291,47 @@ impl State {
 	fn sought_in(&self) -> HashSet<[u8; 2]> {
 		let sought = self.live.iter().filter(|(_, live)| live.outbound);
 		sought.filter_map(|(addr, _)| network(addr)).collect()
+	}
+
+	/// Has the peer at `addr` be a peer no more, at the time `now`. It
+	/// may come back, and is tried as any address that was of a peer.
+	fn part(&mut self, addr: &SocketAddr, now: u64) -> Option<Peer> {
+		let live = self.live.remove(addr)?;
+		self.asked.remove(addr);
+		// One that the store has no room for is tried as one that was
+		// only told of, and for no longer.
+		let why = match (live.seed, live.stored) {
+			(true, _) => Why::Seed,
+			(false, true) => Why::Known,
+			(false, false) => Why::Heard,
+		};
+		let tried = Tried {
+			why,
+			next: now + RETRY_FIRST,
+			wait: RETRY_FIRST,
+			seen: live.stored.then_some(live.peer.last_seen),
+			told: None,
+			sought: live.peer.sought,
+			anchor: false,
+		};
+		self.tried.insert(*addr, tried);
+		Some(live.peer)
+	}
+
+	/// The peer that makes room for one that comes from `addr`, when
+	/// there is room for no more that come: the last to come of those in
+	/// the network that the most of them are in. None if those that came
+	/// are no more crowded there than they would be, with this one, in
+	/// the network it comes from: then it is the one that is not taken.
+	fn crowded(&self, addr: &SocketAddr) -> Option<SocketAddr> {
+		let came = || self.live.iter().filter(|(_, live)| !live.outbound);
+		let mut crowd: HashMap<[u8; 2], usize> = HashMap::new();
+		for (addr, _) in came() {
+			*crowd.entry(group(addr)).or_default() += 1;
+		}
+		let own = crowd.get(&group(addr)).copied().unwrap_or(0);
+		let (at, _) = came().max_by_key(|(at, live)| (crowd[&group(at)], live.since, **at))?;
+		(crowd[&group(at)] > own + 1).then_some(*at)
 	}
 }
 
@@ -306,6 +376,10 @@ struct Live {
 	/// Whether this node sought it: it answered a HELLO of this node,
 	/// and did not come to it.
 	outbound: bool,
+	/// Whether it is one that the node was told of when it started.
+	seed: bool,
+	/// Since when it has been a peer.
+	since: u64,
 }
 
 /// An address that may be of a peer.
@@ -324,13 +398,25 @@ struct Tried {
 	/// Whether this node has itself found a node there before, by
 	/// seeking it. Such are tried before the rest.
 	sought: bool,
+	/// Whether it was an anchor when the node last ran.
+	anchor: bool,
 }
 
+/// How many turns there are in which addresses are tried.
+const TURNS: u8 = 3;
+
 impl Tried {
-	/// Whether it is tried before the others: the node was told of it
-	/// when it started, or has itself found a node there before.
-	fn first(&self) -> bool {
-		self.why == Why::Seed || self.why == Why::Known && self.sought
+	/// The turn in which it is tried, of those that are due. First
+	/// those that the node was told of when it started and its anchors;
+	/// then those that it has itself found a node at before; and then
+	/// the rest.
+	fn turn(&self) -> u8 {
+		match self.why {
+			Why::Seed => 0,
+			_ if self.anchor => 0,
+			Why::Known if self.sought => 1,
+			_ => 2,
+		}
 	}
 }
 
@@ -409,6 +495,7 @@ impl Peers {
 			seen,
 			told: None,
 			sought,
+			anchor: false,
 		});
 		// What the node is told of it is told of for good.
 		if why == Why::Seed {
@@ -418,6 +505,27 @@ impl Peers {
 			tried.seen = seen;
 		}
 		tried.sought |= sought;
+	}
+
+	/// Notes `addrs` as the anchors that the store has from the last
+	/// time the node ran. They are tried from the next tick on, before
+	/// any but those the node is told of; and if one is not known of
+	/// otherwise, only for a while.
+	pub fn anchor(&self, addrs: &[SocketAddr]) {
+		let mut state = self.state.lock().unwrap();
+		for addr in addrs.iter().filter(|addr| is_v4(addr)) {
+			let tried = state.tried.entry(*addr).or_insert(Tried {
+				why: Why::Heard,
+				next: 0,
+				wait: 0,
+				seen: None,
+				told: None,
+				sought: true,
+				anchor: true,
+			});
+			tried.anchor = true;
+		}
+		state.anchors = addrs.to_vec();
 	}
 
 	/// The peers, in no order.
@@ -606,6 +714,7 @@ impl Peers {
 							seen: None,
 							told: Some(teller),
 							sought: false,
+							anchor: false,
 						};
 						let free = network(&addr).is_none_or(|net| !taken.contains(&net));
 						if wanted > 0 && free {
@@ -678,9 +787,6 @@ impl Peers {
 			let Some(id) = id else {
 				return;
 			};
-			if state.live.len() >= self.limits.live {
-				return;
-			}
 			// Nor are there more than a few at the one address.
 			let host = state.live.keys().filter(|live| live.ip() == addr.ip());
 			if host.count() >= self.limits.per_host {
@@ -688,7 +794,9 @@ impl Peers {
 			}
 			// One that this node sought is among those it seeks, of which
 			// there are only so many, unless it is one the node was told
-			// of. One that came to it is among the rest.
+			// of. One that came to it is among the rest: and with room
+			// for no more of those, one of them makes room for it, if
+			// they are crowded in one network and it is not of it.
 			let outbound = asked == Some(Asked::Asking);
 			let seed = state
 				.tried
@@ -700,7 +808,14 @@ impl Peers {
 				true => self.limits.outbound,
 				false => self.limits.inbound(),
 			};
+			let mut parting = None;
 			if alike.count() >= room {
+				parting = (!outbound).then(|| state.crowded(&addr)).flatten();
+				if parting.is_none() {
+					return;
+				}
+			}
+			if parting.is_none() && state.live.len() >= self.limits.live {
 				return;
 			}
 			// Nor more than a few in the one network, and of those that
@@ -716,6 +831,10 @@ impl Peers {
 				if all >= self.limits.per_network || outbound && sought > 0 {
 					return;
 				}
+			}
+			if let Some(parting) = parting {
+				let peer = state.part(&parting, now);
+				outcome.dropped = peer.map(|peer| (parting, peer));
 			}
 			// It is in the store already if it was a peer before.
 			let tried = state.tried.remove(&addr);
@@ -736,6 +855,8 @@ impl Peers {
 				saved: 0,
 				stored: tried.is_some_and(|tried| tried.seen.is_some()),
 				outbound,
+				seed,
+				since: now,
 			};
 			state.live.insert(addr, live);
 		}
@@ -820,17 +941,17 @@ impl Peers {
 		// it has as many as it seeks, the rest wait as they are, but for
 		// those it was told of when it started. No more are tried at
 		// once than it has yet to find: and first those that the node
-		// has itself found a node at before, so that the rest are tried
-		// only when there are not enough of those. Nor is one tried in a
+		// has itself found a node at before, its anchors before any, so
+		// that the rest are tried only when there are not enough of those. Nor is one tried in a
 		// network that the node has sought a peer in, or has just tried
 		// another in: it goes untried this time, as if it had not
 		// answered.
 		let mut wanted = self.limits.outbound.saturating_sub(state.outbound());
 		let mut taken = state.sought_in();
 		let mut given_up = Vec::new();
-		for first in [true, false] {
+		for turn in 0..TURNS {
 			for (addr, tried) in state.tried.iter_mut() {
-				if tried.next > now || tried.first() != first {
+				if tried.next > now || tried.turn() != turn {
 					continue;
 				}
 				if tried.wait >= RETRY_MOST {
@@ -889,25 +1010,24 @@ impl Peers {
 				live.asked = now;
 			}
 		}
-		// They may come back, and are tried as any address that was of
-		// a peer.
 		for addr in quiet {
-			let Some(live) = state.live.remove(&addr) else {
-				continue;
-			};
-			state.asked.remove(&addr);
-			// One that the store has no room for is tried as one that
-			// was only told of, and for no longer.
-			let tried = Tried {
-				why: if live.stored { Why::Known } else { Why::Heard },
-				next: now + RETRY_FIRST,
-				wait: RETRY_FIRST,
-				seen: live.stored.then_some(live.peer.last_seen),
-				told: None,
-				sought: live.peer.sought,
-			};
-			state.tried.insert(addr, tried);
-			tick.dropped.push((addr, live.peer));
+			if let Some(peer) = state.part(&addr, now) {
+				tick.dropped.push((addr, peer));
+			}
+		}
+		// The anchors are the peers that the node sought, and was not
+		// told of, that it has had longest. When there are none, those
+		// that the store has are left there.
+		let lasting = state.live.iter();
+		let lasting = lasting.filter(|(_, live)| live.outbound && !live.seed);
+		let mut lasting: Vec<(u64, SocketAddr)> =
+			lasting.map(|(addr, live)| (live.since, *addr)).collect();
+		lasting.sort();
+		lasting.truncate(ANCHORS);
+		let anchors: Vec<SocketAddr> = lasting.into_iter().map(|(_, addr)| addr).collect();
+		if !anchors.is_empty() && anchors != state.anchors {
+			state.anchors.clone_from(&anchors);
+			tick.anchors = Some(anchors);
 		}
 		tick
 	}
@@ -958,6 +1078,22 @@ pub fn node_id(store: &mut Store) -> Result<Id, Error> {
 	Ok(id)
 }
 
+/// Puts `anchors` in the store as the anchors of the node, in the place
+/// of those it has.
+pub fn save_anchors(txn: &mut Txn, anchors: &[SocketAddr]) -> Result<(), Error> {
+	let value: Vec<u8> = anchors.iter().flat_map(encode_addr).collect();
+	txn.put(NODE_TABLE, ANCHORS_KEY, &value)
+}
+
+/// The anchors that the store has: none, if it has none.
+pub fn load_anchors(store: &Store) -> Result<Vec<SocketAddr>, Error> {
+	let value = store.table(NODE_TABLE)?.get(ANCHORS_KEY)?;
+	let value = value.unwrap_or_default();
+	let addrs = value.chunks_exact(ADDR_LEN);
+	let addrs = addrs.map(|addr| decode_addr(addr.try_into().unwrap()));
+	Ok(addrs.filter(is_v4).take(ANCHORS).collect())
+}
+
 /// Puts the peer at `addr` in the store, over what the store has of it:
 /// its id, when it was last seen, and a byte that is 1 if this node has
 /// itself found it by seeking it.
@@ -1002,9 +1138,9 @@ pub fn load(store: &Store) -> Result<Vec<(SocketAddr, Peer)>, Error> {
 mod test {
 	use crate::message::{Cookie, Id, MAX_PEERS, Message, encode_addr};
 	use crate::peers::{
-		ASK_EVERY, COOKIE_WINDOW, Limits, MAX_HEARD, MAX_PER_HOST, MAX_TABLE, Outcome, PEERS_TABLE,
-		PING_AFTER, PING_AGAIN, Peer, Peers, RETRY_FIRST, RETRY_MOST, SAVE_EVERY, Tick, forget,
-		load, node_id, save,
+		ANCHORS, ASK_EVERY, COOKIE_WINDOW, Limits, MAX_HEARD, MAX_PER_HOST, MAX_TABLE, Outcome,
+		PEERS_TABLE, PING_AFTER, PING_AGAIN, Peer, Peers, RETRY_FIRST, RETRY_MOST, SAVE_EVERY,
+		Tick, forget, load, load_anchors, node_id, save, save_anchors,
 	};
 	use crate::store::Store;
 	use std::collections::VecDeque;
@@ -2202,6 +2338,31 @@ mod test {
 		assert!(answer_at(&a, addr(4), NOW + 2000).confirmed.is_some());
 		assert_eq!(a.len(), 3);
 
+		// One that the node was told of is one still when it has been a
+		// peer and has gone quiet: it is tried though the node seeks no
+		// peers, and is a peer again though it has as many as it seeks.
+		let a = node(1).with_limits(Limits {
+			outbound: 0,
+			..Limits::default()
+		});
+		a.seed(&[addr(2)]);
+		assert_eq!(a.tick(NOW).send.len(), 1);
+		assert!(answer_at(&a, addr(2), NOW).confirmed.is_some());
+		let mut dropped = Vec::new();
+		let mut tried = 0;
+		for second in 1..=200u64 {
+			let tick = a.tick(NOW + second * 1000);
+			dropped.extend(tick.dropped);
+			tried += tick
+				.send
+				.iter()
+				.filter(|(_, m)| m.name() == "HELLO")
+				.count();
+		}
+		assert_eq!((dropped.len(), a.len()), (1, 0));
+		assert!(tried > 3, "{}", tried);
+		assert!(answer_at(&a, addr(2), NOW + 201_000).confirmed.is_some());
+
 		// What a peer tells of is kept, and is not tried until the node
 		// seeks peers.
 		let (a, b) = (
@@ -2307,6 +2468,123 @@ mod test {
 			}
 		}
 		assert_eq!(a.len(), 80);
+	}
+
+	#[test]
+	fn peers_anchors() {
+		// The anchors are the two peers that the node sought that it has
+		// had longest. They are told of when they are others than they
+		// were, to be put in the store.
+		let a = node(1);
+		assert_eq!(a.tick(NOW).anchors, None);
+		// One that came is no anchor, nor is one the node was told of.
+		assert!(comes(&a, addr(9), NOW).confirmed.is_some());
+		a.seed(&[addr(8)]);
+		assert!(answer_at(&a, addr(8), NOW).confirmed.is_some());
+		assert_eq!(a.tick(NOW + 1).anchors, None);
+		assert!(answer_at(&a, addr(3), NOW + 10).confirmed.is_some());
+		assert_eq!(a.tick(NOW + 11).anchors, Some(vec![addr(3)]));
+		assert!(answer_at(&a, addr(2), NOW + 20).confirmed.is_some());
+		assert!(answer_at(&a, addr(4), NOW + 30).confirmed.is_some());
+		assert_eq!(a.tick(NOW + 31).anchors, Some(vec![addr(3), addr(2)]));
+		assert_eq!(a.tick(NOW + 32).anchors, None);
+
+		// When the first of them goes quiet, the next takes its place.
+		let mut told = Vec::new();
+		for second in 1..=100u64 {
+			let now = NOW + second * 1000;
+			told.extend(a.tick(now).anchors);
+			if second % 20 == 0 {
+				answer_at(&a, addr(2), now);
+				answer_at(&a, addr(4), now);
+			}
+		}
+		assert_eq!(told, [vec![addr(2), addr(4)]]);
+		// And when all have, those that there were are left as they are.
+		let mut told = Vec::new();
+		for second in 101..=300u64 {
+			told.extend(a.tick(NOW + second * 1000).anchors);
+		}
+		assert_eq!(told, Vec::<Vec<SocketAddr>>::new());
+		assert_eq!(a.len(), 0);
+
+		// When the node starts, the anchors that the store has are tried
+		// before the other addresses that it has found a node at.
+		let a = node(1).with_limits(Limits {
+			outbound: 2,
+			..Limits::default()
+		});
+		let known: Vec<(SocketAddr, u64, bool)> = (2..40).map(|n| (addr(n), NOW, true)).collect();
+		a.know(&known);
+		a.anchor(&[addr(17), addr(50)]);
+		// They are not told of again as they are.
+		let tick = a.tick(NOW);
+		assert_eq!(tick.anchors, None);
+		let mut to: Vec<SocketAddr> = tick.send.iter().map(|(to, _)| *to).collect();
+		to.sort();
+		assert_eq!(to, [addr(17), addr(50)]);
+		// One of them that the store does not have as a peer is tried
+		// for a while, and then no more.
+		assert_eq!(a.known_len(), 38);
+		let mut tried = 0;
+		for second in 1..=2000u64 {
+			let tick = a.tick(NOW + second * 1000);
+			tried += tick.send.iter().filter(|(to, _)| *to == addr(50)).count();
+		}
+		assert_eq!(tried, 8);
+	}
+
+	#[test]
+	fn peers_make_room() {
+		// With room for four that come, and four that have: three of
+		// them in one network.
+		let a = node(1).with_limits(Limits {
+			live: 6,
+			outbound: 2,
+			..Limits::default()
+		});
+		for (n, from) in [public(1, 1), public(1, 2), public(1, 3), public(2, 1)]
+			.into_iter()
+			.enumerate()
+		{
+			let outcome = comes(&a, from, NOW + n as u64);
+			assert!(outcome.confirmed.is_some());
+			assert_eq!(outcome.dropped, None);
+		}
+		// One that comes from another network is taken, and the last to
+		// come of the three makes room for it.
+		let outcome = comes(&a, public(3, 1), NOW + 10);
+		assert!(outcome.confirmed.unwrap().new);
+		let (addr, peer) = outcome.dropped.unwrap();
+		assert_eq!((addr, peer.id), (public(1, 3), id_of(public(1, 3))));
+		assert_eq!(a.len(), 4);
+		// It may come back, and is known of.
+		assert_eq!(a.known_len(), 5);
+		// And so again, of the two.
+		let outcome = comes(&a, public(4, 1), NOW + 11);
+		assert_eq!(outcome.dropped.unwrap().0, public(1, 2));
+		// Now no network has more of them than another: one more that
+		// comes is not taken, whatever network it is from.
+		for from in [public(5, 1), public(1, 9), public(4, 2)] {
+			let outcome = comes(&a, from, NOW + 12);
+			assert_eq!((outcome.confirmed, outcome.dropped), (None, None));
+		}
+		// Nor does one make room that would leave its own network as
+		// crowded as the other was.
+		let b = node(2).with_limits(Limits {
+			live: 4,
+			outbound: 1,
+			..Limits::default()
+		});
+		for from in [public(1, 1), public(1, 2), public(2, 1)] {
+			assert!(comes(&b, from, NOW).confirmed.is_some());
+		}
+		let outcome = comes(&b, public(2, 2), NOW + 1);
+		assert_eq!((outcome.confirmed, outcome.dropped), (None, None));
+		// The peers that the node sought make room for none.
+		assert!(answer_at(&b, public(7, 1), NOW).confirmed.is_some());
+		assert_eq!(answer_at(&b, public(8, 1), NOW + 2), Outcome::default());
+		assert_eq!(b.len(), 4);
 	}
 
 	#[test]
@@ -2529,6 +2807,24 @@ mod test {
 		forget(&mut txn, &addr(9)).unwrap();
 		txn.commit().unwrap();
 		assert_eq!(load(&store).unwrap(), [(addr(5), old)]);
+
+		// The anchors: none at first, and then those that were last put
+		// there, of which an address that is not an IPv4 one is passed
+		// over, and no more are taken than there may be.
+		assert_eq!(load_anchors(&store).unwrap(), []);
+		let mut txn = store.begin();
+		save_anchors(&mut txn, &[addr(1)]).unwrap();
+		save_anchors(&mut txn, &[addr(2), v6, addr(3), addr(4)]).unwrap();
+		txn.commit().unwrap();
+		drop(store);
+		let mut store = Store::open(&path).unwrap();
+		assert_eq!(ANCHORS, 2);
+		assert_eq!(load_anchors(&store).unwrap(), [addr(2), addr(3)]);
+		let mut txn = store.begin();
+		save_anchors(&mut txn, &[]).unwrap();
+		txn.commit().unwrap();
+		assert_eq!(load_anchors(&store).unwrap(), []);
+		assert_eq!(node_id(&mut store).unwrap(), id);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

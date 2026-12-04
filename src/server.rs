@@ -182,13 +182,24 @@ enum Update {
 	Forget(SocketAddr),
 	/// A peer that has shown itself to be at its address.
 	Peer(SocketAddr, Peer),
+	/// The anchors of the node, to take the place of those in the store.
+	Anchors(Vec<SocketAddr>),
+}
+
+/// What an update is of: of all that is asked for the same thing, only
+/// the last waits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Of {
+	Anchors,
+	Addr(SocketAddr),
 }
 
 impl Update {
-	/// The address that it is of.
-	fn addr(&self) -> SocketAddr {
+	/// What it is of: an address, or the anchors.
+	fn of(&self) -> Of {
 		match self {
-			Update::Forget(addr) | Update::Peer(addr, _) => *addr,
+			Update::Forget(addr) | Update::Peer(addr, _) => Of::Addr(*addr),
+			Update::Anchors(_) => Of::Anchors,
 		}
 	}
 }
@@ -216,7 +227,7 @@ struct Pending {
 
 #[derive(Default)]
 struct Waiting {
-	by_addr: BTreeMap<SocketAddr, Update>,
+	by_addr: BTreeMap<Of, Update>,
 	/// How many were not taken, there being no room, since that was last
 	/// told of.
 	dropped: u64,
@@ -258,11 +269,11 @@ impl Updates {
 	/// what waits for the same address, if anything does.
 	fn send(&self, update: Update) {
 		let mut waiting = self.0.waiting();
-		let addr = update.addr();
-		if waiting.by_addr.len() >= self.0.most && !waiting.by_addr.contains_key(&addr) {
+		let of = update.of();
+		if waiting.by_addr.len() >= self.0.most && !waiting.by_addr.contains_key(&of) {
 			waiting.dropped += 1;
 		} else {
-			waiting.by_addr.insert(addr, update);
+			waiting.by_addr.insert(of, update);
 		}
 		drop(waiting);
 		self.0.wake.notify_one();
@@ -386,6 +397,8 @@ impl Server {
 		// are is written with it too.
 		let known = peers::load(&store)
 			.map_err(|err| main_log.failed(&of_store("Cannot read the peers from"), err))?;
+		let anchors = peers::load_anchors(&store)
+			.map_err(|err| main_log.failed(&of_store("Cannot read the anchors from"), err))?;
 		let mut known: Vec<(SocketAddr, u64, bool)> = known
 			.into_iter()
 			.map(|(addr, peer)| (addr, peer.last_seen, peer.sought))
@@ -426,6 +439,7 @@ impl Server {
 				per_network: self.config.max_peers_per_network,
 			});
 		peers.know(&known);
+		peers.anchor(&anchors);
 		let seeds: Vec<SocketAddr> = self
 			.config
 			.peers
@@ -727,6 +741,7 @@ fn write(mut store: Store, updates: Queue, mut tell: impl FnMut(String)) -> Resu
 			match update {
 				Update::Peer(addr, peer) => peers::save(&mut txn, &addr, &peer)?,
 				Update::Forget(addr) => peers::forget(&mut txn, &addr)?,
+				Update::Anchors(anchors) => peers::save_anchors(&mut txn, &anchors)?,
 			}
 		}
 		txn.commit()?;
@@ -835,8 +850,17 @@ impl Listener {
 					.send(Update::Peer(confirmed.addr, confirmed.peer));
 			}
 		}
-		// And one that is there, and has not answered for longer than
-		// any other, may have to make room for it.
+		// One that came before may have had to make room for it among
+		// the peers.
+		if let (Some((addr, peer)), Some(log)) = (&outcome.dropped, &mut self.main_log) {
+			let id = display::hex(&peer.id[..8]);
+			log.log(&format!(
+				"Peer {} disconnected to make room: node {}",
+				addr, id
+			));
+		}
+		// And one that is in the store, and has not answered for longer
+		// than any other, may have to make room for it there.
 		if let Some(addr) = outcome.forget {
 			if let Some(log) = &mut self.main_log {
 				log.log(&format!("Peer {} forgotten: the store is full", addr));
@@ -896,6 +920,11 @@ impl Listener {
 				let id = display::hex(&peer.id[..8]);
 				log.log(&format!("Peer {} disconnected: node {}", addr, id));
 			}
+		}
+		// The anchors, when they are others than they were, are put in
+		// the store.
+		if let Some(anchors) = tick.anchors {
+			self.updates.send(Update::Anchors(anchors));
 		}
 		// And those that were peers and have not been seen for too long
 		// are forgotten: they are taken out of the store.
@@ -1486,6 +1515,9 @@ mod test {
 		// was never there.
 		updates.send(Update::Forget(addr(50)));
 		updates.send(Update::Forget(addr(500)));
+		// And the anchors are those that were last sent.
+		updates.send(Update::Anchors(vec![addr(1)]));
+		updates.send(Update::Anchors(vec![addr(2), addr(3)]));
 		// With no thread left to send, it is done.
 		drop(updates);
 		writer.join().unwrap().unwrap();
@@ -1496,9 +1528,10 @@ mod test {
 		assert_eq!(stored[7], (addr(7), seen));
 		assert!(stored.iter().all(|(stored, _)| *stored != addr(50)));
 		assert_eq!(stored[98].1.last_seen, 99);
-		// A hundred peers, and the id of no node: this store was never
-		// a server's.
-		assert_eq!(store.verify().unwrap().keys, 99);
+		assert_eq!(peers::load_anchors(&store).unwrap(), [addr(2), addr(3)]);
+		// The peers and the anchors, and the id of no node: this store
+		// was never a server's.
+		assert_eq!(store.verify().unwrap().keys, 100);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
