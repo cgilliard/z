@@ -533,7 +533,7 @@ Networking options:
   --max-outbound-peers <n>        Most of those that this node seeks out itself [default: {outbound}]
   --max-stored-peers <n>          Most peers remembered in the store [default: {stored}]
   --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: {unconfirmed}]
-  --max-peers-per-host <n>        Most peers at once at one IP address [default: {per_host}]
+  --max-peers-per-host <n>        Most peers at once at one IPv4 address or IPv6 /64 [default: {per_host}]
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
@@ -1050,7 +1050,7 @@ mod test {
 		);
 		assert_eq!(
 			lines[28],
-			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
+			"  --max-peers-per-host <n>        Most peers at once at one IPv4 address or IPv6 /64 [default: 2]"
 		);
 		assert_eq!(lines[29], "");
 		assert_eq!(lines[30], "Debugging options:");

@@ -19,9 +19,14 @@
 //! no more addresses but those it was told of when it started. It takes
 //! many more that come to it. So however many nodes there are, there is
 //! room among them for one that is new: were each to seek all it could
-//! hold, all would be full, and a new one would be a peer to none. One that was a peer
-//! and has not been seen for a long time is forgotten: it is tried no
-//! more, and is taken out of the store.
+//! hold, all would be full, and a new one would be a peer to none. One
+//! that was a peer and has not been seen for a long time is forgotten: it
+//! is tried no more, and is taken out of the store.
+//!
+//! The cookie that goes with a HELLO is of a kind of its own, and only it
+//! is taken back in the answer to one: so a node that came to this one
+//! cannot pass for one that this node sought, with a cookie that it was
+//! given for coming.
 //!
 //! Every second the node looks over them all (`tick`). An address that
 //! is due is tried. A peer that has been quiet for a while is sent PING,
@@ -38,19 +43,21 @@
 use crate::blake3;
 use crate::error::Error;
 use crate::message::{ADDR_LEN, Cookie, Id, MAX_PEERS, Message, decode_addr, encode_addr};
-use crate::random;
+use crate::random::{self, Rng};
 use crate::store::{Store, Txn};
 use std::collections::HashMap;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::Mutex;
 
 // All the times here are in milliseconds.
 
 /// The most peers that there are at once, unless another number is set.
 pub const MAX_TABLE: usize = 1024;
-/// The most peers that there are at once at one address, each at a port
-/// of its own, unless another number is set: so that one machine does
-/// not take the place of many.
+/// The most peers that there are at once at one host, each at a port or
+/// an address of its own, unless another number is set: so that one
+/// machine does not take the place of many. A host is an IPv4 address,
+/// or the 64 bits that IPv6 addresses begin with, as one machine has all
+/// the addresses that begin with its own.
 pub const MAX_PER_HOST: usize = 2;
 /// The most addresses that are tried at once on the word of a peer
 /// alone, unless another number is set.
@@ -79,6 +86,36 @@ const PEERS_TABLE: &str = "peers";
 /// The table of the store that has what the node keeps of itself.
 const NODE_TABLE: &str = "node";
 const NODE_ID_KEY: &[u8] = b"id";
+
+/// The kinds of cookie. One of a kind is not taken for one of another.
+/// What goes with a HELLO, and comes back in the answer to it.
+const SOUGHT: u8 = 1;
+/// What goes with any other message.
+const GIVEN: u8 = 0;
+
+/// The host that `addr` is at: an IPv4 address, or the 64 bits that an
+/// IPv6 address begins with.
+fn host(addr: &SocketAddr) -> IpAddr {
+	match addr.ip().to_canonical() {
+		IpAddr::V6(ip) => {
+			let bits = u128::from(ip) & !u128::from(u64::MAX);
+			IpAddr::V6(Ipv6Addr::from(bits))
+		}
+		ip => ip,
+	}
+}
+
+/// Whether `addr` is one that a node can be at, and so is to be tried
+/// when a peer tells of it: it has a port, and is the address of one
+/// machine.
+fn usable(addr: &SocketAddr) -> bool {
+	let ip = addr.ip().to_canonical();
+	let all = match ip {
+		IpAddr::V4(ip) => ip.is_broadcast(),
+		IpAddr::V6(_) => false,
+	};
+	addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !all
+}
 
 /// What is known of a peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -143,8 +180,9 @@ pub struct Limits {
 	/// The most addresses that are tried at once on the word of a peer
 	/// alone.
 	pub unconfirmed: usize,
-	/// The most peers that there are at once at one address, each at a
-	/// port of its own.
+	/// The most peers that there are at once at one host, and the most
+	/// addresses at one host that are tried at once on the word of a
+	/// peer alone.
 	pub per_host: usize,
 }
 
@@ -171,6 +209,8 @@ pub struct Peers {
 	max_age: u64,
 	limits: Limits,
 	state: Mutex<State>,
+	/// What the peers that another node is told of are chosen by.
+	rng: Mutex<Rng>,
 }
 
 #[derive(Default)]
@@ -180,8 +220,8 @@ struct State {
 	/// The addresses that may be of peers, and are tried.
 	tried: HashMap<SocketAddr, Tried>,
 	/// The peers from which the peers that they know are awaited, and how
-	/// that came to be:
-	/// not yet answered: an answer from any other is not taken.
+	/// that came to be. PEERS is taken from no other, and from each of
+	/// these once.
 	asked: HashMap<SocketAddr, Asked>,
 }
 
@@ -245,6 +285,9 @@ struct Tried {
 	wait: u64,
 	/// When it was last seen as a peer, if it is in the store as one.
 	seen: Option<u64>,
+	/// The host of the peer that told of it, if it is tried on the word
+	/// of a peer alone.
+	told: Option<IpAddr>,
 }
 
 /// Why an address is tried.
@@ -261,12 +304,15 @@ enum Why {
 
 impl Peers {
 	pub fn new(id: Id, secret: [u8; blake3::KEY_LEN]) -> Self {
+		// Of the secret, and so known to no other node.
+		let seed = blake3::keyed_hash(&secret, b"peers to tell of");
 		Self {
 			id,
 			secret,
 			max_age: 0,
 			limits: Limits::default(),
 			state: Mutex::default(),
+			rng: Mutex::new(Rng::from_seed(&seed)),
 		}
 	}
 
@@ -316,6 +362,7 @@ impl Peers {
 			next: 0,
 			wait: 0,
 			seen,
+			told: None,
 		});
 		// What the node is told of it is told of for good.
 		if why == Why::Seed {
@@ -354,28 +401,42 @@ impl Peers {
 		state.live.len() + tried.filter(|tried| tried.why != Why::Heard).count()
 	}
 
-	/// The cookie for `addr` in the window of time numbered `window`.
-	fn cookie(&self, addr: &SocketAddr, window: u64) -> Cookie {
-		let mut input = [0; ADDR_LEN + 8];
+	/// The cookie of the kind `kind` for `addr` in the window of time
+	/// numbered `window`.
+	fn cookie_of(&self, kind: u8, addr: &SocketAddr, window: u64) -> Cookie {
+		let mut input = [0; ADDR_LEN + 9];
 		input[..ADDR_LEN].copy_from_slice(&encode_addr(addr));
-		input[ADDR_LEN..].copy_from_slice(&window.to_be_bytes());
+		input[ADDR_LEN..ADDR_LEN + 8].copy_from_slice(&window.to_be_bytes());
+		input[ADDR_LEN + 8] = kind;
 		let hash = blake3::keyed_hash(&self.secret, &input);
 		hash[..16].try_into().unwrap()
 	}
 
-	/// Whether `cookie` is one that was sent to `addr`, not long before
-	/// `now`.
-	fn cookie_ok(&self, addr: &SocketAddr, cookie: &Cookie, now: u64) -> bool {
+	/// The cookie for `addr` in the window of time numbered `window`,
+	/// that goes with any message but HELLO.
+	fn cookie(&self, addr: &SocketAddr, window: u64) -> Cookie {
+		self.cookie_of(GIVEN, addr, window)
+	}
+
+	/// Whether `cookie` is one of the kind `kind` that was sent to
+	/// `addr`, not long before `now`.
+	fn kind_ok(&self, kind: u8, addr: &SocketAddr, cookie: &Cookie, now: u64) -> bool {
 		let window = now / COOKIE_WINDOW;
-		*cookie == self.cookie(addr, window)
-			|| window > 0 && *cookie == self.cookie(addr, window - 1)
+		*cookie == self.cookie_of(kind, addr, window)
+			|| window > 0 && *cookie == self.cookie_of(kind, addr, window - 1)
+	}
+
+	/// Whether `cookie` is one that was sent to `addr`, not long before
+	/// `now`, with any message but HELLO.
+	fn cookie_ok(&self, addr: &SocketAddr, cookie: &Cookie, now: u64) -> bool {
+		self.kind_ok(GIVEN, addr, cookie, now)
 	}
 
 	/// The message that begins making this node known to the one at `to`.
 	pub fn hello(&self, to: &SocketAddr, now: u64) -> Message {
 		Message::Hello {
 			id: self.id,
-			cookie: self.cookie(to, now / COOKIE_WINDOW),
+			cookie: self.cookie_of(SOUGHT, to, now / COOKIE_WINDOW),
 		}
 	}
 
@@ -397,10 +458,11 @@ impl Peers {
 			// From any address, true or not: the answer is no longer than
 			// the message, and nothing is kept.
 			Message::Hello { id, cookie } => {
-				if id == self.id {
-					// This node, by an address it was given as another's.
-					self.state.lock().unwrap().tried.remove(&from);
-				} else {
+				// One with the id of this node is this node itself, by an
+				// address it was given as another's: or is made to seem
+				// so by one that knows the id, which all may. It is not
+				// answered, and nothing is done about it.
+				if id != self.id {
 					let ack = Message::HelloAck {
 						id: self.id,
 						echo: cookie,
@@ -409,10 +471,11 @@ impl Peers {
 					outcome.send.push((from, ack));
 				}
 			}
-			// The node at `from` has what was sent there: it is a peer,
-			// and is asked for the peers it knows.
+			// The node at `from` has the HELLO that was sent there, with
+			// the cookie that only a HELLO has: it is a peer, and one
+			// that this node sought, and is asked for the peers it knows.
 			Message::HelloAck { id, echo, cookie } => {
-				if id != self.id && self.cookie_ok(&from, &echo, now) {
+				if id != self.id && self.kind_ok(SOUGHT, &from, &echo, now) {
 					let asked = Some(Asked::Asking);
 					self.confirm(&mut outcome, from, Some(id), Some(cookie), now, asked);
 					if outcome.confirmed.is_some() {
@@ -433,7 +496,7 @@ impl Peers {
 					self.confirm(&mut outcome, from, Some(id), Some(cookie), now, asked);
 					// With the cookie that came with the asking, by which
 					// the one that asked knows whom the answer is from.
-					let peers = self.sample(&from, now);
+					let peers = self.sample(&from);
 					let echo = cookie;
 					outcome.send.push((from, Message::Peers { echo, peers }));
 				}
@@ -446,19 +509,40 @@ impl Peers {
 			// node asked is told in return of the peers that this node
 			// knows.
 			Message::Peers { echo, peers } if self.cookie_ok(&from, &echo, now) => {
-				let mut state = self.state.lock().unwrap();
-				let state = &mut *state;
+				let mut guard = self.state.lock().unwrap();
+				let state = &mut *guard;
 				let asked = state.asked.remove(&from);
 				if asked.is_some() {
 					let mut wanted = self.limits.outbound.saturating_sub(state.outbound());
-					let heard = state.tried.values();
-					let mut heard = heard.filter(|tried| tried.why == Why::Heard).count();
+					// No more are tried at once on the word of peers than
+					// is set: nor on the word of one host than a message
+					// holds, so that it takes many to fill the room there
+					// is; nor at one host than may be peers there, so that
+					// a host that is no node is not sent much.
+					let teller = host(&from);
+					let (mut heard, mut told) = (0, 0);
+					let mut hosts: HashMap<IpAddr, usize> = HashMap::new();
+					for (addr, tried) in state.tried.iter() {
+						if tried.why == Why::Heard {
+							heard += 1;
+							told += usize::from(tried.told == Some(teller));
+							*hosts.entry(host(addr)).or_default() += 1;
+						}
+					}
 					for addr in peers.into_iter().take(MAX_PEERS) {
 						let known =
 							state.live.contains_key(&addr) || state.tried.contains_key(&addr);
-						if addr == from || known || heard >= self.limits.unconfirmed {
+						if addr == from || known || !usable(&addr) {
 							continue;
 						}
+						if heard >= self.limits.unconfirmed || told >= MAX_PEERS {
+							break;
+						}
+						let at_host = hosts.entry(host(&addr)).or_default();
+						if *at_host >= self.limits.per_host {
+							continue;
+						}
+						*at_host += 1;
 						// It is tried at once if the node seeks peers, and
 						// if not, waits until it does.
 						let mut tried = Tried {
@@ -466,6 +550,7 @@ impl Peers {
 							next: now,
 							wait: 0,
 							seen: None,
+							told: Some(teller),
 						};
 						if wanted > 0 {
 							wanted -= 1;
@@ -475,15 +560,18 @@ impl Peers {
 						}
 						state.tried.insert(addr, tried);
 						heard += 1;
+						told += 1;
 					}
 				}
 				if asked == Some(Asked::Asking) {
 					let others = state.live.keys().filter(|addr| **addr != from);
-					let peers = self.some_of(others.copied().collect(), &from, now);
+					let others: Vec<SocketAddr> = others.copied().collect();
 					// With the last cookie that the peer gave this node,
 					// which is that of its HELLO_ACK if there is no later.
 					let theirs = state.live.get(&from).and_then(|live| live.theirs);
 					let echo = theirs.unwrap_or_default();
+					drop(guard);
+					let peers = self.some_of(others);
 					outcome.send.push((from, Message::Peers { echo, peers }));
 				}
 			}
@@ -537,9 +625,9 @@ impl Peers {
 			if state.live.len() >= self.limits.live {
 				return;
 			}
-			// Nor are there more than a few at the one address.
-			let host = state.live.keys().filter(|live| live.ip() == addr.ip());
-			if host.count() >= self.limits.per_host {
+			// Nor are there more than a few at the one host.
+			let at_host = state.live.keys().filter(|live| host(live) == host(&addr));
+			if at_host.count() >= self.limits.per_host {
 				return;
 			}
 			// One that this node sought is among those it seeks, of which
@@ -718,11 +806,14 @@ impl Peers {
 				continue;
 			};
 			state.asked.remove(&addr);
+			// One that the store has no room for is tried as one that
+			// was only told of, and for no longer.
 			let tried = Tried {
-				why: Why::Known,
+				why: if live.stored { Why::Known } else { Why::Heard },
 				next: now + RETRY_FIRST,
 				wait: RETRY_FIRST,
-				seen: Some(live.peer.last_seen),
+				seen: live.stored.then_some(live.peer.last_seen),
+				told: None,
 			};
 			state.tried.insert(addr, tried);
 			tick.dropped.push((addr, live.peer));
@@ -731,26 +822,30 @@ impl Peers {
 	}
 
 	/// Peers to tell the node at `to` of: all but itself, or if there are
-	/// more than a message holds, some of them, not the same ones for
-	/// every node nor at every time.
-	fn sample(&self, to: &SocketAddr, now: u64) -> Vec<SocketAddr> {
+	/// more than a message holds, as many of them as it does.
+	fn sample(&self, to: &SocketAddr) -> Vec<SocketAddr> {
 		let state = self.state.lock().unwrap();
 		let others = state.live.keys().filter(|addr| *addr != to);
 		let peers: Vec<SocketAddr> = others.copied().collect();
 		drop(state);
-		self.some_of(peers, to, now)
+		self.some_of(peers)
 	}
 
-	/// As many of `peers` as a message holds, to tell the node at `to`
-	/// of.
-	fn some_of(&self, mut peers: Vec<SocketAddr>, to: &SocketAddr, now: u64) -> Vec<SocketAddr> {
+	/// As many of `peers` as a message holds, to tell a node of: if
+	/// there are more, any of them as likely as any other, and not the
+	/// same ones each time.
+	fn some_of(&self, mut peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
 		if peers.len() > MAX_PEERS {
-			// In the order of a hash that no other node can know.
-			let salt = self.cookie(to, now / COOKIE_WINDOW);
-			peers.sort_by_cached_key(|addr| {
-				let input = [&salt[..], &encode_addr(addr)].concat();
-				blake3::keyed_hash(&self.secret, &input)
-			});
+			let mut rng = self.rng.lock().unwrap();
+			let random: [u8; 4 * MAX_PEERS] = rng.bytes();
+			drop(rng);
+			// Each place is given one of those that are left, itself
+			// among them.
+			for (place, random) in random.chunks_exact(4).enumerate() {
+				let random = u32::from_be_bytes(random.try_into().unwrap()) as usize;
+				let left = peers.len() - place;
+				peers.swap(place, place + random % left);
+			}
 			peers.truncate(MAX_PEERS);
 		}
 		peers
@@ -808,7 +903,7 @@ pub fn load(store: &Store) -> Result<Vec<(SocketAddr, Peer)>, Error> {
 
 #[cfg(test)]
 mod test {
-	use crate::message::{Cookie, Message};
+	use crate::message::{Cookie, Id, MAX_PEERS, Message};
 	use crate::peers::{
 		ASK_EVERY, COOKIE_WINDOW, Limits, MAX_HEARD, MAX_PER_HOST, MAX_TABLE, Outcome, PING_AFTER,
 		PING_AGAIN, Peer, Peers, RETRY_FIRST, RETRY_MOST, SAVE_EVERY, Tick, forget, load, node_id,
@@ -833,11 +928,45 @@ mod test {
 		Peers::new([n as u8; 32], [n as u8 + 100; 32])
 	}
 
-	/// The cookie that `node` gives the node at `to` at the time `NOW`:
-	/// what a message from there has for its echo, if `node` is to take
-	/// it as from there.
+	/// The cookie that `node` gives the node at `to` at the time `now`,
+	/// with any message but HELLO: what a message from there has for its
+	/// echo, if `node` is to take it as from there.
+	fn cookie_at(node: &Peers, to: SocketAddr, now: u64) -> Cookie {
+		node.cookie(&to, now / COOKIE_WINDOW)
+	}
+
 	fn cookie(node: &Peers, to: SocketAddr) -> Cookie {
-		node.cookie(&to, NOW / COOKIE_WINDOW)
+		cookie_at(node, to, NOW)
+	}
+
+	/// What the node at `from` calls itself, where a test makes no node
+	/// of it: not the id of any node of the tests.
+	fn id_of(from: SocketAddr) -> Id {
+		[(from.port() as u8).wrapping_add(100); 32]
+	}
+
+	/// The node at `from` answers a HELLO of `node`, at the time `now`.
+	fn answer_at(node: &Peers, from: SocketAddr, now: u64) -> Outcome {
+		let Message::Hello { cookie, .. } = node.hello(&from, now) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: id_of(from),
+			echo: cookie,
+			cookie: [0; 16],
+		};
+		node.handle(from, ack, now)
+	}
+
+	/// The node at `from` comes to `node` at the time `now`: it asks for
+	/// the peers, with the cookie that `node` gave it.
+	fn comes(node: &Peers, from: SocketAddr, now: u64) -> Outcome {
+		let get = Message::GetPeers {
+			id: id_of(from),
+			echo: cookie_at(node, from, now),
+			cookie: [0; 16],
+		};
+		node.handle(from, get, now)
 	}
 
 	/// PEERS of `peers`, as the node at `from` sends it to `to`.
@@ -1115,17 +1244,86 @@ mod test {
 		let nodes = [(1, &a)];
 		assert_eq!(tick(&nodes, 1, NOW).0, ["HELLO to 1"]);
 		assert!(a.is_empty());
-		assert_eq!(a.known_len(), 0);
-		assert_eq!(a.tick(NOW + RETRY_MOST), Tick::default());
+		// The HELLO was not answered. The address is tried still, as any
+		// that the node is told of.
+		assert_eq!(a.known_len(), 1);
+		assert_eq!(tick(&nodes, 1, NOW + RETRY_FIRST).0, ["HELLO to 1"]);
 
-		let cookie = [0; 16];
-		let ack = Message::HelloAck {
-			id: [1; 32],
-			echo: cookie,
-			cookie,
+		// Nor is anything done about a HELLO with the id of the node:
+		// any may send one, as from any address, and no address that the
+		// node tries is given up for it.
+		a.seed(&[addr(2)]);
+		let Message::Hello { id, cookie } = a.hello(&addr(2), NOW) else {
+			panic!("not a HELLO");
 		};
-		assert_eq!(a.handle(addr(1), ack, NOW), Outcome::default());
+		let forged = Message::Hello { id, cookie };
+		assert_eq!(a.handle(addr(2), forged, NOW), Outcome::default());
+		assert_eq!(a.known_len(), 2);
+		let (sent, _) = tick(&nodes, 1, NOW + 3 * RETRY_FIRST);
+		assert_eq!(sent, ["HELLO to 1", "HELLO to 2"]);
+
+		// And an answer with the id of the node makes no peer.
+		let ack = Message::HelloAck {
+			id,
+			echo: cookie,
+			cookie: [0; 16],
+		};
+		assert_eq!(a.handle(addr(2), ack, NOW), Outcome::default());
 		assert!(a.is_empty());
+	}
+
+	#[test]
+	fn peers_sought() {
+		// A node that comes to this one is given a cookie, and is not a
+		// peer that this node sought for sending it back as the answer to
+		// a HELLO: that is taken only with the cookie that a HELLO has.
+		let a = node(1).with_limits(Limits {
+			live: 5,
+			outbound: 2,
+			..Limits::default()
+		});
+		let stranger = node(9);
+		let hello = stranger.hello(&addr(1), NOW);
+		let ack = a.handle(addr(9), hello, NOW).send.remove(0).1;
+		let Message::HelloAck { cookie: given, .. } = ack else {
+			panic!("not a HELLO_ACK");
+		};
+		assert_eq!(given, cookie(&a, addr(9)));
+		let forged = Message::HelloAck {
+			id: [9; 32],
+			echo: given,
+			cookie: [0; 16],
+		};
+		assert_eq!(a.handle(addr(9), forged, NOW), Outcome::default());
+		assert!(a.is_empty());
+
+		// Nor is the cookie of a HELLO taken with any other message.
+		let Message::Hello { cookie: sought, .. } = a.hello(&addr(9), NOW) else {
+			panic!("not a HELLO");
+		};
+		assert_ne!(sought, given);
+		let get = Message::GetPeers {
+			id: [9; 32],
+			echo: sought,
+			cookie: [0; 16],
+		};
+		assert_eq!(a.handle(addr(9), get, NOW), Outcome::default());
+		let pong = Message::Pong {
+			echo: sought,
+			cookie: [0; 16],
+		};
+		assert_eq!(a.handle(addr(9), pong, NOW), Outcome::default());
+		let peers = Message::Peers {
+			echo: sought,
+			peers: vec![addr(7)],
+		};
+		assert_eq!(a.handle(addr(9), peers, NOW), Outcome::default());
+
+		// With the cookie it was given, it is a peer that came: and so
+		// the two that the node seeks are still to be found.
+		assert!(comes(&a, addr(9), NOW).confirmed.is_some());
+		a.know(&[(addr(2), NOW), (addr(3), NOW), (addr(4), NOW)]);
+		assert_eq!(a.tick(NOW).send.len(), 2);
 	}
 
 	#[test]
@@ -1148,29 +1346,15 @@ mod test {
 			let from: SocketAddr = format!("10.1.{}.{}:3737", n / 250, n % 250)
 				.parse()
 				.unwrap();
-			let hello = a.hello(&from, NOW);
-			let Message::Hello { cookie, .. } = hello else {
-				panic!("not a HELLO");
-			};
 			// Most of them answer a HELLO of this node. Now and then one
 			// asks for the peers, which are looked at.
 			if !looked_at.contains(&n) {
-				let ack = Message::HelloAck {
-					id: [7; 32],
-					echo: cookie,
-					cookie: [0; 16],
-				};
-				let outcome = a.handle(from, ack, NOW);
+				let outcome = answer_at(&a, from, NOW);
 				assert_eq!(outcome.confirmed.is_some(), n < MAX_TABLE);
 				assert_eq!(outcome.send.len(), if n < MAX_TABLE { 1 } else { 0 });
 				continue;
 			}
-			let get = Message::GetPeers {
-				id: [7; 32],
-				echo: cookie,
-				cookie: [0; 16],
-			};
-			let outcome = a.handle(from, get, NOW);
+			let outcome = comes(&a, from, NOW);
 			assert_eq!(outcome.confirmed.is_some(), n < MAX_TABLE);
 			let Message::Peers { peers, .. } = &outcome.send[0].1 else {
 				panic!("not PEERS");
@@ -1184,6 +1368,17 @@ mod test {
 			assert_eq!(once.len(), peers.len());
 		}
 		assert_eq!(a.len(), MAX_TABLE);
+
+		// Which of them a node is told of is not the same each time.
+		let from: SocketAddr = "10.2.0.1:3737".parse().unwrap();
+		let (first, second) = (a.sample(&from), a.sample(&from));
+		assert_eq!((first.len(), second.len()), (MAX_PEERS, MAX_PEERS));
+		assert_ne!(first, second);
+		// And in time it is told of them all, or nearly.
+		let mut told: Vec<SocketAddr> = (0..200).flat_map(|_| a.sample(&from)).collect();
+		told.sort();
+		told.dedup();
+		assert!(told.len() > MAX_TABLE * 9 / 10, "{}", told.len());
 	}
 
 	#[test]
@@ -1278,7 +1473,8 @@ mod test {
 		}
 		assert_eq!(tried, [2, 6, 14, 30, 62, 126, 254, 510]);
 
-		// No more of them are tried at once than there is room for.
+		// No more of them are tried at once on the word of one peer than
+		// a message holds, however often it tells of more.
 		let c = node(3);
 		carry(&[(1, &a), (3, &c)], 3, addr(1), c.hello(&addr(1), NOW));
 		let mut sent = 0;
@@ -1294,10 +1490,27 @@ mod test {
 			let hellos = outcome.send.iter().filter(|(_, m)| m.name() == "HELLO");
 			sent += hellos.count();
 		}
-		assert_eq!(sent, MAX_HEARD);
+		assert_eq!(sent, MAX_PEERS);
+		// Another peer, at another host, may tell of as many again.
+		let d = node(4);
+		carry(&[(3, &c), (4, &d)], 3, addr(4), c.hello(&addr(4), NOW));
+		for _ in 0..2 {
+			let hello = c.hello(&addr(4), NOW);
+			let ack = d.handle(addr(3), hello, NOW).send.remove(0).1;
+			c.handle(addr(4), ack, NOW);
+			let peers: Vec<SocketAddr> = (0..64u16)
+				.map(|n| format!("10.6.{}.{}:1", n, sent).parse().unwrap())
+				.collect();
+			let outcome = c.handle(addr(4), peers_to(&c, addr(4), peers), NOW);
+			let hellos = outcome.send.iter().filter(|(_, m)| m.name() == "HELLO");
+			sent += hellos.count();
+		}
+		assert_eq!(sent, 2 * MAX_PEERS);
 
-		// Or than is set: and with room for none, what a peer tells of
-		// is not tried at all.
+		// Nor than there is room for in all, which unless another number
+		// is set is for many: and with room for none, what a peer tells
+		// of is not tried at all.
+		assert_eq!(Limits::default().unconfirmed, MAX_HEARD);
 		for room in [3, 0] {
 			let c = node(3).with_limits(Limits {
 				unconfirmed: room,
@@ -1313,6 +1526,60 @@ mod test {
 			let hellos = outcome.send.iter().filter(|(_, m)| m.name() == "HELLO");
 			assert_eq!(hellos.count(), room);
 		}
+	}
+
+	#[test]
+	fn peers_heard_usable() {
+		// What a peer tells of is tried only if a node can be at it; and
+		// no more addresses at one host than may be peers there.
+		let b = node(2);
+		let told = |peers: &[&str]| -> Vec<String> {
+			let a = node(1);
+			let hello = a.hello(&addr(2), NOW);
+			let ack = b.handle(addr(1), hello, NOW).send.remove(0).1;
+			a.handle(addr(2), ack, NOW);
+			let peers = peers.iter().map(|addr| addr.parse().unwrap()).collect();
+			let outcome = a.handle(addr(2), peers_to(&a, addr(2), peers), NOW);
+			let hellos = outcome.send.iter().filter(|(_, m)| m.name() == "HELLO");
+			hellos.map(|(to, _)| to.to_string()).collect()
+		};
+		assert_eq!(
+			told(&[
+				// No port; no address; an address of many machines.
+				"10.5.0.1:0",
+				"0.0.0.0:3737",
+				"[::]:3737",
+				"224.0.0.1:3737",
+				"[ff02::1]:3737",
+				"255.255.255.255:3737",
+				"10.5.0.2:3737",
+				"[2001:db8::2]:3737",
+			]),
+			["10.5.0.2:3737", "[2001:db8::2]:3737"]
+		);
+		// Two at one host, which is as many as may be peers there. For
+		// IPv6 a host is the 64 bits that the address begins with.
+		assert_eq!(MAX_PER_HOST, 2);
+		assert_eq!(
+			told(&[
+				"10.5.0.1:1",
+				"10.5.0.1:2",
+				"10.5.0.1:3",
+				"10.5.0.2:1",
+				"[2001:db8:0:1::1]:1",
+				"[2001:db8:0:1::2]:1",
+				"[2001:db8:0:1:9::3]:1",
+				"[2001:db8:0:2::1]:1",
+			]),
+			[
+				"10.5.0.1:1",
+				"10.5.0.1:2",
+				"10.5.0.2:1",
+				"[2001:db8:0:1::1]:1",
+				"[2001:db8:0:1::2]:1",
+				"[2001:db8:0:2::1]:1"
+			]
+		);
 	}
 
 	#[test]
@@ -1568,17 +1835,7 @@ mod test {
 			..Limits::default()
 		});
 		// The node numbered `n` answers a HELLO of a, at the time `now`.
-		let answer = |n: u16, now: u64| {
-			let Message::Hello { cookie, .. } = a.hello(&addr(n), now) else {
-				panic!("not a HELLO");
-			};
-			let ack = Message::HelloAck {
-				id: [n as u8; 32],
-				echo: cookie,
-				cookie: [0; 16],
-			};
-			a.handle(addr(n), ack, now)
-		};
+		let answer = |n: u16, now: u64| answer_at(&a, addr(n), now);
 		assert!(answer(2, NOW).save);
 		assert!(answer(3, NOW + 1).save);
 		assert_eq!(answer(4, NOW + 2), Outcome::default());
@@ -1636,17 +1893,7 @@ mod test {
 			stored: 2,
 			..Limits::default()
 		});
-		let answer = |n: u16, now: u64| {
-			let Message::Hello { cookie, .. } = a.hello(&addr(n), now) else {
-				panic!("not a HELLO");
-			};
-			let ack = Message::HelloAck {
-				id: [n as u8; 32],
-				echo: cookie,
-				cookie: [0; 16],
-			};
-			a.handle(addr(n), ack, now)
-		};
+		let answer = |n: u16, now: u64| answer_at(&a, addr(n), now);
 		assert!(answer(2, NOW).save);
 		assert!(answer(3, NOW).save);
 		let outcome = answer(4, NOW);
@@ -1657,6 +1904,39 @@ mod test {
 		// Those that are there go on being put there, now and then.
 		assert!(answer(2, NOW + SAVE_EVERY).save);
 		assert!(!answer(4, NOW + SAVE_EVERY).save);
+
+		// When the one that is not there goes quiet, it is not known of
+		// as those in the store are: it is tried for a while, and then
+		// no more. If it comes back, it is not put there still.
+		let mut dropped = Vec::new();
+		let mut tried = Vec::new();
+		for second in 61..=2000u64 {
+			let now = NOW + second * 1000;
+			let tick = a.tick(now);
+			dropped.extend(tick.dropped);
+			if tick
+				.send
+				.iter()
+				.any(|(to, m)| *to == addr(4) && m.name() == "HELLO")
+			{
+				tried.push(second);
+			}
+			if second % 20 == 0 {
+				answer(2, now);
+				answer(3, now);
+			}
+			if second == 200 {
+				assert_eq!((a.len(), a.known_len()), (2, 2));
+			}
+		}
+		assert_eq!(dropped.len(), 1);
+		assert_eq!(dropped[0].0, addr(4));
+		assert_eq!(tried.len(), 8);
+		assert!(*tried.last().unwrap() < 1000);
+		let outcome = answer(4, NOW + 2_001_000);
+		assert!(outcome.confirmed.unwrap().new);
+		assert!(!outcome.save);
+		assert_eq!(outcome.forget, None);
 	}
 
 	#[test]
@@ -1667,20 +1947,7 @@ mod test {
 			per_host: 4,
 			..Limits::default()
 		});
-		let answer = |from: &str, now: u64| {
-			let from: SocketAddr = from.parse().unwrap();
-			let Message::Hello { cookie, .. } = a.hello(&from, now) else {
-				panic!("not a HELLO");
-			};
-			let ack = Message::HelloAck {
-				// No id is that of the node itself.
-				// Not the id of any node of the tests.
-				id: [(from.port() as u8).wrapping_add(100); 32],
-				echo: cookie,
-				cookie: [0; 16],
-			};
-			a.handle(from, ack, now)
-		};
+		let answer = |from: &str, now: u64| answer_at(&a, from.parse().unwrap(), now);
 		for port in 1..=4 {
 			assert!(
 				answer(&format!("10.7.7.7:{}", port), NOW)
@@ -1693,24 +1960,26 @@ mod test {
 		assert!(answer("10.7.7.8:5", NOW).confirmed.is_some());
 		assert!(answer("[2001:db8::7]:5", NOW).confirmed.is_some());
 		assert_eq!(a.len(), 6);
+		// For IPv6 a host is the 64 bits that the address begins with:
+		// one machine has every address that begins with its own.
+		for last in 8..=10 {
+			let from = format!("[2001:db8::{}]:5", last);
+			assert!(answer(&from, NOW).confirmed.is_some());
+		}
+		assert_eq!(answer("[2001:db8::1:2:3:4]:5", NOW), Outcome::default());
+		assert_eq!(answer("[2001:db8::11]:6", NOW), Outcome::default());
+		assert!(answer("[2001:db8:0:1::7]:5", NOW).confirmed.is_some());
+		assert_eq!(a.len(), 10);
 		// One that is a peer already is one still.
 		assert!(answer("10.7.7.7:4", NOW + 1).confirmed.is_some());
 
 		// One that asks for the peers is told of them, and is not made
 		// one.
 		let from: SocketAddr = "10.7.7.7:9".parse().unwrap();
-		let Message::Hello { cookie, .. } = a.hello(&from, NOW) else {
-			panic!("not a HELLO");
-		};
-		let get = Message::GetPeers {
-			id: [9; 32],
-			echo: cookie,
-			cookie: [0; 16],
-		};
-		let outcome = a.handle(from, get, NOW);
+		let outcome = comes(&a, from, NOW);
 		assert_eq!(outcome.confirmed, None);
 		assert_eq!(outcome.send[0].1.name(), "PEERS");
-		assert_eq!(a.len(), 6);
+		assert_eq!(a.len(), 10);
 
 		// When one of the four has gone quiet, there is room for another
 		// at that address.
@@ -1724,7 +1993,7 @@ mod test {
 				}
 			}
 		}
-		assert_eq!(dropped.len(), 3);
+		assert_eq!(dropped.len(), 7);
 		assert!(
 			dropped
 				.iter()
@@ -1736,24 +2005,10 @@ mod test {
 		// Unless another number is set, it is two.
 		assert_eq!(MAX_PER_HOST, 2);
 		let a = node(1);
-		assert!(answer_to(&a, "10.7.7.7:1").confirmed.is_some());
-		assert!(answer_to(&a, "10.7.7.7:2").confirmed.is_some());
-		assert_eq!(answer_to(&a, "10.7.7.7:3"), Outcome::default());
-	}
-
-	/// The node at `from` answers a HELLO of `node`.
-	fn answer_to(node: &Peers, from: &str) -> Outcome {
-		let from: SocketAddr = from.parse().unwrap();
-		let Message::Hello { cookie, .. } = node.hello(&from, NOW) else {
-			panic!("not a HELLO");
-		};
-		let ack = Message::HelloAck {
-			// Not the id of any node of the tests.
-			id: [(from.port() as u8).wrapping_add(100); 32],
-			echo: cookie,
-			cookie: [0; 16],
-		};
-		node.handle(from, ack, NOW)
+		let answer = |from: &str| answer_at(&a, from.parse().unwrap(), NOW);
+		assert!(answer("10.7.7.7:1").confirmed.is_some());
+		assert!(answer("10.7.7.7:2").confirmed.is_some());
+		assert_eq!(answer("10.7.7.7:3"), Outcome::default());
 	}
 
 	#[test]
@@ -1894,35 +2149,6 @@ mod test {
 			sought.contains(&String::from("HELLO to 7"))
 				|| sought.contains(&String::from("HELLO to 8"))
 		);
-	}
-
-	/// The node at `from` comes to `node` at the time `now`: it asks for
-	/// the peers, with the cookie that `node` gave it.
-	fn comes(node: &Peers, from: SocketAddr, now: u64) -> Outcome {
-		let Message::Hello { cookie, .. } = node.hello(&from, now) else {
-			panic!("not a HELLO");
-		};
-		let get = Message::GetPeers {
-			// Not the id of any node of the tests.
-			id: [(from.port() as u8).wrapping_add(100); 32],
-			echo: cookie,
-			cookie: [0; 16],
-		};
-		node.handle(from, get, now)
-	}
-
-	/// The node at `from` answers a HELLO of `node`, at the time `now`.
-	fn answer_at(node: &Peers, from: SocketAddr, now: u64) -> Outcome {
-		let Message::Hello { cookie, .. } = node.hello(&from, now) else {
-			panic!("not a HELLO");
-		};
-		let ack = Message::HelloAck {
-			// Not the id of any node of the tests.
-			id: [(from.port() as u8).wrapping_add(100); 32],
-			echo: cookie,
-			cookie: [0; 16],
-		};
-		node.handle(from, ack, now)
 	}
 
 	#[test]

@@ -16,11 +16,20 @@
 //! No branch has fewer than two children, and so a set of keys has one
 //! shape of trie and one hash, however it came to be. The hash of a node
 //! is of what it holds and not of where it is: a leaf's of its key and the
-//! hash of its value, wherever the value is kept, and a branch's of its
-//! depth and the hashes of its children.
+//! length and the hash of its value, wherever the value is kept, and a
+//! branch's of its depth and the hashes of its children.
 //!
 //! Nothing is changed where it is. A change writes anew each node from the
 //! leaf up to the root, and the nodes they take the place of are freed.
+//!
+//! Nothing is taken on trust that is read. Each node is hashed as it is
+//! read, and is the node that was written only if its hash is the one that
+//! the node above has for it, or for the root, the one that the trie is
+//! known by: so what is read is what was written, or it is found out there
+//! and then, and no answer is given from a store that is damaged, nor is
+//! anything written on the strength of one. A long value is hashed when
+//! the whole of it is read. A part of one is not: that would be to read
+//! all of it, which is what reading a part is to save.
 
 use crate::blake3::{self, Hasher};
 use crate::error::{Code, Error};
@@ -107,20 +116,26 @@ impl Value {
 		}
 	}
 
-	/// The whole of the value.
+	/// The whole of the value. One that is kept apart is the value that
+	/// was written only if it has the hash that its leaf has for it.
 	fn load<C: Cells>(self, cells: &C) -> Result<Vec<u8>, Error> {
 		match self {
 			Value::Near(value) => Ok(value),
-			Value::Far { cell, len, .. } => {
+			Value::Far { cell, len, hash } => {
 				let mut value = vec![0; len as usize];
 				cells.read(cell, &mut value)?;
+				if blake3::hash(&value) != hash {
+					return Err(corrupt());
+				}
 				Ok(value)
 			}
 		}
 	}
 
 	/// Fills `buf` from the value, from the byte `offset` on, for as far
-	/// as the value goes. Returns how many bytes that is.
+	/// as the value goes. Returns how many bytes that is. What is read
+	/// of a value that is kept apart is not checked against its hash,
+	/// which is of the whole of it.
 	fn read_at<C: Cells>(&self, cells: &C, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
 		let rest = self.len().saturating_sub(offset);
 		let count = (buf.len() as u64).min(rest) as usize;
@@ -257,21 +272,34 @@ impl Node {
 			}
 			// The hash of the value, and not the value: so that what
 			// proves a key need not carry a long value with it, and the
-			// hash is the same wherever the value is kept.
+			// hash is the same wherever the value is kept. Its length
+			// too, so that how long a value is, which is known without
+			// the value being read, is as sure as the rest.
 			Node::Leaf { key, value } => {
 				hasher.update(&[LEAF]);
 				hasher.update(&(key.len() as u16).to_be_bytes());
 				hasher.update(key);
+				hasher.update(&value.len().to_be_bytes());
 				hasher.update(&value.hash());
 			}
 		}
 		hasher.finalize()
 	}
 
-	/// The node in the cells that begin at `cell`. Its depth, if it is a
+	/// The node at `ptr`, which is the node that was written there only
+	/// if it has the hash that `ptr` has for it. Its depth, if it is a
 	/// branch, must be `floor` at the least: what is under a branch is
 	/// deeper than it.
-	fn read<C: Cells>(cells: &C, cell: u64, floor: usize) -> Result<Node, Error> {
+	fn read<C: Cells>(cells: &C, ptr: &Root, floor: usize) -> Result<Node, Error> {
+		let node = Node::parse(cells, ptr.cell, floor)?;
+		if node.hash() != ptr.hash {
+			return Err(corrupt());
+		}
+		Ok(node)
+	}
+
+	/// The node in the cells that begin at `cell`, as they have it.
+	fn parse<C: Cells>(cells: &C, cell: u64, floor: usize) -> Result<Node, Error> {
 		let mut bytes = vec![0; CELL_LEN];
 		cells.read(cell, &mut bytes)?;
 		let u16_at = |at: usize| u16::from_be_bytes([bytes[at], bytes[at + 1]]) as usize;
@@ -291,7 +319,10 @@ impl Node {
 				}
 				HEAD_LEN + CHILD_LEN * word.count_ones() as usize
 			}
-			LEAF if short <= MAX_KEY_LEN => HEAD_LEN + short + word as usize,
+			// A value that is in its leaf is a short one.
+			LEAF if short <= MAX_KEY_LEN && word as usize <= MAX_NEAR_LEN => {
+				HEAD_LEN + short + word as usize
+			}
 			FAR_LEAF if short <= MAX_KEY_LEN && word == 0 => FAR_HEAD_LEN + short,
 			_ => return Err(corrupt()),
 		};
@@ -431,21 +462,21 @@ fn child_at(bitmap: u32, symbol: u32) -> (usize, bool) {
 /// The key of a leaf that is as like `key` as any in the trie: one that
 /// is the same as `key` for as far as any is. The trie is not empty.
 fn near_key<C: Cells>(cells: &C, root: &Root, key: &[u8]) -> Result<Vec<u8>, Error> {
-	let (mut cell, mut floor) = (root.cell, 0);
+	let (mut ptr, mut floor) = (root.clone(), 0);
 	loop {
-		match Node::read(cells, cell, floor)? {
+		match Node::read(cells, &ptr, floor)? {
 			Node::Leaf { key, .. } => return Ok(key),
 			Node::Branch {
 				depth,
 				bitmap,
-				children,
+				mut children,
 			} => {
 				let depth = depth as usize;
 				// The way of the key, for as long as there is one: after
 				// that every leaf below is as like it as any other.
 				let (index, found) = child_at(bitmap, symbol(key, depth));
 				let follow = found && depth <= 2 * key.len();
-				cell = children[if follow { index } else { 0 }].cell;
+				ptr = children.swap_remove(if follow { index } else { 0 });
 				floor = depth + 1;
 			}
 		}
@@ -457,21 +488,21 @@ fn find<C: Cells>(cells: &C, root: &Root, key: &[u8]) -> Result<Option<Value>, E
 	if root.is_empty() {
 		return Ok(None);
 	}
-	let (mut cell, mut floor) = (root.cell, 0);
+	let (mut ptr, mut floor) = (root.clone(), 0);
 	loop {
-		match Node::read(cells, cell, floor)? {
+		match Node::read(cells, &ptr, floor)? {
 			Node::Leaf { key: found, value } => return Ok((found == key).then_some(value)),
 			Node::Branch {
 				depth,
 				bitmap,
-				children,
+				mut children,
 			} => {
 				let depth = depth as usize;
 				let (index, found) = child_at(bitmap, symbol(key, depth));
 				if !found || depth > 2 * key.len() {
 					return Ok(None);
 				}
-				cell = children[index].cell;
+				ptr = children.swap_remove(index);
 				floor = depth + 1;
 			}
 		}
@@ -539,7 +570,7 @@ fn insert(
 	near: &[u8],
 	at: Option<usize>,
 ) -> Result<Root, Error> {
-	let node = Node::read(txn, ptr.cell, floor)?;
+	let node = Node::read(txn, ptr, floor)?;
 	match &node {
 		// The key goes under this branch: it is the same as the others
 		// here for as far as the branch is deep.
@@ -639,7 +670,7 @@ enum Removed {
 }
 
 fn remove(txn: &mut Txn, ptr: &Root, floor: usize, key: &[u8]) -> Result<Removed, Error> {
-	let node = Node::read(txn, ptr.cell, floor)?;
+	let node = Node::read(txn, ptr, floor)?;
 	match &node {
 		Node::Leaf { key: found, .. } => {
 			if found != key {
@@ -701,7 +732,7 @@ pub fn scan<C: Cells>(
 		at: diverge(start, &near),
 		after: near.as_slice() > start,
 	};
-	walk(cells, root.cell, 0, Some(&bound), visit)?;
+	walk(cells, root, 0, Some(&bound), visit)?;
 	Ok(())
 }
 
@@ -715,17 +746,17 @@ struct Bound<'a> {
 	after: bool,
 }
 
-/// Visits the keys under the node at `cell`: all of them, or with a
+/// Visits the keys under the node at `ptr`: all of them, or with a
 /// `bound` those that are not before its start. Returns false once
 /// `visit` has.
 fn walk<C: Cells>(
 	cells: &C,
-	cell: u64,
+	ptr: &Root,
 	floor: usize,
 	bound: Option<&Bound>,
 	visit: &mut dyn FnMut(&[u8], &[u8]) -> bool,
 ) -> Result<bool, Error> {
-	match Node::read(cells, cell, floor)? {
+	match Node::read(cells, ptr, floor)? {
 		Node::Leaf { key, value } => {
 			if bound.is_some_and(|bound| key.as_slice() < bound.start) {
 				return Ok(true);
@@ -764,7 +795,7 @@ fn walk<C: Cells>(
 					continue;
 				}
 				let bound = if edge == Some(slot) { bound } else { None };
-				if !walk(cells, child.cell, depth + 1, bound, visit)? {
+				if !walk(cells, child, depth + 1, bound, visit)? {
 					return Ok(false);
 				}
 			}
@@ -785,9 +816,9 @@ pub struct Verified {
 }
 
 /// Reads all of the trie at `root` and checks it: that each node has the
-/// hash that the node above has for it, that each value kept apart has
-/// the hash its leaf has for it, and that the keys are where their
-/// symbols say. A trie that fails is reported as a store that is corrupt.
+/// hash that the node above has for it and each value kept apart the hash
+/// its leaf has for it, as all that is read is checked, and that the keys
+/// are where their symbols say. A trie that fails is reported as a store that is corrupt.
 pub fn verify<C: Cells>(cells: &C, root: &Root) -> Result<Verified, Error> {
 	let mut verified = Verified { keys: 0, cells: 0 };
 	if !root.is_empty() {
@@ -804,18 +835,14 @@ fn check<C: Cells>(
 	floor: usize,
 	verified: &mut Verified,
 ) -> Result<(Vec<u8>, Vec<u8>), Error> {
-	let node = Node::read(cells, ptr.cell, floor)?;
-	if node.hash() != ptr.hash {
-		return Err(corrupt());
-	}
+	let node = Node::read(cells, ptr, floor)?;
 	verified.cells += run_cells(node.cells());
 	match node {
 		Node::Leaf { key, value } => {
+			// A value that is kept apart is read, which is to check it
+			// against its hash.
 			if let Some((_, run)) = value.run() {
-				let hash = value.hash();
-				if blake3::hash(&value.load(cells)?) != hash {
-					return Err(corrupt());
-				}
+				value.load(cells)?;
 				verified.cells += run_cells(run);
 			}
 			verified.keys += 1;
@@ -858,7 +885,7 @@ fn check<C: Cells>(
 #[cfg(test)]
 mod test {
 	use crate::blake3;
-	use crate::error::Code;
+	use crate::error::{Code, Error};
 	use crate::platform::FileExt;
 	use crate::store::{CELL_LEN, FIRST_CELL, Store};
 	use crate::trie::{MAX_KEY_LEN, MAX_NEAR_LEN, Node, Root, Verified, diverge, symbol};
@@ -1314,7 +1341,7 @@ mod test {
 	/// Where each node of the trie under `ptr` is in the file, and how
 	/// long: the first byte of it, and the number of bytes.
 	fn nodes(store: &Store, ptr: &Root, found: &mut Vec<(u64, u64)>) {
-		let node = Node::read(store, ptr.cell, 0).unwrap();
+		let node = Node::read(store, ptr, 0).unwrap();
 		found.push((ptr.cell * CELL_LEN as u64, node.len() as u64));
 		if let Node::Branch { children, .. } = node {
 			for child in &children {
@@ -1338,7 +1365,9 @@ mod test {
 
 		// One bit wrong in any node of the trie is found, whether it is
 		// in a key, a value, a hash, the number of a cell, or what the
-		// node begins with.
+		// node begins with: when the store is checked, and when the node
+		// is read for any other reason. No key is ever read as having
+		// another value than it has, or as not being there.
 		let file = store.file();
 		let mut tried = 0;
 		for &(start, len) in &found {
@@ -1347,18 +1376,59 @@ mod test {
 				file.read_exact_at(&mut byte, at).unwrap();
 				file.write_all_at(&[byte[0] ^ 0x04], at).unwrap();
 				let verified = store.verify();
-				file.write_all_at(&byte, at).unwrap();
-				assert!(
-					matches!(verified, Err(ref err) if err.code() == Code::StoreCorrupt),
-					"byte {} of the node at {}: {:?}",
-					at - start,
-					start,
-					verified
-				);
+				// Every key is read for one in eight of them: to read
+				// them all for each would take the test many times as
+				// long.
 				tried += 1;
+				let read = tried % 8 == 0;
+				let table = store.table(T).unwrap();
+				let keys = if read { 50 } else { 0 };
+				let gets: Vec<_> = (0..keys).map(|n| table.get(&random_key(n))).collect();
+				let scanned = match read {
+					true => table.scan(b"", &mut |_, _| true),
+					false => Err(Code::StoreCorrupt.into()),
+				};
+				file.write_all_at(&byte, at).unwrap();
+				let place = format!("byte {} of the node at {}", at - start, start);
+				let corrupt = |err: &Error| err.code() == Code::StoreCorrupt;
+				assert!(
+					matches!(verified, Err(ref err) if corrupt(err)),
+					"{}",
+					place
+				);
+				assert!(matches!(scanned, Err(ref err) if corrupt(err)), "{}", place);
+				let mut failed = 0;
+				for got in &gets {
+					match got {
+						Ok(value) => assert_eq!(value.as_deref(), Some(&b"value"[..]), "{}", place),
+						Err(err) => {
+							assert!(corrupt(err), "{}", place);
+							failed += 1;
+						}
+					}
+				}
+				assert!(failed > 0 || !read, "{}", place);
 			}
 		}
 		assert!(tried > 500);
+
+		// Nor is anything written on the strength of a node that is
+		// damaged: a key that is under it is not put, nor taken out.
+		let (start, _) = found[0];
+		let mut byte = [0];
+		file.read_exact_at(&mut byte, start + 3).unwrap();
+		file.write_all_at(&[byte[0] ^ 0x04], start + 3).unwrap();
+		let was = byte;
+		let mut txn = store.begin();
+		let put = txn.put(T, &random_key(0), b"other");
+		assert!(matches!(put, Err(ref err) if err.code() == Code::StoreCorrupt));
+		drop(txn);
+		let mut txn = store.begin();
+		let deleted = txn.delete(T, &random_key(0));
+		assert!(matches!(deleted, Err(ref err) if err.code() == Code::StoreCorrupt));
+		drop(txn);
+		store.file().write_all_at(&was, start + 3).unwrap();
+		assert_eq!(store.verify().unwrap().keys, 50);
 		assert_eq!(store.verify().unwrap().keys, 50);
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1486,8 +1556,8 @@ mod test {
 	#[test]
 	fn trie_hash_of_value() {
 		// The hash of a trie of one key is the hash of its leaf, which is
-		// of the key and the hash of the value: the same whether the
-		// value is in the leaf or in cells of its own.
+		// of the key and the length and the hash of the value: the same
+		// whether the value is in the leaf or in cells of its own.
 		let (dir, mut store) = fresh("trie_hash_of_value");
 		for len in [0, 10, MAX_NEAR_LEN, MAX_NEAR_LEN + 1, 50_000] {
 			let value = vec![7; len];
@@ -1497,6 +1567,7 @@ mod test {
 			let mut hasher = blake3::Hasher::new();
 			hasher.update(&[2, 0, 3]);
 			hasher.update(b"key");
+			hasher.update(&(len as u64).to_be_bytes());
 			hasher.update(&blake3::hash(&value));
 			assert_eq!(
 				store.table(T).unwrap().root().hash,
@@ -1518,14 +1589,25 @@ mod test {
 		assert_eq!(store.verify().unwrap().keys, 1);
 
 		// The value is the first cells of the store. One bit wrong in it
-		// is not seen when it is read, but is when the store is checked.
+		// is found when the whole of it is read, however it is read, and
+		// when the store is checked.
 		let file = store.file();
 		let at = FIRST_CELL * CELL_LEN as u64 + 4321;
 		file.write_all_at(&[3 ^ 0x40], at).unwrap();
-		let read = store.table(T).unwrap().get(b"key").unwrap().unwrap();
-		assert_ne!(read, value);
-		assert!(matches!(store.verify(), Err(ref err) if err.code() == Code::StoreCorrupt));
+		let corrupt = |err: &Error| err.code() == Code::StoreCorrupt;
+		let table = store.table(T).unwrap();
+		assert!(matches!(table.get(b"key"), Err(ref err) if corrupt(err)));
+		assert!(matches!(table.scan(b"", &mut |_, _| true), Err(ref err) if corrupt(err)));
+		assert!(matches!(store.verify(), Err(ref err) if corrupt(err)));
+		// How long it is is as sure as its leaf, which is whole.
+		assert_eq!(table.value_len(b"key").unwrap(), Some(5000));
+		// A part of it is read without the rest, and so is not checked:
+		// what is read of it is what the store has there.
+		let mut part = [0; 4];
+		assert_eq!(table.read(b"key", 4320, &mut part).unwrap(), Some(4));
+		assert_eq!(part, [3, 3 ^ 0x40, 3, 3]);
 		file.write_all_at(&[3], at).unwrap();
+		assert_eq!(table.get(b"key").unwrap(), Some(value));
 		assert_eq!(store.verify().unwrap().keys, 1);
 		let _ = fs::remove_dir_all(&dir);
 	}
