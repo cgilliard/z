@@ -361,6 +361,11 @@ mod test {
 	use std::time::Duration;
 	use std::{fs, thread};
 
+	/// What is told is put in `told`, a line to each.
+	fn into(told: &mut Vec<String>) -> impl FnMut(String) + '_ {
+		|line| told.push(line)
+	}
+
 	fn gauges() -> Gauges {
 		Gauges {
 			peers: 3,
@@ -578,6 +583,33 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 	}
 
 	#[test]
+	fn stats_log_not_rotated() {
+		// A log that cannot be put aside is told of as that: the line
+		// is written all the same.
+		let dir = crate::testing::scratch("stats_log_not_rotated");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("stat.log");
+		let mut writer = Writer::new(Logger::logger(Config {
+			path: path.clone(),
+			max_age: 0,
+			max_size: 10,
+			sync: false,
+		}));
+		let mut told = Vec::new();
+		let counts = Counts::default();
+		writer.total(Duration::ZERO, &counts, &gauges(), &mut into(&mut told));
+		assert_eq!(told, Vec::<String>::new());
+		// The file is taken away, so that there is none to put aside.
+		fs::rename(&path, dir.join("away")).unwrap();
+		writer.total(Duration::ZERO, &counts, &gauges(), &mut into(&mut told));
+		assert_eq!(told.len(), 1, "{:?}", told);
+		assert!(told[0].starts_with("Stat log cannot be rotated: "));
+		assert!(!fs::read_to_string(&path).unwrap().is_empty());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn stats_log_fails() {
 		// A log that cannot be written is told of, once, and again when
 		// it can be.
@@ -594,9 +626,7 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 			uptime: Duration::from_secs(interval * 10),
 			span: Duration::from_secs(10),
 		};
-		writer.total(Duration::ZERO, &counts, &gauges(), &mut |line| {
-			told.push(line)
-		});
+		writer.total(Duration::ZERO, &counts, &gauges(), &mut into(&mut told));
 		assert_eq!(told.len(), 1);
 		assert!(
 			told[0].starts_with("Stat log cannot be written: "),
@@ -604,20 +634,16 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 			told[0]
 		);
 		for interval in 1..=7 {
-			writer.interval(&at(interval), &counts, &gauges(), &mut |line| {
-				told.push(line)
-			});
+			writer.interval(&at(interval), &counts, &gauges(), &mut into(&mut told));
 		}
 		assert_eq!(told.len(), 1);
 
 		// Now it is.
 		fs::create_dir_all(dir.join("missing")).unwrap();
-		writer.interval(&at(8), &counts, &gauges(), &mut |line| told.push(line));
+		writer.interval(&at(8), &counts, &gauges(), &mut into(&mut told));
 		assert_eq!(told[1..], ["Stat log is written again"]);
 		for interval in 9..=12 {
-			writer.interval(&at(interval), &counts, &gauges(), &mut |line| {
-				told.push(line)
-			});
+			writer.interval(&at(interval), &counts, &gauges(), &mut into(&mut told));
 		}
 		assert_eq!(told.len(), 2);
 		// What was written since: five intervals, and after the twelfth

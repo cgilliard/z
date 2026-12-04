@@ -2740,6 +2740,30 @@ mod test {
 	}
 
 	#[test]
+	fn peers_node_id() {
+		let dir = crate::testing::scratch("peers_node_id");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let mut store = Store::open(&dir.join("store")).unwrap();
+		let id = node_id(&mut store).unwrap();
+		// What is there and is no id is not taken for one: another is
+		// made in its place.
+		let mut txn = store.begin();
+		txn.put(super::NODE_TABLE, super::NODE_ID_KEY, b"short")
+			.unwrap();
+		txn.commit().unwrap();
+		let made = node_id(&mut store).unwrap();
+		assert_ne!(made, id);
+		assert_eq!(node_id(&mut store).unwrap(), made);
+		let _ = fs::remove_dir_all(&dir);
+
+		// Addresses are told apart by the 16 bits that they begin with,
+		// and one that is not of IPv4 by none.
+		assert_eq!(super::group(&"10.7.3.1:5".parse().unwrap()), [10, 7]);
+		assert_eq!(super::group(&"[2001:db8::1]:5".parse().unwrap()), [0, 0]);
+	}
+
+	#[test]
 	fn peers_stored() {
 		let dir = crate::testing::scratch("peers_stored");
 		let _ = fs::remove_dir_all(&dir);

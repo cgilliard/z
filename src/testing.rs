@@ -59,6 +59,27 @@ impl Drop for Removed {
 
 #[cfg(test)]
 mod test {
+	#[cfg(unix)]
+	#[test]
+	fn testing_sweep() {
+		// A directory of a test that is old enough to be left over is
+		// taken away, and one that is not is left.
+		use crate::testing::sweep;
+		use std::fs::File;
+		use std::time::{Duration, SystemTime};
+		let old = scratch("testing_sweep_old");
+		let new = scratch("testing_sweep_new");
+		for dir in [&old, &new] {
+			std::fs::create_dir_all(dir.join("inner")).unwrap();
+		}
+		let long_ago = SystemTime::now() - Duration::from_secs(2 * 3600);
+		File::open(&old).unwrap().set_modified(long_ago).unwrap();
+		sweep();
+		assert!(!old.exists());
+		assert!(new.exists());
+		drop(Removed(new));
+	}
+
 	use crate::testing::{PREFIX, Removed, scratch};
 
 	#[test]

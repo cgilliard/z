@@ -407,6 +407,14 @@ mod test {
 	}
 
 	#[test]
+	fn blake3_default() {
+		// A hasher that is made with nothing said is one of no key.
+		let mut hasher = Hasher::default();
+		hasher.update(b"abc");
+		assert_eq!(hasher.finalize(), hash(b"abc"));
+	}
+
+	#[test]
 	fn blake3_empty() {
 		assert_eq!(
 			hex(&hash(b"")),

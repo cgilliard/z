@@ -412,6 +412,11 @@ mod test {
 	use std::time::{Duration, Instant};
 	use std::{fs, thread};
 
+	/// What is told is put in `told`, a line to each.
+	fn into(told: &mut Vec<String>) -> impl FnMut(String) + '_ {
+		|line| told.push(line)
+	}
+
 	fn request(thread: usize) -> Request {
 		let from: SocketAddr = "10.0.0.7:3737".parse().unwrap();
 		let mut request = Request::new(thread, from, 70);
@@ -558,7 +563,7 @@ mod test {
 		}
 		drop(requests);
 		let mut told = Vec::new();
-		queue.write(logger(&path), |line| told.push(line));
+		queue.write(logger(&path), into(&mut told));
 		// The first three, and how many there were no room for.
 		let found = lines(&path);
 		assert_eq!(found.len(), 4);
@@ -576,7 +581,7 @@ mod test {
 		requests.log(request(1));
 		drop(requests);
 		let mut told = Vec::new();
-		queue.write(logger(&path), |line| told.push(line));
+		queue.write(logger(&path), into(&mut told));
 		assert_eq!(lines(&path)[1], "1 request not logged");
 		assert_eq!(lines(&path).len(), 2);
 		assert_eq!(told, ["Request log queue was full: 1 request not logged"]);
@@ -586,7 +591,7 @@ mod test {
 		requests.log(request(0));
 		drop(requests);
 		let mut told = Vec::new();
-		queue.write(logger(&path), |line| told.push(line));
+		queue.write(logger(&path), into(&mut told));
 		assert_eq!(lines(&path).len(), 1);
 		assert_eq!(told, Vec::<String>::new());
 		let _ = fs::remove_dir_all(&dir);
@@ -627,7 +632,7 @@ mod test {
 		let (requests, queue) = channel(5);
 		drop(requests);
 		let mut told = Vec::new();
-		queue.write(logger(&path), |line| told.push(line));
+		queue.write(logger(&path), into(&mut told));
 		assert_eq!(fs::read(&path).unwrap(), b"");
 		assert_eq!(told, Vec::<String>::new());
 
@@ -641,7 +646,7 @@ mod test {
 			lost: 0,
 			full: Full::default(),
 		};
-		writer.open(&mut |line| told.push(line));
+		writer.open(&mut into(&mut told));
 		assert_eq!(told.len(), 1);
 		assert!(
 			told[0].starts_with("Request log cannot be written: "),
@@ -650,7 +655,7 @@ mod test {
 		);
 		fs::create_dir_all(dir.join("missing")).unwrap();
 		let now = Instant::now();
-		writer.write(&request(0), 0, now, &mut |line| told.push(line));
+		writer.write(&request(0), 0, now, &mut into(&mut told));
 		assert_eq!(told.len(), 2);
 		assert_eq!(told[1], "Request log is written again");
 		assert_eq!(lines(&path).len(), 1);
@@ -677,7 +682,7 @@ mod test {
 		let mut told = Vec::new();
 		let now = Instant::now();
 		for thread in 0..3 {
-			writer.write(&request(thread), 0, now, &mut |line| told.push(line));
+			writer.write(&request(thread), 0, now, &mut into(&mut told));
 		}
 		assert_eq!(told.len(), 1);
 		assert!(
@@ -686,7 +691,7 @@ mod test {
 			told[0]
 		);
 		// With two more that there was no room for.
-		writer.write(&request(3), 2, now, &mut |line| told.push(line));
+		writer.write(&request(3), 2, now, &mut into(&mut told));
 		assert_eq!(told.len(), 2);
 		assert_eq!(told[1], "Request log queue was full: 2 requests not logged");
 
@@ -694,17 +699,17 @@ mod test {
 		// what comes before then is not logged.
 		fs::create_dir_all(dir.join("missing")).unwrap();
 		let soon = now + Duration::from_millis(999);
-		writer.write(&request(9), 0, soon, &mut |line| told.push(line));
+		writer.write(&request(9), 0, soon, &mut into(&mut told));
 		assert_eq!(told.len(), 2);
 		assert!(!path.exists());
 		let now = now + Duration::from_secs(1);
-		writer.write(&request(4), 0, now, &mut |line| told.push(line));
+		writer.write(&request(4), 0, now, &mut into(&mut told));
 		assert_eq!(told.len(), 3);
 		assert_eq!(
 			told[2],
 			"Request log is written again: 7 requests not logged"
 		);
-		writer.write(&request(5), 0, now, &mut |line| told.push(line));
+		writer.write(&request(5), 0, now, &mut into(&mut told));
 		// Nothing more was told.
 		assert_eq!(told.len(), 3);
 
@@ -739,10 +744,10 @@ mod test {
 		};
 		let mut told = Vec::new();
 		let now = Instant::now();
-		writer.write(&request(0), 0, now, &mut |line| told.push(line));
+		writer.write(&request(0), 0, now, &mut into(&mut told));
 		// The file is taken away, so that there is none to put aside.
 		fs::rename(&path, dir.join("away")).unwrap();
-		writer.write(&request(1), 0, now, &mut |line| told.push(line));
+		writer.write(&request(1), 0, now, &mut into(&mut told));
 		assert_eq!(told.len(), 1);
 		assert!(
 			told[0].starts_with("Request log cannot be rotated: "),
@@ -750,7 +755,7 @@ mod test {
 			told[0]
 		);
 		assert_eq!((writer.failing, writer.lost), (false, 0));
-		writer.write(&request(2), 0, now, &mut |line| told.push(line));
+		writer.write(&request(2), 0, now, &mut into(&mut told));
 		assert_eq!(told.len(), 1);
 		let found = lines(&path);
 		assert_eq!(found.len(), 1);
@@ -772,7 +777,7 @@ mod test {
 		drop(requests);
 		let mut told = Vec::new();
 		let path = dir.join("missing").join("request.log");
-		queue.write(logger(&path), |line| told.push(line));
+		queue.write(logger(&path), into(&mut told));
 		assert_eq!(told.len(), 2);
 		assert!(told[0].starts_with("Request log cannot be written: "));
 		assert_eq!(

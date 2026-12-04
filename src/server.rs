@@ -3,19 +3,19 @@ use crate::display;
 use crate::error::{Code, Error};
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Id, Message};
-use crate::peers::{self, Limits, Peer, Peers};
+use crate::peers::{self, Limits, Outcome, Peer, Peers};
 use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
 use crate::time::{self, Moment};
 use std::collections::BTreeMap;
-use std::io::{ErrorKind, IsTerminal};
+use std::io::{self, ErrorKind, IsTerminal};
 use std::net::{SocketAddr, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, RecvError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -372,23 +372,35 @@ impl Server {
 	/// what, and why. The error itself says only why.
 	pub fn start(&mut self) -> Result<(), Error> {
 		let opened = self.open()?;
-		let failed = |server: &mut Self, what: &str, err: Error| match &mut server.main_log {
-			Some(log) => log.failed(what, err),
-			None => err,
-		};
 		let running = match self.run(opened) {
 			Ok(running) => running,
-			Err(err) => return Err(failed(self, "Cannot start the threads of the server", err)),
+			Err(err) => return Err(self.failed("Cannot start the threads of the server", err)),
 		};
-		// The threads do not stop but on an error, and the first of them
-		// that does stops the node. One that stops with none, or all of
-		// them being gone with nothing said, is a fault in the program:
-		// the node does not stop as if all were well.
-		match running.0.recv() {
-			Ok(Err(err)) => Err(err),
+		Err(self.stopped(running.0.recv()))
+	}
+
+	/// Tells in the main log, if it is open, and on the standard error
+	/// that `what` could not be done, and that `err` is why, and gives
+	/// the error back.
+	fn failed(&mut self, what: &str, err: Error) -> Error {
+		match &mut self.main_log {
+			Some(log) => log.failed(what, err),
+			None => err,
+		}
+	}
+
+	/// What the node stops with, when `ended` is what came of waiting
+	/// for a thread of it to stop. The threads do not stop but on an
+	/// error, and the first of them that does stops the node. One that
+	/// stops with none, or all of them being gone with nothing said, is
+	/// a fault in the program: the node does not stop as if all were
+	/// well.
+	fn stopped(&mut self, ended: Result<Result<(), Error>, RecvError>) -> Error {
+		match ended {
+			Ok(Err(err)) => err,
 			Ok(Ok(())) | Err(_) => {
 				let what = "A thread of the server stopped";
-				Err(failed(self, what, Error::new(Code::Fault)))
+				self.failed(what, Error::new(Code::Fault))
 			}
 		}
 	}
@@ -780,6 +792,24 @@ fn write(
 	Ok(())
 }
 
+/// The datagram that came, when `received` is what the socket gave to a
+/// thread that waited on it: how long it is, and where it is from. There
+/// is none where the wait ended with nothing that is a fault of the
+/// socket, and is to be begun again.
+fn came(received: io::Result<(usize, SocketAddr)>) -> Result<Option<(usize, SocketAddr)>, Error> {
+	match received {
+		Ok(received) => Ok(Some(received)),
+		// Some systems tell here of a datagram that was sent and found
+		// nobody there to take it. It is no fault of the socket, which
+		// goes on as before.
+		Err(err) if err.kind() == ErrorKind::ConnectionReset => Ok(None),
+		// And a wait that the system broke off, for something else that
+		// it had to tell the process of, is begun again.
+		Err(err) if err.kind() == ErrorKind::Interrupted => Ok(None),
+		Err(err) => Err(err.into()),
+	}
+}
+
 /// What a thread has to take datagrams from the socket and to send them.
 struct Listener {
 	/// What the thread is called in the main log.
@@ -821,16 +851,8 @@ impl Listener {
 	/// `datagram`, does what the message in it calls for, and hands the
 	/// request that it was to the request log.
 	fn receive_one(&mut self, datagram: &mut [u8]) -> Result<(), Error> {
-		let (len, from) = match self.socket.recv_from(datagram) {
-			Ok(received) => received,
-			// Some systems tell here of a datagram that was sent and
-			// found nobody there to take it. It is no fault of the
-			// socket, which goes on as before.
-			Err(err) if err.kind() == ErrorKind::ConnectionReset => return Ok(()),
-			// And a wait that the system broke off, for something else
-			// that it had to tell the process of, is begun again.
-			Err(err) if err.kind() == ErrorKind::Interrupted => return Ok(()),
-			Err(err) => return Err(err.into()),
+		let Some((len, from)) = came(self.socket.recv_from(datagram))? else {
+			return Ok(());
 		};
 		self.stats.packet();
 		let from = message::canonical(from);
@@ -864,6 +886,12 @@ impl Listener {
 		request.kind = Ok(message.name());
 		self.log_debug(|| format!("{} from {}", message.name(), from));
 		let outcome = self.peers.handle(from, message, time::now());
+		self.act(request, outcome);
+	}
+
+	/// Does what `outcome` says is to be done about the message that
+	/// `request` is the request for, and notes on it what was done.
+	fn act(&mut self, request: &mut Request, outcome: Outcome) {
 		if let Some(confirmed) = outcome.confirmed {
 			request.proved = Some(if confirmed.new {
 				Proved::New
@@ -990,16 +1018,16 @@ mod test {
 	use crate::error::{Code, Error};
 	use crate::logger::Config;
 	use crate::message::Message;
-	use crate::peers::Peers;
-	use crate::peers::{self, Peer};
-	use crate::request;
+	use crate::peers::{self, Outcome, Peer, Peers};
+	use crate::request::{self, Request};
 	use crate::server::{
-		Listener, MainLog, Server, Update, coloured, painted, start, store_full_line, updates,
-		write,
+		Listener, MainLog, Server, Update, came, coloured, painted, start, store_full_line,
+		updates, write,
 	};
 	use crate::stats::Stats;
 	use crate::store::Store;
 	use std::fs;
+	use std::io::ErrorKind;
 	use std::net::{SocketAddr, UdpSocket};
 	use std::path::{Path, PathBuf};
 	use std::sync::Arc;
@@ -2206,6 +2234,258 @@ mod test {
 		);
 		// And nothing more was handed to be written.
 		assert_eq!(queue.now(), []);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_stops() {
+		// What the node stops with when a thread of it has: the error of
+		// the thread, which the thread has told of, or, if it stopped
+		// with none, that it is a fault, which is told of here.
+		let dir = fresh("server_stops");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		// Before the server is open there is no log to tell in.
+		let err = server.failed("Nothing", Code::StoreCorrupt.into());
+		assert_eq!(err.code(), Code::StoreCorrupt);
+		assert!(!dir.join("main.log").exists());
+		// Nor can it run: it is to be opened first.
+		let other = dir.join("other");
+		fs::create_dir_all(&other).unwrap();
+		let opened = Server::new(local(), other.clone(), other).open().unwrap();
+		assert_eq!(server.run(opened).err().unwrap().code(), Code::Fault);
+
+		let _opened = server.open().unwrap();
+		let told = || {
+			let s = fs::read_to_string(dir.join("main.log")).unwrap();
+			let stopped = "] A thread of the server stopped: a fault in the program";
+			s.lines().filter(|line| line.ends_with(stopped)).count()
+		};
+		let err = server.stopped(Ok(Err(Code::StoreCorrupt.into())));
+		assert_eq!((err.code(), told()), (Code::StoreCorrupt, 0));
+		let err = server.stopped(Ok(Ok(())));
+		assert_eq!((err.code(), told()), (Code::Fault, 1));
+		// All the threads are gone, and none said why.
+		let (sender, results) = mpsc::channel();
+		drop(sender);
+		let err = server.stopped(results.recv());
+		assert_eq!((err.code(), told()), (Code::Fault, 2));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_starts() {
+		// A node that cannot be opened does not start, and says why.
+		let dir = fresh("server_starts");
+		let taken = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let mut config = local();
+		config.listener = taken.local_addr().unwrap();
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		assert!(server.start().is_err());
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		let cannot = format!("] Cannot listen on udp {}: ", config_addr(&taken));
+		assert!(s.contains(&cannot), "{}", s);
+		assert!(!s.contains("Server is ready!"));
+
+		// One that can be runs until a thread of it stops, which none
+		// does here: it is left to run.
+		let dir = fresh("server_starts_runs");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		thread::spawn(move || server.start());
+		let ready = || {
+			let s = fs::read_to_string(dir.join("main.log")).unwrap_or_default();
+			s.contains("] Server is ready!")
+		};
+		assert!(wait(ready));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// The address of `socket`.
+	fn config_addr(socket: &UdpSocket) -> SocketAddr {
+		socket.local_addr().unwrap()
+	}
+
+	#[test]
+	fn server_came() {
+		// A wait on the socket that ends with no datagram, and with no
+		// fault of the socket, is begun again. Any other error stops
+		// the thread.
+		let from: SocketAddr = "10.1.2.3:4".parse().unwrap();
+		assert_eq!(came(Ok((5, from))).unwrap(), Some((5, from)));
+		for kind in [ErrorKind::ConnectionReset, ErrorKind::Interrupted] {
+			assert_eq!(came(Err(kind.into())).unwrap(), None);
+		}
+		let err = came(Err(ErrorKind::PermissionDenied.into())).unwrap_err();
+		assert_eq!(err.code(), Code::PermissionDenied);
+	}
+
+	/// The lines of the main log in `dir` that tell of a peer, each from
+	/// the address of the peer on.
+	fn of_peers(dir: &Path) -> Vec<String> {
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		s.lines()
+			.filter_map(|line| line.split_once("] Peer "))
+			.map(|(_, rest)| String::from(rest))
+			.collect()
+	}
+
+	#[test]
+	fn server_acts() {
+		// A peer that had to make room for the one that came, and an
+		// address that had to make room for it in the store, are told
+		// of, and the address is taken out of the store.
+		let dir = fresh("server_acts");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let (mut listener, queue) = by_hand(&mut server, opened);
+		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
+		let peer = Peer {
+			id: [7; 32],
+			last_seen: 1000,
+			sought: false,
+		};
+		let outcome = Outcome {
+			dropped: Some((addr(1), peer)),
+			forget: Some(addr(2)),
+			..Outcome::default()
+		};
+		let mut request = Request::new(0, addr(3), 70);
+		listener.act(&mut request, outcome);
+		assert_eq!(
+			of_peers(&dir),
+			[
+				"10.0.0.1:1 disconnected to make room: node 0707070707070707",
+				"10.0.0.1:2 forgotten: the store is full",
+			]
+		);
+		assert_eq!(queue.now(), [Update::Forget(addr(2))]);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_forgets() {
+		// An address that the store has, and that has not been seen for
+		// too long, is forgotten: it is told of, and taken out of the
+		// store.
+		let dir = fresh("server_forgets");
+		let addr: SocketAddr = "10.0.0.1:1".parse().unwrap();
+		let now = crate::time::now();
+		let mut store = Store::open(&dir.join("store")).unwrap();
+		let mut txn = store.begin();
+		let peer = Peer {
+			id: [7; 32],
+			last_seen: now,
+			sought: false,
+		};
+		peers::save(&mut txn, &addr, &peer).unwrap();
+		txn.commit().unwrap();
+		drop(store);
+
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let (mut listener, queue) = by_hand(&mut server, opened);
+		assert_eq!(listener.peers.known_len(), 1);
+		listener.tick(now + 1000);
+		assert_eq!(of_peers(&dir), Vec::<String>::new());
+		// A hundred years on, when it has been tried as often as any is
+		// and has not answered.
+		let later = now + 100 * 365 * 86_400_000;
+		for second in 0..3600 {
+			listener.tick(later + second * 1000);
+			if listener.peers.known_len() == 0 {
+				break;
+			}
+		}
+		assert_eq!(listener.peers.known_len(), 0);
+		let told = of_peers(&dir);
+		assert_eq!(told.len(), 1, "{:?}", told);
+		assert!(told[0].starts_with("10.0.0.1:1 forgotten: not seen for "));
+		assert!(queue.now().contains(&Update::Forget(addr)));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_send_fails() {
+		// A message that cannot be sent is counted, and the node goes
+		// on: there is no port 0 to send to.
+		let dir = fresh("server_send_fails");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let (mut listener, _queue) = by_hand(&mut server, opened);
+		listener.debug = true;
+		let message = Message::HelloAck {
+			id: [5; 32],
+			echo: [1; 16],
+			cookie: [2; 16],
+		};
+		let nowhere: SocketAddr = "127.0.0.1:0".parse().unwrap();
+		assert_eq!(listener.send(nowhere, &message), None);
+		assert_eq!(listener.stats.counts().send_errors, 1);
+		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let sent = listener.send(peer.local_addr().unwrap(), &message);
+		assert_eq!(sent, Some(message.encode().len()));
+		assert_eq!(listener.stats.counts().send_errors, 1);
+		// With `debug` set, each is in the main log.
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		let not_sent = "] thread 0: HELLO_ACK to 127.0.0.1:0 not sent: ";
+		assert_eq!(s.lines().filter(|l| l.contains(not_sent)).count(), 1);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_main_log_not_rotated() {
+		// A main log that cannot be put aside is written all the same,
+		// and is not one that cannot be written.
+		let dir = fresh("server_main_log_not_rotated");
+		let mut log = MainLog::new(Config {
+			path: dir.join("main.log"),
+			max_age: 0,
+			max_size: 10,
+			sync: true,
+		});
+		log.log("one");
+		// The file is taken away, so that there is none to put aside.
+		fs::rename(dir.join("main.log"), dir.join("away")).unwrap();
+		log.log("two");
+		assert!(!log.failing.load(Ordering::Relaxed));
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(s.ends_with("] two\n"), "{}", s);
+		assert_eq!(s.lines().count(), 1);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_store_unusable() {
+		// A store that cannot be opened keeps the node from starting,
+		// and it is told what could not be opened, and why.
+		let dir = fresh("server_store_unusable");
+		fs::write(dir.join("store"), vec![7; 20_000]).unwrap();
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let err = server.start().unwrap_err();
+		assert_eq!(err.code(), Code::StoreCorrupt);
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		let cannot = format!(
+			"] Cannot open the store '{}': ",
+			dir.join("store").display()
+		);
+		assert!(s.lines().last().unwrap().contains(&cannot), "{}", s);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_stat_log_fails() {
+		// A log of statistics that cannot be written does not stop the
+		// node: it is told of in the main log.
+		let dir = fresh("server_stat_log_fails");
+		let mut config = local();
+		config.stat_log = Some(dir.join("missing").join("stat.log"));
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let _running = server.run(opened).unwrap();
+		let told = || {
+			let s = fs::read_to_string(dir.join("main.log")).unwrap();
+			s.contains("] Stat log cannot be written: ")
+		};
+		assert!(wait(told));
 		let _ = fs::remove_dir_all(&dir);
 	}
 

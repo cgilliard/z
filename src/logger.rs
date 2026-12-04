@@ -279,7 +279,7 @@ impl Writer {
 #[cfg(test)]
 mod test {
 	use crate::error::Code;
-	use crate::logger::{Config, Logger, Writer, not_rotated};
+	use crate::logger::{Config, Logger, Writer, kind_of, not_rotated};
 	use crate::time::{self, Moment};
 	use std::fs::OpenOptions;
 	use std::io::{ErrorKind, Read};
@@ -530,6 +530,21 @@ mod test {
 		assert_eq!(read("tmp.R_2026_10_17_19_49_31_471_2"), "line 2\n");
 		assert_eq!(read("tmp"), "line 3\n");
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn log_kind_of() {
+		// The kind of thing that went wrong, whichever way the error
+		// has it.
+		let kind = |code: Code| kind_of(&code.into());
+		assert_eq!(kind(Code::NotFound), ErrorKind::NotFound);
+		assert_eq!(kind(Code::PermissionDenied), ErrorKind::PermissionDenied);
+		assert_eq!(kind(Code::Io(ErrorKind::TimedOut)), ErrorKind::TimedOut);
+		let os = std::io::Error::from(ErrorKind::NotFound).raw_os_error();
+		assert_eq!(os, None);
+		let busy = std::io::Error::from_raw_os_error(1).kind();
+		assert_eq!(kind(Code::Os(1)), busy);
+		assert_eq!(kind(Code::Fault), ErrorKind::Other);
 	}
 
 	#[test]

@@ -724,6 +724,27 @@ mod test {
 	fn config_missing_value() {
 		let r = parse(&["--main-log"]);
 		assert!(matches!(r, Err(Usage::MissingValue("--main-log"))));
+		// So it is with every flag that takes a value.
+		let flags = [
+			"--stat-log",
+			"--request-log",
+			"--data-path",
+			"--logs-path",
+			"--stat-log-max-age",
+			"--main-log-max-size",
+			"--request-log-max-size",
+			"--threads",
+			"--listener",
+			"--peer",
+		];
+		for flag in flags {
+			let r = parse(&[flag]);
+			assert!(
+				matches!(r, Err(Usage::MissingValue(f)) if f == flag),
+				"{}",
+				flag
+			);
+		}
 	}
 
 	#[test]
@@ -819,6 +840,11 @@ mod test {
 		c.stat_log = None;
 
 		c.request_log = Some(missing.join("request.log"));
+		let r = check_config(&c);
+		assert!(matches!(r, Err(Usage::NoDirectory("--request-log", _))));
+
+		// A path that is empty names no file, and is in no directory.
+		c.request_log = Some(PathBuf::new());
 		let r = check_config(&c);
 		assert!(matches!(r, Err(Usage::NoDirectory("--request-log", _))));
 		let _ = fs::remove_dir_all(&dir);
@@ -1145,6 +1171,55 @@ mod test {
 		let manifest = include_str!("../Cargo.toml");
 		assert!(manifest.contains(&format!("\nversion = \"{}\"\n", VERSION)));
 		assert_eq!(version(), format!("tabminer {}\n", VERSION));
+	}
+
+	#[test]
+	fn usage_told() {
+		// Each thing that can be wrong with a command line, as it is
+		// told to whoever gave it.
+		let told = |usage: Usage| usage.to_string();
+		assert_eq!(told(Usage::Help), "help is asked for");
+		assert_eq!(told(Usage::Version), "the version is asked for");
+		let unknown = || Usage::UnknownArg(String::from("--nope"));
+		assert_eq!(told(unknown()), "unknown argument '--nope'");
+		assert_eq!(
+			told(Usage::MissingValue("--threads")),
+			"--threads needs a value"
+		);
+		assert_eq!(
+			told(Usage::InvalidValue("--threads", String::from("0"))),
+			"invalid value '0' for --threads: it takes a whole number from 1 to 1,024"
+		);
+		// A flag that nothing is said of here is told of without it.
+		assert_eq!(super::expected("--nope"), None);
+		assert_eq!(
+			told(Usage::InvalidValue("--nope", String::from("x"))),
+			"invalid value 'x' for --nope"
+		);
+		assert_eq!(
+			told(Usage::TooMany("--a", 2000, "--b", 1000)),
+			"--a is 2,000, which is more than --b, which is 1,000"
+		);
+		assert_eq!(
+			told(Usage::NoDirectory("--logs-path", PathBuf::from("gone"))),
+			"--logs-path: no such directory 'gone'"
+		);
+		assert!(told(Usage::NoHome).starts_with("the home directory is not known; "));
+		let err = std::io::Error::from(std::io::ErrorKind::NotFound);
+		let file = Usage::ConfigFile(PathBuf::from("node.conf"), err);
+		assert!(told(file).starts_with("cannot read config file 'node.conf': "));
+		let line = |usage: Usage| Usage::ConfigLine(PathBuf::from("node.conf"), 3, Box::new(usage));
+		assert_eq!(
+			told(line(unknown())),
+			"node.conf:3: unknown argument '--nope'"
+		);
+
+		// Only an argument that is not known is answered with where the
+		// arguments are told of: on the command line, or in a file.
+		assert!(unknown().is_unknown_arg());
+		assert!(line(unknown()).is_unknown_arg());
+		assert!(!Usage::NoHome.is_unknown_arg());
+		assert!(!line(Usage::MissingValue("--threads")).is_unknown_arg());
 	}
 
 	#[test]

@@ -509,6 +509,9 @@ mod test {
 
 		assert_eq!(Invalid::Short.to_string(), "too short");
 		assert_eq!(Invalid::Version(2).to_string(), "version 2 is not known");
+		assert_eq!(Invalid::Magic.to_string(), "not of this network");
+		assert_eq!(Invalid::Kind(9).to_string(), "kind 9 is not known");
+		assert_eq!(Invalid::Length.to_string(), "wrong length");
 	}
 
 	#[test]
