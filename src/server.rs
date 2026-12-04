@@ -2406,7 +2406,7 @@ mod test {
 	#[test]
 	fn server_send_fails() {
 		// A message that cannot be sent is counted, and the node goes
-		// on: there is no port 0 to send to.
+		// on: a socket of IPv4 cannot send to an address of IPv6.
 		let dir = fresh("server_send_fails");
 		let mut server = Server::new(local(), dir.clone(), dir.clone());
 		let opened = server.open().unwrap();
@@ -2417,7 +2417,7 @@ mod test {
 			echo: [1; 16],
 			cookie: [2; 16],
 		};
-		let nowhere: SocketAddr = "127.0.0.1:0".parse().unwrap();
+		let nowhere: SocketAddr = "[::1]:9".parse().unwrap();
 		assert_eq!(listener.send(nowhere, &message), None);
 		assert_eq!(listener.stats.counts().send_errors, 1);
 		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2426,7 +2426,7 @@ mod test {
 		assert_eq!(listener.stats.counts().send_errors, 1);
 		// With `debug` set, each is in the main log.
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
-		let not_sent = "] thread 0: HELLO_ACK to 127.0.0.1:0 not sent: ";
+		let not_sent = "] thread 0: HELLO_ACK to [::1]:9 not sent: ";
 		assert_eq!(s.lines().filter(|l| l.contains(not_sent)).count(), 1);
 		let _ = fs::remove_dir_all(&dir);
 	}
