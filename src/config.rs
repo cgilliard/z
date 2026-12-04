@@ -1,3 +1,14 @@
+//! The configuration of the node: what the command line and the files
+//! of configuration say it is to run by, and the help message that tells
+//! of each option.
+//!
+//! An option is a flag, and for most a value after it. Each is told of
+//! in three places, which are to be kept together: where it is taken
+//! (`NodeConfig::apply`), in the help message (`help`), and in what the
+//! node logs of its configuration when it starts, which is in `server`.
+//! What is wrong with a command line is told in the words of whoever
+//! wrote it (`Usage`), and is no error of the node.
+
 use crate::display;
 use crate::platform;
 use std::ffi::OsString;
@@ -16,6 +27,9 @@ pub const DEFAULT_REQUEST_LOG_QUEUE: usize = 8192;
 /// How long it is since a peer was seen when it is forgotten, by default:
 /// a day, in milliseconds.
 pub const DEFAULT_PEER_MAX_AGE: u64 = 24 * 60 * 60 * 1000;
+/// How often, at the most, the peers are written to the store, by
+/// default: a minute, in milliseconds.
+pub const DEFAULT_PEER_STORE_INTERVAL: u64 = 60 * 1000;
 /// The most peers that there are at once, by default.
 pub const DEFAULT_MAX_LIVE_PEERS: usize = 256;
 /// The most peers that the node seeks itself, by default.
@@ -27,7 +41,13 @@ pub const DEFAULT_MAX_STORED_PEERS: usize = 4096;
 pub const DEFAULT_MAX_UNCONFIRMED_PEERS: usize = 1024;
 /// The most peers that there are at once at one address, by default.
 pub const DEFAULT_MAX_PEERS_PER_HOST: usize = 2;
+/// The most peers that there are at once in one network, by default.
 pub const DEFAULT_MAX_PEERS_PER_NETWORK: usize = 8;
+/// The most that a count may be set to: of peers, or of requests that
+/// wait. More would be more than a machine has the memory for.
+pub const MAX_COUNT: usize = 1 << 20;
+/// The most threads that the node may be set to listen with.
+pub const MAX_THREADS: usize = 1024;
 /// The UDP address the node listens on, when the command line does not
 /// say: port 3737, at every IPv4 address of this machine.
 pub const DEFAULT_LISTENER: SocketAddr =
@@ -54,6 +74,9 @@ pub enum Usage {
 	/// The home directory of the user is not known: the environment does
 	/// not say, and no directory was given in its place.
 	NoHome,
+	/// Two flags, with the values they have, that cannot both be so:
+	/// the first is more than the second, and may not be.
+	TooMany(&'static str, usize, &'static str, usize),
 	/// A file of configuration that could not be read, and why.
 	ConfigFile(PathBuf, std::io::Error),
 	/// A file of configuration, the number of a line of it, and what is
@@ -81,8 +104,20 @@ impl fmt::Display for Usage {
 			Usage::UnknownArg(arg) => write!(f, "unknown argument '{}'", arg),
 			Usage::MissingValue(flag) => write!(f, "{} needs a value", flag),
 			Usage::InvalidValue(flag, value) => {
-				write!(f, "invalid value '{}' for {}", value, flag)
+				write!(f, "invalid value '{}' for {}", value, flag)?;
+				match expected(flag) {
+					Some(expected) => write!(f, ": it takes {}", expected),
+					None => Ok(()),
+				}
 			}
+			Usage::TooMany(flag, value, most_flag, most) => write!(
+				f,
+				"{} is {}, which is more than {}, which is {}",
+				flag,
+				display::commas(*value as u64),
+				most_flag,
+				display::commas(*most as u64)
+			),
 			Usage::NoDirectory(flag, dir) => {
 				write!(f, "{}: no such directory '{}'", flag, dir.display())
 			}
@@ -101,22 +136,26 @@ impl fmt::Display for Usage {
 	}
 }
 
-/// The cores of this machine: two hardware threads of one core count once.
-/// `None` where the system does not tell, which is anywhere but Linux.
-fn cores() -> Option<usize> {
-	// Each processor names the processors that share its core, itself among
-	// them, so that there are as many different lists as there are cores.
-	let mut cores = std::collections::BTreeSet::new();
-	for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()? {
-		let siblings = entry.ok()?.path().join("topology/thread_siblings_list");
-		if let Ok(siblings) = std::fs::read_to_string(siblings) {
-			cores.insert(siblings);
+/// What the flag `flag` takes for its value, as it is told to one who
+/// gave it another: nothing for a flag that is not known here.
+fn expected(flag: &str) -> Option<&'static str> {
+	Some(match flag {
+		"--listener" => "an IPv4 address and a port, as 0.0.0.0:3737",
+		"--peer" => "the IPv4 address and the port of a node, as 10.0.0.7:3737",
+		"--threads" => "a whole number from 1 to 1,024",
+		"--request-log-queue"
+		| "--max-live-peers"
+		| "--max-peers-per-host"
+		| "--max-peers-per-network" => "a whole number from 1 to 1,048,576",
+		"--max-outbound-peers" | "--max-stored-peers" | "--max-unconfirmed-peers" => {
+			"a whole number, 1,048,576 at the most"
 		}
-	}
-	match cores.len() {
-		0 => None,
-		n => Some(n),
-	}
+		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
+			"a whole number of milliseconds"
+		}
+		flag if flag.ends_with("-max-size") => "a whole number of bytes",
+		_ => return None,
+	})
 }
 
 /// The threads the node listens with, when the command line does not say:
@@ -124,7 +163,7 @@ fn cores() -> Option<usize> {
 /// process run at once.
 pub fn default_threads() -> usize {
 	let allowed = std::thread::available_parallelism().map_or(1, usize::from);
-	match cores() {
+	match platform::cores() {
 		Some(cores) => cores.min(allowed),
 		None => allowed,
 	}
@@ -163,6 +202,13 @@ pub struct NodeConfig {
 	/// Milliseconds since a peer was last seen after which it is forgotten:
 	/// tried no more, and taken out of the store; 0 is never.
 	pub peer_max_age: u64,
+	/// Milliseconds from when the peers are written to the store until
+	/// they are written again, at the least: what is to be written waits
+	/// until then, and is written together. With 0 nothing waits. What
+	/// waits when the node is stopped is not written, which is no great
+	/// loss: the store has the peers so that they are known of when the
+	/// node next starts.
+	pub peer_store_interval: u64,
 	/// The most peers that there are at once: nodes that answer, and are
 	/// asked now and then whether they are still there; 1 at the least.
 	pub max_live_peers: usize,
@@ -187,6 +233,8 @@ pub struct NodeConfig {
 	/// The directory that what the node keeps goes in; `None` when the
 	/// command line does not say.
 	pub data_path: Option<PathBuf>,
+	/// Whether the node runs without mining. It does not mine yet, and
+	/// so this changes nothing but what is logged of it.
 	pub no_mine: bool,
 	/// Whether each datagram that is received or sent is logged, with the
 	/// thread that takes it, in the main log and on the standard error.
@@ -212,6 +260,7 @@ impl Default for NodeConfig {
 			threads: default_threads(),
 			peers: Vec::new(),
 			peer_max_age: DEFAULT_PEER_MAX_AGE,
+			peer_store_interval: DEFAULT_PEER_STORE_INTERVAL,
 			max_live_peers: DEFAULT_MAX_LIVE_PEERS,
 			max_outbound_peers: DEFAULT_MAX_OUTBOUND_PEERS,
 			max_stored_peers: DEFAULT_MAX_STORED_PEERS,
@@ -235,13 +284,21 @@ fn path(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result
 	value(args, name).map(PathBuf::from)
 }
 
+/// The whole number that `v` is, if it is one. It may have commas in it,
+/// as the numbers that the node writes have.
+fn whole(v: &OsString) -> Option<u64> {
+	v.to_str()?.replace(',', "").parse().ok()
+}
+
+/// What is told of the value `v`, which the flag `name` cannot take.
+fn invalid(name: &'static str, v: &OsString) -> Usage {
+	Usage::InvalidValue(name, v.to_string_lossy().into_owned())
+}
+
 /// The whole number that follows the flag `name`.
 fn number(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<u64, Usage> {
 	let v = value(args, name)?;
-	match v.to_str().and_then(|s| s.parse().ok()) {
-		Some(n) => Ok(n),
-		None => Err(Usage::InvalidValue(name, v.to_string_lossy().into_owned())),
-	}
+	whole(&v).ok_or_else(|| invalid(name, &v))
 }
 
 /// The address and port that follow the flag `name`: `0.0.0.0:3737`. The
@@ -253,16 +310,41 @@ fn addr(
 	let v = value(args, name)?;
 	match v.to_str().and_then(|s| s.parse::<SocketAddrV4>().ok()) {
 		Some(n) => Ok(SocketAddr::V4(n)),
-		None => Err(Usage::InvalidValue(name, v.to_string_lossy().into_owned())),
+		None => Err(invalid(name, &v)),
 	}
 }
 
-/// The count that follows the flag `name`: a whole number, 1 at the least.
-fn count(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<usize, Usage> {
+/// The address and port of a node, that follow the flag `name`: an
+/// address that a node can be at, which has a port and is the address of
+/// one machine.
+fn node_addr(
+	args: &mut impl Iterator<Item = OsString>,
+	name: &'static str,
+) -> Result<SocketAddr, Usage> {
 	let v = value(args, name)?;
-	match v.to_str().and_then(|s| s.parse().ok()) {
-		Some(n) if n > 0 => Ok(n),
-		_ => Err(Usage::InvalidValue(name, v.to_string_lossy().into_owned())),
+	let addr = v.to_str().and_then(|s| s.parse::<SocketAddrV4>().ok());
+	let at = |addr: &SocketAddrV4| {
+		let ip = addr.ip();
+		addr.port() != 0 && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_broadcast()
+	};
+	match addr.filter(at) {
+		Some(addr) => Ok(SocketAddr::V4(addr)),
+		None => Err(invalid(name, &v)),
+	}
+}
+
+/// The count that follows the flag `name`: a whole number, `least` at
+/// the least and `most` at the most.
+fn count(
+	args: &mut impl Iterator<Item = OsString>,
+	name: &'static str,
+	least: usize,
+	most: usize,
+) -> Result<usize, Usage> {
+	let v = value(args, name)?;
+	match whole(&v) {
+		Some(n) if n >= least as u64 && n <= most as u64 => Ok(n as usize),
+		_ => Err(invalid(name, &v)),
 	}
 }
 
@@ -302,6 +384,9 @@ impl NodeConfig {
 	fn apply_file(&mut self, path: &Path) -> Result<(), Usage> {
 		let text = std::fs::read_to_string(path)
 			.map_err(|err| Usage::ConfigFile(path.to_path_buf(), err))?;
+		// Some programs begin a file with a mark of how it is written,
+		// which is not seen and is no part of the first line.
+		let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
 		for (number, line) in text.lines().enumerate() {
 			let line = uncommented(line).trim();
 			if line.is_empty() {
@@ -373,35 +458,42 @@ impl NodeConfig {
 					config.request_log_max_size = number(a, "--request-log-max-size")?
 				}
 				Some("--request-log-queue") => {
-					config.request_log_queue = count(a, "--request-log-queue")?
+					config.request_log_queue = count(a, "--request-log-queue", 1, MAX_COUNT)?
 				}
 				Some("--listener") => config.listener = addr(a, "--listener")?,
-				Some("--threads") => config.threads = count(a, "--threads")?,
+				Some("--threads") => config.threads = count(a, "--threads", 1, MAX_THREADS)?,
 				// Each one that is given is one more.
-				Some("--peer") => config.peers.push(addr(a, "--peer")?),
+				Some("--peer") => config.peers.push(node_addr(a, "--peer")?),
 				Some("--peer-max-age") => config.peer_max_age = number(a, "--peer-max-age")?,
-				Some("--max-live-peers") => config.max_live_peers = count(a, "--max-live-peers")?,
+				Some("--peer-store-interval") => {
+					config.peer_store_interval = number(a, "--peer-store-interval")?
+				}
+				Some("--max-live-peers") => {
+					config.max_live_peers = count(a, "--max-live-peers", 1, MAX_COUNT)?
+				}
 				Some("--max-outbound-peers") => {
-					config.max_outbound_peers = number(a, "--max-outbound-peers")? as usize
+					config.max_outbound_peers = count(a, "--max-outbound-peers", 0, MAX_COUNT)?
 				}
 				Some("--max-stored-peers") => {
-					config.max_stored_peers = number(a, "--max-stored-peers")? as usize
+					config.max_stored_peers = count(a, "--max-stored-peers", 0, MAX_COUNT)?
 				}
 				Some("--max-unconfirmed-peers") => {
-					config.max_unconfirmed_peers = number(a, "--max-unconfirmed-peers")? as usize
+					config.max_unconfirmed_peers =
+						count(a, "--max-unconfirmed-peers", 0, MAX_COUNT)?
 				}
 				Some("--max-peers-per-host") => {
-					config.max_peers_per_host = count(a, "--max-peers-per-host")?
+					config.max_peers_per_host = count(a, "--max-peers-per-host", 1, MAX_COUNT)?
 				}
 				Some("--max-peers-per-network") => {
-					config.max_peers_per_network = count(a, "--max-peers-per-network")?
+					config.max_peers_per_network =
+						count(a, "--max-peers-per-network", 1, MAX_COUNT)?
 				}
 				Some("--data-path") => config.data_path = Some(path(a, "--data-path")?),
 				Some("--verbose-request-log") => config.verbose_request_log = true,
 				Some("--no-mine") => config.no_mine = true,
 				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Usage::Help),
-				Some("--version" | "-v") => return Err(Usage::Version),
+				Some("--version" | "-V") => return Err(Usage::Version),
 				_ => return Err(Usage::UnknownArg(arg.to_string_lossy().into_owned())),
 			}
 		}
@@ -493,6 +585,16 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	check_log("--main-log", &config.main_log)?;
 	check_log("--stat-log", &config.stat_log)?;
 	check_log("--request-log", &config.request_log)?;
+	// The peers that the node seeks are among those it has at once: with
+	// as many of the one as of the other, none that come are taken.
+	if config.max_outbound_peers > config.max_live_peers {
+		return Err(Usage::TooMany(
+			"--max-outbound-peers",
+			config.max_outbound_peers,
+			"--max-live-peers",
+			config.max_live_peers,
+		));
+	}
 	Ok(())
 }
 
@@ -504,6 +606,7 @@ pub fn help() -> String {
 	let size = display::size(DEFAULT_LOG_MAX_SIZE);
 	let queue = display::commas(DEFAULT_REQUEST_LOG_QUEUE as u64);
 	let peer_age = display::age(DEFAULT_PEER_MAX_AGE);
+	let store_interval = display::age(DEFAULT_PEER_STORE_INTERVAL);
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
 	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
@@ -519,6 +622,7 @@ Usage: tabminer [@<file>]... [OPTIONS]
 Options are also read from each @<file>: one to a line, a flag and then its value
 where it has one, as they are written here. A '#' begins a comment. What is given
 here overrides what a file gives, and a later file overrides an earlier one.
+A path that is not absolute is from the directory that the node is started in.
 
 Logging options:
   --logs-path <dir>               Directory for the logs; must exist [default: the data directory]
@@ -538,6 +642,7 @@ Networking options:
   --threads <n>                   Threads that listen [default: one per core, {threads} here]
   --peer <addr:port>              Node to make this one known to; may be given many times
   --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: {peer_age}]
+  --peer-store-interval <ms>      Write peers to the store this often at the most [default: {store_interval}]
   --max-live-peers <n>            Most peers at once [default: {live}]
   --max-outbound-peers <n>        Most of those that this node seeks out itself [default: {outbound}]
   --max-stored-peers <n>          Most peers remembered in the store [default: {stored}]
@@ -553,7 +658,7 @@ General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
   --help, -h                      Print this message and exit
-  --version, -v                   Print the version and exit
+  --version, -V                   Print the version and exit
 "
 	)
 }
@@ -825,6 +930,21 @@ mod test {
 	}
 
 	#[test]
+	fn config_file_marked() {
+		// A file that begins with the mark that some programs put there,
+		// of how it is written, is read as one without it; and so is one
+		// whose lines end as they do on Windows.
+		let test = "config_file_marked";
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
+		let text = "\u{feff}--listener 127.0.0.1:4000\r\n--debug\r\n";
+		let (_, arg) = config_file(test, "node.conf", text);
+		let c = parse(&[&arg]).unwrap();
+		assert_eq!(c.listener, "127.0.0.1:4000".parse().unwrap());
+		assert!(c.debug);
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
+	}
+
+	#[test]
 	fn config_file_options() {
 		let test = "config_file_options";
 		let _ = fs::remove_dir_all(crate::testing::scratch(test));
@@ -1003,11 +1123,12 @@ mod test {
 	#[test]
 	fn config_version() {
 		assert!(matches!(parse(&["--version"]), Err(Usage::Version)));
-		assert!(matches!(parse(&["-v"]), Err(Usage::Version)));
+		assert!(matches!(parse(&["-V"]), Err(Usage::Version)));
 		assert!(matches!(parse(&["-h"]), Err(Usage::Help)));
 		assert!(matches!(parse(&["--no-mine", "-h"]), Err(Usage::Help)));
-		// No other short flag is known, nor the two in capitals.
-		assert!(matches!(parse(&["-V"]), Err(Usage::UnknownArg(_))));
+		// No other short flag is known, nor these two in the other case.
+		assert!(matches!(parse(&["-v"]), Err(Usage::UnknownArg(_))));
+		assert!(matches!(parse(&["-H"]), Err(Usage::UnknownArg(_))));
 		assert!(matches!(parse(&["-x"]), Err(Usage::UnknownArg(_))));
 		assert!(matches!(
 			parse(&["--no-mine", "--version"]),
@@ -1032,72 +1153,76 @@ mod test {
 		let lines: Vec<&str> = s.lines().collect();
 		assert_eq!(lines[0], "Usage: tabminer [@<file>]... [OPTIONS]");
 		assert!(lines[2].starts_with("Options are also read from each @<file>"));
-		assert_eq!(lines[6], "Logging options:");
+		assert_eq!(lines[7], "Logging options:");
 		assert_eq!(
-			lines[17],
+			lines[18],
 			"  --request-log-queue <n>         Requests that may wait to be logged [default: 8,192]"
 		);
-		assert_eq!(lines[19], "Networking options:");
-		assert!(lines[22].starts_with("  --peer <addr:port> "));
+		assert_eq!(lines[20], "Networking options:");
+		assert!(lines[23].starts_with("  --peer <addr:port> "));
 		assert_eq!(
-			lines[23],
+			lines[24],
 			"  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: 24 hr]"
 		);
 		assert_eq!(
-			lines[24],
+			lines[26],
 			"  --max-live-peers <n>            Most peers at once [default: 256]"
 		);
 		assert_eq!(
-			lines[25],
+			lines[27],
 			"  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: 16]"
 		);
 		assert_eq!(
-			lines[26],
+			lines[28],
 			"  --max-stored-peers <n>          Most peers remembered in the store [default: 4,096]"
 		);
 		assert_eq!(
-			lines[27],
+			lines[29],
 			"  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: 1,024]"
 		);
 		assert_eq!(
-			lines[28],
+			lines[30],
 			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
 		);
 		assert_eq!(
-			lines[29],
+			lines[31],
 			"  --max-peers-per-network <n>     Most peers at once in one /16 network [default: 8]"
 		);
-		assert_eq!(lines[30], "");
-		assert_eq!(lines[31], "Debugging options:");
+		assert_eq!(lines[32], "");
+		assert_eq!(lines[33], "Debugging options:");
 		assert_eq!(
-			lines[32],
+			lines[34],
 			"  --debug                         Log each datagram to the main log and to stderr"
 		);
 		assert_eq!(
-			lines[33],
+			lines[35],
 			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
 		);
-		assert_eq!(lines[34], "");
-		assert_eq!(lines[35], "General node configuration options:");
-		assert!(lines[36].starts_with("  --data-path <dir> "));
-		assert!(lines[37].starts_with("  --no-mine "));
-		assert!(lines[38].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 40);
+		assert_eq!(lines[36], "");
+		assert_eq!(lines[37], "General node configuration options:");
+		assert!(lines[38].starts_with("  --data-path <dir> "));
+		assert!(lines[39].starts_with("  --no-mine "));
+		assert!(lines[40].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 42);
 		assert_eq!(
-			lines[21],
+			lines[25],
+			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
+		);
+		assert_eq!(
+			lines[22],
 			format!(
 				"  --threads <n>                   Threads that listen [default: one per core, {} here]",
 				default_threads()
 			)
 		);
 		assert_eq!(
-			lines[20],
+			lines[21],
 			"  --listener <addr:port>          UDP address to listen on, an IPv4 one [default: 0.0.0.0:3737]"
 		);
 		assert!(s.ends_with("Print the version and exit\n"));
 		// The defaults are the ones the configuration has.
-		assert!(lines[9].ends_with("[default: 1 hr]"));
-		assert!(lines[10].ends_with("[default: 1 MiB]"));
+		assert!(lines[10].ends_with("[default: 1 hr]"));
+		assert!(lines[11].ends_with("[default: 1 MiB]"));
 		assert!(lines.iter().all(|line| line.len() <= 100));
 	}
 
@@ -1110,7 +1235,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 27);
+		assert_eq!(flags.len(), 28);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1126,11 +1251,89 @@ mod test {
 				}
 				"--version" => {
 					assert!(matches!(r, Err(Usage::Version)));
-					assert_eq!(flag[1], "-v");
+					assert_eq!(flag[1], "-V");
 				}
 				name => assert!(r.is_ok(), "{} is not parsed", name),
 			}
 		}
+	}
+
+	#[test]
+	fn config_counts() {
+		// A count is no more than a machine has the memory for, and
+		// what it takes is told to one who gave it another.
+		let most = "1048576";
+		for flag in [
+			"--request-log-queue",
+			"--max-live-peers",
+			"--max-outbound-peers",
+			"--max-stored-peers",
+			"--max-unconfirmed-peers",
+			"--max-peers-per-host",
+			"--max-peers-per-network",
+		] {
+			assert!(parse(&[flag, most]).is_ok(), "{}", flag);
+			for value in ["1048577", "18446744073709551615", "-1", "many"] {
+				let r = parse(&[flag, value]);
+				assert!(
+					matches!(&r, Err(Usage::InvalidValue(f, v)) if *f == flag && v == value),
+					"{} {}",
+					flag,
+					value
+				);
+				let told = r.unwrap_err().to_string();
+				assert!(told.contains(": it takes a whole number"), "{}", told);
+				assert!(told.contains("1,048,576"), "{}", told);
+			}
+		}
+		assert_eq!(parse(&["--threads", "1024"]).unwrap().threads, 1024);
+		let told = parse(&["--threads", "1025"]).unwrap_err().to_string();
+		assert_eq!(
+			told,
+			"invalid value '1025' for --threads: it takes a whole number from 1 to 1,024"
+		);
+		let told = parse(&["--listener", "here"]).unwrap_err().to_string();
+		assert_eq!(
+			told,
+			"invalid value 'here' for --listener: it takes an IPv4 address and a port, as 0.0.0.0:3737"
+		);
+		let told = parse(&["--main-log-max-age", "1h"])
+			.unwrap_err()
+			.to_string();
+		assert_eq!(
+			told,
+			"invalid value '1h' for --main-log-max-age: it takes a whole number of milliseconds"
+		);
+		let told = parse(&["--stat-log-max-size", "1M"])
+			.unwrap_err()
+			.to_string();
+		assert!(
+			told.ends_with(": it takes a whole number of bytes"),
+			"{}",
+			told
+		);
+
+		// A number may have commas in it, as those that the node writes
+		// have.
+		let c = parse(&[
+			"--max-stored-peers",
+			"4,096",
+			"--peer-max-age",
+			"86,400,000",
+		])
+		.unwrap();
+		assert_eq!((c.max_stored_peers, c.peer_max_age), (4096, 86_400_000));
+
+		// No more peers are sought than there are at once.
+		let c = parse(&["--max-live-peers", "8"]).unwrap();
+		let told = check_config(&c).unwrap_err().to_string();
+		assert_eq!(
+			told,
+			"--max-outbound-peers is 16, which is more than --max-live-peers, which is 8"
+		);
+		let c = parse(&["--max-live-peers", "8", "--max-outbound-peers", "8"]).unwrap();
+		assert!(check_config(&c).is_ok());
+		assert!(check_config(&parse(&[]).unwrap()).is_ok());
 	}
 
 	#[test]
@@ -1153,6 +1356,17 @@ mod test {
 		);
 		let r = parse(&["--peer", "[::1]:80"]);
 		assert!(matches!(r, Err(Usage::InvalidValue("--peer", v)) if v == "[::1]:80"));
+		// Nor is it an address that no node can be at: one with no port,
+		// or that is of no machine, or of many.
+		for bad in [
+			"10.0.0.1:0",
+			"0.0.0.0:3737",
+			"224.0.0.1:3737",
+			"255.255.255.255:3737",
+		] {
+			let r = parse(&["--peer", bad]);
+			assert!(matches!(r, Err(Usage::InvalidValue("--peer", v)) if v == bad));
+		}
 		let r = parse(&["--peer", "10.0.0.1"]);
 		assert!(matches!(r, Err(Usage::InvalidValue("--peer", v)) if v == "10.0.0.1"));
 		assert!(matches!(
@@ -1220,6 +1434,20 @@ mod test {
 		assert_eq!(parse(&["--peer-max-age", "0"]).unwrap().peer_max_age, 0);
 		let r = parse(&["--peer-max-age", "soon"]);
 		assert!(matches!(r, Err(Usage::InvalidValue("--peer-max-age", v)) if v == "soon"));
+	}
+
+	#[test]
+	fn config_peer_store_interval() {
+		assert_eq!(parse(&[]).unwrap().peer_store_interval, 60_000);
+		let c = parse(&["--peer-store-interval", "0"]).unwrap();
+		assert_eq!(c.peer_store_interval, 0);
+		let c = parse(&["--peer-store-interval", "5,000"]).unwrap();
+		assert_eq!(c.peer_store_interval, 5000);
+		let told = parse(&["--peer-store-interval", "soon"]).unwrap_err();
+		assert_eq!(
+			told.to_string(),
+			"invalid value 'soon' for --peer-store-interval: it takes a whole number of milliseconds"
+		);
 	}
 
 	#[test]

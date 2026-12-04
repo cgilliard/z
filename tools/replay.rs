@@ -874,7 +874,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod test {
 	use super::*;
-	use tabminer::logger::Moment;
+	use tabminer::time::Moment;
 
 	fn options(args: &[&str]) -> Result<Options, NoOptions> {
 		Options::parse(args.iter().map(|arg| String::from(*arg)))

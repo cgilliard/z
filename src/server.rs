@@ -8,6 +8,7 @@ use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
+use crate::time::{self, Moment};
 use std::collections::BTreeMap;
 use std::io::{ErrorKind, IsTerminal};
 use std::net::{SocketAddr, UdpSocket};
@@ -17,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// The fewest addresses that may wait to be put in the store, however
 /// few peers the store is to have.
@@ -159,7 +160,7 @@ type Running = (Receiver<Result<(), Error>>, Arc<Peers>);
 fn start(
 	name: &str,
 	stopped: &Sender<Result<(), Error>>,
-	mut log: Option<MainLog>,
+	mut log: MainLog,
 	work: impl FnOnce() -> Result<(), Error> + Send + 'static,
 ) -> Result<(), Error> {
 	let stopped = stopped.clone();
@@ -170,10 +171,7 @@ fn start(
 			Err(_) => {
 				let err = Error::new(Code::Fault);
 				let what = format!("The thread '{}' stopped", thread);
-				Err(match &mut log {
-					Some(log) => log.failed(&what, err),
-					None => err,
-				})
+				Err(log.failed(&what, err))
 			}
 		};
 		let _ = stopped.send(ended);
@@ -303,14 +301,18 @@ impl Drop for Updates {
 }
 
 impl Queue {
-	/// Waits until there is something to put in the store, and takes
-	/// all of it: what is asked for each address, and how many were not
-	/// taken for want of room. Returns nothing when nothing waits and
-	/// there is no longer anything that sends.
-	fn take(&self) -> Option<(Vec<Update>, u64)> {
+	/// Waits until there is something to put in the store and it is no
+	/// earlier than `from`, and takes all that waits then: what is asked
+	/// for each address, and how many were not taken for want of room.
+	/// When there is no longer anything that sends, it does not wait for
+	/// the time: it takes what waits at once, and when nothing does,
+	/// returns nothing.
+	fn take(&self, from: Instant) -> Option<(Vec<Update>, u64)> {
 		let mut waiting = self.0.waiting();
 		loop {
-			if !waiting.by_addr.is_empty() || waiting.dropped > 0 {
+			let any = !waiting.by_addr.is_empty() || waiting.dropped > 0;
+			let left = from.saturating_duration_since(Instant::now());
+			if any && (left.is_zero() || waiting.senders == 0) {
 				let taken = std::mem::take(&mut waiting.by_addr);
 				let dropped = std::mem::take(&mut waiting.dropped);
 				return Some((taken.into_values().collect(), dropped));
@@ -318,8 +320,18 @@ impl Queue {
 			if waiting.senders == 0 {
 				return None;
 			}
-			let woken = self.0.wake.wait(waiting);
-			waiting = woken.unwrap_or_else(PoisonError::into_inner);
+			// With something to write, until it is time; with nothing,
+			// until there is something.
+			waiting = match any {
+				true => {
+					let woken = self.0.wake.wait_timeout(waiting, left);
+					woken.unwrap_or_else(PoisonError::into_inner).0
+				}
+				false => {
+					let woken = self.0.wake.wait(waiting);
+					woken.unwrap_or_else(PoisonError::into_inner)
+				}
+			};
 		}
 	}
 
@@ -360,21 +372,24 @@ impl Server {
 	/// what, and why. The error itself says only why.
 	pub fn start(&mut self) -> Result<(), Error> {
 		let opened = self.open()?;
+		let failed = |server: &mut Self, what: &str, err: Error| match &mut server.main_log {
+			Some(log) => log.failed(what, err),
+			None => err,
+		};
 		let running = match self.run(opened) {
 			Ok(running) => running,
-			Err(err) => {
-				let what = "Cannot start the threads of the server";
-				return Err(match &mut self.main_log {
-					Some(log) => log.failed(what, err),
-					None => err,
-				});
-			}
+			Err(err) => return Err(failed(self, "Cannot start the threads of the server", err)),
 		};
 		// The threads do not stop but on an error, and the first of them
-		// that does stops the node.
+		// that does stops the node. One that stops with none, or all of
+		// them being gone with nothing said, is a fault in the program:
+		// the node does not stop as if all were well.
 		match running.0.recv() {
-			Ok(result) => result,
-			Err(_) => Ok(()),
+			Ok(Err(err)) => Err(err),
+			Ok(Ok(())) | Err(_) => {
+				let what = "A thread of the server stopped";
+				Err(failed(self, what, Error::new(Code::Fault)))
+			}
 		}
 	}
 
@@ -392,7 +407,10 @@ impl Server {
 		let mut main_log = MainLog::new(main_log);
 		// What is written as the node starts is for whoever starts it to
 		// see, and goes to the standard error too.
-		main_log.log_all("Server is starting up...");
+		// All the times in the logs are by this time, and it is said
+		// here, once, which that is.
+		let at = Moment::of(time::now()).date_time();
+		main_log.log_all(&format!("Server starting up at {} UTC.", at));
 		// The store first: the id of the node, which is in it, is written
 		// with the configuration.
 		let store_path = self.data_path.join(STORE_FILE);
@@ -429,6 +447,12 @@ impl Server {
 		main_log.log_all_no_header(SPACER);
 		self.log_config(&mut main_log, &id, known.len());
 		main_log.log_all_no_header(SPACER);
+		// Datagrams that come faster than the threads take them wait in
+		// a buffer that the system keeps for the socket, and when that
+		// is full they are lost there, unseen by the node. Its size is
+		// not set here: it is what the system gives a socket, which
+		// whoever runs the node may make larger. On Linux that is
+		// `net.core.rmem_default`, which is 212,992 bytes unless set.
 		let addr = self.config.listener;
 		let listener = UdpSocket::bind(addr).map_err(|err| {
 			main_log.failed(&format!("Cannot listen on udp {}", addr), err.into())
@@ -456,7 +480,6 @@ impl Server {
 			.map(message::canonical)
 			.collect();
 		peers.seed(&seeds);
-		main_log.log_all("Server is ready!");
 		self.main_log = Some(main_log);
 		Ok(Opened {
 			listener,
@@ -470,7 +493,12 @@ impl Server {
 	/// listener, all on the one socket, so that a datagram that comes in
 	/// goes to one of them, whichever is waiting. Then makes the node
 	/// known to the peers of the configuration and to those of the store.
+	/// When they are all at work, the node is ready, and says so.
 	fn run(&self, opened: Opened) -> Result<Running, Error> {
+		// The main log is there once the server is open.
+		let Some(main) = &self.main_log else {
+			return Err(Code::Fault.into());
+		};
 		let Opened {
 			listener,
 			store,
@@ -480,26 +508,24 @@ impl Server {
 		let (stopped, results) = mpsc::channel();
 		// No more wait to be written than the store is to have of peers,
 		// and as many again for those it is to have no longer.
-		let (updates, queue) = updates((2 * self.config.max_stored_peers).max(MIN_PENDING));
+		let (updates, queue) = updates(
+			self.config
+				.max_stored_peers
+				.saturating_mul(2)
+				.max(MIN_PENDING),
+		);
 		// The store is the one thread's alone: the others send it what
 		// is to be written, and do not wait for the disk.
-		let log = || self.main_log.as_ref().map(MainLog::share).transpose();
+		let log = || main.share();
 		let (mut main_log, mut full_log) = (log()?, log()?);
 		let store_path = self.data_path.join(STORE_FILE);
+		let every = Duration::from_millis(self.config.peer_store_interval);
 		start("writer", &stopped, log()?, move || {
-			let full = |told: String| {
-				if let Some(log) = &mut full_log {
-					log.log(&told);
-				}
-			};
 			// What stops it is told of here, where it is known what it
 			// was that could not be written to.
-			write(store, queue, full).map_err(|err| {
+			write(store, queue, every, |told| full_log.log(&told)).map_err(|err| {
 				let what = format!("Cannot write to the store '{}'", store_path.display());
-				match &mut main_log {
-					Some(log) => log.failed(&what, err),
-					None => err,
-				}
+				main_log.failed(&what, err)
 			})
 		})?;
 		// And so is the request log another's: the threads that listen
@@ -516,11 +542,7 @@ impl Server {
 		// What it cannot write, it tells of in the main log.
 		let mut main_log = log()?;
 		start("request-log", &stopped, log()?, move || {
-			queue.write(request_log, |told| {
-				if let Some(log) = &mut main_log {
-					log.log(&told);
-				}
-			});
+			queue.write(request_log, |told| main_log.log(&told));
 			Ok(())
 		})?;
 		// And the log of statistics a third's, which wakes to write a
@@ -539,11 +561,7 @@ impl Server {
 				peers: stat_peers.known_len() as u64,
 				peers_live: stat_peers.len() as u64,
 			};
-			stats::write(stat_log, &stat_stats, gauges, |told| {
-				if let Some(log) = &mut main_log {
-					log.log(&told);
-				}
-			});
+			stats::write(stat_log, &stat_stats, gauges, |told| main_log.log(&told));
 			Ok(())
 		})?;
 		let link = |name: String, thread: usize| -> Result<Listener, Error> {
@@ -574,6 +592,7 @@ impl Server {
 			keeper.keep_time();
 			Ok(())
 		})?;
+		log()?.log_all("Server is ready!");
 		Ok((results, peers))
 	}
 
@@ -621,6 +640,7 @@ impl Server {
 			// Those that the store has from the last time the node ran.
 			("known_peers", display::commas(known as u64)),
 			("peer_max_age", max_age(c.peer_max_age)),
+			("peer_store_interval", display::age(c.peer_store_interval)),
 			("max_live_peers", display::commas(c.max_live_peers as u64)),
 			(
 				"max_outbound_peers",
@@ -728,19 +748,21 @@ fn painted(warning: &str, colour: bool) -> String {
 	}
 }
 
-/// The time now, in milliseconds since the start of 1970.
-fn now() -> u64 {
-	let since = SystemTime::now().duration_since(UNIX_EPOCH);
-	since.map_or(0, |since| since.as_millis() as u64)
-}
-
 /// What the thread that writes does: puts in `store` what the other
 /// threads send it, for as long as there are threads to send. All that
-/// is waiting when it looks is written in one transaction. It returns
-/// before that only on an error. `tell` is told when there was no room
-/// for something to wait, and for how many.
-fn write(mut store: Store, updates: Queue, mut tell: impl FnMut(String)) -> Result<(), Error> {
-	while let Some((waiting, dropped)) = updates.take() {
+/// is waiting when it looks is written in one transaction, and it does
+/// not look again until `every` has gone by: what is to be written
+/// meanwhile waits, and is written together. It returns before there are
+/// no more threads to send only on an error. `tell` is told when there
+/// was no room for something to wait, and for how many.
+fn write(
+	mut store: Store,
+	updates: Queue,
+	every: Duration,
+	mut tell: impl FnMut(String),
+) -> Result<(), Error> {
+	let mut from = Instant::now();
+	while let Some((waiting, dropped)) = updates.take(from) {
 		if dropped > 0 {
 			tell(store_full_line(dropped));
 		}
@@ -753,6 +775,7 @@ fn write(mut store: Store, updates: Queue, mut tell: impl FnMut(String)) -> Resu
 			}
 		}
 		txn.commit()?;
+		from = Instant::now() + every;
 	}
 	Ok(())
 }
@@ -771,7 +794,7 @@ struct Listener {
 	requests: Requests,
 	/// Where what the thread does is counted.
 	stats: Arc<Stats>,
-	main_log: Option<MainLog>,
+	main_log: MainLog,
 	/// How long it is since a peer was seen when it is forgotten: what
 	/// is told of one that is.
 	peer_max_age: u64,
@@ -789,10 +812,7 @@ impl Listener {
 		loop {
 			if let Err(err) = self.receive_one(&mut datagram) {
 				let what = format!("{}: cannot receive", self.name);
-				return Err(match &mut self.main_log {
-					Some(log) => log.failed(&what, err),
-					None => err,
-				});
+				return Err(self.main_log.failed(&what, err));
 			}
 		}
 	}
@@ -807,6 +827,9 @@ impl Listener {
 			// found nobody there to take it. It is no fault of the
 			// socket, which goes on as before.
 			Err(err) if err.kind() == ErrorKind::ConnectionReset => return Ok(()),
+			// And a wait that the system broke off, for something else
+			// that it had to tell the process of, is begun again.
+			Err(err) if err.kind() == ErrorKind::Interrupted => return Ok(()),
 			Err(err) => return Err(err.into()),
 		};
 		self.stats.packet();
@@ -840,16 +863,17 @@ impl Listener {
 		};
 		request.kind = Ok(message.name());
 		self.log_debug(|| format!("{} from {}", message.name(), from));
-		let outcome = self.peers.handle(from, message, now());
+		let outcome = self.peers.handle(from, message, time::now());
 		if let Some(confirmed) = outcome.confirmed {
 			request.proved = Some(if confirmed.new {
 				Proved::New
 			} else {
 				Proved::Seen
 			});
-			if let (true, Some(log)) = (confirmed.new, &mut self.main_log) {
+			if confirmed.new {
 				let id = display::hex(&confirmed.peer.id[..8]);
-				log.log(&format!("Peer {} connected: node {}", confirmed.addr, id));
+				let told = format!("Peer {} connected: node {}", confirmed.addr, id);
+				self.main_log.log(&told);
 			}
 			// It is put in the store when it is new, and now and then
 			// after. With no thread that writes, the node is stopping.
@@ -860,19 +884,16 @@ impl Listener {
 		}
 		// One that came before may have had to make room for it among
 		// the peers.
-		if let (Some((addr, peer)), Some(log)) = (&outcome.dropped, &mut self.main_log) {
+		if let Some((addr, peer)) = &outcome.dropped {
 			let id = display::hex(&peer.id[..8]);
-			log.log(&format!(
-				"Peer {} disconnected to make room: node {}",
-				addr, id
-			));
+			let told = format!("Peer {} disconnected to make room: node {}", addr, id);
+			self.main_log.log(&told);
 		}
 		// And one that is in the store, and has not answered for longer
 		// than any other, may have to make room for it there.
 		if let Some(addr) = outcome.forget {
-			if let Some(log) = &mut self.main_log {
-				log.log(&format!("Peer {} forgotten: the store is full", addr));
-			}
+			let told = format!("Peer {} forgotten: the store is full", addr);
+			self.main_log.log(&told);
 			self.updates.send(Update::Forget(addr));
 		}
 		for (to, message) in &outcome.send {
@@ -892,6 +913,7 @@ impl Listener {
 				Some(bytes)
 			}
 			Err(err) => {
+				self.stats.send_error();
 				self.log_debug(|| format!("{} to {} not sent: {}", message.name(), to, err));
 				None
 			}
@@ -903,7 +925,7 @@ impl Listener {
 	fn keep_time(mut self) {
 		let started = Instant::now();
 		loop {
-			self.tick(now());
+			self.tick(time::now());
 			// The next second from when the node began: one that was
 			// missed, the work having taken too long, is passed over.
 			let seconds = started.elapsed().as_secs() + 1;
@@ -924,10 +946,9 @@ impl Listener {
 			self.send(*to, message);
 		}
 		for (addr, peer) in &tick.dropped {
-			if let Some(log) = &mut self.main_log {
-				let id = display::hex(&peer.id[..8]);
-				log.log(&format!("Peer {} disconnected: node {}", addr, id));
-			}
+			let id = display::hex(&peer.id[..8]);
+			let told = format!("Peer {} disconnected: node {}", addr, id);
+			self.main_log.log(&told);
 		}
 		// The anchors, when they are others than they were, are put in
 		// the store.
@@ -937,19 +958,17 @@ impl Listener {
 		// And those that were peers and have not been seen for too long
 		// are forgotten: they are taken out of the store.
 		for addr in &tick.forgotten {
-			if let Some(log) = &mut self.main_log {
-				let age = display::age(self.peer_max_age);
-				log.log(&format!("Peer {} forgotten: not seen for {}", addr, age));
-			}
+			let age = display::age(self.peer_max_age);
+			let told = format!("Peer {} forgotten: not seen for {}", addr, age);
+			self.main_log.log(&told);
 			self.updates.send(Update::Forget(*addr));
 		}
 		// The generator of random bytes has more from the system mixed
 		// in, when it is time. It is no worse off for the system having
 		// nothing to give, but it is told of.
-		if let Err(e) = random::refresh(now)
-			&& let Some(log) = &mut self.main_log
-		{
-			log.log(&format!("Could not refresh the random generator: {}", e));
+		if let Err(e) = random::refresh(now) {
+			let told = format!("Could not refresh the random generator: {}", e);
+			self.main_log.log(&told);
 		}
 		// What else is to be done every so often goes here.
 	}
@@ -957,8 +976,9 @@ impl Listener {
 	/// Where `debug` is set, writes the line that `text` makes to the
 	/// main log, after the name of the thread.
 	fn log_debug(&mut self, text: impl FnOnce() -> String) {
-		if let (true, Some(log)) = (self.debug, &mut self.main_log) {
-			log.log_all(&format!("{}: {}", self.name, text()));
+		if self.debug {
+			let told = format!("{}: {}", self.name, text());
+			self.main_log.log_all(&told);
 		}
 	}
 }
@@ -1014,6 +1034,8 @@ mod test {
 		config.threads = 2;
 		// The nodes of a test are all at the one address.
 		config.max_peers_per_host = 8;
+		// What is to be put in the store is, without waiting.
+		config.peer_store_interval = 0;
 		config
 	}
 
@@ -1089,20 +1111,50 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		assert_eq!(lines.len(), 29);
-		assert!(lines[0].ends_with("] Server is starting up..."));
+		// With the time, which is that of the line, and that it is UTC.
+		let (header, told) = lines[0].split_once("] ").unwrap();
+		assert_eq!(
+			told.len(),
+			"Server starting up at 2026-12-03 21:11:36 UTC.".len()
+		);
+		assert!(told.starts_with("Server starting up at 20"), "{}", told);
+		assert!(told.ends_with(" UTC."), "{}", told);
+		assert_eq!(told[22..38], header[1..17]);
 		let id = display::hex(opened.peers.id());
 		assert_eq!(id.len(), 64);
 		// The first half of the id of the node is with the configuration.
 		assert!(lines[2].ends_with(&format!("] node_id:               {}", &id[..32])));
-		assert!(lines[28].ends_with("] Server is ready!"));
+		// It is not ready until its threads are at work.
+		assert!(!s.contains("Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[27], "-".repeat(100));
+		assert_eq!(lines[28], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
 		let has = |text: String| lines.iter().any(|l| l.ends_with(&text));
+		// Every option that the help message tells of is told of here,
+		// by the name of its flag: but the two that only ask for
+		// something to be printed, the two for finding faults, which are
+		// told of only when set, and `--peer`, of which there are many.
+		let help = crate::config::help();
+		let flags = help.lines().filter_map(|line| line.strip_prefix("  --"));
+		let flags: Vec<&str> = flags.filter_map(|f| f.split_whitespace().next()).collect();
+		assert!(flags.len() > 20);
+		for flag in flags {
+			let name = match flag.trim_end_matches(',') {
+				"help" | "version" | "debug" | "verbose-request-log" => continue,
+				"peer" => String::from("peers"),
+				flag => flag.replace('-', "_"),
+			};
+			let row = format!("] {}:", name);
+			assert!(
+				lines.iter().any(|l| l.contains(&row)),
+				"{} is not logged",
+				flag
+			);
+		}
 		assert!(has(format!("] logs_path:             '{}'", dir.display())));
 		assert!(has(format!(
 			"] main_log:              '{}'",
@@ -1136,6 +1188,7 @@ mod test {
 		assert!(has(String::from("] peers:                 none")));
 		assert!(has(String::from("] known_peers:           0")));
 		assert!(has(String::from("] peer_max_age:          24 hr")));
+		assert!(has(String::from("] peer_store_interval:   1 min")));
 		assert!(has(String::from("] max_live_peers:        256")));
 		assert!(has(String::from("] max_stored_peers:      4,096")));
 		assert!(has(String::from("] max_unconfirmed_peers: 1,024")));
@@ -1143,7 +1196,7 @@ mod test {
 		assert!(has(String::from("] max_peers_per_network: 8")));
 		assert!(has(String::from("] max_outbound_peers:    16")));
 		// After a header of 26 bytes and a name padded to 22, with a space.
-		for line in &lines[2..27] {
+		for line in &lines[2..28] {
 			assert_eq!(line.as_bytes()[48], b' ');
 			assert_ne!(line.as_bytes()[49], b' ');
 		}
@@ -1310,7 +1363,7 @@ mod test {
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
-			main_log: server.main_log.take(),
+			main_log: server.main_log.take().unwrap(),
 			debug: false,
 		};
 		let hello = Message::Hello {
@@ -1438,7 +1491,7 @@ mod test {
 		let mut datagram = [0u8; 100];
 
 		// The first tick tries it.
-		let now = super::now();
+		let now = crate::time::now();
 		listener.tick(now);
 		let (len, from) = peer.recv_from(&mut datagram).unwrap();
 		assert_eq!(from, addr);
@@ -1486,7 +1539,7 @@ mod test {
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
-			main_log: server.main_log.take(),
+			main_log: server.main_log.take().unwrap(),
 			debug: false,
 		};
 		(listener, queue)
@@ -1502,7 +1555,8 @@ mod test {
 		// With room for every address that is sent of: the thread that
 		// writes may not have taken any of them when the last is sent.
 		let (updates, queue) = updates(1000);
-		let writer = thread::spawn(move || write(store, queue, |told| panic!("{}", told)));
+		let writer =
+			thread::spawn(move || write(store, queue, Duration::ZERO, |told| panic!("{}", told)));
 		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
 		for n in 0..100u16 {
 			let peer = Peer {
@@ -1567,7 +1621,7 @@ mod test {
 		updates.send(Update::Peer(addr(4), peer(8)));
 		updates.send(Update::Forget(addr(5)));
 		updates.send(Update::Peer(addr(1), peer(1000)));
-		let (waiting, dropped) = queue.take().unwrap();
+		let (waiting, dropped) = queue.take(Instant::now()).unwrap();
 		assert_eq!(
 			waiting,
 			[
@@ -1585,7 +1639,7 @@ mod test {
 		// of twice.
 		updates.send(Update::Peer(addr(4), peer(8)));
 		assert_eq!(
-			queue.take().unwrap(),
+			queue.take(Instant::now()).unwrap(),
 			(vec![Update::Peer(addr(4), peer(8))], 0)
 		);
 		assert_eq!(queue.now(), []);
@@ -1595,7 +1649,7 @@ mod test {
 		let other = updates.clone();
 		let taker = thread::spawn(move || {
 			let mut taken = Vec::new();
-			while let Some((waiting, _)) = queue.take() {
+			while let Some((waiting, _)) = queue.take(Instant::now()) {
 				taken.extend(waiting);
 			}
 			taken
@@ -1604,6 +1658,43 @@ mod test {
 		drop(updates);
 		drop(other);
 		assert_eq!(taker.join().unwrap(), [Update::Forget(addr(9))]);
+	}
+
+	#[test]
+	fn server_writes_every() {
+		// What is to be put in the store is, at once, the first time;
+		// and then not again until the time that is set has gone by,
+		// what is sent meanwhile being written together. When there is
+		// no longer anything that sends, what waits is written at once.
+		let dir = fresh("server_writes_every");
+		let path = dir.join("store");
+		let store = Store::open(&path).unwrap();
+		let (updates, queue) = updates(100);
+		let every = Duration::from_secs(600);
+		let writer = thread::spawn(move || write(store, queue, every, |told| panic!("{}", told)));
+		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
+		let peer = |n: u16| Peer {
+			id: [n as u8; 32],
+			last_seen: n as u64,
+			sought: false,
+		};
+		let pending = Arc::clone(&updates.0);
+		let waits = || pending.waiting().by_addr.len();
+		updates.send(Update::Peer(addr(1), peer(1)));
+		assert!(wait(|| waits() == 0));
+		// The rest wait: ten minutes have not gone by.
+		for n in 2..=5 {
+			updates.send(Update::Peer(addr(n), peer(n)));
+		}
+		sleep(Duration::from_millis(50));
+		assert_eq!(waits(), 4);
+		let started = Instant::now();
+		drop(updates);
+		writer.join().unwrap().unwrap();
+		assert!(started.elapsed() < Duration::from_secs(60));
+		let store = Store::open(&path).unwrap();
+		assert_eq!(peers::load(&store).unwrap().len(), 5);
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
@@ -1625,7 +1716,7 @@ mod test {
 		}
 		drop(updates);
 		let mut told = Vec::new();
-		write(store, queue, |line| told.push(line)).unwrap();
+		write(store, queue, Duration::ZERO, |line| told.push(line)).unwrap();
 		assert_eq!(told, ["Store queue was full: 8 peer updates not stored"]);
 		let store = Store::open(&dir.join("store")).unwrap();
 		let stored = peers::load(&store).unwrap();
@@ -1660,12 +1751,9 @@ mod test {
 		};
 		let (stopped, results) = mpsc::channel();
 		let wait = || results.recv_timeout(Duration::from_secs(5)).unwrap();
-		start("ends", &stopped, Some(log()), || Ok(())).unwrap();
+		start("ends", &stopped, log(), || Ok(())).unwrap();
 		assert!(wait().is_ok());
-		start("fails", &stopped, Some(log()), || {
-			Err(Code::StoreCorrupt.into())
-		})
-		.unwrap();
+		start("fails", &stopped, log(), || Err(Code::StoreCorrupt.into())).unwrap();
 		assert_eq!(wait().unwrap_err().code(), Code::StoreCorrupt);
 		// Neither of those is told of here: what failed tells of itself.
 		assert_eq!(
@@ -1673,10 +1761,7 @@ mod test {
 			""
 		);
 
-		start("faulty", &stopped, Some(log()), || {
-			panic!("as a test of it")
-		})
-		.unwrap();
+		start("faulty", &stopped, log(), || panic!("as a test of it")).unwrap();
 		assert_eq!(wait().unwrap_err().code(), Code::Fault);
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		assert!(
@@ -1684,9 +1769,6 @@ mod test {
 			"{}",
 			s
 		);
-		// And with no log to tell of it in.
-		start("quiet", &stopped, None, || panic!("as a test of it")).unwrap();
-		assert_eq!(wait().unwrap_err().code(), Code::Fault);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1717,10 +1799,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[26].contains("] no_mine: "), "{}", s);
+		assert!(lines[27].contains("] no_mine: "), "{}", s);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[27], both[0]);
-		assert_eq!(lines[28], both[1]);
+		assert_eq!(lines[28], both[0]);
+		assert_eq!(lines[29], both[1]);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -1736,7 +1818,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[29], "-".repeat(100));
+		assert_eq!(lines[30], "-".repeat(100));
 		assert!(!s.contains("] debug:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1941,6 +2023,9 @@ mod test {
 			s.lines().filter(|line| line.contains(text)).count()
 		};
 		assert!(wait(|| told("] Request log cannot be written: ") == 1));
+		// The node said that it was ready when its threads were at work,
+		// once, and after all that it wrote as it opened.
+		assert_eq!(told("] Server is ready!"), 1);
 
 		// When it can be written, that is told of too.
 		fs::create_dir_all(dir.join("nowhere")).unwrap();
@@ -1972,16 +2057,17 @@ mod test {
 		let lines = lines();
 		assert_eq!(
 			lines[0],
-			"Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive"
+			"Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors"
 		);
 		// Nothing has come in.
 		assert!(lines[1].starts_with('['));
 		let values: Vec<&str> = lines[1][26..].split_whitespace().collect();
-		assert_eq!(values.len(), 5);
+		assert_eq!(values.len(), 6);
 		assert_eq!(values[..3], ["0", "0", "-"]);
-		// The one it was told of is known of, and has not answered.
-		assert_eq!(values[3..], ["1", "0"]);
-		assert_eq!(lines[2], "-".repeat(78));
+		// The one it was told of is known of, and has not answered; and
+		// nothing has failed to be sent.
+		assert_eq!(values[3..], ["1", "0", "0"]);
+		assert_eq!(lines[2], "-".repeat(89));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -2009,7 +2095,7 @@ mod test {
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
-			main_log: None,
+			main_log: server.main_log.take().unwrap(),
 			debug: false,
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2052,7 +2138,7 @@ mod test {
 			socket: Arc::new(opened.listener),
 			peers: Arc::new(opened.peers),
 			updates,
-			main_log: server.main_log.take(),
+			main_log: server.main_log.take().unwrap(),
 			debug: false,
 		};
 		let mut datagram = [0u8; 100];
@@ -2062,7 +2148,7 @@ mod test {
 		};
 
 		// The first tick tries it, and it answers.
-		let start = super::now();
+		let start = crate::time::now();
 		listener.tick(start);
 		let Message::Hello { cookie, .. } = received(&peer) else {
 			panic!("not a HELLO");

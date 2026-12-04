@@ -21,4 +21,5 @@ pub mod stats;
 pub mod store;
 #[cfg(test)]
 pub(crate) mod testing;
+pub mod time;
 pub mod trie;

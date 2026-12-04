@@ -7,11 +7,11 @@
 //! since the node began:
 //!
 //! ```text
-//! 10s ending 15:08:11:      3          3          76.0           3     3
-//! 10s ending 15:08:21:      0          0          -              3     3
-//! Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
-//! [2026-11-24 15:08:21:658] 14,709     14,755     257.1          3     3
-//! ------------------------------------------------------------------------------
+//! 10s ending 15:08:11:      3          3          76.0           3     3         0
+//! 10s ending 15:08:21:      0          0          -              3     3         0
+//! Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
+//! [2026-11-24 15:08:21:658] 14,709     14,755     257.1          3     3         0
+//! -----------------------------------------------------------------------------------------
 //! ```
 //!
 //! The counts are apart from the request log, which may leave requests
@@ -19,10 +19,11 @@
 
 use crate::display;
 use crate::error::Error;
-use crate::logger::{self, Logger, Moment};
+use crate::logger::{self, Logger};
+use crate::time::{self, Moment};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 /// How long the time is that a line tells of.
 pub const INTERVAL: Duration = Duration::from_secs(10);
@@ -32,12 +33,13 @@ pub const INTERVALS: u32 = 6;
 /// The width of what a line begins with: the time, or what it is of.
 const LABEL_WIDTH: usize = 26;
 /// The columns: the name of each, and its width with the space after it.
-const COLUMNS: [(&str, usize); 5] = [
+const COLUMNS: [(&str, usize); 6] = [
 	("Requests", 11),
 	("Packets", 11),
 	("AvgLatency(us)", 15),
 	("Peers", 6),
 	("PeersLive", 10),
+	("SendErrors", 11),
 ];
 
 /// What the threads that listen count.
@@ -49,6 +51,8 @@ pub struct Stats {
 	requests: AtomicU64,
 	/// How long those requests took in all, in microseconds.
 	latency: AtomicU64,
+	/// The datagrams that could not be sent.
+	send_errors: AtomicU64,
 }
 
 impl Stats {
@@ -64,9 +68,15 @@ impl Stats {
 			.fetch_add(elapsed.as_micros() as u64, Ordering::Relaxed);
 	}
 
+	/// Counts a datagram that could not be sent.
+	pub fn send_error(&self) {
+		self.send_errors.fetch_add(1, Ordering::Relaxed);
+	}
+
 	/// The counts as they are now.
 	pub fn counts(&self) -> Counts {
 		Counts {
+			send_errors: self.send_errors.load(Ordering::Relaxed),
 			packets: self.packets.load(Ordering::Relaxed),
 			requests: self.requests.load(Ordering::Relaxed),
 			latency: self.latency.load(Ordering::Relaxed),
@@ -81,6 +91,7 @@ pub struct Counts {
 	pub requests: u64,
 	/// In microseconds.
 	pub latency: u64,
+	pub send_errors: u64,
 }
 
 impl Counts {
@@ -90,6 +101,7 @@ impl Counts {
 			packets: self.packets - earlier.packets,
 			requests: self.requests - earlier.requests,
 			latency: self.latency - earlier.latency,
+			send_errors: self.send_errors - earlier.send_errors,
 		}
 	}
 }
@@ -98,15 +110,15 @@ impl Counts {
 /// stand at that moment.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Gauges {
-	/// The peers that the node knows of, and those of them that have
-	/// answered since it started.
+	/// The peers that the node knows of, and those of them that are
+	/// peers now: the ones that answer.
 	pub peers: u64,
 	pub peers_live: u64,
 }
 
 /// The values of a line, a column each: of what was counted in some
 /// time, and of how things stood at the end of it.
-fn values(counts: &Counts, gauges: &Gauges) -> [String; 5] {
+fn values(counts: &Counts, gauges: &Gauges) -> [String; 6] {
 	// To a tenth of a microsecond; and with no requests, no latency.
 	let latency = match counts.requests {
 		0 => String::from("-"),
@@ -121,13 +133,14 @@ fn values(counts: &Counts, gauges: &Gauges) -> [String; 5] {
 		latency,
 		display::commas(gauges.peers),
 		display::commas(gauges.peers_live),
+		display::commas(counts.send_errors),
 	]
 }
 
 /// A line of `cells`, a column each, after `label`. Each is as wide as
 /// its column, made up with `fill`, but for the last, which ends the
 /// line.
-fn row(label: &str, cells: &[&str; 5], fill: char) -> String {
+fn row(label: &str, cells: &[&str; 6], fill: char) -> String {
 	let mut line = format!("{:<LABEL_WIDTH$}", label);
 	for (i, (cell, (_, width))) in cells.iter().zip(COLUMNS).enumerate() {
 		line.push_str(cell);
@@ -185,16 +198,11 @@ pub fn spacer() -> String {
 	"-".repeat(width - 1)
 }
 
-/// The time now, in milliseconds since the start of 1970.
-fn now() -> u64 {
-	let since = SystemTime::now().duration_since(UNIX_EPOCH);
-	since.map_or(0, |since| since.as_millis() as u64)
-}
-
 /// What the thread that writes the log of statistics does: writes to
 /// `log` the names of the columns and a line for all the time, and then
 /// every ten seconds a line for that time, with the names and the line
-/// for all the time again after each six. The counts are those of
+/// for all the time again after each six. If it is kept from running
+/// for longer than that, the next line is for all the time it was. The counts are those of
 /// `stats`, and `gauges` is asked how things stand as each line is
 /// written.
 ///
@@ -210,24 +218,34 @@ pub fn write(
 	let started = Instant::now();
 	let mut writer = Writer::new(log);
 	writer.total(Duration::ZERO, &stats.counts(), &gauges(), &mut tell);
-	for interval in 1.. {
+	let mut last = Duration::ZERO;
+	loop {
 		// Each interval ends when it should by the time the node began,
-		// however long the writing of the one before it took.
-		let end = started + INTERVAL * interval;
+		// however long the writing of the one before it took. One that
+		// was missed, this thread having been kept from running for
+		// longer than an interval, is passed over: the line that is
+		// written then is for all the time since the last.
+		let intervals = started.elapsed().as_nanos() / INTERVAL.as_nanos() + 1;
+		let end = started + INTERVAL * intervals.min(u32::MAX as u128) as u32;
 		thread::sleep(end.saturating_duration_since(Instant::now()));
+		let uptime = started.elapsed();
 		let at = When {
-			ended: now(),
-			uptime: started.elapsed(),
+			ended: time::now(),
+			uptime,
+			span: uptime.saturating_sub(last),
 		};
+		last = uptime;
 		writer.interval(&at, &stats.counts(), &gauges(), &mut tell);
 	}
 }
 
 /// When a line is written: the time, in milliseconds since the start of
-/// 1970, and how long the node has run.
+/// 1970, how long the node has run, and how long it is since the line
+/// before it was written, which is the time that the line is for.
 struct When {
 	ended: u64,
 	uptime: Duration,
+	span: Duration,
 }
 
 /// The log of statistics, and how the writing of it stands. It has no
@@ -266,7 +284,9 @@ impl Writer {
 		gauges: &Gauges,
 		tell: &mut impl FnMut(String),
 	) {
-		let secs = INTERVAL.as_secs();
+		// To the nearest second, which it is to the second but when an
+		// interval was missed.
+		let secs = ((at.span.as_millis() + 500) / 1000).max(1) as u64;
 		let line = interval_line(secs, at.ended, &counts.since(&self.last), gauges);
 		self.last = *counts;
 		self.intervals += 1;
@@ -355,11 +375,13 @@ mod test {
 			requests: 14_693,
 			packets: 14_739,
 			latency: 3_781_978,
+			send_errors: 0,
 		};
 		let some = Counts {
 			requests: 5,
 			packets: 6,
 			latency: 27,
+			send_errors: 0,
 		};
 		// 15:07:31 of some day.
 		let ended = (20 * 86_400 + 15 * 3600 + 7 * 60 + 31) * 1000 + 658;
@@ -371,11 +393,11 @@ mod test {
 			names_line(Duration::from_secs(4 * 3600 + 2 * 60)),
 		];
 		let expected = "\
-[2026-11-24 15:07:21:658] 14,693     14,739     257.4          3     2
-------------------------------------------------------------------------------
-10s ending 15:07:31:      5          6          5.4            3     2
-10s ending 15:07:41:      0          0          -              3     2
-Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
+[2026-11-24 15:07:21:658] 14,693     14,739     257.4          3     2         0
+-----------------------------------------------------------------------------------------
+10s ending 15:07:31:      5          6          5.4            3     2         0
+10s ending 15:07:41:      0          0          -              3     2         0
+Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors";
 		assert_eq!(lines.join("\n"), expected);
 		// The dashes are as wide as the widest of the lines.
 		assert_eq!(spacer().len(), lines[4].len());
@@ -394,6 +416,7 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
 			requests,
 			packets: requests,
 			latency,
+			send_errors: 0,
 		};
 		assert_eq!(line(&counts(0, 0), &gauges())[2], "-");
 		assert_eq!(line(&counts(1, 0), &gauges())[2], "0.0");
@@ -406,13 +429,20 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
 			peers_live: 0,
 		};
 		let found = line(&counts(1, 1), &peers);
-		assert_eq!(found[3..], ["1,000", "0"]);
+		assert_eq!(found[3..], ["1,000", "0", "0"]);
+		// And the datagrams that could not be sent.
+		let failed = Counts {
+			send_errors: 1_234,
+			..counts(1, 1)
+		};
+		assert_eq!(line(&failed, &peers)[5], "1,234");
 
 		// A value wider than its column has a space after it still.
 		let wide = Counts {
 			requests: 1_000_000_000_000,
 			packets: 1_000_000_000_001,
 			latency: 0,
+			send_errors: 0,
 		};
 		let found = total_line(&wide, &gauges());
 		assert!(found.starts_with("1,000,000,000,000 1,000,000,000,001 0.0 "));
@@ -449,11 +479,16 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
 		assert_eq!(counts.packets, 4004);
 		assert_eq!(counts.requests, 4000);
 		assert_eq!(counts.latency, 28_000);
+		assert_eq!(counts.send_errors, 0);
+		stats.send_error();
+		stats.send_error();
+		assert_eq!(stats.counts().send_errors, 2);
 
 		let earlier = Counts {
 			packets: 4,
 			requests: 1000,
 			latency: 8_000,
+			send_errors: 0,
 		};
 		let since = counts.since(&earlier);
 		assert_eq!(
@@ -487,6 +522,7 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
 			let at = When {
 				ended: began + interval * 10_000,
 				uptime: Duration::from_secs(interval * 10),
+				span: Duration::from_millis(10_004),
 			};
 			writer.interval(&at, &counts, &gauges(), &mut tell);
 		}
@@ -501,28 +537,43 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
 			})
 			.collect();
 		let expected = "\
-Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
-[time] 0          0          -              3     2
-------------------------------------------------------------------------------
-10s ending 15:07:31:      5          6          10.0           3     2
-10s ending 15:07:41:      0          0          -              3     2
-10s ending 15:07:51:      5          6          10.0           3     2
-10s ending 15:08:01:      0          0          -              3     2
-10s ending 15:08:11:      5          6          10.0           3     2
-10s ending 15:08:21:      0          0          -              3     2
-Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
-[time] 15         18         10.0           3     2
-------------------------------------------------------------------------------
-10s ending 15:08:31:      5          6          10.0           3     2
-10s ending 15:08:41:      0          0          -              3     2
-10s ending 15:08:51:      5          6          10.0           3     2
-10s ending 15:09:01:      0          0          -              3     2
-10s ending 15:09:11:      5          6          10.0           3     2
-10s ending 15:09:21:      0          0          -              3     2
-Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
-[time] 30         36         10.0           3     2
-------------------------------------------------------------------------------";
+Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
+[time] 0          0          -              3     2         0
+-----------------------------------------------------------------------------------------
+10s ending 15:07:31:      5          6          10.0           3     2         0
+10s ending 15:07:41:      0          0          -              3     2         0
+10s ending 15:07:51:      5          6          10.0           3     2         0
+10s ending 15:08:01:      0          0          -              3     2         0
+10s ending 15:08:11:      5          6          10.0           3     2         0
+10s ending 15:08:21:      0          0          -              3     2         0
+Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
+[time] 15         18         10.0           3     2         0
+-----------------------------------------------------------------------------------------
+10s ending 15:08:31:      5          6          10.0           3     2         0
+10s ending 15:08:41:      0          0          -              3     2         0
+10s ending 15:08:51:      5          6          10.0           3     2         0
+10s ending 15:09:01:      0          0          -              3     2         0
+10s ending 15:09:11:      5          6          10.0           3     2         0
+10s ending 15:09:21:      0          0          -              3     2         0
+Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
+[time] 30         36         10.0           3     2         0
+-----------------------------------------------------------------------------------------";
 		assert_eq!(lines.join("\n"), expected);
+
+		// A line that comes late, an interval having been missed, is
+		// for all the time since the one before it.
+		counts.requests += 7;
+		let late = When {
+			ended: began + 155_000,
+			uptime: Duration::from_secs(155),
+			span: Duration::from_millis(34_600),
+		};
+		writer.interval(&late, &counts, &gauges(), &mut tell);
+		let s = fs::read_to_string(&path).unwrap();
+		assert_eq!(
+			s.lines().last().unwrap(),
+			"35s ending 15:09:56:      7          0          0.0            3     2         0"
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -541,6 +592,7 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
 		let at = |interval: u64| When {
 			ended: interval * 10_000,
 			uptime: Duration::from_secs(interval * 10),
+			span: Duration::from_secs(10),
 		};
 		writer.total(Duration::ZERO, &counts, &gauges(), &mut |line| {
 			told.push(line)

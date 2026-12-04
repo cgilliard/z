@@ -339,11 +339,11 @@ impl Limits {
 	/// The most peers that there are at once of those that came to the
 	/// node: what is left of the room for peers by those it seeks.
 	fn inbound(&self) -> usize {
-		match self.outbound < self.live {
-			true => self.live - self.outbound,
+		match self.outbound {
 			// With no number set for those it seeks, none are kept
 			// for them.
-			false => self.live,
+			usize::MAX => self.live,
+			outbound => self.live.saturating_sub(outbound),
 		}
 	}
 }
