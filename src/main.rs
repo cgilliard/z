@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::process::ExitCode;
 use tabminer::config::{NodeConfig, Usage, check_config, default_data_path, help, version};
 use tabminer::server::Server;
@@ -8,19 +9,21 @@ const EXIT_USAGE: u8 = 2;
 /// The exit code for every other failure.
 const EXIT_FAILURE: u8 = 1;
 
+/// Writes what was asked for to the standard output. That it cannot be
+/// written, as when what reads it has gone away, is not a failure of the
+/// node, and nothing is said of it.
+fn told(text: &str) -> ExitCode {
+	let _ = std::io::stdout().write_all(text.as_bytes());
+	ExitCode::SUCCESS
+}
+
 /// Tells whoever started the node why there is no configuration to run
 /// it by, and gives the exit code for that.
 fn unusable(usage: &Usage) -> ExitCode {
 	match usage {
 		// Asked for, and so not failures: they go to the standard output.
-		Usage::Help => {
-			print!("{}", help());
-			ExitCode::SUCCESS
-		}
-		Usage::Version => {
-			print!("{}", version());
-			ExitCode::SUCCESS
-		}
+		Usage::Help => told(&help()),
+		Usage::Version => told(&version()),
 		usage => {
 			eprintln!("tabminer: {}", usage);
 			if usage.is_unknown_arg() {

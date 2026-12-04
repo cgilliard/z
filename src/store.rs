@@ -1721,6 +1721,51 @@ mod test {
 	}
 
 	#[test]
+	fn store_free_in_mind() {
+		// However many runs are free, little of the lists is had in mind,
+		// with a reader of the store as without one: what is given up
+		// while there is a reader is kept back, and the list it is in is
+		// not for that had in mind whole, and written whole, from then on.
+		for with_reader in [false, true] {
+			let (dir, path) = fresh("store_free_in_mind");
+			let mut store = Store::open(&path).unwrap();
+			let reader = with_reader.then(|| store.reader());
+			let mut txn = store.begin();
+			for key in 0..1500u32 {
+				txn.put(T, &key.to_be_bytes(), &[7; 200]).unwrap();
+			}
+			txn.commit().unwrap();
+			let full = store.meta().cells;
+			let mut most = 0;
+			for round in 0..30u32 {
+				let mut txn = store.begin();
+				for key in round * 50..(round + 1) * 50 {
+					assert!(txn.delete(T, &key.to_be_bytes()).unwrap());
+				}
+				txn.commit().unwrap();
+				most = most.max(store.lists.in_mind());
+			}
+			// More than 1,500 runs are free, of the values alone.
+			assert!(store.usage().free > 1500 * 4);
+			assert!(most < 600, "{} with reader {}", most, with_reader);
+			assert_eq!(accounted(&store), 0);
+
+			// What is not had in mind is read when it is wanted: the
+			// values are put where the first ones were.
+			let mut txn = store.begin();
+			for key in 0..1500u32 {
+				txn.put(T, &key.to_be_bytes(), &[8; 200]).unwrap();
+			}
+			txn.commit().unwrap();
+			let again = store.meta().cells;
+			assert!(again < full + full / 4, "{} after {}", again, full);
+			assert_eq!(accounted(&store), 1500);
+			drop(reader);
+			let _ = fs::remove_dir_all(&dir);
+		}
+	}
+
+	#[test]
 	fn store_free_unchanged() {
 		// A commit that takes no cells and gives none up leaves the list
 		// of the free where it is.

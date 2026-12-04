@@ -60,7 +60,7 @@ const STEPS: usize = 4;
 const DOUBLINGS: usize = 22;
 /// How many lists there are.
 const LISTS: usize = EXACT + STEPS * DOUBLINGS;
-/// The longest run that there is: half a gibibyte of cells.
+/// The longest run that there is: 8 gibibytes, in cells of 64 bytes.
 pub(crate) const MOST_CELLS: u64 = 1 << (5 + DOUBLINGS);
 
 const HEAD_KIND: u8 = 3;
@@ -236,6 +236,12 @@ impl Lists {
 		bytes.extend_from_slice(&checksum);
 		bytes.resize(BLOCK_LEN, 0);
 		bytes
+	}
+
+	/// How many runs are had in mind, of all the lists.
+	#[cfg(test)]
+	pub fn in_mind(&self) -> usize {
+		self.lists.iter().map(|list| list.loaded.len()).sum()
 	}
 
 	/// Makes the run of `cells` cells that begins at `cell` one that may
@@ -507,52 +513,56 @@ impl Changes {
 			let kept = kept(&self, n);
 			let cells = cells.remove(&n).unwrap_or_default();
 			written += cells.len() as u64;
-			// What may be taken first: if the list is to be had in mind
-			// only in part, it is the part that is in the first block.
-			let mut runs = list.loaded.clone();
-			runs.extend(&kept);
-			// The first block has what does not fill a block, and the
-			// rest are full: it is the first that is added to, and
-			// taken from, when the list is next changed. The list that
-			// blocks are in may have a block more than its runs fill,
-			// as each block that is taken for it is a run the fewer in
-			// it: the first block then has few runs, or none.
-			let first = runs
-				.len()
-				.saturating_sub(ROOM * cells.len().saturating_sub(1));
+			// With nothing that reads the store but this thread, what was
+			// kept back may be taken with the rest.
+			let (mut loaded, kept) = match alone {
+				true => (
+					list.loaded.iter().chain(&kept).copied().collect(),
+					Vec::new(),
+				),
+				false => (list.loaded, kept),
+			};
+			// How many runs each block has. The first block has what does
+			// not fill a block, and the rest are full: it is the first
+			// that is added to, and taken from, when the list is next
+			// changed. The list that blocks are in may have a block more
+			// than its runs fill, as each block that is taken for it is a
+			// run the fewer in it: the first block then has few runs, or
+			// none.
+			let mut left = loaded.len() + kept.len();
+			let first = left.saturating_sub(ROOM * cells.len().saturating_sub(1));
+			let mut lens = Vec::with_capacity(cells.len());
+			for i in 0..cells.len() {
+				let len = if i == 0 { first } else { ROOM.min(left) };
+				lens.push(len);
+				left -= len;
+			}
+			assert_eq!(left, 0, "runs that are in no block");
+			// No more of the list is had in mind than its first block,
+			// and the blocks after it that it takes to have all the runs
+			// that are kept back: the blocks those are in are known, so
+			// that they are written with the list when it is next
+			// written, and are taken when they may be. The runs that may
+			// be taken and are not in those blocks are in the blocks
+			// after them, and are not had in mind until those are read.
+			let mut known = cells.len().min(1);
+			let mut within = lens.first().copied().unwrap_or(0);
+			while within < kept.len() {
+				within += lens[known];
+				known += 1;
+			}
+			let rest = loaded.split_off(within - kept.len());
+			let runs: Vec<Run> = loaded.iter().chain(&kept).chain(&rest).copied().collect();
 			let mut at = 0;
 			for (i, &cell) in cells.iter().enumerate() {
-				let len = if i == 0 {
-					first
-				} else {
-					ROOM.min(runs.len() - at)
-				};
 				let next = cells.get(i + 1).copied().unwrap_or(list.next);
-				writes.push((cell, encode_chunk(n, &runs[at..at + len], next)));
-				at += len;
+				writes.push((cell, encode_chunk(n, &runs[at..at + lens[i]], next)));
+				at += lens[i];
 			}
-			assert_eq!(at, runs.len(), "runs that are in no block");
-			// With nothing kept back, whether there is a reader or not,
-			// no more is had in mind than the first block: all of its
-			// runs may be taken. With runs kept back, the blocks they are in
-			// are known, so that they are written with the list when it
-			// is next written, and are taken when they may be.
-			let mut loaded = list.loaded;
-			if alone {
-				loaded.extend(&kept);
-			}
-			lists.lists[n] = if (alone || kept.is_empty()) && cells.len() > 1 {
-				List {
-					loaded: runs[..first].to_vec(),
-					blocks: vec![cells[0]],
-					next: cells[1],
-				}
-			} else {
-				List {
-					loaded,
-					blocks: cells,
-					next: list.next,
-				}
+			lists.lists[n] = List {
+				loaded,
+				next: cells.get(known).copied().unwrap_or(list.next),
+				blocks: cells[..known].to_vec(),
 			};
 		}
 		let given_up: u64 = self.freed.iter().map(|&(_, cells)| cells).sum();
