@@ -113,6 +113,14 @@ impl MainLog {
 	/// before it could not.
 	fn told(&self, written: Result<(), Error>) {
 		let path = self.path.display();
+		// A log that could not be put aside, the line being written all
+		// the same, is told of as that, and is one that was written.
+		let written = logger::not_rotated(written).map(|not_rotated| {
+			if let Some(why) = not_rotated {
+				let told = format!("tabminer: cannot rotate the main log '{}': {}", path, why);
+				logger::to_stderr(&format!("{}\n", told));
+			}
+		});
 		let told = match written {
 			Err(err) if !self.failing.swap(true, Ordering::Relaxed) => {
 				format!("tabminer: cannot write to the main log '{}': {}", path, err)
@@ -1936,13 +1944,14 @@ mod test {
 
 		// When it can be written, that is told of too.
 		fs::create_dir_all(dir.join("nowhere")).unwrap();
-		sender.send_to(&hello.encode(), addr).unwrap();
-		// How many were not logged is as it happened to be: the thread
-		// that writes the log is not waited for.
-		// Nor whether any were: those that were sent before may all be
-		// logged after, if the thread that writes the log comes to none
-		// of them until now.
-		assert!(wait(|| told("] Request log is written again") == 1));
+		// A log that could not be written is tried no more than once a
+		// second, so requests are sent until one is logged. How many
+		// were not logged is as it happened to be: the thread that
+		// writes the log is not waited for.
+		assert!(wait(|| {
+			sender.send_to(&hello.encode(), addr).unwrap();
+			told("] Request log is written again") == 1
+		}));
 		assert_eq!(told("] Request log cannot be written: "), 1);
 		assert!(stopped.try_recv().is_err());
 		let _ = fs::remove_dir_all(&dir);

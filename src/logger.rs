@@ -14,7 +14,7 @@
 
 use crate::error::{Code, Error};
 use std::fs::{File, OpenOptions, rename};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -24,6 +24,31 @@ use std::time::{SystemTime, UNIX_EPOCH};
 fn now_millis() -> u64 {
 	let since = SystemTime::now().duration_since(UNIX_EPOCH);
 	since.map_or(0, |since| since.as_millis() as u64)
+}
+
+/// What came of writing a line, `written` being what the log gave back:
+/// nothing if the line was written and that is all; the kind of thing
+/// that went wrong if it was written, but the log could not be put aside
+/// first; and the error if it was not written.
+pub fn not_rotated(written: Result<(), Error>) -> Result<Option<io::ErrorKind>, Error> {
+	match written {
+		Ok(()) => Ok(None),
+		Err(err) => match err.code() {
+			Code::LogNotRotated(kind) => Ok(Some(kind)),
+			_ => Err(err),
+		},
+	}
+}
+
+/// The kind of thing that went wrong, of an error of reading or writing.
+fn kind_of(err: &Error) -> io::ErrorKind {
+	match err.code() {
+		Code::NotFound => io::ErrorKind::NotFound,
+		Code::PermissionDenied => io::ErrorKind::PermissionDenied,
+		Code::Os(number) => io::Error::from_raw_os_error(number).kind(),
+		Code::Io(kind) => kind,
+		_ => io::ErrorKind::Other,
+	}
 }
 
 #[derive(Default, Debug)]
@@ -289,12 +314,14 @@ impl Writer {
 
 	/// Writes `line` to the file, at the time `now`, which is put aside
 	/// first if it is time. If it could not be put aside, the line is
-	/// written all the same, and then that is told of.
+	/// written all the same, and then that is told of, by an error that
+	/// says so: see `not_rotated`.
 	fn write(&mut self, line: &str, now: u64) -> Result<(), Error> {
 		self.check()?;
 		let mut rotated = Ok(());
 		if self.need_rotate(now) {
-			rotated = self.rotate(now);
+			let failed = |err| Error::new(Code::LogNotRotated(kind_of(&err)));
+			rotated = self.rotate(now).map_err(failed);
 			self.check()?;
 		}
 		match &mut self.file {
@@ -322,9 +349,9 @@ impl Writer {
 #[cfg(test)]
 mod test {
 	use crate::error::Code;
-	use crate::logger::{Config, Logger, Moment, Writer, now_millis};
+	use crate::logger::{Config, Logger, Moment, Writer, not_rotated, now_millis};
 	use std::fs::OpenOptions;
-	use std::io::Read;
+	use std::io::{ErrorKind, Read};
 	use std::path::PathBuf;
 	use std::{fs, thread};
 
@@ -624,8 +651,14 @@ mod test {
 		w.write("one\n", 1000).unwrap();
 		// The file is taken away, so that there is none to put aside.
 		fs::rename(dir.join("tmp.log"), dir.join("away")).unwrap();
-		let err = w.write("two\n", 2000).unwrap_err();
-		assert_eq!(err.code(), Code::NotFound);
+		let written = w.write("two\n", 2000);
+		let code = written.as_ref().unwrap_err().code();
+		assert_eq!(code, Code::LogNotRotated(ErrorKind::NotFound));
+		// Which is known from a line that was not written.
+		assert_eq!(not_rotated(written).unwrap(), Some(ErrorKind::NotFound));
+		assert_eq!(not_rotated(Ok(())).unwrap(), None);
+		let lost = not_rotated(Err(Code::PermissionDenied.into()));
+		assert_eq!(lost.unwrap_err().code(), Code::PermissionDenied);
 		assert_eq!(names(&dir), ["away", "tmp.log"]);
 		assert_eq!(fs::read_to_string(dir.join("tmp.log")).unwrap(), "two\n");
 		// The next time, there is a file to put aside, and it is.

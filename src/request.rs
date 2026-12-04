@@ -10,7 +10,8 @@
 //! many are waiting is not logged, but counted, and the count is logged.
 
 use crate::display;
-use crate::logger::Logger;
+use crate::error::Error;
+use crate::logger::{self, Logger};
 use crate::message::Invalid;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -27,6 +28,16 @@ pub enum Proved {
 	Seen,
 }
 
+/// The messages of one kind that were sent on account of a request.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+	/// The kind: none, if none were sent.
+	pub kind: Option<&'static str>,
+	/// How many of them were sent, and how many bytes in all.
+	pub count: usize,
+	pub bytes: usize,
+}
+
 /// One datagram that came in, and what was done about it.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -38,12 +49,10 @@ pub struct Request {
 	pub len: usize,
 	/// The kind of message it is, or why it is not one.
 	pub kind: Result<&'static str, Invalid>,
-	/// The kind of the messages sent on account of it: they are all of
-	/// one kind.
-	pub reply: Option<&'static str>,
-	/// How many of them were sent, and how many bytes in all.
-	pub replies: usize,
-	pub reply_bytes: usize,
+	/// The messages sent on account of it, by their kinds, in the order
+	/// that the first of each kind was sent. They are of two kinds at
+	/// the most.
+	pub sent: [Sent; 2],
 	/// Whether it showed the node that sent it to be at its address.
 	pub proved: Option<Proved>,
 	/// When it was taken off the socket.
@@ -64,9 +73,7 @@ impl Request {
 			from,
 			len,
 			kind: Err(Invalid::Short),
-			reply: None,
-			replies: 0,
-			reply_bytes: 0,
+			sent: [Sent::default(); 2],
 			proved: None,
 			started: Instant::now(),
 			elapsed: Duration::ZERO,
@@ -77,9 +84,16 @@ impl Request {
 	/// Notes that a message of the kind `kind`, of `bytes` bytes, was
 	/// sent on account of this request.
 	pub fn replied(&mut self, kind: &'static str, bytes: usize) {
-		self.reply = Some(kind);
-		self.replies += 1;
-		self.reply_bytes += bytes;
+		// With those of its kind, or as the first of it: and if it is of
+		// one kind more than there are places for, with the last.
+		let place = self.sent.iter().position(|sent| match sent.kind {
+			Some(sent) => sent == kind,
+			None => true,
+		});
+		let sent = &mut self.sent[place.unwrap_or(self.sent.len() - 1)];
+		sent.kind.get_or_insert(kind);
+		sent.count += 1;
+		sent.bytes += bytes;
 	}
 
 	/// Notes that all that this request called for is done.
@@ -94,7 +108,7 @@ impl Request {
 	/// ```text
 	/// 10.0.0.7:3737 HELLO 70 -> HELLO_ACK 70 12us thread=0
 	/// 10.0.0.7:3737 GET_PEERS 70 -> PEERS 59 20us thread=1 peer=new
-	/// 10.0.0.7:3737 PEERS 77 -> HELLO x3 210 31us thread=0
+	/// 10.0.0.7:3737 PEERS 77 -> HELLO x3 210 + PEERS 23 31us thread=0
 	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3
 	/// ```
 	///
@@ -109,15 +123,17 @@ impl Request {
 			Ok(kind) => String::from(*kind),
 			Err(why) => format!("invalid({})", why),
 		};
-		let reply = match (self.reply, self.replies) {
-			(None, _) | (_, 0) => String::from("none"),
-			(Some(reply), 1) => format!("{} {}", reply, display::commas(self.reply_bytes as u64)),
-			(Some(reply), replies) => format!(
-				"{} x{} {}",
-				reply,
-				display::commas(replies as u64),
-				display::commas(self.reply_bytes as u64)
-			),
+		let sent = self.sent.iter().filter_map(|sent| {
+			let bytes = display::commas(sent.bytes as u64);
+			Some(match (sent.kind?, sent.count) {
+				(kind, 1) => format!("{} {}", kind, bytes),
+				(kind, count) => format!("{} x{} {}", kind, display::commas(count as u64), bytes),
+			})
+		});
+		let sent: Vec<String> = sent.collect();
+		let reply = match sent.is_empty() {
+			true => String::from("none"),
+			false => sent.join(" + "),
 		};
 		let proved = match self.proved {
 			None => "",
@@ -216,11 +232,13 @@ impl Queue {
 	/// while it goes on happening, no more than once a second. A line
 	/// that cannot be written does not stop the thread: `tell` is told
 	/// when that begins, and why, and is told again when the log can be
-	/// written once more, with how many requests were not logged.
+	/// written once more, with how many requests were not logged. While
+	/// it cannot be, it is tried no more than once a second.
 	pub fn write(self, log: Logger, mut tell: impl FnMut(String)) {
 		let mut writer = Writer {
 			log,
 			failing: false,
+			tried: None,
 			lost: 0,
 			full: Full::default(),
 		};
@@ -237,6 +255,10 @@ impl Queue {
 		if writer.full.count + dropped > 0 {
 			tell(full_line(writer.full.count + dropped));
 		}
+		if writer.lost > 0 {
+			let lost = not_logged(writer.lost);
+			tell(format!("Request log could not be written: {}", lost));
+		}
 	}
 }
 
@@ -245,6 +267,8 @@ struct Writer {
 	log: Logger,
 	/// Whether the last line could not be written.
 	failing: bool,
+	/// When it was last tried to write a line that could not be.
+	tried: Option<Instant>,
 	/// How many requests have not been logged since a line could be.
 	lost: u64,
 	full: Full,
@@ -274,17 +298,27 @@ impl Writer {
 		if let Some(count) = self.full.note(dropped, now) {
 			tell(full_line(count));
 		}
-		let mut written = self.log.log(&request.line());
+		// A log that cannot be written is tried now and then, and not
+		// for each request: what comes between is not logged.
+		let lately = |tried: Instant| now.saturating_duration_since(tried) < RETRY_INTERVAL;
+		if self.failing && self.tried.is_some_and(lately) {
+			self.lost += 1 + dropped;
+			return;
+		}
+		let written = self.log.log(&request.line());
+		let mut written = self.wrote(written, tell);
 		match written {
 			Err(_) => self.lost += 1 + dropped,
 			Ok(()) if dropped > 0 => {
 				written = self.log.log(&not_logged(dropped));
+				written = self.wrote(written, tell);
 				if written.is_err() {
 					self.lost += dropped;
 				}
 			}
 			Ok(()) => {}
 		}
+		self.tried = written.is_err().then_some(now);
 		match written {
 			Err(err) if !self.failing => {
 				self.failing = true;
@@ -307,7 +341,24 @@ impl Writer {
 			Ok(()) => {}
 		}
 	}
+
+	/// Tells of a log that could not be put aside when a line was
+	/// written, `written` being what came of writing it: the line was
+	/// written all the same, and is one that was.
+	fn wrote(
+		&mut self,
+		written: Result<(), Error>,
+		tell: &mut impl FnMut(String),
+	) -> Result<(), Error> {
+		if let Some(why) = logger::not_rotated(written)? {
+			tell(format!("Request log cannot be rotated: {}", why));
+		}
+		Ok(())
+	}
 }
+
+/// How often, at the most, a log that cannot be written is tried.
+const RETRY_INTERVAL: Duration = Duration::from_secs(1);
 
 /// How often, at the most, it is told that there was no room for
 /// requests to wait to be logged.
@@ -419,6 +470,18 @@ mod test {
 			r.line(),
 			"10.0.0.7:3737 PEERS 1,175 -> HELLO x64 4,480 1,234,000us thread=0"
 		);
+		// Of two kinds: each with how many and how long, in the order
+		// that the first of each was sent.
+		r.replied("PEERS", 23);
+		r.replied("HELLO", 70);
+		assert_eq!(
+			r.line(),
+			"10.0.0.7:3737 PEERS 1,175 -> HELLO x65 4,550 + PEERS 23 1,234,000us thread=0"
+		);
+		// There are no more kinds than that: one more would be counted
+		// with the last.
+		r.replied("PING", 1);
+		assert!(r.line().contains(" -> HELLO x65 4,550 + PEERS x2 24 "));
 
 		// Nothing sent, and a datagram that is not a message.
 		let r = request(2);
@@ -574,6 +637,7 @@ mod test {
 		let mut writer = Writer {
 			log: logger(&path),
 			failing: false,
+			tried: None,
 			lost: 0,
 			full: Full::default(),
 		};
@@ -606,6 +670,7 @@ mod test {
 		let mut writer = Writer {
 			log: logger(&path),
 			failing: false,
+			tried: None,
 			lost: 0,
 			full: Full::default(),
 		};
@@ -625,13 +690,19 @@ mod test {
 		assert_eq!(told.len(), 2);
 		assert_eq!(told[1], "Request log queue was full: 2 requests not logged");
 
-		// Now it is.
+		// Now it is: but it is tried no more than once a second, and
+		// what comes before then is not logged.
 		fs::create_dir_all(dir.join("missing")).unwrap();
+		let soon = now + Duration::from_millis(999);
+		writer.write(&request(9), 0, soon, &mut |line| told.push(line));
+		assert_eq!(told.len(), 2);
+		assert!(!path.exists());
+		let now = now + Duration::from_secs(1);
 		writer.write(&request(4), 0, now, &mut |line| told.push(line));
 		assert_eq!(told.len(), 3);
 		assert_eq!(
 			told[2],
-			"Request log is written again: 6 requests not logged"
+			"Request log is written again: 7 requests not logged"
 		);
 		writer.write(&request(5), 0, now, &mut |line| told.push(line));
 		// Nothing more was told.
@@ -640,8 +711,74 @@ mod test {
 		let found = lines(&path);
 		assert_eq!(found.len(), 3);
 		assert!(found[0].ends_with(" thread=4"));
-		assert_eq!(found[1], "6 requests not logged");
+		assert_eq!(found[1], "7 requests not logged");
 		assert!(found[2].ends_with(" thread=5"));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn request_log_not_rotated() {
+		// A log that cannot be put aside is told of as that: the line
+		// is written all the same, and is not one that was lost.
+		let dir = crate::testing::scratch("request_log_not_rotated");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("request.log");
+		let log = Logger::logger(Config {
+			path: path.clone(),
+			max_age: 0,
+			max_size: 10,
+			sync: false,
+		});
+		let mut writer = Writer {
+			log,
+			failing: false,
+			tried: None,
+			lost: 0,
+			full: Full::default(),
+		};
+		let mut told = Vec::new();
+		let now = Instant::now();
+		writer.write(&request(0), 0, now, &mut |line| told.push(line));
+		// The file is taken away, so that there is none to put aside.
+		fs::rename(&path, dir.join("away")).unwrap();
+		writer.write(&request(1), 0, now, &mut |line| told.push(line));
+		assert_eq!(told.len(), 1);
+		assert!(
+			told[0].starts_with("Request log cannot be rotated: "),
+			"{}",
+			told[0]
+		);
+		assert_eq!((writer.failing, writer.lost), (false, 0));
+		writer.write(&request(2), 0, now, &mut |line| told.push(line));
+		assert_eq!(told.len(), 1);
+		let found = lines(&path);
+		assert_eq!(found.len(), 1);
+		assert!(found[0].ends_with(" thread=2"));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn request_log_lost() {
+		// When the node stops with a log that could not be written, how
+		// many requests were not logged is told of then.
+		let dir = crate::testing::scratch("request_log_lost");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let (requests, queue) = channel(10);
+		for thread in 0..4 {
+			requests.log(request(thread));
+		}
+		drop(requests);
+		let mut told = Vec::new();
+		let path = dir.join("missing").join("request.log");
+		queue.write(logger(&path), |line| told.push(line));
+		assert_eq!(told.len(), 2);
+		assert!(told[0].starts_with("Request log cannot be written: "));
+		assert_eq!(
+			told[1],
+			"Request log could not be written: 4 requests not logged"
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

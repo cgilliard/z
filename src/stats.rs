@@ -19,7 +19,7 @@
 
 use crate::display;
 use crate::error::Error;
-use crate::logger::{Logger, Moment};
+use crate::logger::{self, Logger, Moment};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -271,6 +271,7 @@ impl Writer {
 		self.last = *counts;
 		self.intervals += 1;
 		let written = self.log.log_no_header(&line);
+		let written = self.wrote(written, tell);
 		self.told(written, tell);
 		if self.intervals % INTERVALS == 0 {
 			self.total(at.uptime, counts, gauges, tell);
@@ -286,14 +287,31 @@ impl Writer {
 		gauges: &Gauges,
 		tell: &mut impl FnMut(String),
 	) {
-		let mut written = self.log.log_no_header(&names_line(uptime));
+		let written = self.log.log_no_header(&names_line(uptime));
+		let mut written = self.wrote(written, tell);
 		if written.is_ok() {
 			written = self.log.log(&total_line(counts, gauges));
+			written = self.wrote(written, tell);
 		}
 		if written.is_ok() {
 			written = self.log.log_no_header(&spacer());
+			written = self.wrote(written, tell);
 		}
 		self.told(written, tell);
+	}
+
+	/// Tells of a log that could not be put aside when a line was
+	/// written, `written` being what came of writing it: the line was
+	/// written all the same, and is one that was.
+	fn wrote(
+		&mut self,
+		written: Result<(), Error>,
+		tell: &mut impl FnMut(String),
+	) -> Result<(), Error> {
+		if let Some(why) = logger::not_rotated(written)? {
+			tell(format!("Stat log cannot be rotated: {}", why));
+		}
+		Ok(())
 	}
 
 	/// Tells of a line that could not be written, if the one before it

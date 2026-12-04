@@ -30,6 +30,9 @@ pub enum Code {
 	Io(io::ErrorKind),
 	/// A log that is shared between threads, but was not made with `sync`.
 	LogNotSync,
+	/// A log that was written to, but could not be put aside first, as
+	/// it was time for it to be: with the kind of thing that went wrong.
+	LogNotRotated(io::ErrorKind),
 	/// A fault in the program itself: a thread of it stopped at what
 	/// should never be.
 	Fault,
@@ -54,6 +57,7 @@ impl fmt::Display for Code {
 			Code::Os(number) => write!(f, "{}", io::Error::from_raw_os_error(*number)),
 			Code::Io(kind) => write!(f, "{}", kind),
 			Code::LogNotSync => write!(f, "the log is not one that threads can share"),
+			Code::LogNotRotated(kind) => write!(f, "the log could not be put aside: {}", kind),
 			Code::Fault => write!(f, "a fault in the program"),
 			Code::StoreCorrupt => write!(f, "not a store, or damaged"),
 			Code::StoreVersion => write!(f, "a store of a version that is not known"),
@@ -187,6 +191,10 @@ mod test {
 			"the log is not one that threads can share"
 		);
 		assert_eq!(told(Code::Fault), "a fault in the program");
+		assert_eq!(
+			told(Code::LogNotRotated(io::ErrorKind::PermissionDenied)),
+			"the log could not be put aside: permission denied"
+		);
 		assert_eq!(told(Code::StoreCorrupt), "not a store, or damaged");
 		assert_eq!(
 			told(Code::StoreVersion),
