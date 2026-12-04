@@ -27,6 +27,7 @@ pub const DEFAULT_MAX_STORED_PEERS: usize = 4096;
 pub const DEFAULT_MAX_UNCONFIRMED_PEERS: usize = 1024;
 /// The most peers that there are at once at one address, by default.
 pub const DEFAULT_MAX_PEERS_PER_HOST: usize = 2;
+pub const DEFAULT_MAX_PEERS_PER_NETWORK: usize = 8;
 /// The UDP address the node listens on, when the command line does not
 /// say: port 3737, at every IPv4 address of this machine.
 pub const DEFAULT_LISTENER: SocketAddr =
@@ -180,6 +181,9 @@ pub struct NodeConfig {
 	/// The most peers that there are at once at one address, each at a
 	/// port of its own; 1 at the least.
 	pub max_peers_per_host: usize,
+	/// The most peers that there are at once in one network, which is
+	/// the 16 bits that an address begins with; 1 at the least.
+	pub max_peers_per_network: usize,
 	/// The directory that what the node keeps goes in; `None` when the
 	/// command line does not say.
 	pub data_path: Option<PathBuf>,
@@ -213,6 +217,7 @@ impl Default for NodeConfig {
 			max_stored_peers: DEFAULT_MAX_STORED_PEERS,
 			max_unconfirmed_peers: DEFAULT_MAX_UNCONFIRMED_PEERS,
 			max_peers_per_host: DEFAULT_MAX_PEERS_PER_HOST,
+			max_peers_per_network: DEFAULT_MAX_PEERS_PER_NETWORK,
 			data_path: None,
 			no_mine: false,
 			debug: false,
@@ -239,15 +244,15 @@ fn number(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Resu
 	}
 }
 
-/// The address and port that follow the flag `name`: `0.0.0.0:3737`, or
-/// `[::1]:3737` where the address is an IPv6 one.
+/// The address and port that follow the flag `name`: `0.0.0.0:3737`. The
+/// address is an IPv4 one, the one kind that nodes are at.
 fn addr(
 	args: &mut impl Iterator<Item = OsString>,
 	name: &'static str,
 ) -> Result<SocketAddr, Usage> {
 	let v = value(args, name)?;
-	match v.to_str().and_then(|s| s.parse().ok()) {
-		Some(n) => Ok(n),
+	match v.to_str().and_then(|s| s.parse::<SocketAddrV4>().ok()) {
+		Some(n) => Ok(SocketAddr::V4(n)),
 		None => Err(Usage::InvalidValue(name, v.to_string_lossy().into_owned())),
 	}
 }
@@ -388,6 +393,9 @@ impl NodeConfig {
 				Some("--max-peers-per-host") => {
 					config.max_peers_per_host = count(a, "--max-peers-per-host")?
 				}
+				Some("--max-peers-per-network") => {
+					config.max_peers_per_network = count(a, "--max-peers-per-network")?
+				}
 				Some("--data-path") => config.data_path = Some(path(a, "--data-path")?),
 				Some("--verbose-request-log") => config.verbose_request_log = true,
 				Some("--no-mine") => config.no_mine = true,
@@ -501,6 +509,7 @@ pub fn help() -> String {
 	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
 	let unconfirmed = display::commas(DEFAULT_MAX_UNCONFIRMED_PEERS as u64);
 	let per_host = DEFAULT_MAX_PEERS_PER_HOST;
+	let per_network = DEFAULT_MAX_PEERS_PER_NETWORK;
 	let listener = DEFAULT_LISTENER;
 	let threads = default_threads();
 	format!(
@@ -525,7 +534,7 @@ Logging options:
   --request-log-queue <n>         Requests that may wait to be logged [default: {queue}]
 
 Networking options:
-  --listener <addr:port>          UDP address to listen on [default: {listener}]
+  --listener <addr:port>          UDP address to listen on, an IPv4 one [default: {listener}]
   --threads <n>                   Threads that listen [default: one per core, {threads} here]
   --peer <addr:port>              Node to make this one known to; may be given many times
   --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: {peer_age}]
@@ -533,7 +542,8 @@ Networking options:
   --max-outbound-peers <n>        Most of those that this node seeks out itself [default: {outbound}]
   --max-stored-peers <n>          Most peers remembered in the store [default: {stored}]
   --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: {unconfirmed}]
-  --max-peers-per-host <n>        Most peers at once at one IPv4 address or IPv6 /64 [default: {per_host}]
+  --max-peers-per-host <n>        Most peers at once at one IP address [default: {per_host}]
+  --max-peers-per-network <n>     Most peers at once in one /16 network [default: {per_network}]
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
@@ -777,8 +787,9 @@ mod test {
 		assert_eq!(c.listener, listener("127.0.0.1:4000"));
 		assert!(c.listener.ip().is_loopback());
 		assert_eq!(c.listener.port(), 4000);
-		let c = parse(&["--listener", "[::1]:3737"]).unwrap();
-		assert_eq!(c.listener, listener("[::1]:3737"));
+		// It is an IPv4 address, the one kind that nodes are at.
+		let r = parse(&["--listener", "[::1]:3737"]);
+		assert!(matches!(r, Err(Usage::InvalidValue("--listener", v)) if v == "[::1]:3737"));
 
 		// It is an address and a port, and neither alone.
 		let bad = [
@@ -1050,24 +1061,28 @@ mod test {
 		);
 		assert_eq!(
 			lines[28],
-			"  --max-peers-per-host <n>        Most peers at once at one IPv4 address or IPv6 /64 [default: 2]"
+			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
 		);
-		assert_eq!(lines[29], "");
-		assert_eq!(lines[30], "Debugging options:");
 		assert_eq!(
-			lines[31],
+			lines[29],
+			"  --max-peers-per-network <n>     Most peers at once in one /16 network [default: 8]"
+		);
+		assert_eq!(lines[30], "");
+		assert_eq!(lines[31], "Debugging options:");
+		assert_eq!(
+			lines[32],
 			"  --debug                         Log each datagram to the main log and to stderr"
 		);
 		assert_eq!(
-			lines[32],
+			lines[33],
 			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
 		);
-		assert_eq!(lines[33], "");
-		assert_eq!(lines[34], "General node configuration options:");
-		assert!(lines[35].starts_with("  --data-path <dir> "));
-		assert!(lines[36].starts_with("  --no-mine "));
-		assert!(lines[37].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 39);
+		assert_eq!(lines[34], "");
+		assert_eq!(lines[35], "General node configuration options:");
+		assert!(lines[36].starts_with("  --data-path <dir> "));
+		assert!(lines[37].starts_with("  --no-mine "));
+		assert!(lines[38].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 40);
 		assert_eq!(
 			lines[21],
 			format!(
@@ -1077,7 +1092,7 @@ mod test {
 		);
 		assert_eq!(
 			lines[20],
-			"  --listener <addr:port>          UDP address to listen on [default: 0.0.0.0:3737]"
+			"  --listener <addr:port>          UDP address to listen on, an IPv4 one [default: 0.0.0.0:3737]"
 		);
 		assert!(s.ends_with("Print the version and exit\n"));
 		// The defaults are the ones the configuration has.
@@ -1095,7 +1110,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 26);
+		assert_eq!(flags.len(), 27);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1128,14 +1143,16 @@ mod test {
 	fn config_peers() {
 		assert!(parse(&[]).unwrap().peers.is_empty());
 		// Each one that is given is one more, in the order given.
-		let c = parse(&["--peer", "10.0.0.1:3737", "--peer", "[::1]:80"]).unwrap();
+		let c = parse(&["--peer", "10.0.0.1:3737", "--peer", "10.0.0.2:80"]).unwrap();
 		assert_eq!(
 			c.peers,
 			[
 				"10.0.0.1:3737".parse().unwrap(),
-				"[::1]:80".parse().unwrap()
+				"10.0.0.2:80".parse().unwrap()
 			]
 		);
+		let r = parse(&["--peer", "[::1]:80"]);
+		assert!(matches!(r, Err(Usage::InvalidValue("--peer", v)) if v == "[::1]:80"));
 		let r = parse(&["--peer", "10.0.0.1"]);
 		assert!(matches!(r, Err(Usage::InvalidValue("--peer", v)) if v == "10.0.0.1"));
 		assert!(matches!(
@@ -1218,6 +1235,11 @@ mod test {
 		assert_eq!(c.max_peers_per_host, 8);
 		let r = parse(&["--max-peers-per-host", "0"]);
 		assert!(matches!(r, Err(Usage::InvalidValue("--max-peers-per-host", v)) if v == "0"));
+		assert_eq!(parse(&[]).unwrap().max_peers_per_network, 8);
+		let c = parse(&["--max-peers-per-network", "3"]).unwrap();
+		assert_eq!(c.max_peers_per_network, 3);
+		let r = parse(&["--max-peers-per-network", "0"]);
+		assert!(matches!(r, Err(Usage::InvalidValue("--max-peers-per-network", v)) if v == "0"));
 		let c = parse(&["--max-unconfirmed-peers", "0"]).unwrap();
 		assert_eq!(c.max_unconfirmed_peers, 0);
 		let r = parse(&["--max-unconfirmed-peers", "-1"]);

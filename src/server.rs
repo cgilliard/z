@@ -386,19 +386,19 @@ impl Server {
 		// are is written with it too.
 		let known = peers::load(&store)
 			.map_err(|err| main_log.failed(&of_store("Cannot read the peers from"), err))?;
-		let mut known: Vec<(SocketAddr, u64)> = known
+		let mut known: Vec<(SocketAddr, u64, bool)> = known
 			.into_iter()
-			.map(|(addr, peer)| (addr, peer.last_seen))
+			.map(|(addr, peer)| (addr, peer.last_seen, peer.sought))
 			.collect();
 		// If there are more than the store is to have, as there may be
 		// when that is set lower than it was, those that it is longest
 		// since they were seen are taken out of it.
 		let most = self.config.max_stored_peers;
 		if known.len() > most {
-			known.sort_by_key(|&(addr, seen)| (std::cmp::Reverse(seen), addr));
+			known.sort_by_key(|&(addr, seen, _)| (std::cmp::Reverse(seen), addr));
 			let mut txn = store.begin();
 			let mut forgotten = Ok(());
-			for (addr, _) in known.drain(most..) {
+			for (addr, _, _) in known.drain(most..) {
 				forgotten = forgotten.and_then(|()| peers::forget(&mut txn, &addr));
 			}
 			forgotten
@@ -423,6 +423,7 @@ impl Server {
 				stored: most,
 				unconfirmed: self.config.max_unconfirmed_peers,
 				per_host: self.config.max_peers_per_host,
+				per_network: self.config.max_peers_per_network,
 			});
 		peers.know(&known);
 		let seeds: Vec<SocketAddr> = self
@@ -614,6 +615,10 @@ impl Server {
 			(
 				"max_peers_per_host",
 				display::commas(c.max_peers_per_host as u64),
+			),
+			(
+				"max_peers_per_network",
+				display::commas(c.max_peers_per_network as u64),
 			),
 			("data_path", quoted(&self.data_path)),
 			("no_mine", c.no_mine.to_string()),
@@ -1046,17 +1051,17 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 28);
+		assert_eq!(lines.len(), 29);
 		assert!(lines[0].ends_with("] Server is starting up..."));
 		let id = display::hex(opened.peers.id());
 		assert_eq!(id.len(), 64);
 		// The first half of the id of the node is with the configuration.
 		assert!(lines[2].ends_with(&format!("] node_id:               {}", &id[..32])));
-		assert!(lines[27].ends_with("] Server is ready!"));
+		assert!(lines[28].ends_with("] Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[26], "-".repeat(100));
+		assert_eq!(lines[27], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -1098,9 +1103,10 @@ mod test {
 		assert!(has(String::from("] max_stored_peers:      4,096")));
 		assert!(has(String::from("] max_unconfirmed_peers: 1,024")));
 		assert!(has(String::from("] max_peers_per_host:    2")));
+		assert!(has(String::from("] max_peers_per_network: 8")));
 		assert!(has(String::from("] max_outbound_peers:    16")));
 		// After a header of 26 bytes and a name padded to 22, with a space.
-		for line in &lines[2..26] {
+		for line in &lines[2..27] {
 			assert_eq!(line.as_bytes()[48], b' ');
 			assert_ne!(line.as_bytes()[49], b' ');
 		}
@@ -1113,14 +1119,17 @@ mod test {
 		// The node has the same id when it is started again.
 		drop(opened);
 		let mut config = local();
-		config.peers = vec!["10.0.0.1:3737".parse().unwrap(), "[::1]:1".parse().unwrap()];
+		config.peers = vec![
+			"10.0.0.1:3737".parse().unwrap(),
+			"10.0.0.2:1".parse().unwrap(),
+		];
 		let mut again = Server::new(config, dir.clone(), data.clone());
 		let opened = again.open().unwrap();
 		assert_eq!(display::hex(opened.peers.id()), id);
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		assert!(
 			s.lines()
-				.any(|l| l.ends_with("] peers:                 10.0.0.1:3737, [::1]:1"))
+				.any(|l| l.ends_with("] peers:                 10.0.0.1:3737, 10.0.0.2:1"))
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1374,6 +1383,7 @@ mod test {
 		let known = Peer {
 			id: [5; 32],
 			last_seen: 1,
+			sought: false,
 		};
 		peers::save(&mut txn, &peer_addr, &known).unwrap();
 		txn.commit().unwrap();
@@ -1461,6 +1471,7 @@ mod test {
 			let peer = Peer {
 				id: [n as u8; 32],
 				last_seen: n as u64,
+				sought: false,
 			};
 			updates.send(Update::Peer(addr(n), peer));
 		}
@@ -1468,6 +1479,7 @@ mod test {
 		let seen = Peer {
 			id: [7; 32],
 			last_seen: 1000,
+			sought: false,
 		};
 		updates.send(Update::Peer(addr(7), seen.clone()));
 		// One that is forgotten is taken out; and it is no matter if it
@@ -1499,6 +1511,7 @@ mod test {
 		let peer = |seen: u64| Peer {
 			id: [1; 32],
 			last_seen: seen,
+			sought: false,
 		};
 		let (updates, queue) = updates(3);
 		for seen in 0..1000 {
@@ -1565,6 +1578,7 @@ mod test {
 			let peer = Peer {
 				id: [n as u8; 32],
 				last_seen: n as u64,
+				sought: false,
 			};
 			updates.send(Update::Peer(addr(n), peer));
 		}
@@ -1662,10 +1676,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[25].contains("] no_mine: "), "{}", s);
+		assert!(lines[26].contains("] no_mine: "), "{}", s);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[26], both[0]);
-		assert_eq!(lines[27], both[1]);
+		assert_eq!(lines[27], both[0]);
+		assert_eq!(lines[28], both[1]);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -1681,7 +1695,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[28], "-".repeat(100));
+		assert_eq!(lines[29], "-".repeat(100));
 		assert!(!s.contains("] debug:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -2080,6 +2094,7 @@ mod test {
 				id: [n as u8; 32],
 				// The odd ones later than the even.
 				last_seen: 1000 + (n as u64 % 2) * 100 + n as u64,
+				sought: false,
 			};
 			peers::save(&mut txn, &addr(n), &peer).unwrap();
 		}
