@@ -21,11 +21,10 @@
 //! changed together or not at all.
 //!
 //! Cells that are given up are used again. The runs of cells that are free
-//! are listed in a block of cells of their own, written anew by each commit
-//! that changes them, and the meta has where it is. A run that the commit
-//! in force still uses is not free until the next commit is: only then is
-//! there no meta that could be fallen back to and need it. Free cells at
-//! the end of the file are given back to the disk.
+//! are listed in the store itself, in lists by their length (see `free`),
+//! and the meta has where the lists begin. A run that the commit in force
+//! still uses is not free until the next commit is: only then is there no
+//! meta that could be fallen back to and need it.
 //!
 //! One thread writes. Any number may read, each from a snapshot: the store
 //! as one commit left it, which no later commit changes, since a commit
@@ -36,11 +35,11 @@
 
 use crate::blake3;
 use crate::error::{Code, Error};
+use crate::free::{self, BLOCK_CELLS, Changes, Lists};
 use crate::platform::{self, FileExt};
 use crate::trie::{self, MAX_KEY_LEN, Root, Verified};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::ErrorKind;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -52,8 +51,9 @@ pub const FIRST_CELL: u64 = HEADER_LEN / CELL_LEN as u64;
 
 /// What a meta begins with.
 const MAGIC: [u8; 8] = *b"tabstore";
-/// The version of the layout of the file.
-const VERSION: u32 = 1;
+/// The version of the layout of the file: 2 since the cells that are free
+/// are listed by their lengths, in blocks of the store itself.
+const VERSION: u32 = 2;
 const META_LEN: usize = 128;
 /// How far apart the two metas are: at least a sector of any disk.
 const META_SPACING: u64 = 4096;
@@ -75,7 +75,8 @@ pub struct Meta {
 	pub root: u64,
 	/// The hash of the root of the trie.
 	pub root_hash: [u8; blake3::OUT_LEN],
-	/// The first cell of the list of free cells, or 0 with none free.
+	/// The first cell of the head block of the lists of free cells, or 0
+	/// with none free.
 	pub free: u64,
 }
 
@@ -167,192 +168,11 @@ pub fn cells_for(len: usize) -> u64 {
 	len.div_ceil(CELL_LEN) as u64
 }
 
-/// What the block that lists the free cells begins with.
-const FREE_KIND: u8 = 3;
-const FREE_HEAD_LEN: usize = 16;
-/// The length of a run in the list: its first cell, and how many.
-const FREE_RUN_LEN: usize = 16;
-/// The key of the checksum of the list of free cells.
-const FREE_CHECKSUM_KEY: &[u8; blake3::KEY_LEN] = b"tabminer store free checksum key";
-
-/// The length of the block that lists `runs` runs of free cells.
-fn free_block_len(runs: usize) -> usize {
-	FREE_HEAD_LEN + FREE_RUN_LEN * runs + blake3::OUT_LEN
-}
-
-/// The cells that are free: runs of them, no two of which touch.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct Free {
-	/// How long the run is that begins at each cell.
-	by_start: BTreeMap<u64, u64>,
-	/// The same runs, as length and first cell: the least run that is
-	/// long enough is found here.
-	by_len: BTreeSet<(u64, u64)>,
-	/// How many cells are free in all.
-	cells: u64,
-}
-
-impl Free {
-	/// How many runs there are.
-	fn len(&self) -> usize {
-		self.by_start.len()
-	}
-
-	fn is_empty(&self) -> bool {
-		self.by_start.is_empty()
-	}
-
-	/// The run that is last in the file.
-	fn last(&self) -> Option<(u64, u64)> {
-		self.by_start
-			.last_key_value()
-			.map(|(&cell, &cells)| (cell, cells))
-	}
-
-	fn add(&mut self, cell: u64, cells: u64) {
-		self.by_start.insert(cell, cells);
-		self.by_len.insert((cells, cell));
-		self.cells += cells;
-	}
-
-	/// Takes out the run that begins at `cell`.
-	fn remove(&mut self, cell: u64) {
-		if let Some(cells) = self.by_start.remove(&cell) {
-			self.by_len.remove(&(cells, cell));
-			self.cells -= cells;
-		}
-	}
-
-	/// Takes out every run that begins at `cell` or after it, and returns
-	/// them, the last in the file first.
-	fn remove_from(&mut self, cell: u64) -> Vec<(u64, u64)> {
-		let mut runs = Vec::new();
-		while let Some(run) = self.last().filter(|&(last, _)| last >= cell) {
-			self.remove(run.0);
-			runs.push(run);
-		}
-		runs
-	}
-
-	/// Takes the `cells` cells that begin at `cell`, which are free, out
-	/// of the run they are in.
-	fn carve(&mut self, cell: u64, cells: u64) {
-		let run = self.by_start.range(..=cell).next_back();
-		let Some((&start, &len)) = run else {
-			panic!("cells taken that are not free");
-		};
-		assert!(cell + cells <= start + len, "cells taken that are not free");
-		self.remove(start);
-		if start < cell {
-			self.add(start, cell - start);
-		}
-		if cell + cells < start + len {
-			self.add(cell + cells, start + len - cell - cells);
-		}
-	}
-
-	/// Makes the run of `cells` cells that begins at `cell` free, as one
-	/// run with any that it touches.
-	fn insert(&mut self, mut cell: u64, mut cells: u64) {
-		if cells == 0 {
-			return;
-		}
-		let before = self.by_start.range(..cell).next_back();
-		if let Some((&start, &len)) = before {
-			assert!(start + len <= cell, "cells freed that are free");
-			if start + len == cell {
-				self.remove(start);
-				cell = start;
-				cells += len;
-			}
-		}
-		let after = self.by_start.range(cell..).next();
-		if let Some((&start, &len)) = after {
-			assert!(cell + cells <= start, "cells freed that are free");
-			if cell + cells == start {
-				self.remove(start);
-				cells += len;
-			}
-		}
-		self.add(cell, cells);
-	}
-
-	/// Takes `cells` cells from the least run that has as many, and
-	/// returns the first of them.
-	fn take(&mut self, cells: u64) -> Option<u64> {
-		let &(len, cell) = self.by_len.range((cells, 0)..).next()?;
-		self.remove(cell);
-		if len > cells {
-			self.add(cell + cells, len - cells);
-		}
-		Some(cell)
-	}
-
-	/// The block that lists these runs, which is `block_cells` cells long.
-	///
-	/// ```text
-	///   0  kind (3)       1
-	///   1  (zeros)        3
-	///   4  runs           4
-	///   8  block cells    4
-	///  12  (zeros)        4
-	///  16  the runs      16 each: first cell 8, cells 8
-	///      checksum      32
-	/// ```
-	fn encode(&self, block_cells: u64) -> Vec<u8> {
-		let mut bytes = Vec::with_capacity(block_cells as usize * CELL_LEN);
-		bytes.extend_from_slice(&[FREE_KIND, 0, 0, 0]);
-		bytes.extend_from_slice(&(self.len() as u32).to_be_bytes());
-		bytes.extend_from_slice(&(block_cells as u32).to_be_bytes());
-		bytes.extend_from_slice(&[0; 4]);
-		for (cell, cells) in &self.by_start {
-			bytes.extend_from_slice(&cell.to_be_bytes());
-			bytes.extend_from_slice(&cells.to_be_bytes());
-		}
-		let checksum = blake3::keyed_hash(FREE_CHECKSUM_KEY, &bytes);
-		bytes.extend_from_slice(&checksum);
-		bytes.resize(block_cells as usize * CELL_LEN, 0);
-		bytes
-	}
-
-	/// The free cells that `meta` has the list of, and how many cells the
-	/// block of the list is.
-	fn load(file: &File, meta: &Meta) -> Result<(Free, u64), Error> {
-		let mut free = Free::default();
-		if meta.free == 0 {
-			return Ok((free, 0));
-		}
-		let mut bytes = vec![0; CELL_LEN];
-		read_cells(file, meta.cells, meta.free, &mut bytes)?;
-		let u32_at = |at: usize| u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap());
-		let (runs, block_cells) = (u32_at(4) as usize, u32_at(8) as u64);
-		let len = free_block_len(runs);
-		let fits = block_cells >= cells_for(len) && meta.free + block_cells <= meta.cells;
-		if bytes[0] != FREE_KIND || !fits {
-			return Err(corrupt());
-		}
-		bytes.resize(len, 0);
-		read_cells(file, meta.cells, meta.free, &mut bytes)?;
-		let (list, checksum) = bytes.split_at(len - blake3::OUT_LEN);
-		if blake3::keyed_hash(FREE_CHECKSUM_KEY, list) != checksum {
-			return Err(corrupt());
-		}
-		// The runs are in the order of their cells, apart from each other
-		// and from the block, and within the cells of the file.
-		let mut floor = FIRST_CELL;
-		for run in list[FREE_HEAD_LEN..].chunks_exact(FREE_RUN_LEN) {
-			let cell = u64::from_be_bytes(run[..8].try_into().unwrap());
-			let cells = u64::from_be_bytes(run[8..].try_into().unwrap());
-			let end = cell.checked_add(cells).ok_or_else(corrupt)?;
-			let apart = end <= meta.free || cell >= meta.free + block_cells;
-			if cells == 0 || cell < floor || end > meta.cells || !apart {
-				return Err(corrupt());
-			}
-			free.add(cell, cells);
-			floor = end + 1;
-		}
-		Ok((free, block_cells))
-	}
+/// How many cells the run is that is taken for what needs `cells` cells:
+/// as many, or a few more, as a long run is made up to one of a set of
+/// lengths (see `free`).
+pub fn run_cells(cells: u64) -> u64 {
+	free::rounded(cells).unwrap_or(cells)
 }
 
 /// The error for a file that is not a store, or is one that is damaged
@@ -363,7 +183,7 @@ pub(crate) fn corrupt() -> Error {
 
 /// Fills `buf` from the cells of `file` that begin at `cell`, all of which
 /// must be after the header and before the cell `end`.
-fn read_cells(file: &File, end: u64, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
+pub(crate) fn read_cells(file: &File, end: u64, cell: u64, buf: &mut [u8]) -> Result<(), Error> {
 	// What points outside the cells in use was not written by a commit.
 	if cell < FIRST_CELL || cell.saturating_add(cells_for(buf.len())) > end {
 		return Err(corrupt());
@@ -379,7 +199,7 @@ pub struct Usage {
 	pub cells: u64,
 	/// How many of them are free.
 	pub free: u64,
-	/// How many of them hold the list of those that are free.
+	/// How many of them hold the lists of those that are free.
 	pub free_list: u64,
 }
 
@@ -507,15 +327,20 @@ pub struct Store {
 	shared: Arc<Shared>,
 	/// The meta in force: that of the last commit.
 	meta: Meta,
-	/// The cells that are free as of the last commit, and may be taken.
-	free: Free,
+	/// The lists of the cells that are free as of the last commit: as
+	/// much of them as is had in mind.
+	lists: Lists,
 	/// The runs of cells that are free as of the last commit, and may
 	/// not be taken yet, as a snapshot from before the commit that gave
 	/// them up may still have them: the number of that commit, the first
 	/// cell of the run, and how many.
 	held: Vec<(u64, u64, u64)>,
-	/// How many cells the block that lists the free cells is.
-	free_list: u64,
+	/// Whether a commit is to wait for the disk to have what it wrote.
+	/// It always is, but in a test of a great many commits, which is of
+	/// what is written and not of whether the disk has it, and would
+	/// take most of its time waiting.
+	#[cfg(test)]
+	unsynced: bool,
 }
 
 /// What the store and those that read it have between them.
@@ -662,21 +487,25 @@ impl Store {
 	/// Opens the store in the file at `path`, which is made if it is not
 	/// there.
 	pub fn open(path: &Path) -> Result<Self, Error> {
-		let open = || OpenOptions::new().read(true).write(true).open(path);
-		let file = match open() {
-			Err(err) if err.kind() == ErrorKind::NotFound => {
-				Self::create(path)?;
-				open()?
-			}
-			file => file?,
-		};
+		let file = OpenOptions::new()
+			.read(true)
+			.write(true)
+			.create(true)
+			.truncate(false)
+			.open(path)?;
+		// The file is this one's alone before anything is done with it:
+		// of two that open it at once, one makes the store, if it is to
+		// be made, and the other is told that it is in use.
 		match file.try_lock() {
 			Ok(()) => {}
 			Err(fs::TryLockError::WouldBlock) => return Err(Code::StoreLocked.into()),
 			Err(fs::TryLockError::Error(err)) => return Err(err.into()),
 		}
+		if Self::blank(&file)? {
+			Self::create(&file, path)?;
+		}
 		let meta = Self::recover(&file)?;
-		let (free, free_list) = Free::load(&file, &meta)?;
+		let lists = Lists::open(&file, meta.free, meta.cells)?;
 		let published = Published {
 			meta: meta.clone(),
 			snapshots: BTreeMap::new(),
@@ -688,25 +517,37 @@ impl Store {
 		Ok(Self {
 			shared: Arc::new(shared),
 			meta,
-			free,
+			lists,
 			held: Vec::new(),
-			free_list,
+			#[cfg(test)]
+			unsynced: false,
 		})
 	}
 
-	/// Makes an empty store at `path`. It is made under another name and
-	/// then given this one, so that a file at `path` is always a whole
-	/// store.
-	fn create(path: &Path) -> Result<(), Error> {
-		let mut name = path.file_name().unwrap_or_default().to_os_string();
-		name.push(".new");
-		let new = path.with_file_name(name);
-		let mut header = vec![0; HEADER_LEN as usize];
-		header[..META_LEN].copy_from_slice(&Meta::new().encode());
-		let file = File::create(&new)?;
-		file.write_all_at(&header, 0)?;
+	/// Whether there is nothing in `file`: it is empty, or is no longer
+	/// than the header of a store and is all zeros. Such a file was just
+	/// made, or was being made into a store when the node stopped, and has
+	/// nothing kept in it. A file with anything else in it is a store or
+	/// is damaged, and is never made anew.
+	fn blank(file: &File) -> Result<bool, Error> {
+		let len = file.metadata()?.len();
+		if len > HEADER_LEN {
+			return Ok(false);
+		}
+		let mut bytes = vec![0; len as usize];
+		file.read_exact_at(&mut bytes, 0)?;
+		Ok(bytes.iter().all(|&byte| byte == 0))
+	}
+
+	/// Makes the store in `file`, which is at `path` and has nothing in
+	/// it: a header of zeros first, and then the first meta, each kept
+	/// on the disk before the next thing is done. A node that stops
+	/// part way leaves a file that still has nothing in it.
+	fn create(file: &File, path: &Path) -> Result<(), Error> {
+		file.set_len(HEADER_LEN)?;
 		file.sync_all()?;
-		fs::rename(&new, path)?;
+		file.write_all_at(&Meta::new().encode(), 0)?;
+		file.sync_all()?;
 		// The name is kept in the directory, which is synced for it.
 		let dir = match path.parent() {
 			Some(dir) if !dir.as_os_str().is_empty() => dir,
@@ -716,8 +557,11 @@ impl Store {
 		Ok(())
 	}
 
-	/// The meta in force in `file`: of the two, the later one that is whole
-	/// and has all its cells in the file.
+	/// The meta in force in `file`: the later of the two that are whole.
+	/// A file that has not all the cells that meta speaks of has lost
+	/// them since the commit was made, and is damaged: the meta before
+	/// it is not fallen back to, as that would be to lose a commit and
+	/// say nothing of it.
 	fn recover(file: &File) -> Result<Meta, Error> {
 		let len = file.metadata()?.len();
 		let mut found: Option<Meta> = None;
@@ -731,14 +575,7 @@ impl Store {
 			file.read_exact_at(&mut bytes, offset)?;
 			match Meta::decode(&bytes) {
 				Slot::Valid(meta) => {
-					// A file cut short of what a meta speaks of is not the
-					// file that meta was written for.
-					let whole = meta.cells >= FIRST_CELL
-						&& meta
-							.cells
-							.checked_mul(CELL_LEN as u64)
-							.is_some_and(|end| end <= len);
-					if whole && found.as_ref().is_none_or(|other| meta.txn > other.txn) {
+					if found.as_ref().is_none_or(|other| meta.txn > other.txn) {
 						found = Some(meta);
 					}
 				}
@@ -746,16 +583,32 @@ impl Store {
 				Slot::Bad => {}
 			}
 		}
-		match (found, version) {
-			(Some(meta), _) => Ok(meta),
-			(None, Some(_)) => Err(Code::StoreVersion.into()),
-			(None, None) => Err(corrupt()),
+		let meta = match (found, version) {
+			(Some(meta), _) => meta,
+			(None, Some(_)) => return Err(Code::StoreVersion.into()),
+			(None, None) => return Err(corrupt()),
+		};
+		let end = meta.cells.checked_mul(CELL_LEN as u64);
+		if meta.cells < FIRST_CELL || end.is_none_or(|end| end > len) {
+			return Err(corrupt());
 		}
+		Ok(meta)
 	}
 
 	/// The meta in force: that of the last commit.
 	pub fn meta(&self) -> &Meta {
 		&self.meta
+	}
+
+	/// Has the disk keep what was written to the file of the store, and
+	/// waits until it has.
+	fn sync(&self) -> Result<(), Error> {
+		#[cfg(test)]
+		if self.unsynced {
+			return Ok(());
+		}
+		self.shared.file.sync_data()?;
+		Ok(())
 	}
 
 	/// The file of the store, for a test to look at or to damage while
@@ -786,8 +639,8 @@ impl Store {
 		Usage {
 			cells: self.meta.cells - FIRST_CELL,
 			// Those that are kept for a snapshot are free none the less.
-			free: self.free.cells + self.held.iter().map(|held| held.2).sum::<u64>(),
-			free_list: self.free_list,
+			free: self.lists.free_cells,
+			free_list: self.lists.list_cells,
 		}
 	}
 
@@ -822,7 +675,7 @@ impl Store {
 		for (txn, cell, cells) in std::mem::take(&mut self.held) {
 			match oldest {
 				Some(oldest) if oldest < txn => held.push((txn, cell, cells)),
-				_ => self.free.insert(cell, cells),
+				_ => self.lists.release(cell, cells),
 			}
 		}
 		self.held = held;
@@ -847,9 +700,25 @@ impl Store {
 
 	/// Reads the whole store and checks every hash in it: the trie of the
 	/// tables, and each table. Returns the keys of all the tables, and
-	/// the cells of all the tries.
+	/// the cells of all the tries. The lists of the free cells are read
+	/// to their ends too: every cell of the store is in a trie, or is
+	/// free, or is of the lists, and none is free twice.
 	pub fn verify(&self) -> Result<Verified, Error> {
-		verify_all(self, &self.tables())
+		let verified = verify_all(self, &self.tables())?;
+		let (file, end) = (&self.shared.file, self.meta.cells);
+		let (mut runs, blocks) = Lists::walk(file, self.meta.free, end)?;
+		let free: u64 = runs.iter().map(|&(_, cells)| cells).sum();
+		let lists = blocks.len() as u64 * BLOCK_CELLS;
+		runs.extend(blocks.into_iter().map(|block| (block, BLOCK_CELLS)));
+		runs.sort();
+		let apart = runs
+			.windows(2)
+			.all(|pair| pair[0].0 + pair[0].1 <= pair[1].0);
+		let counted = (free, lists) == (self.lists.free_cells, self.lists.list_cells);
+		if !apart || !counted || verified.cells + free + lists != end - FIRST_CELL {
+			return Err(corrupt());
+		}
+		Ok(verified)
 	}
 
 	/// Begins a transaction. There is one at a time, and the store is not
@@ -858,32 +727,28 @@ impl Store {
 	pub fn begin(&mut self) -> Txn<'_> {
 		self.release();
 		let meta = self.meta.clone();
-		let free = self.free.clone();
 		Txn {
 			store: self,
 			meta,
-			free,
+			changes: Changes::default(),
 			owned: BTreeMap::new(),
-			freed: Vec::new(),
 			tables: BTreeMap::new(),
 		}
 	}
 }
 
-/// A transaction: the changes that the next commit will make.
+/// A transaction: the changes that the next commit will make. One in
+/// which anything fails is to be dropped, and not gone on with: what it
+/// was doing when it failed may be half done.
 pub struct Txn<'a> {
 	store: &'a mut Store,
 	/// The meta that the commit will put in force.
 	meta: Meta,
-	/// The cells that are free for this transaction to take.
-	free: Free,
+	/// What this transaction has done to the lists of the free cells.
+	changes: Changes,
 	/// The runs of cells this transaction has taken, and may write to:
 	/// how long the run is that begins at each cell.
 	owned: BTreeMap<u64, u64>,
-	/// The runs of cells given up that the commit in force still uses,
-	/// which are free only once this transaction is committed: the first
-	/// cell of each, and how many.
-	freed: Vec<(u64, u64)>,
 	/// The roots of the tables this transaction has changed, by their
 	/// names, which are put in the trie of the tables when it commits.
 	tables: BTreeMap<Vec<u8>, Root>,
@@ -897,17 +762,24 @@ impl Txn<'_> {
 
 	/// A run of `cells` cells for this transaction to write to, by the
 	/// number of the first: from those that are free if there is a run of
-	/// them long enough, and at the end of the file if not. What is in
-	/// them is not defined until it is written.
-	pub fn alloc(&mut self, cells: u64) -> u64 {
+	/// them to be had, and at the end of the file if not. What is in
+	/// them is not defined until it is written. The run may be a few
+	/// cells longer than was asked for.
+	pub fn alloc(&mut self, cells: u64) -> Result<u64, Error> {
 		assert!(cells > 0, "a run of no cells");
-		let cell = self.free.take(cells).unwrap_or_else(|| {
-			let cell = self.meta.cells;
-			self.meta.cells += cells;
-			cell
-		});
+		let cells = free::rounded(cells).ok_or(Code::StoreValueLen)?;
+		let store = &*self.store;
+		let (file, end) = (&store.shared.file, store.meta.cells);
+		let cell = match self.changes.take(&store.lists, file, end, cells)? {
+			Some(cell) => cell,
+			None => {
+				let cell = self.meta.cells;
+				self.meta.cells += cells;
+				cell
+			}
+		};
 		self.owned.insert(cell, cells);
-		cell
+		Ok(cell)
 	}
 
 	/// Writes `data` to the cells that begin at `cell`, which must be of
@@ -930,25 +802,32 @@ impl Txn<'_> {
 		self.store.read_within(self.meta.cells, cell, buf)
 	}
 
-	/// Gives up the run of `cells` cells that begins at `cell`, which is
-	/// the whole of a run that was taken: what was in them has been
-	/// written anew elsewhere, or is no more.
+	/// Gives up the run that begins at `cell` and was taken for `cells`
+	/// cells: what was in them has been written anew elsewhere, or is no
+	/// more.
 	pub fn free(&mut self, cell: u64, cells: u64) {
+		let cells = run_cells(cells);
 		// What this transaction took, no commit has: it is free at once.
 		// What the commit in force has must be left as it is until this
 		// transaction is committed in its turn.
 		if self.owned.get(&cell) == Some(&cells) {
 			self.owned.remove(&cell);
-			self.free.insert(cell, cells);
+			// And if it is the last of the store, the store ends before
+			// it again, as it did before the run was taken.
+			if cell + cells == self.meta.cells && cell >= self.store.meta.cells {
+				self.meta.cells = cell;
+			} else {
+				self.changes.give(&self.store.lists, cell, cells);
+			}
 		} else {
-			self.freed.push((cell, cells));
+			self.changes.free(cell, cells);
 		}
 	}
 
 	/// The runs of cells given up in this transaction that the commit in
 	/// force still uses: the first cell of each, and how many.
 	pub fn freed(&self) -> &[(u64, u64)] {
-		&self.freed
+		self.changes.freed()
 	}
 
 	/// Sets the root of the trie: its first cell and its hash.
@@ -1019,6 +898,15 @@ impl Txn<'_> {
 
 	/// Puts the changes of this transaction in force, all of them or, if
 	/// this fails or the node stops before it is done, none.
+	///
+	/// A commit that fails is not in force as far as the store knows,
+	/// and the store may be used again, with one exception. If what
+	/// fails is the very last step, the keeping of the new meta on the
+	/// disk, it is not known whether the disk has the new meta or not,
+	/// and the store is not to be used again by this node: it is to
+	/// stop, and when it starts again the store is as the disk has it,
+	/// with the commit or without, and whole either way. Such a failure
+	/// comes only of a disk that is failing.
 	pub fn commit(self) -> Result<(), Error> {
 		self.finish(true)
 	}
@@ -1031,93 +919,38 @@ impl Txn<'_> {
 		let Txn {
 			store,
 			mut meta,
-			free,
-			mut freed,
+			changes,
 			..
 		} = self;
 		meta.txn = store.meta.txn + 1;
-		let mut free_list = store.free_list;
 		// With nothing that reads the store but this thread, what this
 		// transaction gave up is free to be taken as soon as it is
 		// committed. With a reader, there may be a snapshot of the commit
 		// in force, or come to be one before this is committed, which has
 		// those cells: they are free, and are kept from being taken until
 		// it is known that there is none.
-		let alone = store.alone();
+		// And while runs are kept still from before, it is as if there
+		// were a reader: they are let go when the next transaction begins.
+		let alone = store.alone() && store.held.is_empty();
 		let file = &store.shared.file;
 		let mut after = None;
-		if !freed.is_empty() || free != store.free {
-			// The list is written anew, and the block of the old one is
-			// given up with the rest.
-			if store.meta.free != 0 {
-				freed.push((store.meta.free, store.free_list));
+		if !changes.is_empty() {
+			// The lists are written where the transaction changed them,
+			// in cells that are free or that are after the end.
+			let committed = store.meta.cells;
+			let flushed = changes.flush(
+				&store.lists,
+				&store.held,
+				file,
+				committed,
+				&mut meta.cells,
+				alone,
+			)?;
+			for (cell, block) in &flushed.writes {
+				file.write_all_at(block, cell * CELL_LEN as u64)?;
 			}
-			// What this transaction may still take, and all that is free
-			// once it is committed: that, what it gave up, and what is
-			// kept for snapshots.
-			let mut spare = free;
-			let mut all = spare.clone();
-			for &(cell, cells) in &freed {
-				all.insert(cell, cells);
-			}
-			for &(_, cell, cells) in &store.held {
-				all.insert(cell, cells);
-			}
-			// Free cells at the end of the file are no longer of it:
-			// those that may be taken, for what is past the end of the
-			// file is written over by whatever is put there next. They
-			// are one run, as runs that touch are one.
-			let end = meta.cells;
-			let trimmed = if alone { &all } else { &spare };
-			let tail = trimmed.last().filter(|&(cell, cells)| cell + cells == end);
-			let mut spare_tail = Vec::new();
-			if let Some((cell, cells)) = tail {
-				all.carve(cell, cells);
-				spare_tail = spare.remove_from(cell);
-				meta.cells = cell;
-			}
-			if all.is_empty() {
-				meta.free = 0;
-				free_list = 0;
-			} else {
-				// The block of the list is not put in what was given up,
-				// which the commit in force still uses. Taken from within
-				// a run, it may leave that run as two.
-				let cells = cells_for(free_block_len(all.len() + 1));
-				let in_tail = spare_tail.iter().rev().find(|&&(_, len)| len >= cells);
-				let block = if let Some(block) = spare.take(cells) {
-					all.carve(block, cells);
-					block
-				} else if let (Some(&(block, _)), Some((start, _))) = (in_tail, tail) {
-					// There is room for it only in what is free at the
-					// end: the file ends after the block, and what is
-					// before the block stays free.
-					all.insert(start, block - start);
-					for &(cell, cells) in &spare_tail {
-						if cell + cells <= block {
-							spare.insert(cell, cells);
-						}
-					}
-					meta.cells = block + cells;
-					block
-				} else {
-					// There is no room for it but after the end of the
-					// file, and so what is free at the end stays.
-					if let Some((cell, cells)) = tail {
-						all.insert(cell, cells);
-					}
-					for &(cell, cells) in &spare_tail {
-						spare.insert(cell, cells);
-					}
-					meta.cells = end + cells;
-					end
-				};
-				let offset = block * CELL_LEN as u64;
-				file.write_all_at(&all.encode(cells), offset)?;
-				meta.free = block;
-				free_list = cells;
-			}
-			after = Some((spare, all, freed));
+			meta.free = flushed.lists.head;
+			after = Some(flushed);
 		}
 		// The file holds every cell the meta speaks of, written or not.
 		let len = meta.cells * CELL_LEN as u64;
@@ -1126,29 +959,24 @@ impl Txn<'_> {
 		}
 		// The cells first, and only once they are on the disk the meta
 		// that points to them.
-		file.sync_data()?;
+		store.sync()?;
 		if !write_meta {
 			return Ok(());
 		}
 		file.write_all_at(&meta.encode(), Meta::offset(meta.txn))?;
-		file.sync_data()?;
+		store.sync()?;
 		// The commit is made, and those that read the store are told.
 		store.shared.published().meta = meta.clone();
-		if let Some((spare, all, freed)) = after {
-			if alone {
-				store.free = all;
-				store.held.clear();
-			} else {
-				store.free = spare;
-				let held = freed
-					.into_iter()
-					.map(|(cell, cells)| (meta.txn, cell, cells));
-				store.held.extend(held);
-			}
+		if let Some(flushed) = after {
+			store.lists = flushed.lists;
+			let held = flushed.held.into_iter();
+			store
+				.held
+				.extend(held.map(|(cell, cells)| (meta.txn, cell, cells)));
 		}
 		store.meta = meta;
-		store.free_list = free_list;
-		// What is after its last cell goes back to the disk, and if it
+		// What is after its last cell, which a transaction that was
+		// dropped may have left there, goes back to the disk, and if it
 		// cannot, it is only room that is not used.
 		let file = &store.shared.file;
 		if file.metadata()?.len() > len {
@@ -1162,12 +990,14 @@ impl Txn<'_> {
 mod test {
 	use crate::blake3;
 	use crate::error::Code;
+	use crate::free::Lists;
 	use crate::platform::FileExt;
 	use crate::store::{
 		CELL_LEN, CHECKSUM_AT, CHECKSUM_KEY, FIRST_CELL, HEADER_LEN, META_LEN, META_SPACING, Meta,
 		Store, cells_for,
 	};
-	use crate::store::{Free, Reader, Snapshot, Usage};
+	use crate::store::{Cells, Reader, Snapshot, Table};
+	use std::collections::BTreeMap;
 	use std::fs::{self, OpenOptions};
 	use std::path::PathBuf;
 	use std::sync::Arc;
@@ -1176,7 +1006,7 @@ mod test {
 	/// An empty directory for the test of this name, and the path of a
 	/// store in it.
 	fn fresh(test: &str) -> (PathBuf, PathBuf) {
-		let dir = std::env::temp_dir().join(test);
+		let dir = crate::testing::scratch(test);
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("store");
@@ -1186,7 +1016,7 @@ mod test {
 	/// Commits `data` in new cells and makes them the root.
 	fn put(store: &mut Store, data: &[u8]) -> u64 {
 		let mut txn = store.begin();
-		let cell = txn.alloc(cells_for(data.len()));
+		let cell = txn.alloc(cells_for(data.len())).unwrap();
 		txn.write(cell, data).unwrap();
 		txn.set_root(cell, blake3::hash(data));
 		txn.commit().unwrap();
@@ -1217,11 +1047,86 @@ mod test {
 		assert_eq!(store.meta().root, 0);
 		// No more of the disk is taken than the header.
 		assert_eq!(fs::metadata(&path).unwrap().len(), HEADER_LEN);
-		assert!(!dir.join("store.new").exists());
+		// And no other file is made.
+		assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 		drop(store);
 
 		let store = Store::open(&path).unwrap();
 		assert_eq!(store.meta(), &Meta::new());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_create_blank() {
+		// A file with nothing in it is made a store: one that is empty,
+		// or is zeros and no longer than the header, as a file is that
+		// was being made a store when the node stopped.
+		let (dir, path) = fresh("store_create_blank");
+		for len in [
+			0,
+			1,
+			META_LEN as u64,
+			META_SPACING,
+			HEADER_LEN - 1,
+			HEADER_LEN,
+		] {
+			fs::write(&path, vec![0; len as usize]).unwrap();
+			let mut store = Store::open(&path).unwrap();
+			assert_eq!(store.meta(), &Meta::new(), "{} zeros", len);
+			assert_eq!(fs::metadata(&path).unwrap().len(), HEADER_LEN);
+			// And is a store like any other.
+			put(&mut store, b"kept");
+			drop(store);
+			let store = Store::open(&path).unwrap();
+			assert_eq!(root(&store, 4), b"kept");
+		}
+
+		// A file with anything else in it is not: it is a store, or it
+		// is not one, and is left as it is. One byte that is not zero,
+		// in a file no longer than the header.
+		for at in [0, 127, 128, META_SPACING as usize, HEADER_LEN as usize - 1] {
+			let mut bytes = vec![0; HEADER_LEN as usize];
+			bytes[at] = 1;
+			fs::write(&path, &bytes).unwrap();
+			assert!(
+				matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt),
+				"a byte at {}",
+				at
+			);
+			assert_eq!(fs::read(&path).unwrap(), bytes);
+		}
+		// And zeros that go on past the header: there are cells, and no
+		// meta that tells of them.
+		let bytes = vec![0; HEADER_LEN as usize + 1];
+		fs::write(&path, &bytes).unwrap();
+		assert!(matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt));
+		assert_eq!(fs::read(&path).unwrap(), bytes);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_create_at_once() {
+		// Of many that open a store that is not there at the same time,
+		// one makes it and has it, and the others are told it is in use.
+		let (dir, path) = fresh("store_create_at_once");
+		let begin = std::sync::Arc::new(std::sync::Barrier::new(8));
+		let opened: Vec<_> = (0..8)
+			.map(|_| {
+				let (begin, path) = (std::sync::Arc::clone(&begin), path.clone());
+				std::thread::spawn(move || {
+					begin.wait();
+					Store::open(&path)
+				})
+			})
+			.collect();
+		let opened: Vec<_> = opened.into_iter().map(|t| t.join().unwrap()).collect();
+		let stores: Vec<&Store> = opened.iter().filter_map(|r| r.as_ref().ok()).collect();
+		assert_eq!(stores.len(), 1);
+		assert_eq!(stores[0].meta(), &Meta::new());
+		for other in opened.iter().filter_map(|r| r.as_ref().err()) {
+			assert_eq!(other.code(), Code::StoreLocked);
+		}
+		assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1236,7 +1141,7 @@ mod test {
 		};
 		let bytes = meta.encode();
 		assert_eq!(&bytes[0..8], b"tabstore");
-		assert_eq!(bytes[8..12], [0, 0, 0, 1]);
+		assert_eq!(bytes[8..12], [0, 0, 0, 2]);
 		assert_eq!(bytes[12..16], [0, 0, 0, 64]);
 		assert_eq!(bytes[16..24], [1, 2, 3, 4, 5, 6, 7, 8]);
 		assert_eq!(bytes[80..96], [0; 16]);
@@ -1302,7 +1207,7 @@ mod test {
 		// A transaction that is dropped, as one is when the node stops
 		// after its cells are written and before its meta is.
 		let mut txn = store.begin();
-		let cell = txn.alloc(2);
+		let cell = txn.alloc(2).unwrap();
 		txn.write(cell, &[9; 2 * CELL_LEN]).unwrap();
 		txn.set_root(cell, [9; 32]);
 		assert_eq!(txn.meta().root, cell);
@@ -1422,24 +1327,35 @@ mod test {
 		put(&mut store, &[5; 100 * CELL_LEN]);
 		drop(store);
 
-		// The file has lost the cells of the last commit: its meta is
-		// whole, but is not in force.
+		// The file has lost the cells of the last commit, which was made
+		// and is in force: the store is damaged, and is not opened as it
+		// was a commit before, with the commit gone and nothing said.
 		let file = OpenOptions::new().write(true).open(&path).unwrap();
-		file.set_len(first.cells * CELL_LEN as u64).unwrap();
-		let store = Store::open(&path).unwrap();
-		assert_eq!(store.meta(), &first);
-		assert_eq!(root(&store, 5), b"first");
-		drop(store);
-
-		// Cut short of the cells of both, of the second meta, and of the
-		// first: there is no store to open.
-		for len in [HEADER_LEN, META_SPACING + 100, META_SPACING, 100, 0] {
+		let whole = fs::metadata(&path).unwrap().len();
+		for len in [first.cells * CELL_LEN as u64, whole - 1] {
 			file.set_len(len).unwrap();
 			assert!(
 				matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt),
 				"cut to {}",
 				len
 			);
+		}
+		// With all of them there again, it is the store that it was,
+		// though what was lost is not what it had.
+		file.set_len(whole).unwrap();
+		assert_eq!(Store::open(&path).unwrap().meta().txn, first.txn + 1);
+
+		// Cut short of the cells of both, of the second meta, and of the
+		// first: there is no store to open, and none is made in its
+		// place, as there is still something of a store in the file.
+		for len in [HEADER_LEN, META_SPACING + 100, META_SPACING, 100, 1] {
+			file.set_len(len).unwrap();
+			assert!(
+				matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt),
+				"cut to {}",
+				len
+			);
+			assert_eq!(fs::metadata(&path).unwrap().len(), len);
 		}
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1466,16 +1382,19 @@ mod test {
 		let (dir, path) = fresh("store_version");
 		drop(Store::open(&path).unwrap());
 
-		// A whole meta, of a version that is not known.
-		let mut bytes = Meta::new().encode();
-		bytes[8..12].copy_from_slice(&2u32.to_be_bytes());
-		let checksum = blake3::keyed_hash(CHECKSUM_KEY, &bytes[..CHECKSUM_AT]);
-		bytes[CHECKSUM_AT..].copy_from_slice(&checksum);
-		damage(&path, 0, &bytes);
-		assert!(matches!(
-			Store::open(&path),
-			Err(ref err) if err.code() == Code::StoreVersion
-		));
+		// A whole meta, of a version that is not known: one that is
+		// yet to be, and the one before this.
+		for version in [3u32, 1] {
+			let mut bytes = Meta::new().encode();
+			bytes[8..12].copy_from_slice(&version.to_be_bytes());
+			let checksum = blake3::keyed_hash(CHECKSUM_KEY, &bytes[..CHECKSUM_AT]);
+			bytes[CHECKSUM_AT..].copy_from_slice(&checksum);
+			damage(&path, 0, &bytes);
+			assert!(matches!(
+				Store::open(&path),
+				Err(ref err) if err.code() == Code::StoreVersion
+			));
+		}
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1525,7 +1444,8 @@ mod test {
 	#[test]
 	#[should_panic(expected = "not of this transaction")]
 	fn store_write_committed() {
-		let (_dir, path) = fresh("store_write_committed");
+		let (dir, path) = fresh("store_write_committed");
+		let _removed = crate::testing::Removed(dir);
 		let mut store = Store::open(&path).unwrap();
 		let cell = put(&mut store, b"kept");
 		// The cells of a commit are not written over.
@@ -1572,56 +1492,15 @@ mod test {
 	}
 
 	#[test]
-	fn store_free_runs() {
-		let mut free = Free::default();
-		assert_eq!(free.take(1), None);
-		free.insert(200, 10);
-		free.insert(300, 4);
-		free.insert(100, 50);
-		assert_eq!((free.len(), free.cells), (3, 64));
-		assert_eq!(free.last(), Some((300, 4)));
-
-		// The least run that is long enough, from its start.
-		assert_eq!(free.take(4), Some(300));
-		assert_eq!(free.take(5), Some(200));
-		assert_eq!(free.take(5), Some(205));
-		assert_eq!(free.take(20), Some(100));
-		assert_eq!(free.take(31), None);
-		assert_eq!(free.take(30), Some(120));
-		assert!(free.is_empty());
-		assert_eq!(free.cells, 0);
-
-		// Runs that touch become one, on either side and on both.
-		free.insert(100, 10);
-		free.insert(110, 10);
-		assert_eq!((free.len(), free.last()), (1, Some((100, 20))));
-		free.insert(90, 10);
-		assert_eq!((free.len(), free.last()), (1, Some((90, 30))));
-		free.insert(130, 10);
-		assert_eq!(free.len(), 2);
-		free.insert(120, 10);
-		assert_eq!((free.len(), free.last()), (1, Some((90, 50))));
-		assert_eq!(free.cells, 50);
-		// Cells taken from within a run leave what is on each side.
-		free.carve(100, 10);
-		assert_eq!((free.len(), free.cells), (2, 40));
-		free.carve(90, 10);
-		assert_eq!((free.len(), free.last()), (1, Some((110, 30))));
-		free.carve(130, 10);
-		assert_eq!((free.len(), free.last()), (1, Some((110, 20))));
-		free.insert(200, 5);
-		free.insert(300, 5);
-		assert_eq!(free.remove_from(200), [(300, 5), (200, 5)]);
-		assert_eq!((free.len(), free.last()), (1, Some((110, 20))));
-		assert_eq!(free.take(20), Some(110));
-	}
-
-	#[test]
 	#[should_panic(expected = "cells freed that are free")]
 	fn store_free_twice() {
-		let mut free = Free::default();
-		free.insert(100, 10);
-		free.insert(105, 10);
+		let (dir, path) = fresh("store_free_twice");
+		let _removed = crate::testing::Removed(dir);
+		let mut store = Store::open(&path).unwrap();
+		let cell = put(&mut store, b"kept");
+		let mut txn = store.begin();
+		txn.free(cell, 1);
+		txn.free(cell, 1);
 	}
 
 	#[test]
@@ -1649,20 +1528,37 @@ mod test {
 		);
 		// After the first few rounds it is as large as it will be.
 		let most = *sizes.iter().max().unwrap();
-		assert!(sizes[6..].iter().max() <= sizes[..6].iter().max());
+		assert!(
+			sizes[6..].iter().max() <= sizes[..6].iter().max(),
+			"{:?}",
+			sizes
+		);
 		// And that is some three times what the keys take: what is kept,
-		// what the commit before kept, and the list of what is free.
+		// what the commit before kept, and the lists of what is free.
 		let kept = store.verify().unwrap().cells * CELL_LEN as u64;
 		assert!(most < 4 * kept, "{} for {}", most, kept);
+		let usage = store.usage();
 		drop(store);
 
-		// The free cells are the same when the store is opened again.
+		// The free cells are the same when the store is opened again,
+		// and are taken as they were.
 		let mut store = Store::open(&path).unwrap();
 		assert_eq!(accounted(&store), 100);
-		assert!(store.usage().free > 0);
+		assert_eq!(store.usage(), usage);
+		assert!(usage.free > 0);
 		let cells = store.meta().cells;
 		let mut txn = store.begin();
-		assert!(txn.alloc(1) < cells);
+		for n in 0..100 {
+			txn.put(T, &key(n), &[20; 40]).unwrap();
+		}
+		assert!(
+			txn.meta().cells < cells + 20,
+			"{} from {}",
+			txn.meta().cells,
+			cells
+		);
+		txn.commit().unwrap();
+		assert_eq!(accounted(&store), 100);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1681,18 +1577,14 @@ mod test {
 		txn.commit().unwrap();
 		assert_eq!(accounted(&store), 2);
 		// Two leaves of a cell each, a branch of two, and a cell for the
-		// root of the table.
-		assert_eq!(
-			store.usage(),
-			Usage {
-				cells: 5,
-				free: 0,
-				free_list: 0
-			}
-		);
+		// root of the table: and little more than that is taken, though
+		// each was written a thousand times.
+		let usage = store.usage();
+		assert_eq!(usage.cells - usage.free - usage.free_list, 5);
+		assert!(usage.cells < 100, "{:?}", usage);
 		assert_eq!(
 			fs::metadata(&path).unwrap().len(),
-			HEADER_LEN + 5 * CELL_LEN as u64
+			HEADER_LEN + usage.cells * CELL_LEN as u64
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -1781,48 +1673,49 @@ mod test {
 	}
 
 	#[test]
-	fn store_free_trim() {
-		// Free cells at the end of the file go back to the disk.
-		let (dir, path) = fresh("store_free_trim");
+	fn store_free_long() {
+		// A long run that is given up is used again for another of its
+		// length, and for none that is shorter: a run is never cut up.
+		// The file is not made shorter when it is given up, and grows no
+		// more for what is put where it was.
+		let (dir, path) = fresh("store_free_long");
 		let mut store = Store::open(&path).unwrap();
-		let mut txn = store.begin();
-		txn.put(T, b"small", b"kept").unwrap();
-		txn.commit().unwrap();
-		let small = fs::metadata(&path).unwrap().len();
-
-		let mut txn = store.begin();
-		txn.put(T, b"large", &vec![1; 1000 * CELL_LEN]).unwrap();
-		txn.commit().unwrap();
+		let put = |store: &mut Store, key: &[u8], value: &[u8]| {
+			let mut txn = store.begin();
+			txn.put(T, key, value).unwrap();
+			txn.commit().unwrap();
+			store.meta().cells
+		};
+		let delete = |store: &mut Store, key: &[u8]| {
+			let mut txn = store.begin();
+			assert!(txn.delete(T, key).unwrap());
+			txn.commit().unwrap();
+			store.meta().cells
+		};
+		put(&mut store, b"small", b"kept");
+		let large = put(&mut store, b"large", &vec![1; 1000 * CELL_LEN]);
 		assert_eq!(accounted(&store), 2);
-		assert!(fs::metadata(&path).unwrap().len() > small + 1000 * CELL_LEN as u64);
-
-		let mut txn = store.begin();
-		assert!(txn.delete(T, b"large").unwrap());
-		txn.commit().unwrap();
+		let after = delete(&mut store, b"large");
+		assert!(after >= large);
+		// A run for a thousand cells is one of 1,024.
+		assert!(store.usage().free >= 1024);
 		assert_eq!(accounted(&store), 1);
-		assert!(fs::metadata(&path).unwrap().len() < small + 10 * CELL_LEN as u64);
-		assert_eq!(
-			fs::metadata(&path).unwrap().len(),
-			store.meta().cells * CELL_LEN as u64
-		);
 
-		// With nothing kept there is nothing but the header.
-		let mut txn = store.begin();
-		assert!(txn.delete(T, b"small").unwrap());
-		txn.commit().unwrap();
-		assert_eq!(
-			store.usage(),
-			Usage {
-				cells: 0,
-				free: 0,
-				free_list: 0
-			}
-		);
-		assert_eq!(store.meta().free, 0);
-		assert_eq!(fs::metadata(&path).unwrap().len(), HEADER_LEN);
+		// A shorter one is put elsewhere.
+		let short = put(&mut store, b"short", &vec![3; 150 * CELL_LEN]);
+		assert!(short >= after + 150, "{} after {}", short, after);
+		// And one of the same length, or of a little less, which is made
+		// up to the same, where the first was: over and over.
+		for round in 0..5u8 {
+			let len = (1000 - 20 * round as usize) * CELL_LEN;
+			let again = put(&mut store, b"large", &vec![round; len]);
+			assert!(again < short + 100, "{} after {}", again, short);
+			delete(&mut store, b"large");
+		}
+		assert_eq!(accounted(&store), 2);
 		drop(store);
 		let store = Store::open(&path).unwrap();
-		assert_eq!(accounted(&store), 0);
+		assert_eq!(accounted(&store), 2);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1861,25 +1754,217 @@ mod test {
 			}
 			txn.commit().unwrap();
 		}
-		let block = store.meta().free * CELL_LEN as u64;
-		let runs = store.free.len();
-		assert!(runs > 0);
+		let end = store.meta().cells;
+		let head = store.meta().free;
+		let (runs, blocks) = Lists::walk(store.file(), head, end).unwrap();
+		assert!(!runs.is_empty());
+		assert!(blocks.len() > 1);
 		drop(store);
 
-		// One bit wrong anywhere in the list of free cells is found when
-		// the store is opened.
+		// One bit wrong in the head block of the lists is found when the
+		// store is opened: in any of it that means anything.
 		let bytes = fs::read(&path).unwrap();
-		for at in 0..super::free_block_len(runs) as u64 {
-			let byte = bytes[(block + at) as usize];
-			damage(&path, block + at, &[byte ^ 0x20]);
+		let meant = 24 + 8 * 91 + 32;
+		for at in (0..meant).map(|at| head * CELL_LEN as u64 + at) {
+			let byte = bytes[at as usize];
+			damage(&path, at, &[byte ^ 0x20]);
 			assert!(
 				matches!(Store::open(&path), Err(ref err) if err.code() == Code::StoreCorrupt),
 				"byte {}",
 				at
 			);
-			damage(&path, block + at, &[byte]);
+			damage(&path, at, &[byte]);
 		}
+		// And in a block of a list, when the store is checked, and when
+		// the list is next taken from or added to: the block is not read
+		// until then, so a transaction that has nothing to do with the
+		// list goes through.
+		let mut found = 0;
+		for &block in &blocks[1..] {
+			let block = block * CELL_LEN as u64;
+			let runs = u16::from_be_bytes([bytes[block as usize + 2], bytes[block as usize + 3]]);
+			assert!(runs > 0);
+			for at in (0..16 + 8 * runs as u64 + 32)
+				.step_by(7)
+				.map(|at| block + at)
+			{
+				let byte = bytes[at as usize];
+				damage(&path, at, &[byte ^ 0x20]);
+				let mut store = Store::open(&path).unwrap();
+				assert!(
+					matches!(store.verify(), Err(ref err) if err.code() == Code::StoreCorrupt),
+					"byte {}",
+					at
+				);
+				let mut txn = store.begin();
+				let mut puts = (0..50).map(|n| txn.put(T, &key(n), &[9; 10]));
+				// All of a commit but the meta, so that the store is as
+				// it was for the next byte.
+				let failed = match puts.find_map(Result::err) {
+					Some(err) => Some(err),
+					None => txn.finish(false).err(),
+				};
+				if let Some(err) = failed {
+					assert_eq!(err.code(), Code::StoreCorrupt, "byte {}", at);
+					found += 1;
+				}
+				drop(store);
+				damage(&path, at, &[byte]);
+			}
+		}
+		assert!(found > 0);
 		assert_eq!(accounted(&Store::open(&path).unwrap()), 50);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// The keys of the table `name` of what is read from, with their
+	/// values.
+	fn table_of<C: Cells>(table: &Table<'_, C>) -> Vec<(Vec<u8>, Vec<u8>)> {
+		let mut found = Vec::new();
+		table
+			.scan(b"", &mut |key, value| {
+				found.push((key.to_vec(), value.to_vec()));
+				true
+			})
+			.unwrap();
+		found
+	}
+
+	#[test]
+	fn store_random() {
+		// A great many transactions of all kinds, as chance has them,
+		// with the store held against a map that is kept beside it:
+		// values short and long, put and taken out, in two tables;
+		// transactions committed, dropped, and stopped when all of them
+		// is written but the meta, with the store opened again after;
+		// and snapshots kept for a while, each of which is to go on
+		// having what the store had when it was made.
+		type Model = BTreeMap<(&'static str, Vec<u8>), Vec<u8>>;
+		const TABLES: [&str; 2] = ["one", "two"];
+		let (dir, path) = fresh("store_random");
+		let mut chance = [7u8; 32];
+		let mut random = move |below: u64| {
+			chance = blake3::hash(&chance);
+			u64::from_be_bytes(chance[..8].try_into().unwrap()) % below
+		};
+		let same = |store: &Store, model: &Model| {
+			for name in TABLES {
+				let kept: Vec<(Vec<u8>, Vec<u8>)> = model
+					.iter()
+					.filter(|((table, _), _)| *table == name)
+					.map(|((_, key), value)| (key.clone(), value.clone()))
+					.collect();
+				assert_eq!(table_of(&store.table(name).unwrap()), kept, "{}", name);
+			}
+		};
+
+		let mut store = Store::open(&path).unwrap();
+		store.unsynced = true;
+		let mut reader = Some(store.reader());
+		let mut model = Model::new();
+		let mut snapshots: Vec<(Snapshot, Model)> = Vec::new();
+		let (mut commits, mut drops, mut stops) = (0, 0, 0);
+		let mut most = 0;
+		for round in 0..300u32 {
+			// What the transaction changes: the value that each key it
+			// has to do with is to have, or none.
+			let mut next: BTreeMap<(&'static str, Vec<u8>), Option<Vec<u8>>> = BTreeMap::new();
+			let mut txn = store.begin();
+			for _ in 0..1 + random(12) {
+				let name = TABLES[random(2) as usize];
+				let key = random(250).to_be_bytes()[6..].to_vec();
+				if random(10) < 6 {
+					let len = match random(40) {
+						0 => 20_000 + random(30_000),
+						1..=7 => 1100 + random(4000),
+						4..=9 => 100 + random(700),
+						_ => random(40),
+					};
+					let value = vec![round as u8; len as usize];
+					txn.put(name, &key, &value).unwrap();
+					next.insert((name, key), Some(value));
+				} else {
+					let was = txn.delete(name, &key).unwrap();
+					let key = (name, key);
+					let had = match next.get(&key) {
+						Some(value) => value.is_some(),
+						None => model.contains_key(&key),
+					};
+					assert_eq!(was, had);
+					next.insert(key, None);
+				}
+			}
+			match random(10) {
+				0 => {
+					drop(txn);
+					drops += 1;
+				}
+				1 => {
+					// The node stops: nothing is left of what read the
+					// store, and it is opened anew.
+					txn.finish(false).unwrap();
+					for (snapshot, had) in snapshots.drain(..) {
+						assert_eq!(snapshot.verify().unwrap().keys, had.len() as u64);
+					}
+					reader = None;
+					drop(store);
+					store = Store::open(&path).unwrap();
+					store.unsynced = true;
+					stops += 1;
+				}
+				_ => {
+					txn.commit().unwrap();
+					for (key, value) in next {
+						match value {
+							Some(value) => model.insert(key, value),
+							None => model.remove(&key),
+						};
+					}
+					commits += 1;
+				}
+			}
+			// Snapshots come and go: some of the time there is none, and
+			// no reader, and what is given up is taken again at once.
+			match random(12) {
+				0 if snapshots.len() < 3 => {
+					let reader = reader.get_or_insert_with(|| store.reader());
+					snapshots.push((reader.snapshot(), model.clone()));
+				}
+				1 | 2 if !snapshots.is_empty() => {
+					let (snapshot, had) = snapshots.remove(0);
+					for name in TABLES {
+						let kept: Vec<(Vec<u8>, Vec<u8>)> = had
+							.iter()
+							.filter(|((table, _), _)| *table == name)
+							.map(|((_, key), value)| (key.clone(), value.clone()))
+							.collect();
+						assert_eq!(table_of(&snapshot.table(name).unwrap()), kept);
+					}
+				}
+				3 if snapshots.is_empty() => reader = None,
+				_ => {}
+			}
+			if round % 50 == 49 {
+				same(&store, &model);
+				assert_eq!(accounted(&store), model.len() as u64, "round {}", round);
+			}
+			// The most cells that what is kept has taken.
+			let usage = store.usage();
+			most = most.max(usage.cells - usage.free - usage.free_list);
+		}
+		assert!(commits > 200 && drops > 20 && stops > 20);
+		// What is given up is used again: the store is not many times
+		// what was ever kept in it. It is some times that, as a run is
+		// used again only for another of its length, and the values here
+		// are of all lengths.
+		let cells = store.usage().cells;
+		assert!(cells < 4 * most, "{} for {}", cells, most);
+		drop(snapshots);
+		drop(reader);
+		drop(store);
+		let store = Store::open(&path).unwrap();
+		same(&store, &model);
+		assert_eq!(accounted(&store), model.len() as u64);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -2175,8 +2260,10 @@ mod test {
 			round(&mut store, value);
 		}
 		assert_eq!(accounted(&store), 100);
-		// With no snapshot, the file is as small as it is without readers.
-		assert!(fs::metadata(&path).unwrap().len() < 3 * one);
+		// With no snapshot, the file grows no more: what the snapshots
+		// kept is all used again. It is not made shorter.
+		let most = *after.iter().max().unwrap();
+		assert!(fs::metadata(&path).unwrap().len() <= most);
 		drop(store);
 		drop(reader);
 
@@ -2235,41 +2322,39 @@ mod test {
 	}
 
 	#[test]
-	fn store_snapshot_trim() {
-		// With a reader, free cells at the end of the file go back to the
-		// disk a commit later than without: once they may be taken.
-		let (dir, path) = fresh("store_snapshot_trim");
+	fn store_snapshot_long() {
+		// What a snapshot has is not used again while it is kept, however
+		// long a run it is, and is when it is dropped.
+		let (dir, path) = fresh("store_snapshot_long");
 		let mut store = Store::open(&path).unwrap();
 		let reader = store.reader();
 		let put = |store: &mut Store, key: &[u8], value: &[u8]| {
 			let mut txn = store.begin();
 			txn.put(T, key, value).unwrap();
 			txn.commit().unwrap();
-			fs::metadata(&path).unwrap().len()
+			store.meta().cells
 		};
 		put(&mut store, b"small", b"1");
-		let small = put(&mut store, b"small", b"2");
 		let large = put(&mut store, b"large", &vec![1; 1000 * CELL_LEN]);
-		assert!(large > small + 1000 * CELL_LEN as u64);
 		let kept = reader.snapshot();
 		let mut txn = store.begin();
 		assert!(txn.delete(T, b"large").unwrap());
 		txn.commit().unwrap();
-		// The snapshot has the value still.
-		assert_eq!(fs::metadata(&path).unwrap().len(), large);
+		// The snapshot has the value still, and what is put now is put
+		// elsewhere.
+		let other = put(&mut store, b"other", &vec![2; 1000 * CELL_LEN]);
+		assert!(other > large + 1000, "{} after {}", other, large);
 		assert_eq!(
-			kept.table(T).unwrap().value_len(b"large").unwrap(),
-			Some(1000 * CELL_LEN as u64)
+			kept.table(T).unwrap().get(b"large").unwrap(),
+			Some(vec![1; 1000 * CELL_LEN])
 		);
 		assert_eq!(kept.verify().unwrap().keys, 2);
-		// And for as long as it is kept.
-		assert!(put(&mut store, b"small", b"3") >= large);
-		assert_eq!(kept.verify().unwrap().keys, 2);
+		assert_eq!(accounted(&store), 2);
 		drop(kept);
-		put(&mut store, b"small", b"4");
-		let after = put(&mut store, b"small", b"5");
-		assert!(after < small + 20 * CELL_LEN as u64, "{}", after);
-		assert_eq!(accounted(&store), 1);
+		// With the snapshot gone, it is put where the first value was.
+		let third = put(&mut store, b"third", &vec![3; 1000 * CELL_LEN]);
+		assert!(third < other + 100, "{} after {}", third, other);
+		assert_eq!(accounted(&store), 3);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

@@ -1424,7 +1424,10 @@ mod test {
 
 	/// A scratch directory of the test `name`.
 	fn fresh(name: &str) -> PathBuf {
-		let dir = std::env::temp_dir().join(format!("tabreplay_{}", name));
+		// With the number of this process, so that tests that are run
+		// twice at the same time do not have each other's files.
+		let name = format!("tabreplay-{}-{}", std::process::id(), name);
+		let dir = std::env::temp_dir().join(name);
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
 		dir

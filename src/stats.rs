@@ -321,7 +321,7 @@ mod test {
 	};
 	use std::sync::Arc;
 	use std::time::Duration;
-	use std::{env, fs, thread};
+	use std::{fs, thread};
 
 	fn gauges() -> Gauges {
 		Gauges {
@@ -448,7 +448,7 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive";
 	fn stats_written() {
 		// The log as it is written over two minutes, at times of the
 		// test's own choosing: nothing here waits.
-		let dir = env::temp_dir().join("stats_written");
+		let dir = crate::testing::scratch("stats_written");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("stat.log");
@@ -512,7 +512,7 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive
 	fn stats_log_fails() {
 		// A log that cannot be written is told of, once, and again when
 		// it can be.
-		let dir = env::temp_dir().join("stats_log_fails");
+		let dir = crate::testing::scratch("stats_log_fails");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		// The directory of the log is not there.

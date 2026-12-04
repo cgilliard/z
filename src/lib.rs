@@ -9,6 +9,7 @@ pub mod blake3;
 pub mod config;
 pub mod display;
 pub mod error;
+pub mod free;
 pub mod logger;
 pub mod message;
 pub mod peers;
@@ -18,4 +19,6 @@ pub mod request;
 pub mod server;
 pub mod stats;
 pub mod store;
+#[cfg(test)]
+pub(crate) mod testing;
 pub mod trie;

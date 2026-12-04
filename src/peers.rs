@@ -1996,7 +1996,7 @@ mod test {
 
 	#[test]
 	fn peers_stored() {
-		let dir = std::env::temp_dir().join("peers_stored");
+		let dir = crate::testing::scratch("peers_stored");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("store");

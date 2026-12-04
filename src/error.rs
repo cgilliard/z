@@ -30,6 +30,9 @@ pub enum Code {
 	Io(io::ErrorKind),
 	/// A log that is shared between threads, but was not made with `sync`.
 	LogNotSync,
+	/// A fault in the program itself: a thread of it stopped at what
+	/// should never be.
+	Fault,
 	/// A file that is not a store, or is one that is damaged past use.
 	StoreCorrupt,
 	/// A store of a version that this program does not know.
@@ -51,6 +54,7 @@ impl fmt::Display for Code {
 			Code::Os(number) => write!(f, "{}", io::Error::from_raw_os_error(*number)),
 			Code::Io(kind) => write!(f, "{}", kind),
 			Code::LogNotSync => write!(f, "the log is not one that threads can share"),
+			Code::Fault => write!(f, "a fault in the program"),
 			Code::StoreCorrupt => write!(f, "not a store, or damaged"),
 			Code::StoreVersion => write!(f, "a store of a version that is not known"),
 			Code::StoreLocked => write!(f, "in use"),
@@ -182,6 +186,7 @@ mod test {
 			told(Code::LogNotSync),
 			"the log is not one that threads can share"
 		);
+		assert_eq!(told(Code::Fault), "a fault in the program");
 		assert_eq!(told(Code::StoreCorrupt), "not a store, or damaged");
 		assert_eq!(
 			told(Code::StoreVersion),

@@ -1,6 +1,6 @@
 use crate::config::NodeConfig;
 use crate::display;
-use crate::error::Error;
+use crate::error::{Code, Error};
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Id, Message};
 use crate::peers::{self, Limits, Peer, Peers};
@@ -8,14 +8,20 @@ use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
+use std::collections::BTreeMap;
 use std::io::{ErrorKind, IsTerminal};
 use std::net::{SocketAddr, UdpSocket};
+use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// The fewest addresses that may wait to be put in the store, however
+/// few peers the store is to have.
+const MIN_PENDING: usize = 1024;
 
 /// The line of dashes that sets the configuration apart in the main log.
 const SPACER: &str = "----------------------------------------------------------------------------------------------------";
@@ -136,14 +142,182 @@ struct Opened {
 /// is received, as they do not stop but on an error, and the peers.
 type Running = (Receiver<Result<(), Error>>, Arc<Peers>);
 
+/// Starts a thread called `name` to do `work`. What the work ends with
+/// is sent on `stopped`, as the node stops when a thread of it does. So
+/// is it if the work does not end but comes to a stop at what should
+/// never be, which is a fault in the program, or a store that is not as
+/// the program left it: the node does not go on without the thread, as
+/// if nothing were wrong. That is told of in `log` first.
+fn start(
+	name: &str,
+	stopped: &Sender<Result<(), Error>>,
+	mut log: Option<MainLog>,
+	work: impl FnOnce() -> Result<(), Error> + Send + 'static,
+) -> Result<(), Error> {
+	let stopped = stopped.clone();
+	let thread = String::from(name);
+	thread::Builder::new().name(thread.clone()).spawn(move || {
+		let ended = match panic::catch_unwind(AssertUnwindSafe(work)) {
+			Ok(ended) => ended,
+			Err(_) => {
+				let err = Error::new(Code::Fault);
+				let what = format!("The thread '{}' stopped", thread);
+				Err(match &mut log {
+					Some(log) => log.failed(&what, err),
+					None => err,
+				})
+			}
+		};
+		let _ = stopped.send(ended);
+	})?;
+	Ok(())
+}
+
 /// What a thread that listens asks the thread that writes to put in the
 /// store.
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Update {
 	/// An address that was of a peer, and is to be taken out of the
 	/// store.
 	Forget(SocketAddr),
 	/// A peer that has shown itself to be at its address.
 	Peer(SocketAddr, Peer),
+}
+
+impl Update {
+	/// The address that it is of.
+	fn addr(&self) -> SocketAddr {
+		match self {
+			Update::Forget(addr) | Update::Peer(addr, _) => *addr,
+		}
+	}
+}
+
+/// What waits to be put in the store of the peers: for each address,
+/// the last thing that was asked for it, which is all that there is to
+/// put, as what is put for an address is all that the store has of it.
+/// So however long the thread that writes is kept waiting by the disk,
+/// no more waits than there are addresses, and of those no more than a
+/// set number: what is asked for another address when as many wait is
+/// not put in the store, and is counted. That is no great loss, as the
+/// store has the peers only so that they are known of when the node
+/// next starts.
+///
+/// This is for the peers alone. It would not do for what must be put in
+/// the store in the order it came, or all together, or without fail.
+struct Pending {
+	waiting: Mutex<Waiting>,
+	/// Told of when there is something to write, and when there is no
+	/// longer anything that sends.
+	wake: Condvar,
+	/// The most addresses that wait at once.
+	most: usize,
+}
+
+#[derive(Default)]
+struct Waiting {
+	by_addr: BTreeMap<SocketAddr, Update>,
+	/// How many were not taken, there being no room, since that was last
+	/// told of.
+	dropped: u64,
+	/// How many there are that send.
+	senders: usize,
+}
+
+impl Pending {
+	fn waiting(&self) -> MutexGuard<'_, Waiting> {
+		// What a thread died with the lock of is as it was left.
+		self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+}
+
+/// Where the threads that listen send what is to be put in the store.
+/// Each has one of its own, made with `clone`. Nothing waits for the
+/// disk here, nor for the thread that writes.
+struct Updates(Arc<Pending>);
+
+/// Where the thread that writes takes what is to be put in the store.
+struct Queue(Arc<Pending>);
+
+/// A way for what is to be put in the store to be sent to the thread
+/// that writes, on which no more than `most` addresses wait.
+fn updates(most: usize) -> (Updates, Queue) {
+	let pending = Arc::new(Pending {
+		waiting: Mutex::new(Waiting {
+			senders: 1,
+			..Waiting::default()
+		}),
+		wake: Condvar::new(),
+		most,
+	});
+	(Updates(Arc::clone(&pending)), Queue(pending))
+}
+
+impl Updates {
+	/// Asks for `update` to be put in the store. It takes the place of
+	/// what waits for the same address, if anything does.
+	fn send(&self, update: Update) {
+		let mut waiting = self.0.waiting();
+		let addr = update.addr();
+		if waiting.by_addr.len() >= self.0.most && !waiting.by_addr.contains_key(&addr) {
+			waiting.dropped += 1;
+		} else {
+			waiting.by_addr.insert(addr, update);
+		}
+		drop(waiting);
+		self.0.wake.notify_one();
+	}
+}
+
+impl Clone for Updates {
+	fn clone(&self) -> Self {
+		self.0.waiting().senders += 1;
+		Updates(Arc::clone(&self.0))
+	}
+}
+
+impl Drop for Updates {
+	fn drop(&mut self) {
+		self.0.waiting().senders -= 1;
+		self.0.wake.notify_one();
+	}
+}
+
+impl Queue {
+	/// Waits until there is something to put in the store, and takes
+	/// all of it: what is asked for each address, and how many were not
+	/// taken for want of room. Returns nothing when nothing waits and
+	/// there is no longer anything that sends.
+	fn take(&self) -> Option<(Vec<Update>, u64)> {
+		let mut waiting = self.0.waiting();
+		loop {
+			if !waiting.by_addr.is_empty() || waiting.dropped > 0 {
+				let taken = std::mem::take(&mut waiting.by_addr);
+				let dropped = std::mem::take(&mut waiting.dropped);
+				return Some((taken.into_values().collect(), dropped));
+			}
+			if waiting.senders == 0 {
+				return None;
+			}
+			let woken = self.0.wake.wait(waiting);
+			waiting = woken.unwrap_or_else(PoisonError::into_inner);
+		}
+	}
+
+	/// What waits now, in the order of the addresses, without waiting
+	/// for more.
+	#[cfg(test)]
+	fn now(&self) -> Vec<Update> {
+		let taken = std::mem::take(&mut self.0.waiting().by_addr);
+		taken.into_values().collect()
+	}
+}
+
+/// What is told when there was no room for `count` of what was to be
+/// put in the store.
+fn store_full_line(count: u64) -> String {
+	let count = display::commas(count);
+	format!("Store queue was full: {} peer updates not stored", count)
 }
 
 impl Server {
@@ -281,26 +455,30 @@ impl Server {
 		} = opened;
 		let (listener, peers) = (Arc::new(listener), Arc::new(peers));
 		let (stopped, results) = mpsc::channel();
-		let (updates, queue) = mpsc::channel();
+		// No more wait to be written than the store is to have of peers,
+		// and as many again for those it is to have no longer.
+		let (updates, queue) = updates((2 * self.config.max_stored_peers).max(MIN_PENDING));
 		// The store is the one thread's alone: the others send it what
 		// is to be written, and do not wait for the disk.
-		let writer_stopped = stopped.clone();
-		let mut main_log = self.main_log.as_ref().map(MainLog::share).transpose()?;
+		let log = || self.main_log.as_ref().map(MainLog::share).transpose();
+		let (mut main_log, mut full_log) = (log()?, log()?);
 		let store_path = self.data_path.join(STORE_FILE);
-		thread::Builder::new()
-			.name(String::from("writer"))
-			.spawn(move || {
-				// What stops it is told of here, where it is known what
-				// it was that could not be written to.
-				let written = write(store, queue).map_err(|err| {
-					let what = format!("Cannot write to the store '{}'", store_path.display());
-					match &mut main_log {
-						Some(log) => log.failed(&what, err),
-						None => err,
-					}
-				});
-				let _ = writer_stopped.send(written);
-			})?;
+		start("writer", &stopped, log()?, move || {
+			let full = |told: String| {
+				if let Some(log) = &mut full_log {
+					log.log(&told);
+				}
+			};
+			// What stops it is told of here, where it is known what it
+			// was that could not be written to.
+			write(store, queue, full).map_err(|err| {
+				let what = format!("Cannot write to the store '{}'", store_path.display());
+				match &mut main_log {
+					Some(log) => log.failed(&what, err),
+					None => err,
+				}
+			})
+		})?;
 		// And so is the request log another's: the threads that listen
 		// hand it each request when it is done with, and do not wait.
 		let (requests, queue) = request::channel(self.config.request_log_queue);
@@ -313,16 +491,15 @@ impl Server {
 			sync: false,
 		});
 		// What it cannot write, it tells of in the main log.
-		let mut main_log = self.main_log.as_ref().map(MainLog::share).transpose()?;
-		thread::Builder::new()
-			.name(String::from("request-log"))
-			.spawn(move || {
-				queue.write(request_log, |told| {
-					if let Some(log) = &mut main_log {
-						log.log(&told);
-					}
-				});
-			})?;
+		let mut main_log = log()?;
+		start("request-log", &stopped, log()?, move || {
+			queue.write(request_log, |told| {
+				if let Some(log) = &mut main_log {
+					log.log(&told);
+				}
+			});
+			Ok(())
+		})?;
 		// And the log of statistics a third's, which wakes to write a
 		// line of what the others have counted.
 		let counted = Arc::new(Stats::default());
@@ -333,20 +510,19 @@ impl Server {
 			sync: false,
 		});
 		let (stat_stats, stat_peers) = (Arc::clone(&counted), Arc::clone(&peers));
-		let mut main_log = self.main_log.as_ref().map(MainLog::share).transpose()?;
-		thread::Builder::new()
-			.name(String::from("stat-log"))
-			.spawn(move || {
-				let gauges = || Gauges {
-					peers: stat_peers.known_len() as u64,
-					peers_live: stat_peers.len() as u64,
-				};
-				stats::write(stat_log, &stat_stats, gauges, |told| {
-					if let Some(log) = &mut main_log {
-						log.log(&told);
-					}
-				});
-			})?;
+		let mut main_log = log()?;
+		start("stat-log", &stopped, log()?, move || {
+			let gauges = || Gauges {
+				peers: stat_peers.known_len() as u64,
+				peers_live: stat_peers.len() as u64,
+			};
+			stats::write(stat_log, &stat_stats, gauges, |told| {
+				if let Some(log) = &mut main_log {
+					log.log(&told);
+				}
+			});
+			Ok(())
+		})?;
 		let link = |name: String, thread: usize| -> Result<Listener, Error> {
 			Ok(Listener {
 				name,
@@ -358,26 +534,23 @@ impl Server {
 				peers: Arc::clone(&peers),
 				updates: updates.clone(),
 				// Each thread has a logger of its own to the main log.
-				main_log: self.main_log.as_ref().map(MainLog::share).transpose()?,
+				main_log: log()?,
 				debug: self.config.debug,
 			})
 		};
 		for thread in 0..self.config.threads {
 			let listener = link(format!("thread {}", thread), thread)?;
-			let stopped = stopped.clone();
-			thread::Builder::new()
-				.name(format!("listener-{}", thread))
-				.spawn(move || {
-					let _ = stopped.send(listener.receive());
-				})?;
+			let name = format!("listener-{}", thread);
+			start(&name, &stopped, log()?, move || listener.receive())?;
 		}
 		// One more keeps the time: every second it does what is to be
 		// done every so often, and first of all, now, makes the node
 		// known to the peers it was told of and to those of the store.
 		let keeper = link(String::from("tick"), self.config.threads)?;
-		thread::Builder::new()
-			.name(String::from("tick"))
-			.spawn(move || keeper.keep_time())?;
+		start("tick", &stopped, log()?, move || {
+			keeper.keep_time();
+			Ok(())
+		})?;
 		Ok((results, peers))
 	}
 
@@ -537,17 +710,19 @@ fn now() -> u64 {
 /// What the thread that writes does: puts in `store` what the other
 /// threads send it, for as long as there are threads to send. All that
 /// is waiting when it looks is written in one transaction. It returns
-/// before that only on an error.
-fn write(mut store: Store, updates: Receiver<Update>) -> Result<(), Error> {
-	while let Ok(update) = updates.recv() {
+/// before that only on an error. `tell` is told when there was no room
+/// for something to wait, and for how many.
+fn write(mut store: Store, updates: Queue, mut tell: impl FnMut(String)) -> Result<(), Error> {
+	while let Some((waiting, dropped)) = updates.take() {
+		if dropped > 0 {
+			tell(store_full_line(dropped));
+		}
 		let mut txn = store.begin();
-		let mut next = Some(update);
-		while let Some(update) = next {
+		for update in waiting {
 			match update {
 				Update::Peer(addr, peer) => peers::save(&mut txn, &addr, &peer)?,
 				Update::Forget(addr) => peers::forget(&mut txn, &addr)?,
 			}
-			next = updates.try_recv().ok();
 		}
 		txn.commit()?;
 	}
@@ -563,7 +738,7 @@ struct Listener {
 	socket: Arc<UdpSocket>,
 	peers: Arc<Peers>,
 	/// Where what is to be put in the store is sent.
-	updates: Sender<Update>,
+	updates: Updates,
 	/// Where each request is handed to be logged when it is done with.
 	requests: Requests,
 	/// Where what the thread does is counted.
@@ -651,8 +826,7 @@ impl Listener {
 			// It is put in the store when it is new, and now and then
 			// after. With no thread that writes, the node is stopping.
 			if outcome.save {
-				let _ = self
-					.updates
+				self.updates
 					.send(Update::Peer(confirmed.addr, confirmed.peer));
 			}
 		}
@@ -662,7 +836,7 @@ impl Listener {
 			if let Some(log) = &mut self.main_log {
 				log.log(&format!("Peer {} forgotten: the store is full", addr));
 			}
-			let _ = self.updates.send(Update::Forget(addr));
+			self.updates.send(Update::Forget(addr));
 		}
 		for (to, message) in &outcome.send {
 			if let Some(bytes) = self.send(*to, message) {
@@ -725,7 +899,7 @@ impl Listener {
 				let age = display::age(self.peer_max_age);
 				log.log(&format!("Peer {} forgotten: not seen for {}", addr, age));
 			}
-			let _ = self.updates.send(Update::Forget(*addr));
+			self.updates.send(Update::Forget(*addr));
 		}
 		// The generator of random bytes has more from the system mixed
 		// in, when it is time. It is no worse off for the system having
@@ -757,9 +931,13 @@ mod test {
 	use crate::peers::Peers;
 	use crate::peers::{self, Peer};
 	use crate::request;
-	use crate::server::{Listener, MainLog, Server, Update, coloured, painted, write};
+	use crate::server::{
+		Listener, MainLog, Server, Update, coloured, painted, start, store_full_line, updates,
+		write,
+	};
 	use crate::stats::Stats;
 	use crate::store::Store;
+	use std::fs;
 	use std::net::{SocketAddr, UdpSocket};
 	use std::path::{Path, PathBuf};
 	use std::sync::Arc;
@@ -767,7 +945,6 @@ mod test {
 	use std::sync::mpsc;
 	use std::thread::{self, sleep};
 	use std::time::{Duration, Instant};
-	use std::{env, fs};
 
 	/// The lines of the log at `path` that a thread of the server wrote
 	/// of a datagram, each from the number of its thread on.
@@ -781,7 +958,7 @@ mod test {
 
 	/// An empty directory for the test of this name.
 	fn fresh(test: &str) -> PathBuf {
-		let dir = env::temp_dir().join(test);
+		let dir = crate::testing::scratch(test);
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		dir
@@ -1076,7 +1253,7 @@ mod test {
 		// No thread listens: the datagrams are taken here, one at a time,
 		// so that each is known to be taken when the log is looked at.
 		// Without `debug`, nothing is logged for them.
-		let (updates, _queue) = mpsc::channel();
+		let (updates, _queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);
 		let mut listener = Listener {
 			name: String::from("thread 7"),
@@ -1239,19 +1416,19 @@ mod test {
 		assert_eq!(listener.peers.len(), 1);
 		assert_eq!(listener.peers.peers()[0].0, peer_addr);
 		assert_eq!(listener.peers.peers()[0].1.id, [5; 32]);
-		assert!(matches!(queue.try_recv(), Ok(Update::Peer(addr, _)) if addr == peer_addr));
-		assert!(queue.try_recv().is_err());
+		assert!(matches!(&queue.now()[..], [Update::Peer(addr, _)] if *addr == peer_addr));
+		assert_eq!(queue.now(), []);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
 	/// What the threads of `server` do, to be done by a test a step at a
 	/// time, with no thread of the server running: a listener on the
 	/// socket of `opened`, and what it hands to be put in the store.
-	fn by_hand(server: &mut Server, opened: super::Opened) -> (Listener, mpsc::Receiver<Update>) {
+	fn by_hand(server: &mut Server, opened: super::Opened) -> (Listener, super::Queue) {
 		// Were a datagram lost, the test would fail and not wait for ever.
 		let timeout = Some(Duration::from_secs(5));
 		opened.listener.set_read_timeout(timeout).unwrap();
-		let (updates, queue) = mpsc::channel();
+		let (updates, queue) = updates(100);
 		let (requests, _) = request::channel(100);
 		let listener = Listener {
 			name: String::from("thread 0"),
@@ -1275,26 +1452,28 @@ mod test {
 		let dir = fresh("server_writes");
 		let path = dir.join("store");
 		let store = Store::open(&path).unwrap();
-		let (updates, queue) = mpsc::channel();
-		let writer = thread::spawn(move || write(store, queue));
+		// With room for every address that is sent of: the thread that
+		// writes may not have taken any of them when the last is sent.
+		let (updates, queue) = updates(1000);
+		let writer = thread::spawn(move || write(store, queue, |told| panic!("{}", told)));
 		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
 		for n in 0..100u16 {
 			let peer = Peer {
 				id: [n as u8; 32],
 				last_seen: n as u64,
 			};
-			updates.send(Update::Peer(addr(n), peer)).unwrap();
+			updates.send(Update::Peer(addr(n), peer));
 		}
 		// The last that is sent of a peer is what is kept of it.
 		let seen = Peer {
 			id: [7; 32],
 			last_seen: 1000,
 		};
-		updates.send(Update::Peer(addr(7), seen.clone())).unwrap();
+		updates.send(Update::Peer(addr(7), seen.clone()));
 		// One that is forgotten is taken out; and it is no matter if it
 		// was never there.
-		updates.send(Update::Forget(addr(50))).unwrap();
-		updates.send(Update::Forget(addr(500))).unwrap();
+		updates.send(Update::Forget(addr(50)));
+		updates.send(Update::Forget(addr(500)));
 		// With no thread left to send, it is done.
 		drop(updates);
 		writer.join().unwrap().unwrap();
@@ -1311,6 +1490,95 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	#[test]
+	fn server_updates() {
+		// What waits to be put in the store is the last thing asked for
+		// each address, however many times it is asked: so no more wait
+		// than there are addresses, and of those no more than are let.
+		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
+		let peer = |seen: u64| Peer {
+			id: [1; 32],
+			last_seen: seen,
+		};
+		let (updates, queue) = updates(3);
+		for seen in 0..1000 {
+			updates.send(Update::Peer(addr(1), peer(seen)));
+		}
+		updates.send(Update::Peer(addr(2), peer(5)));
+		updates.send(Update::Forget(addr(2)));
+		updates.send(Update::Forget(addr(3)));
+		updates.send(Update::Peer(addr(3), peer(7)));
+		// With three that wait there is room for no other address, but
+		// there is for those three.
+		updates.send(Update::Peer(addr(4), peer(8)));
+		updates.send(Update::Forget(addr(5)));
+		updates.send(Update::Peer(addr(1), peer(1000)));
+		let (waiting, dropped) = queue.take().unwrap();
+		assert_eq!(
+			waiting,
+			[
+				Update::Peer(addr(1), peer(1000)),
+				Update::Forget(addr(2)),
+				Update::Peer(addr(3), peer(7))
+			]
+		);
+		assert_eq!(dropped, 2);
+		assert_eq!(
+			store_full_line(1234),
+			"Store queue was full: 1,234 peer updates not stored"
+		);
+		// When they are taken there is room again, and nothing is told
+		// of twice.
+		updates.send(Update::Peer(addr(4), peer(8)));
+		assert_eq!(
+			queue.take().unwrap(),
+			(vec![Update::Peer(addr(4), peer(8))], 0)
+		);
+		assert_eq!(queue.now(), []);
+
+		// The thread that writes waits for what is sent, from any of
+		// those that send, and for as long as there is one of them.
+		let other = updates.clone();
+		let taker = thread::spawn(move || {
+			let mut taken = Vec::new();
+			while let Some((waiting, _)) = queue.take() {
+				taken.extend(waiting);
+			}
+			taken
+		});
+		other.send(Update::Forget(addr(9)));
+		drop(updates);
+		drop(other);
+		assert_eq!(taker.join().unwrap(), [Update::Forget(addr(9))]);
+	}
+
+	#[test]
+	fn server_writes_full() {
+		// That there was no room is told of by the thread that writes,
+		// and what there was room for is written.
+		let dir = fresh("server_writes_full");
+		fs::create_dir_all(&dir).unwrap();
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(2);
+		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
+		for n in 0..10u16 {
+			let peer = Peer {
+				id: [n as u8; 32],
+				last_seen: n as u64,
+			};
+			updates.send(Update::Peer(addr(n), peer));
+		}
+		drop(updates);
+		let mut told = Vec::new();
+		write(store, queue, |line| told.push(line)).unwrap();
+		assert_eq!(told, ["Store queue was full: 8 peer updates not stored"]);
+		let store = Store::open(&dir.join("store")).unwrap();
+		let stored = peers::load(&store).unwrap();
+		assert_eq!(stored.len(), 2);
+		assert_eq!((stored[0].0, stored[1].0), (addr(0), addr(1)));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
 	/// The lines of the request log in `dir`, each without its header.
 	fn requests(dir: &Path) -> Vec<String> {
 		let s = fs::read_to_string(dir.join("request.log")).unwrap_or_default();
@@ -1318,6 +1586,53 @@ mod test {
 			.filter_map(|line| line.split_once("] "))
 			.map(|(_, rest)| String::from(rest))
 			.collect()
+	}
+
+	#[test]
+	fn server_thread_stops() {
+		// A thread that stops, however it does, is known of where the
+		// node waits for one to: with what it ended with, or, if it came
+		// to a stop at what should never be, with that it is a fault.
+		let dir = fresh("server_thread_stops");
+		fs::create_dir_all(&dir).unwrap();
+		let log = || {
+			MainLog::new(Config {
+				path: dir.join("main.log"),
+				max_age: 0,
+				max_size: 0,
+				sync: true,
+			})
+		};
+		let (stopped, results) = mpsc::channel();
+		let wait = || results.recv_timeout(Duration::from_secs(5)).unwrap();
+		start("ends", &stopped, Some(log()), || Ok(())).unwrap();
+		assert!(wait().is_ok());
+		start("fails", &stopped, Some(log()), || {
+			Err(Code::StoreCorrupt.into())
+		})
+		.unwrap();
+		assert_eq!(wait().unwrap_err().code(), Code::StoreCorrupt);
+		// Neither of those is told of here: what failed tells of itself.
+		assert_eq!(
+			fs::read_to_string(dir.join("main.log")).unwrap_or_default(),
+			""
+		);
+
+		start("faulty", &stopped, Some(log()), || {
+			panic!("as a test of it")
+		})
+		.unwrap();
+		assert_eq!(wait().unwrap_err().code(), Code::Fault);
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(
+			s.ends_with("] The thread 'faulty' stopped: a fault in the program\n"),
+			"{}",
+			s
+		);
+		// And with no log to tell of it in.
+		start("quiet", &stopped, None, || panic!("as a test of it")).unwrap();
+		assert_eq!(wait().unwrap_err().code(), Code::Fault);
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
@@ -1577,7 +1892,10 @@ mod test {
 		sender.send_to(&hello.encode(), addr).unwrap();
 		// How many were not logged is as it happened to be: the thread
 		// that writes the log is not waited for.
-		assert!(wait(|| told("] Request log is written again: ") == 1));
+		// Nor whether any were: those that were sent before may all be
+		// logged after, if the thread that writes the log comes to none
+		// of them until now.
+		assert!(wait(|| told("] Request log is written again") == 1));
 		assert_eq!(told("] Request log cannot be written: "), 1);
 		assert!(stopped.try_recv().is_err());
 		let _ = fs::remove_dir_all(&dir);
@@ -1622,7 +1940,7 @@ mod test {
 			.listener
 			.set_read_timeout(Some(Duration::from_secs(5)))
 			.unwrap();
-		let (updates, _queue) = mpsc::channel();
+		let (updates, _queue) = updates(100);
 		// With room for one request to wait to be logged.
 		let (requests, _requests_queue) = request::channel(1);
 		let stats = Arc::new(Stats::default());
@@ -1667,7 +1985,7 @@ mod test {
 		let mut server = Server::new(config, dir.clone(), dir.clone());
 		let opened = server.open().unwrap();
 		opened.listener.set_read_timeout(timeout).unwrap();
-		let (updates, queue) = mpsc::channel();
+		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);
 		let mut listener = Listener {
 			name: String::from("tick"),
@@ -1705,7 +2023,7 @@ mod test {
 		assert_eq!(received(&peer).name(), "GET_PEERS");
 		assert_eq!(listener.peers.len(), 1);
 		// A new peer is handed to the thread that writes.
-		assert!(matches!(queue.try_recv(), Ok(Update::Peer(addr, _)) if addr == peer_addr));
+		assert!(matches!(&queue.now()[..], [Update::Peer(addr, _)] if *addr == peer_addr));
 
 		// Nothing more is sent until it has been quiet for a while. Then
 		// it is sent PING three times, and answers none of them. How long
@@ -1745,7 +2063,7 @@ mod test {
 			]
 		);
 		// And nothing more was handed to be written.
-		assert!(queue.try_recv().is_err());
+		assert_eq!(queue.now(), []);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

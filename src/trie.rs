@@ -24,7 +24,7 @@
 
 use crate::blake3::{self, Hasher};
 use crate::error::{Code, Error};
-use crate::store::{CELL_LEN, Cells, FIRST_CELL, Txn, cells_for, corrupt};
+use crate::store::{CELL_LEN, Cells, FIRST_CELL, Txn, cells_for, corrupt, run_cells};
 
 /// The longest key, in bytes.
 pub const MAX_KEY_LEN: usize = 1024;
@@ -354,7 +354,7 @@ impl Node {
 
 	/// Writes this node to new cells.
 	fn write(&self, txn: &mut Txn) -> Result<Root, Error> {
-		let cell = txn.alloc(self.cells());
+		let cell = txn.alloc(self.cells())?;
 		txn.write(cell, &self.encode())?;
 		Ok(Root {
 			cell,
@@ -383,7 +383,7 @@ fn write_leaf(
 	hash: Option<[u8; blake3::OUT_LEN]>,
 ) -> Result<Root, Error> {
 	let value = if value.len() > MAX_NEAR_LEN {
-		let cell = txn.alloc(cells_for(value.len()));
+		let cell = txn.alloc(cells_for(value.len()))?;
 		txn.write(cell, value)?;
 		Value::Far {
 			cell,
@@ -779,7 +779,8 @@ pub struct Verified {
 	/// How many keys it has.
 	pub keys: u64,
 	/// How many cells its nodes take, and the values that have cells of
-	/// their own.
+	/// their own: the cells of the runs that they are in, which for
+	/// what is long are a few more than it fills.
 	pub cells: u64,
 }
 
@@ -807,7 +808,7 @@ fn check<C: Cells>(
 	if node.hash() != ptr.hash {
 		return Err(corrupt());
 	}
-	verified.cells += node.cells();
+	verified.cells += run_cells(node.cells());
 	match node {
 		Node::Leaf { key, value } => {
 			if let Some((_, run)) = value.run() {
@@ -815,7 +816,7 @@ fn check<C: Cells>(
 				if blake3::hash(&value.load(cells)?) != hash {
 					return Err(corrupt());
 				}
-				verified.cells += run;
+				verified.cells += run_cells(run);
 			}
 			verified.keys += 1;
 			Ok((key.clone(), key))
@@ -869,7 +870,7 @@ mod test {
 	const T: &str = "test";
 
 	fn fresh(test: &str) -> (PathBuf, Store) {
-		let dir = std::env::temp_dir().join(test);
+		let dir = crate::testing::scratch(test);
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let store = Store::open(&dir.join("store")).unwrap();
@@ -1401,7 +1402,12 @@ mod test {
 		// length of the value: the values are counted apart.
 		let verified = store.verify().unwrap();
 		assert_eq!(verified.keys, 3);
-		let values = (far.len().div_ceil(CELL_LEN) + large.len().div_ceil(CELL_LEN)) as u64;
+		// Each in a run of its own, which is as many cells as the value
+		// needs or, for a long one, up to a quarter more.
+		let run = |value: &Vec<u8>| crate::store::run_cells(value.len().div_ceil(CELL_LEN) as u64);
+		let needed = (far.len().div_ceil(CELL_LEN) + large.len().div_ceil(CELL_LEN)) as u64;
+		let values = run(&far) + run(&large);
+		assert!(values >= needed && values <= needed + needed / 4);
 		assert!(verified.cells > values && verified.cells < values + 30);
 		let usage = store.usage();
 		assert_eq!(verified.cells + usage.free + usage.free_list, usage.cells);

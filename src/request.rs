@@ -359,7 +359,7 @@ mod test {
 	use std::net::SocketAddr;
 	use std::path::Path;
 	use std::time::{Duration, Instant};
-	use std::{env, fs, thread};
+	use std::{fs, thread};
 
 	fn request(thread: usize) -> Request {
 		let from: SocketAddr = "10.0.0.7:3737".parse().unwrap();
@@ -445,7 +445,7 @@ mod test {
 
 	#[test]
 	fn request_logged() {
-		let dir = env::temp_dir().join("request_logged");
+		let dir = crate::testing::scratch("request_logged");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("request.log");
@@ -482,7 +482,7 @@ mod test {
 
 	#[test]
 	fn request_dropped() {
-		let dir = env::temp_dir().join("request_dropped");
+		let dir = crate::testing::scratch("request_dropped");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("request.log");
@@ -557,7 +557,7 @@ mod test {
 	#[test]
 	fn request_log_made() {
 		// The log is there from the start, with no request yet to log.
-		let dir = env::temp_dir().join("request_log_made");
+		let dir = crate::testing::scratch("request_log_made");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("request.log");
@@ -598,7 +598,7 @@ mod test {
 		// A request log that cannot be written is told of, once, and the
 		// requests go on being taken. When it can be written again, that
 		// is told of too, with how many requests were not logged.
-		let dir = env::temp_dir().join("request_log_fails");
+		let dir = crate::testing::scratch("request_log_fails");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		// The directory of the log is not there.

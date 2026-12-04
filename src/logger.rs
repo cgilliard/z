@@ -328,11 +328,11 @@ mod test {
 	use crate::logger::{Config, Logger};
 	use std::fs::OpenOptions;
 	use std::io::Read;
-	use std::{env, fs, thread};
+	use std::{fs, thread};
 
 	#[test]
 	fn log_sync() {
-		let dir = env::temp_dir().join("log_sync");
+		let dir = crate::testing::scratch("log_sync");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("tmp.log");
@@ -393,7 +393,7 @@ mod test {
 
 	#[test]
 	fn log_simple() {
-		let dir = env::temp_dir().join("log_simple");
+		let dir = crate::testing::scratch("log_simple");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("tmp.log");
@@ -415,7 +415,7 @@ mod test {
 
 	#[test]
 	fn log_rotate() {
-		let dir = env::temp_dir().join("log_rotate");
+		let dir = crate::testing::scratch("log_rotate");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 

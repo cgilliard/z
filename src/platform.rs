@@ -201,8 +201,7 @@ mod test {
 
 	#[test]
 	fn platform_file_at() {
-		let name = format!("tabminer-platform-file-at-{}", std::process::id());
-		let dir = std::env::temp_dir().join(name);
+		let dir = crate::testing::scratch("platform_file_at");
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("file");
 		let file = OpenOptions::new()

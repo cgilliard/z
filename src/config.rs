@@ -561,9 +561,9 @@ mod test {
 	use crate::config::Usage;
 	use crate::config::{NodeConfig, VERSION, check_config, default_threads, help, version};
 	use std::ffi::OsString;
+	use std::fs;
 	use std::net::SocketAddr;
 	use std::path::{Path, PathBuf};
-	use std::{env, fs};
 
 	fn parse(args: &[&str]) -> Result<NodeConfig, Usage> {
 		NodeConfig::parse(args.iter().map(OsString::from))
@@ -651,7 +651,7 @@ mod test {
 
 	#[test]
 	fn check_logs_path() {
-		let dir = env::temp_dir().join("check_logs_path");
+		let dir = crate::testing::scratch("check_logs_path");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 
@@ -677,7 +677,7 @@ mod test {
 
 	#[test]
 	fn check_logs() {
-		let dir = env::temp_dir().join("check_logs");
+		let dir = crate::testing::scratch("check_logs");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 
@@ -805,7 +805,7 @@ mod test {
 	/// A file of configuration in a directory of its own, named for the
 	/// test, with `text` in it; and the argument that names the file.
 	fn config_file(test: &str, name: &str, text: &str) -> (PathBuf, String) {
-		let dir = env::temp_dir().join(test);
+		let dir = crate::testing::scratch(test);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join(name);
 		fs::write(&path, text).unwrap();
@@ -816,7 +816,7 @@ mod test {
 	#[test]
 	fn config_file_options() {
 		let test = "config_file_options";
-		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
 		let text = "\
 # The logs.
 --main-log /tmp/main.log
@@ -849,13 +849,13 @@ mod test {
 		assert_eq!(parse(&[&arg]).unwrap(), NodeConfig::default());
 		let (_, arg) = config_file(test, "comments.conf", "# one\n\n  # two\n");
 		assert_eq!(parse(&[&arg]).unwrap(), NodeConfig::default());
-		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
 	}
 
 	#[test]
 	fn config_file_overridden() {
 		let test = "config_file_overridden";
-		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
 		let (_, first) = config_file(
 			test,
 			"first.conf",
@@ -893,16 +893,16 @@ mod test {
 		let c = parse(&["--main-log", "@home.log", &first]).unwrap();
 		assert_eq!(c.main_log, Some(PathBuf::from("@home.log")));
 		assert_eq!(c.threads, 2);
-		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
 	}
 
 	#[test]
 	fn config_file_errors() {
 		let test = "config_file_errors";
-		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
 
 		// A file that is not there.
-		let missing = env::temp_dir().join(test).join("missing.conf");
+		let missing = crate::testing::scratch(test).join("missing.conf");
 		let r = parse(&[&format!("@{}", missing.display())]);
 		assert!(matches!(r, Err(Usage::ConfigFile(p, _)) if p == missing));
 		assert!(matches!(parse(&["@"]), Err(Usage::ConfigFile(..))));
@@ -945,7 +945,7 @@ mod test {
 		let (_, arg) = config_file(test, "wrong.conf", "--bogus\n");
 		assert!(matches!(parse(&[&arg, "--help"]), Err(Usage::Help)));
 		assert!(matches!(parse(&[&arg, "--nope"]), Err(Usage::UnknownArg(a)) if a == "--nope"));
-		let _ = fs::remove_dir_all(env::temp_dir().join(test));
+		let _ = fs::remove_dir_all(crate::testing::scratch(test));
 	}
 
 	#[test]
@@ -1144,7 +1144,7 @@ mod test {
 		));
 
 		// Those of a file, and then those of the command line.
-		let dir = env::temp_dir().join("config_peers");
+		let dir = crate::testing::scratch("config_peers");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let file = dir.join("node.conf");
@@ -1163,7 +1163,7 @@ mod test {
 		assert_eq!(c.data_path, Some(PathBuf::from("/data")));
 
 		// One that is given need not be there: it is made.
-		let dir = env::temp_dir().join("config_data_path");
+		let dir = crate::testing::scratch("config_data_path");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let mut c = NodeConfig::default();
