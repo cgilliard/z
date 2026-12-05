@@ -1416,7 +1416,25 @@ tested against that.
    The text's program is committed to with the rows and can be no
    greater than they are: true of any proof with a header's work in
    it, and the reason that only the whole of it is proven in a test.
-   Still to come: the block type.
+
+   **The header** ([`header`](../src/header.rs)) is the prototype's,
+   236 bytes, hashed in three in our domains: the rest (height, time,
+   what the block spends and makes, the state after, the miner's
+   bytes); what the work is done on (the id of the header before,
+   what the chain's proof states, the rest); and the id (that, the
+   nonce and the mix).
+
+   **The block type** ([`block`](../src/block.rs)) is the work's
+   tables and one row that holds them to a header: from what the
+   work was done on and the nonce, the seed; what was mixed from it;
+   the hash of that, which is the header's mix; and so the header's
+   id. Five compressions. The proof states the id and which pairs
+   the work picked among, and is of a header if that is its id and
+   those are the pairs of its height (`held`). A header with a false
+   mix has another id than the one stated. Proven and checked at the
+   chain's size, at the tests' parameters, in 8 s. What a block is
+   given and how many of some things it may have are rules over the
+   logic's ends, and are the root's (step 13).
 6. **Names**: outside a proof; their items; the names' type.
 7. **Policies**: outside a proof; their items.
 8. **The counts**: rows for each kind of thing, and the sizes of
@@ -1696,6 +1714,98 @@ section 6), and where the level begins (124, section 4).
     proof, and two programs for a node to know. One shape wants the
     signatures' table to state the empty set from a row that asks for
     no work. To be settled with the shapes of step 13.
+
+## 12a. A node before the proofs are whole
+
+**[decided]**: a node that can be run is built beside the proof
+system, and grows into it, in three stages. The first holds every
+block to the rules as they are outside a proof, and asks no proof of
+it. The second has each block carry its proof, proven whole, which a
+node checks. The third is the design of this document: the last
+header and one proof. Payments only, until the names and the policies
+are built.
+
+Built for the first stage, each a module with no clock, socket or
+file in it:
+
+- [`target`](../src/target.rs): targets of 256 bits, the result read
+  as a number whose first byte is the least (all of it: the prototype
+  left out the last byte, for its field's sake); the rule
+  `aserti3-2d`, held in a test to values reckoned apart from it; and
+  the work that a target stands for, `2^256 / (target + 1)`.
+- [`body`](../src/body.rs): a block's transactions as bytes, read
+  strictly, two million at the most. An input of a key of four
+  levels is 2,373 bytes, and an output 60.
+- [`chain`](../src/chain.rs): the headers that are taken, the blocks
+  that are applied, the outputs after the last. A header is held to
+  its height, its time (after the middle one of eleven, no more than
+  two hours ahead), its target by the mix that it claims, and then
+  its work. A body is its header's by being applied and coming to
+  what the header says it spends and makes, and to the state after:
+  no header is over the signatures, so one that does not is
+  forgotten and the header is none the worse. The chain of the most
+  work whose blocks all hold is kept to, and a branch that fails
+  part of the way is put back. What a block is given by its height
+  is the prototype's: 1,500 coins, then 500, then 7, 735,840,000 in
+  all. A block can be built and its nonce searched for with no
+  table, each try a header's work from the text.
+
+The chain is kept in the store's tables, a header under its height
+and id and a block's transactions under the id, and read from them
+when a node starts: the headers with no work done again, each block
+applied again. What the store has and is no header, or is another
+network's, is passed over, and transactions that do not hold are
+told of, to be taken out.
+
+The chain's messages ([`message`](../src/message.rs)) are five, over
+the one socket, each heard only from a peer that echoes a cookie:
+TIP, the last header of a node's chain; GET_HEADERS and HEADERS, the
+headers of that chain from a height, sixty-four to a request and
+four to a datagram; GET_PARTS and PART, a block's transactions in
+parts of 1,024 bytes, sixteen to a request, each part saying the
+hash and the length of the whole.
+
+What a node does about them ([`sync`](../src/sync.rs)) reads no
+clock and no socket, as the peers do not. A node that is told of a
+header that goes on from none it knows asks for the headers of that
+chain from its own height, and from further back (by 4, 16, 64) if
+the first does not go on from one of its own. What it wants of
+blocks follows from the headers that it knows: those on the way to
+the header of the most work. A few are asked for at once, each of
+one peer; what does not come is asked for again; and a block that
+fails some times, or that nobody sends, is spurned, with what is
+after it. In a test, nodes joined by a wire that loses one message
+in three still come to one chain.
+
+The node's threads have all of this ([`server`](../src/server.rs)).
+A thread that listens hands a message of the chain to the sync, if
+it is from a peer that echoes a cookie, and does what comes of it.
+What is to be kept goes to the thread that writes, in order and
+without fail, and is written at once, beside the peers' queue, which
+may lose what it holds. The tick asks again for what has not come.
+One thread mines, unless the node is told not to: it makes a block
+that pays what a block is given, searches for a nonce without
+holding the chain, and takes what it finds as any other block is
+taken. A node starts with the chain that its store has.
+
+A network is told by three options, as there is none yet but those
+made to try the node out: when it began (`--began`), how many zero
+bits its first target has (`--work-zeros`), and what mined blocks
+pay (`--mine-to`).
+
+Run as two processes on one machine, one mining and one not: 139
+blocks in half a minute at six zero bits, each taken by the other
+node within some milliseconds of being found; both stopped, each
+started again at that height from its store, and they went on
+together.
+
+A block is spurned for ten minutes and no longer: what is sent may
+be lost, and the peers that were asked may be the ones at fault. One
+that is sent and does not hold three times is spurned, as is one
+that eight peers in turn do not send.
+
+Still to come for the first stage: a pool, transactions between
+nodes, and a way to make and sign one.
 
 ## 13. The order to build in
 

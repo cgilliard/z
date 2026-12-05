@@ -761,8 +761,37 @@ impl Peers {
 					self.confirm(&mut outcome, from, None, Some(cookie), now, None);
 				}
 			}
+			// The messages of the chain are not for the peers to take
+			// ([`crate::sync`]).
+			Message::Tip { .. }
+			| Message::GetHeaders { .. }
+			| Message::Headers { .. }
+			| Message::GetParts { .. }
+			| Message::Part { .. } => {}
 		}
 		outcome
+	}
+
+	/// Whether a message of the chain that came from `from` at the time
+	/// `now`, with the echo `echo`, is to be heard: it is from a peer,
+	/// and the echo is a cookie that this node sent to that address not
+	/// long before.
+	pub fn hears(&self, from: &SocketAddr, echo: &Cookie, now: u64) -> bool {
+		let peer = self.state.lock().unwrap().live.contains_key(from);
+		peer && self.cookie_ok(from, echo, now)
+	}
+
+	/// The peers that a message of the chain can be sent to, each with
+	/// the last cookie that it gave this node: which is the echo of
+	/// such a message. In the order of their addresses.
+	pub fn reachable(&self) -> Vec<(SocketAddr, Cookie)> {
+		let state = self.state.lock().unwrap();
+		let live = state.live.iter();
+		let mut all: Vec<_> = live
+			.filter_map(|(addr, live)| Some((*addr, live.theirs?)))
+			.collect();
+		all.sort();
+		all
 	}
 
 	/// Notes on `outcome` that the node at `addr` has shown itself to be
@@ -2737,6 +2766,45 @@ mod test {
 			assert_eq!(a.tick(T + second * 1000).forgotten, []);
 		}
 		assert_eq!(a.known_len(), 1);
+	}
+
+	#[test]
+	fn peers_chain_messages() {
+		// A message of the chain is heard from a peer, with a cookie
+		// that this node gave its address not long before: and from no
+		// other, with no other.
+		let node = node(1);
+		let (peer, stranger) = (addr(2), addr(3));
+		answer_at(&node, peer, NOW);
+		let echo = cookie(&node, peer);
+		assert!(node.hears(&peer, &echo, NOW));
+		assert!(node.hears(&peer, &echo, NOW + COOKIE_WINDOW));
+		assert!(!node.hears(&peer, &echo, NOW + 2 * COOKIE_WINDOW));
+		assert!(!node.hears(&peer, &[9; 16], NOW));
+		assert!(!node.hears(&stranger, &cookie(&node, stranger), NOW));
+		assert!(!node.hears(&stranger, &echo, NOW));
+		// It can be sent to with the last cookie that it gave: which
+		// is none, of a peer that has only asked.
+		assert_eq!(node.reachable(), [(peer, [0; 16])]);
+		comes(&node, stranger, NOW);
+		assert_eq!(node.len(), 2);
+		assert_eq!(node.reachable().len(), 2);
+		// The chain's messages are nothing to the peers: nothing is
+		// sent, and nothing is other than it was.
+		let before = node.peers();
+		let tip = Message::Tip {
+			echo,
+			header: crate::header::Header::from_bytes(&[7; 236]),
+		};
+		let asked = Message::GetHeaders {
+			echo,
+			from: 1,
+			count: 4,
+		};
+		for message in [tip, asked] {
+			assert_eq!(node.handle(peer, message, NOW), Outcome::default());
+		}
+		assert_eq!(node.peers().len(), before.len());
 	}
 
 	#[test]

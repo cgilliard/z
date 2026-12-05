@@ -1,14 +1,20 @@
+use crate::body;
+use crate::chain::{self, Chain, Network};
 use crate::config::NodeConfig;
 use crate::display;
 use crate::error::{Code, Error};
 use crate::logger::{self, Config, Logger};
-use crate::message::{self, Id, Message};
+use crate::message::{self, Cookie, Id, Message};
+use crate::payment::{MEMO, Output, Transaction};
 use crate::peers::{self, Limits, Outcome, Peer, Peers};
 use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
+use crate::sync::{self, Keep, Sync};
+use crate::target::{Schedule, Target};
 use crate::time::{self, Moment};
+use crate::work::Params;
 use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, IsTerminal};
 use std::net::{SocketAddr, UdpSocket};
@@ -16,7 +22,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -30,6 +36,34 @@ const SPACER: &str = "----------------------------------------------------------
 /// The name of the file of the store, in the directory of the data.
 const STORE_FILE: &str = "store";
 
+/// What the first header of the node's network holds for its miner's
+/// bytes: there is one network yet, which is for trying the node out.
+const NETWORK: [u8; 32] = *b"tabminer: a network for trying..";
+
+/// How many nonces the miner tries before it looks whether the chain
+/// has another last block, and how long it searches for one block
+/// before it makes another, with a later time.
+const TRIES_AT_ONCE: u64 = 4;
+const MINE_FOR: Duration = Duration::from_secs(30);
+
+/// The chain, and what the node does about the chain's messages: which
+/// the threads of the node share, one at a time.
+pub(crate) struct Chained {
+	pub(crate) chain: Chain,
+	pub(crate) sync: Sync,
+	/// Whether the miner is to go on.
+	pub(crate) mining: bool,
+}
+
+/// The chain as the threads share it.
+type Shared = Arc<Mutex<Chained>>;
+
+/// The chain, with no other thread at it meanwhile. What a thread died
+/// with the lock of is as it was left.
+fn chained(shared: &Shared) -> MutexGuard<'_, Chained> {
+	shared.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// The node as a whole: what is started with a configuration and runs by it.
 pub struct Server {
 	config: NodeConfig,
@@ -40,6 +74,11 @@ pub struct Server {
 	/// The main log, once the server is started. The threads of the server
 	/// share it, each by a logger of its own.
 	main_log: Option<MainLog>,
+	/// The network that the node is of, if it is another than the
+	/// configuration says: a test's own.
+	network: Option<Network>,
+	/// The chain, once the server runs.
+	chain: OnceLock<Shared>,
 }
 
 /// The main log, as the server writes to it. What the node tells of
@@ -145,6 +184,8 @@ struct Opened {
 	/// are those the node is told of and those of the peers that the
 	/// store has from the last time it ran.
 	peers: Peers,
+	/// The chain, as the store has it.
+	chain: Chain,
 }
 
 /// What a server that runs gives back: where what a thread stopped with
@@ -239,6 +280,9 @@ struct Waiting {
 	dropped: u64,
 	/// How many there are that send.
 	senders: usize,
+	/// What is to be kept of the chain, in the order that it came: of
+	/// which nothing is left out, and nothing waits for its time.
+	kept: Vec<Keep>,
 }
 
 impl Pending {
@@ -286,6 +330,15 @@ impl Updates {
 	}
 }
 
+impl Updates {
+	/// Asks for `keep` to be done to what the store has of the chain:
+	/// after all that was asked before it, and without fail.
+	fn keep(&self, keep: Keep) {
+		self.0.waiting().kept.push(keep);
+		self.0.wake.notify_one();
+	}
+}
+
 impl Clone for Updates {
 	fn clone(&self) -> Self {
 		self.0.waiting().senders += 1;
@@ -310,9 +363,11 @@ impl Queue {
 	fn take(&self, from: Instant) -> Option<(Vec<Update>, u64)> {
 		let mut waiting = self.0.waiting();
 		loop {
-			let any = !waiting.by_addr.is_empty() || waiting.dropped > 0;
+			// What is of the chain does not wait for the time.
+			let chain = !waiting.kept.is_empty();
+			let any = !waiting.by_addr.is_empty() || waiting.dropped > 0 || chain;
 			let left = from.saturating_duration_since(Instant::now());
-			if any && (left.is_zero() || waiting.senders == 0) {
+			if any && (left.is_zero() || waiting.senders == 0 || chain) {
 				let taken = std::mem::take(&mut waiting.by_addr);
 				let dropped = std::mem::take(&mut waiting.dropped);
 				return Some((taken.into_values().collect(), dropped));
@@ -335,6 +390,11 @@ impl Queue {
 		}
 	}
 
+	/// What waits to be kept of the chain, in the order that it came.
+	fn kept(&self) -> Vec<Keep> {
+		std::mem::take(&mut self.0.waiting().kept)
+	}
+
 	/// What waits now, in the order of the addresses, without waiting
 	/// for more.
 	#[cfg(test)]
@@ -342,6 +402,25 @@ impl Queue {
 		let taken = std::mem::take(&mut self.0.waiting().by_addr);
 		taken.into_values().collect()
 	}
+}
+
+/// What is told of the chain that the store has, as the node starts.
+fn chain_line(loaded: &chain::Loaded) -> String {
+	let count = |count: usize| display::commas(count as u64);
+	let height = display::commas(u64::from(loaded.chain.height()));
+	let (headers, bodies) = (count(loaded.headers), count(loaded.bodies));
+	let mut told = format!(
+		"Chain is at height {}: {} headers and {} blocks kept",
+		height, headers, bodies
+	);
+	if loaded.strays > 0 || !loaded.bad.is_empty() {
+		let (strays, bad) = (count(loaded.strays), count(loaded.bad.len()));
+		told += &format!(
+			", {} not of this chain passed over, {} blocks that do not hold taken out",
+			strays, bad
+		);
+	}
+	told
 }
 
 /// What is told when there was no room for `count` of what was to be
@@ -361,7 +440,28 @@ impl Server {
 			logs_path,
 			data_path,
 			main_log: None,
+			network: None,
+			chain: OnceLock::new(),
 		}
+	}
+
+	/// The network that the node is of: as the configuration says, with
+	/// the chain's own work, a block every ten minutes, and a target
+	/// that is never more than the first.
+	fn network(&self) -> Network {
+		let first = Target::of_zeros(self.config.work_zeros);
+		self.network.unwrap_or(Network {
+			began: self.config.began,
+			named: NETWORK,
+			schedule: Schedule::main(first, first),
+			work: Params::MAIN,
+		})
+	}
+
+	/// The chain, once the server runs.
+	#[cfg(test)]
+	fn chain(&self) -> Option<Shared> {
+		self.chain.get().cloned()
 	}
 
 	/// Starts the node and runs it: opens the main log, the listener and
@@ -492,11 +592,27 @@ impl Server {
 			.map(message::canonical)
 			.collect();
 		peers.seed(&seeds);
+		// And the chain that the store has: what it has of it that
+		// does not hold is taken out.
+		let loaded = chain::load(&store, self.network())
+			.map_err(|err| main_log.failed(&of_store("Cannot read the chain from"), err))?;
+		if !loaded.bad.is_empty() {
+			let mut txn = store.begin();
+			let mut forgotten = Ok(());
+			for id in &loaded.bad {
+				forgotten = forgotten.and_then(|()| chain::forget_body(&mut txn, id));
+			}
+			forgotten
+				.and_then(|()| txn.commit())
+				.map_err(|err| main_log.failed(&of_store("Cannot write to"), err))?;
+		}
+		main_log.log_all(&chain_line(&loaded));
 		self.main_log = Some(main_log);
 		Ok(Opened {
 			listener,
 			store,
 			peers,
+			chain: loaded.chain,
 		})
 	}
 
@@ -515,8 +631,16 @@ impl Server {
 			listener,
 			store,
 			peers,
+			chain,
 		} = opened;
 		let (listener, peers) = (Arc::new(listener), Arc::new(peers));
+		let chain = Arc::new(Mutex::new(Chained {
+			chain,
+			sync: Sync::new(),
+			mining: !self.config.no_mine,
+		}));
+		// The first to run is the one that is kept.
+		let _ = self.chain.set(Arc::clone(&chain));
 		let (stopped, results) = mpsc::channel();
 		// No more wait to be written than the store is to have of peers,
 		// and as many again for those it is to have no longer.
@@ -589,6 +713,7 @@ impl Server {
 				// Each thread has a logger of its own to the main log.
 				main_log: log()?,
 				debug: self.config.debug,
+				chain: Some(Arc::clone(&chain)),
 			})
 		};
 		for thread in 0..self.config.threads {
@@ -604,6 +729,17 @@ impl Server {
 			keeper.keep_time();
 			Ok(())
 		})?;
+		// And one mines, unless the node is not to: what it mines pays
+		// the key that the configuration says, or with none, what
+		// nobody has the key of, which is the node's own id.
+		if !self.config.no_mine {
+			let to = self.config.mine_to.unwrap_or(*peers.id());
+			let miner = link(String::from("miner"), self.config.threads + 1)?;
+			start("miner", &stopped, log()?, move || {
+				miner.mine(to);
+				Ok(())
+			})?;
+		}
 		log()?.log_all("Server is ready!");
 		Ok((results, peers))
 	}
@@ -676,6 +812,13 @@ impl Server {
 			),
 			("data_path", quoted(&self.data_path)),
 			("no_mine", c.no_mine.to_string()),
+			(
+				"mine_to",
+				c.mine_to
+					.map_or(String::from("none"), |key| display::hex(&key)),
+			),
+			("began", display::commas(c.began)),
+			("work_zeros", display::commas(u64::from(c.work_zeros))),
 		]
 	}
 
@@ -786,6 +929,14 @@ fn write(
 				Update::Anchors(anchors) => peers::save_anchors(&mut txn, &anchors)?,
 			}
 		}
+		// And what is to be kept of the chain, with it.
+		for keep in updates.kept() {
+			match keep {
+				Keep::Header(header) => chain::save_header(&mut txn, &header)?,
+				Keep::Body(id, bytes) => chain::save_encoded(&mut txn, &id, &bytes)?,
+				Keep::Forget(id) => chain::forget_body(&mut txn, &id)?,
+			}
+		}
 		txn.commit()?;
 		from = Instant::now() + every;
 	}
@@ -831,6 +982,9 @@ struct Listener {
 	/// Whether each datagram that is received or sent is logged in the
 	/// main log, and so on the standard error.
 	debug: bool,
+	/// The chain: none, where a thread is made that has nothing to do
+	/// with it.
+	chain: Option<Shared>,
 }
 
 impl Listener {
@@ -885,8 +1039,163 @@ impl Listener {
 		};
 		request.kind = Ok(message.name());
 		self.log_debug(|| format!("{} from {}", message.name(), from));
-		let outcome = self.peers.handle(from, message, time::now());
+		let now = time::now();
+		// A message of the chain is heard from a peer that echoes a
+		// cookie, and from no other: and is the chain's to take.
+		if let Some(echo) = message.chain_echo().copied() {
+			let heard = self.peers.hears(&from, &echo, now);
+			let Some(shared) = self.chain.clone().filter(|_| heard) else {
+				self.log_debug(|| format!("{} from {} not heard", message.name(), from));
+				return;
+			};
+			let reachable = self.peers.reachable();
+			let outcome = {
+				let mut guard = chained(&shared);
+				let Chained { chain, sync, .. } = &mut *guard;
+				sync.handle(chain, &reachable, from, message, now)
+			};
+			self.follow(Some(request), outcome, &reachable, now);
+			return;
+		}
+		let outcome = self.peers.handle(from, message, now);
 		self.act(request, outcome);
+	}
+
+	/// Does what `outcome` says is to be done about the chain: what is
+	/// to be kept is handed to the thread that writes, what is to be
+	/// sent is sent, and noted on `request` if it was sent on account
+	/// of one, and if the chain that is kept to is another than it
+	/// was, the peers are told of it. `reachable` are the peers that
+	/// can be told.
+	fn follow(
+		&mut self,
+		mut request: Option<&mut Request>,
+		outcome: sync::Outcome,
+		reachable: &[(SocketAddr, Cookie)],
+		now: u64,
+	) {
+		for keep in outcome.keep {
+			self.updates.keep(keep);
+		}
+		for (to, message) in &outcome.send {
+			let sent = self.send(*to, message);
+			if let (Some(bytes), Some(request)) = (sent, request.as_deref_mut()) {
+				request.replied(message.name(), bytes);
+			}
+		}
+		if outcome.moved {
+			self.moved(reachable, now);
+		}
+	}
+
+	/// Tells `reachable` of the last block of the chain, which is
+	/// another than it was, and tells of it in the main log.
+	fn moved(&mut self, reachable: &[(SocketAddr, Cookie)], now: u64) {
+		let Some(shared) = self.chain.clone() else {
+			return;
+		};
+		let (send, height, id) = {
+			let mut guard = chained(&shared);
+			let Chained { chain, sync, .. } = &mut *guard;
+			(
+				sync.announce(chain, reachable, now),
+				chain.height(),
+				chain.best(),
+			)
+		};
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+		let height = display::commas(u64::from(height));
+		let told = format!(
+			"Chain is at height {}: block {}",
+			height,
+			display::hex(&id[..8])
+		);
+		self.main_log.log(&told);
+	}
+
+	/// What the thread that mines does, for ever, while the node is to
+	/// mine: makes a block after the last of the chain, which pays what
+	/// a block is given to the key whose hash is `to`, and searches for
+	/// a nonce that meets its target. It holds the chain only to make
+	/// the block and to look whether the chain has moved on, and not
+	/// while it searches. A block that it finds is taken as any other
+	/// is, kept, and told of.
+	fn mine(mut self, to: [u8; 32]) {
+		let Some(shared) = self.chain.clone() else {
+			return;
+		};
+		let mut number = 0u64;
+		loop {
+			// A thread of the node does not end: while it is not to
+			// mine, it waits.
+			if !chained(&shared).mining {
+				thread::sleep(Duration::from_millis(100));
+				continue;
+			}
+			let made = {
+				let guard = chained(&shared);
+				let chain = &guard.chain;
+				let given = chain::subsidy(chain.height() + 1);
+				let reward = Transaction {
+					inputs: Vec::new(),
+					outputs: vec![Output {
+						key: to,
+						amount: given,
+						memo: [0; MEMO],
+					}],
+				};
+				let body = Some(reward).filter(|_| given > 0).into_iter().collect();
+				let block = chain.build(body, time::now() / 1000, [0; 32]).ok();
+				let target = chain.target_after(&chain.best());
+				block
+					.zip(target)
+					.map(|(block, target)| (block, target, chain.network().work))
+			};
+			let Some((mut block, target, work)) = made else {
+				thread::sleep(Duration::from_secs(1));
+				continue;
+			};
+			// Until a nonce is found, or the chain has another last
+			// block, or the block has been searched for long enough
+			// that one with a later time is made.
+			let since = Instant::now();
+			let found = loop {
+				let found = chain::search(&work, &target, &mut block.header, number, TRIES_AT_ONCE);
+				number = number.wrapping_add(TRIES_AT_ONCE);
+				let guard = chained(&shared);
+				let on = guard.mining && guard.chain.best() == block.header.before;
+				if found || !on || since.elapsed() >= MINE_FOR {
+					break found && on;
+				}
+			};
+			if !found {
+				continue;
+			}
+			let now = time::now();
+			let taken = {
+				let chain = &mut chained(&shared).chain;
+				let header = chain.take_header(&block.header, now / 1000);
+				header.and_then(|id| Ok((id, chain.take_body(&id, block.body.clone())?)))
+			};
+			match taken {
+				Ok((id, moved)) => {
+					self.updates.keep(Keep::Header(block.header));
+					self.updates.keep(Keep::Body(id, body::encode(&block.body)));
+					let height = display::commas(u64::from(block.header.height));
+					let told = format!("Mined block {}: {}", height, display::hex(&id[..8]));
+					self.main_log.log(&told);
+					if moved {
+						self.moved(&self.peers.reachable(), now);
+					}
+				}
+				Err(invalid) => {
+					let told = format!("A block that was mined was not taken: {:?}", invalid);
+					self.main_log.log(&told);
+				}
+			}
+		}
 	}
 
 	/// Does what `outcome` says is to be done about the message that
@@ -998,6 +1307,18 @@ impl Listener {
 			let told = format!("Could not refresh the random generator: {}", e);
 			self.main_log.log(&told);
 		}
+		// The chain: the peers are told of it now and then, what was
+		// asked of them and has not come is asked for again, and the
+		// blocks that are wanted are asked for.
+		if let Some(shared) = self.chain.clone() {
+			let reachable = self.peers.reachable();
+			let outcome = {
+				let mut guard = chained(&shared);
+				let Chained { chain, sync, .. } = &mut *guard;
+				sync.tick(chain, &reachable, now)
+			};
+			self.follow(None, outcome, &reachable, now);
+		}
 		// What else is to be done every so often goes here.
 	}
 
@@ -1013,26 +1334,33 @@ impl Listener {
 
 #[cfg(test)]
 mod test {
+	use crate::body;
+	use crate::chain::{self, Chain, Network};
 	use crate::config::NodeConfig;
 	use crate::display;
 	use crate::error::{Code, Error};
 	use crate::logger::Config;
 	use crate::message::Message;
+	use crate::payment::{MEMO, Output, Transaction};
 	use crate::peers::{self, Outcome, Peer, Peers};
 	use crate::request::{self, Request};
 	use crate::server::{
-		Listener, MainLog, Server, Update, came, coloured, painted, start, store_full_line,
-		updates, write,
+		Chained, Listener, MainLog, Server, Update, came, chained, coloured, painted, start,
+		store_full_line, updates, write,
 	};
 	use crate::stats::Stats;
 	use crate::store::Store;
+	use crate::sync::{Keep, Sync};
+	use crate::target::{Schedule, Target};
+	use crate::time;
+	use crate::work::Params;
 	use std::fs;
 	use std::io::ErrorKind;
 	use std::net::{SocketAddr, UdpSocket};
 	use std::path::{Path, PathBuf};
-	use std::sync::Arc;
 	use std::sync::atomic::Ordering;
 	use std::sync::mpsc;
+	use std::sync::{Arc, Mutex};
 	use std::thread::{self, sleep};
 	use std::time::{Duration, Instant};
 
@@ -1064,6 +1392,8 @@ mod test {
 		config.max_peers_per_host = 8;
 		// What is to be put in the store is, without waiting.
 		config.peer_store_interval = 0;
+		// The nodes of the tests do not mine, but those that say so.
+		config.no_mine = true;
 		config
 	}
 
@@ -1138,7 +1468,13 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 29);
+		assert_eq!(lines.len(), 33);
+		// The chain that the store has is told of last: none yet.
+		assert!(
+			lines[32].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
+			"{}",
+			s
+		);
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
 		assert_eq!(
@@ -1157,7 +1493,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[28], "-".repeat(100));
+		assert_eq!(lines[31], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -1392,6 +1728,7 @@ mod test {
 			peers: Arc::new(opened.peers),
 			updates,
 			main_log: server.main_log.take().unwrap(),
+			chain: None,
 			debug: false,
 		};
 		let hello = Message::Hello {
@@ -1568,6 +1905,7 @@ mod test {
 			peers: Arc::new(opened.peers),
 			updates,
 			main_log: server.main_log.take().unwrap(),
+			chain: None,
 			debug: false,
 		};
 		(listener, queue)
@@ -1828,9 +2166,10 @@ mod test {
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
 		assert!(lines[27].contains("] no_mine: "), "{}", s);
+		assert!(lines[30].contains("] work_zeros: "), "{}", s);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[28], both[0]);
-		assert_eq!(lines[29], both[1]);
+		assert_eq!(lines[31], both[0]);
+		assert_eq!(lines[32], both[1]);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -1846,7 +2185,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[30], "-".repeat(100));
+		assert_eq!(lines[33], "-".repeat(100));
 		assert!(!s.contains("] debug:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -2124,6 +2463,7 @@ mod test {
 			peers: Arc::new(opened.peers),
 			updates,
 			main_log: server.main_log.take().unwrap(),
+			chain: None,
 			debug: false,
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -2167,6 +2507,7 @@ mod test {
 			peers: Arc::new(opened.peers),
 			updates,
 			main_log: server.main_log.take().unwrap(),
+			chain: None,
 			debug: false,
 		};
 		let mut datagram = [0u8; 100];
@@ -2524,6 +2865,292 @@ mod test {
 		assert!(has("] known_peers:           4"));
 		assert!(has("] max_live_peers:        3"));
 		assert!(has("] max_stored_peers:      4"));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A network for the tests, which began at `began`: its work is
+	/// quick, and each block is twice the work of the one before, so
+	/// that a node that mines is soon slow to find another.
+	fn network(began: u64) -> Network {
+		let first = Target::of_zeros(4);
+		Network {
+			began,
+			named: [7; 32],
+			schedule: Schedule {
+				spacing: 600,
+				half_life: 600,
+				first,
+				most: first,
+			},
+			work: Params {
+				steps: 2,
+				reads: 2,
+				log_items: 6,
+				log_most: 8,
+				epoch: 10,
+			},
+		}
+	}
+
+	/// A node of `network` that runs with its logs and its store in
+	/// `dir`, makes itself known to `seeds`, and mines if `mine` is
+	/// set.
+	fn chain_node(
+		dir: &Path,
+		seeds: &[SocketAddr],
+		network: Network,
+		mine: bool,
+	) -> (Server, Running, SocketAddr) {
+		fs::create_dir_all(dir).unwrap();
+		let mut config = local();
+		config.peers = seeds.to_vec();
+		config.no_mine = !mine;
+		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		let (stopped, peers) = server.run(opened).unwrap();
+		(server, Running { stopped, peers }, addr)
+	}
+
+	/// Waits until `done` is true, and for no more than half a minute:
+	/// for what takes nodes some seconds to come to.
+	fn wait_long(done: impl Fn() -> bool) -> bool {
+		let deadline = Instant::now() + Duration::from_secs(30);
+		while !done() && Instant::now() < deadline {
+			sleep(Duration::from_millis(10));
+		}
+		done()
+	}
+
+	/// The height of the chain of `server`, and the id of its block at
+	/// the height `height`.
+	fn height(server: &Server) -> u32 {
+		chained(&server.chain().unwrap()).chain.height()
+	}
+
+	fn block_at(server: &Server, height: u32) -> Option<[u8; 32]> {
+		chained(&server.chain().unwrap()).chain.at(height)
+	}
+
+	#[test]
+	fn server_chain() {
+		// One node mines, and another that is told of it comes to its
+		// chain: over their sockets, each with its threads.
+		let dir = fresh("server_chain");
+		let network = network(time::now() / 1000);
+		let (miner, _mining, addr) = chain_node(&dir.join("miner"), &[], network, true);
+		assert!(wait_long(|| height(&miner) >= 6));
+		let (follower, following, _) = chain_node(&dir.join("follower"), &[addr], network, false);
+		assert!(wait_long(|| following.peers.len() == 1));
+		let same = |at: u32| {
+			block_at(&follower, at).is_some() && block_at(&follower, at) == block_at(&miner, at)
+		};
+		assert!(wait_long(|| same(6)));
+		// With the miner at rest, they keep to one chain, to its last
+		// block.
+		chained(&miner.chain().unwrap()).mining = false;
+		assert!(wait_long(
+			|| height(&follower) == height(&miner) && same(height(&miner))
+		));
+		// Each tells in its main log of what it did.
+		let log = |name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap();
+		let told = log("miner");
+		assert!(told.contains("] Mined block 1: "), "{}", told);
+		assert!(told.contains("] Chain is at height 6: block "), "{}", told);
+		// The follower tells of each time that its chain is another:
+		// which is not at every height, as blocks that wait for one
+		// before them are applied with it.
+		let last = format!("] Chain is at height {}: block ", height(&miner));
+		assert!(wait_long(|| log("follower").contains(&last)));
+		// And the follower did not mine: nor is its chain its own.
+		assert!(!log("follower").contains("Mined block"));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A block after the last of `chain`, which pays what it is given
+	/// to a key of the tests, with its work done: taken into `chain`.
+	fn grown(chain: &mut Chain, time: u64) -> chain::Block {
+		let reward = Transaction {
+			inputs: Vec::new(),
+			outputs: vec![Output {
+				key: [1; 32],
+				amount: chain::subsidy(chain.height() + 1),
+				memo: [0; MEMO],
+			}],
+		};
+		let mut block = chain.build(vec![reward], time, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain.take_header(&block.header, time).unwrap();
+		assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
+		block
+	}
+
+	#[test]
+	fn server_chain_kept() {
+		// What is to be kept of the chain is put in the store by the
+		// thread that writes, in the order that it was asked, and at
+		// once: and a node that starts with that store has the chain.
+		let dir = fresh("server_chain_kept");
+		let path = dir.join("store");
+		let began = time::now() / 1000;
+		let network = network(began);
+		let mut chain = Chain::new(network);
+		let blocks: Vec<chain::Block> = (0..3).map(|_| grown(&mut chain, began)).collect();
+		let store = Store::open(&path).unwrap();
+		let (updates, queue) = updates(100);
+		// It does not wait for the time that the peers are written at.
+		let writer = thread::spawn(move || {
+			write(store, queue, Duration::from_secs(3600), |told| {
+				panic!("{}", told)
+			})
+		});
+		for block in &blocks {
+			updates.keep(Keep::Header(block.header));
+			updates.keep(Keep::Body(block.header.id(), body::encode(&block.body)));
+		}
+		// The last block's transactions are kept, and then are not.
+		updates.keep(Keep::Forget(blocks[2].header.id()));
+		drop(updates);
+		writer.join().unwrap().unwrap();
+		// And with them, transactions that are not the second block's:
+		// which are taken out when the node starts.
+		let mut store = Store::open(&path).unwrap();
+		let loaded = chain::load(&store, network).unwrap();
+		assert_eq!(
+			(loaded.headers, loaded.bodies, loaded.chain.height()),
+			(3, 2, 2)
+		);
+		let mut txn = store.begin();
+		let other = Transaction {
+			inputs: Vec::new(),
+			outputs: vec![Output {
+				key: [2; 32],
+				amount: chain::subsidy(2),
+				memo: [0; MEMO],
+			}],
+		};
+		chain::save_body(&mut txn, &blocks[1].header.id(), &[other]).unwrap();
+		txn.commit().unwrap();
+		drop(store);
+
+		let mut config = local();
+		config.listener = "127.0.0.1:0".parse().unwrap();
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		assert_eq!(opened.chain.height(), 1);
+		assert_eq!(opened.chain.best(), blocks[0].header.id());
+		let told = fs::read_to_string(dir.join("main.log")).unwrap();
+		let line = "] Chain is at height 1: 3 headers and 1 blocks kept, 0 not of this chain passed over, 1 blocks that do not hold taken out";
+		assert!(told.lines().last().unwrap().ends_with(line), "{}", told);
+		// What did not hold is in the store no longer.
+		let loaded = chain::load(&opened.store, network).unwrap();
+		assert!(loaded.bad.is_empty());
+		// A node of another network has none of it.
+		drop(opened);
+		let mut elsewhere = Server::new(local(), dir.clone(), dir.clone());
+		let opened = elsewhere.open().unwrap();
+		assert_eq!(opened.chain.height(), 0);
+		let told = fs::read_to_string(dir.join("main.log")).unwrap();
+		let line = "] Chain is at height 0: 0 headers and 0 blocks kept, 3 not of this chain passed over, 0 blocks that do not hold taken out";
+		assert!(told.lines().last().unwrap().ends_with(line), "{}", told);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_chain_unheard() {
+		// A message of the chain is heard from a peer that echoes a
+		// cookie of this node, and from nobody else: and by a thread
+		// that has the chain.
+		let dir = fresh("server_chain_unheard");
+		let began = time::now() / 1000;
+		let network = network(began);
+		let mut theirs = Chain::new(network);
+		let block = grown(&mut theirs, began);
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let shared = Arc::new(Mutex::new(Chained {
+			chain: opened.chain,
+			sync: Sync::new(),
+			mining: false,
+		}));
+		let (updates, queue) = updates(100);
+		let (requests, _requests_queue) = request::channel(100);
+		let mut listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: server.main_log.take().unwrap(),
+			chain: Some(Arc::clone(&shared)),
+			debug: false,
+		};
+		// What stands for a node: a socket of this machine.
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender
+			.set_read_timeout(Some(Duration::from_secs(5)))
+			.unwrap();
+		let from = sender.local_addr().unwrap();
+		let received = || {
+			let mut datagram = [0u8; 1500];
+			let (len, _) = sender.recv_from(&mut datagram).unwrap();
+			Message::decode(&datagram[..len]).unwrap()
+		};
+		let tip = |echo| {
+			let tip = Message::Tip {
+				echo,
+				header: block.header,
+			};
+			tip.encode()
+		};
+		let known = || chained(&shared).chain.header(&block.header.id()).is_some();
+		// From one that is no peer.
+		let mut request = Request::new(0, from, 0);
+		listener.take(&mut request, &tip([0; 16]));
+		assert!(!known());
+		assert_eq!(request.kind, Ok("TIP"));
+		// From a peer, with an echo that is no cookie of this node.
+		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [5; 16],
+		};
+		listener.take(&mut Request::new(0, from, 0), &ack.encode());
+		assert_eq!(listener.peers.len(), 1);
+		// It asks the peer for its peers, with a cookie for it.
+		let Message::GetPeers { cookie, echo, .. } = received() else {
+			panic!("not a GET_PEERS");
+		};
+		assert_eq!(echo, [5; 16]);
+		listener.take(&mut Request::new(0, from, 0), &tip([0; 16]));
+		assert!(!known());
+		// Nor does a thread that has not the chain hear it, whatever
+		// the echo.
+		let held = listener.chain.take();
+		listener.take(&mut Request::new(0, from, 0), &tip(cookie));
+		assert!(!known() && queue.kept().is_empty());
+		listener.chain = held;
+		// And with one that is: the header is taken, to be kept, and
+		// its block is asked for, with the peer's own cookie.
+		let mut request = Request::new(0, from, 0);
+		listener.take(&mut request, &tip(cookie));
+		assert!(known());
+		assert_eq!(queue.kept(), [Keep::Header(block.header)]);
+		let asked = received();
+		let id = block.header.id();
+		assert!(
+			matches!(asked, Message::GetParts { echo: [5, ..], id: of, from: 0, .. } if of == id)
+		);
+		assert_eq!(request.sent[0].kind, Some("GET_PARTS"));
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

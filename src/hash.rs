@@ -100,6 +100,23 @@ pub enum Domain {
 	/// What is held against a target: the mix's hash, and what the
 	/// work began from.
 	WorkResult = 29,
+	/// A header's id: what its work was done on, its nonce and its
+	/// mix. It is what the header after names.
+	Header = 30,
+	/// What a header's work is done on: the id of the header before,
+	/// what the chain's proof states, and the hash of the rest.
+	HeaderWork = 31,
+	/// The rest of a header: what the proofs hold to and do not read.
+	HeaderRest = 32,
+	/// What a header says its block does: the hash of all that it
+	/// spends, and of all that it makes.
+	Body = 33,
+	/// What a header says the state is after its block: the root of
+	/// the outputs, and of the names.
+	State = 34,
+	/// The bytes of a block's transactions, as they are sent in parts:
+	/// by which the parts are known for parts of one thing.
+	Parts = 35,
 }
 
 impl Domain {

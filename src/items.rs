@@ -45,7 +45,7 @@
 //! for a row it is given the words in that order. So whoever makes a
 //! row says what each named thing is, and not where it lies.
 
-use crate::ask::{CHANGE, CLIMB, COMPRESSION, LOGIC, Lists, OUTPUTS, Part, STATED};
+use crate::ask::{CHANGE, CLIMB, COMPRESSION, LOGIC, Lists, MIXED, OUTPUTS, Part, STATED};
 use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
 use crate::climb::Ways;
@@ -266,6 +266,9 @@ pub enum Kind {
 	/// is done to the tree of outputs.
 	LogicEnds,
 	OutputsEnds,
+	/// The work of the header before a block's: what it was mixed to,
+	/// and so the header's id.
+	Worked,
 }
 
 /// The head of a transaction. Nothing of the transaction before is
@@ -653,6 +656,59 @@ fn ends<C: Ctx>(n: &mut Named<C>, thread: u32, count: usize) {
 		.push(std::iter::once(head).chain(hashes).collect());
 }
 
+/// The work of a header ([`crate::work`]), in one row: from what the
+/// work was done on and the nonce, the seed; what was mixed from that
+/// seed, which the mixing's table says ([`crate::worked`]); the hash
+/// of that, which is the mix that a header holds; and so the header's
+/// id. The table states the id, and which pairs of items the work
+/// picked among: it is asked for them by itself, once, as its public
+/// values. So a header of that id was worked as the work is done, if
+/// those are the pairs that a header of its height picks among: which
+/// is for whoever takes the proof to see, as whether the work meets
+/// its target is.
+fn work<C: Ctx>(n: &mut Named<C>) {
+	let four = |words: &[C::V]| -> [Part<C::V>; 4] {
+		std::array::from_fn(|at| words[4 * at..][..4].to_vec())
+	};
+	let on = n.free("work", 8);
+	let nonce = n.free("nonce", 8);
+	let block = four(&[on, nonce].concat());
+	let from = n.domain(Domain::WorkSeed);
+	let seed = n.hash("seed", 64, WHOLE, from, block.clone());
+	// What was mixed from that seed, among which pairs.
+	let kind = n.gated(MIXED);
+	let mask = n.free("mask", 1).swap_remove(0);
+	let mix = n.free("mix", 32);
+	let rest = halves(&seed)
+		.into_iter()
+		.chain(mix.chunks(4).map(|part| part.to_vec()));
+	n.lists
+		.receives
+		.push([vec![kind, mask.clone()]].into_iter().chain(rest).collect());
+	// The mix that the header holds, and the header's id.
+	let from = n.domain(Domain::WorkMix);
+	let half = n.hash("mixed half", 64, FIRST, from, four(&mix[..16]));
+	let mixed = n.hash("mixed", 64, LAST, halves(&half), four(&mix[16..]));
+	let from = n.domain(Domain::Header);
+	let half = n.hash("id half", 64, FIRST, from, block);
+	let [low, high] = halves(&mixed);
+	let id = n.hash(
+		"id",
+		32,
+		LAST,
+		halves(&half),
+		[low, high, Vec::new(), Vec::new()],
+	);
+	let head = vec![n.gated(STATED), n.gated(MIXED)];
+	n.lists.receives.push(
+		[head]
+			.into_iter()
+			.chain(halves(&id))
+			.chain([vec![mask]])
+			.collect(),
+	);
+}
+
 /// A row of the kind `kind`, written once.
 fn written<C: Ctx>(kind: Kind, n: &mut Named<C>) {
 	match kind {
@@ -662,6 +718,7 @@ fn written<C: Ctx>(kind: Kind, n: &mut Named<C>) {
 		Kind::Done => done(n),
 		Kind::LogicEnds => ends(n, LOGIC, WORDS),
 		Kind::OutputsEnds => ends(n, OUTPUTS, outputs::WORDS),
+		Kind::Worked => work(n),
 	}
 }
 
@@ -689,6 +746,17 @@ impl Item {
 			_ => None,
 		};
 		let mut public = 0;
+		if kind == Kind::Worked {
+			// The work states a header's id, and the pairs.
+			let head = Sum::constant(F(u128::from(STATED) | u128::from(MIXED) << 32));
+			let id = [0, 4].map(|at| Sum::of(Source::Public, at, 4));
+			let list = [head]
+				.into_iter()
+				.chain(id)
+				.chain([Sum::of(Source::Public, 8, 1)]);
+			symbolic.send_public(list.collect());
+			public = 9;
+		}
 		if let Some(thread) = thread {
 			let head = Sum::constant(F(u128::from(STATED) | u128::from(thread) << 32));
 			let hashes = (0..4).map(|at| Sum::of(Source::Public, 4 * at, 4));
@@ -949,6 +1017,39 @@ impl Logic {
 		self.registers = after;
 		Ok(leaf)
 	}
+}
+
+/// The row of the work that was done on `work` with the nonce `nonce`
+/// among the pairs that `mask` leaves, and was mixed to `mix`: and what
+/// the table then states, as its public values, which is the id of the
+/// header whose work that is, and the mask. The compressions that the
+/// row asks for are put with `asked`.
+pub fn worked(
+	work: &Digest,
+	nonce: &Digest,
+	mask: u32,
+	mix: &[u32],
+	asked: &mut Compressions,
+) -> (Values, Vec<u32>) {
+	let mut values = Values::new();
+	values.insert("on", vec![!0]);
+	values.insert("work", words(work));
+	values.insert("nonce", words(nonce));
+	values.insert("mask", vec![mask]);
+	values.insert("mix", mix.to_vec());
+	let seed = asked.hash(Domain::WorkSeed, &[&work[..], nonce].concat());
+	values.insert("seed", words(&seed));
+	let bytes: Vec<u8> = mix.iter().flat_map(|word| word.to_le_bytes()).collect();
+	let from = asked.len();
+	let mixed = asked.hash(Domain::WorkMix, &bytes);
+	values.insert("mixed half", asked.given(from).to_vec());
+	values.insert("mixed", words(&mixed));
+	let from = asked.len();
+	let id = asked.hash(Domain::Header, &[&work[..], nonce, &mixed].concat());
+	values.insert("id half", asked.given(from).to_vec());
+	values.insert("id", words(&id));
+	let public = words(&id).into_iter().chain([mask]).collect();
+	(values, public)
 }
 
 /// The row of the ends of a thread that runs from the registers whose

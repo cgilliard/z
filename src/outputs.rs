@@ -179,6 +179,22 @@ impl Outputs {
 		self.records.get(&position)
 	}
 
+	/// Takes back a block that was applied: the outputs that it spent,
+	/// `taken`, are there again, each at its position, and those that
+	/// it made are not, so that the next position is `next` as it was
+	/// before the block.
+	pub fn undo(&mut self, taken: &[(u64, Record)], next: u64) {
+		for position in next..self.next {
+			self.tree.put(u128::from(position), EMPTY);
+			self.records.remove(&position);
+		}
+		self.next = next;
+		for (position, record) in taken {
+			self.tree.put(u128::from(*position), record.leaf());
+			self.records.insert(*position, *record);
+		}
+	}
+
 	/// The hashes beside the way up from `position`.
 	pub fn beside(&self, position: u64) -> Vec<Digest> {
 		self.tree.beside(u128::from(position))

@@ -212,6 +212,22 @@ pub fn ended(mix: &[u32; MIX], seed: &[u32; 8]) -> Worked {
 	Worked { mix, result }
 }
 
+/// The id of the header whose work was done on `on` with the nonce
+/// `nonce`, and mixed to `mix` ([`crate::header`]): its own mix is the
+/// hash of that.
+pub fn ended_id(on: &Digest, nonce: &Digest, mix: &[u32; MIX]) -> Digest {
+	let mixed = hash_in(Domain::WorkMix, &[&bytes(mix)]);
+	hash_in(Domain::Header, &[on, nonce, &mixed])
+}
+
+/// The result that the work of a header would have, if the mix that
+/// the header holds, `mix`, were what its work came to: two hashes,
+/// and no work. A header whose result by this does not meet its
+/// target is not worth doing the work again for.
+pub fn claimed(on: &Digest, nonce: &Digest, mix: &Digest) -> Digest {
+	hash_in(Domain::WorkResult, &[mix, &bytes(&seed(on, nonce))])
+}
+
 /// The mix that work comes to from `seed`, with `reads` reads among
 /// the pairs that `mask` leaves, when `item` gives each item by its
 /// number: from a table, or from the text.
@@ -257,8 +273,9 @@ pub fn checked(
 mod test {
 	use crate::hash::{Domain, hash_in, hash_numbered};
 	use crate::work::{
-		Item, MIX, PRIME, Params, TEXT, WINDOW, WINDOWS, begins, begun, bytes, checked, ended,
-		first, fnv, item, mixed, mixing, picked, picks, seed, step, window, window_bytes, work,
+		Item, MIX, PRIME, Params, TEXT, WINDOW, WINDOWS, begins, begun, bytes, checked, claimed,
+		ended, first, fnv, item, mixed, mixing, picked, picks, seed, step, window, window_bytes,
+		work,
 	};
 
 	/// Work that is quick: few steps, few reads, a small table.
@@ -405,6 +422,10 @@ mod test {
 			Some(worked.result)
 		);
 		assert_eq!(checked(&SMALL, 3, &header, &nonce, &[0; 32]), None);
+		// What a mix is claimed to come to is what it does, with no
+		// work done.
+		assert_eq!(claimed(&header, &nonce, &worked.mix), worked.result);
+		assert_ne!(claimed(&header, &nonce, &[0; 32]), worked.result);
 	}
 
 	#[test]

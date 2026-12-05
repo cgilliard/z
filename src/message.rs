@@ -18,6 +18,20 @@
 //!   PING (5)          PONG (6)
 //!   6  cookie  16     6  echo    16
 //!  22  echo    16    22  cookie  16
+//!
+//!   TIP (7)           GET_HEADERS (8)    HEADERS (9)
+//!   6  echo    16     6  echo    16      6  echo    16
+//!  22  header 236    22  from     4     22  from     4
+//!                    26  count    1     26  count    1
+//!                                       27  headers 236 each
+//!
+//!   GET_PARTS (10)    PART (11)
+//!   6  echo    16     6  echo    16
+//!  22  id      32    22  id      32
+//!  54  from     2    54  hash    32
+//!  56  count    1    86  length   4
+//!                    90  index    2
+//!                    92  bytes, 1,024 or what is left
 //! ```
 //!
 //! An address is the sixteen bytes of an IPv6 address, which an IPv4 one
@@ -48,7 +62,32 @@
 //! last cookie that the peer gave the node, in a PONG or a HELLO_ACK: by
 //! it the peer knows that the PING is from the node, and has no need to
 //! send one of its own to know that the node is still there.
+//!
+//! # The chain
+//!
+//! The messages of the chain ([`crate::sync`]) are between peers. Each
+//! has for its echo the last cookie that the node it is sent to gave
+//! the one that sends it, and is not heard without: so a node is not
+//! made to send headers or blocks to an address that did not ask.
+//!
+//! TIP tells of the last header of the chain that a node keeps to.
+//! GET_HEADERS asks for the headers of that chain from a height on, as
+//! many as `count`, which is no more than 64: they come in HEADERS, no
+//! more than four to a datagram, each saying the height of its first.
+//! A HEADERS with none says that there are none from there.
+//!
+//! A block's transactions are more than a datagram holds, and come in
+//! parts of 1,024 bytes, the last being what is left. GET_PARTS asks
+//! for parts of those of the block of the header `id`, from the part
+//! `from` on, as many as `count`, which is no more than sixteen. Each
+//! PART says which part it is, how many bytes there are in all, and
+//! the hash of them all: so that the parts are known for parts of one
+//! thing, and the whole for whole. A header itself is as it is hashed,
+//! its numbers the least byte first ([`crate::header`]).
 
+use crate::body;
+use crate::hash::Digest;
+use crate::header::{self, Header};
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
@@ -59,6 +98,27 @@ pub const VERSION: u8 = 1;
 /// The most addresses in one PEERS message: what keeps the datagram
 /// under 1,200 bytes, which goes whole over any network.
 pub const MAX_PEERS: usize = 64;
+
+/// The most headers in one HEADERS message, and the most that one
+/// GET_HEADERS asks for.
+pub const MAX_HEADERS: usize = 4;
+pub const MAX_ASKED_HEADERS: u8 = 64;
+/// How many bytes a part of a block's transactions is, but the last:
+/// and the most parts that one GET_PARTS asks for.
+pub const PART_LEN: usize = 1024;
+pub const MAX_ASKED_PARTS: u8 = 16;
+
+/// How many parts there are of `length` bytes.
+pub fn parts(length: u32) -> u32 {
+	length.div_ceil(PART_LEN as u32)
+}
+
+/// How many bytes the part `index` of `length` bytes is: nothing, if
+/// there is no such part.
+pub fn part_len(length: u32, index: u16) -> usize {
+	let before = u32::from(index) * PART_LEN as u32;
+	length.saturating_sub(before).min(PART_LEN as u32) as usize
+}
 
 /// What a node is known by: 32 bytes that it makes at random when it
 /// first runs, and keeps.
@@ -81,6 +141,11 @@ const GET_PEERS: u8 = 3;
 const PEERS: u8 = 4;
 const PING: u8 = 5;
 const PONG: u8 = 6;
+const TIP: u8 = 7;
+const GET_HEADERS: u8 = 8;
+const HEADERS: u8 = 9;
+const GET_PARTS: u8 = 10;
+const PART: u8 = 11;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -109,6 +174,34 @@ pub enum Message {
 	Pong {
 		echo: Cookie,
 		cookie: Cookie,
+	},
+	Tip {
+		echo: Cookie,
+		header: Header,
+	},
+	GetHeaders {
+		echo: Cookie,
+		from: u32,
+		count: u8,
+	},
+	Headers {
+		echo: Cookie,
+		from: u32,
+		headers: Vec<Header>,
+	},
+	GetParts {
+		echo: Cookie,
+		id: Digest,
+		from: u16,
+		count: u8,
+	},
+	Part {
+		echo: Cookie,
+		id: Digest,
+		hash: Digest,
+		length: u32,
+		index: u16,
+		bytes: Vec<u8>,
 	},
 }
 
@@ -175,11 +268,29 @@ impl Message {
 			Message::Peers { .. } => "PEERS",
 			Message::Ping { .. } => "PING",
 			Message::Pong { .. } => "PONG",
+			Message::Tip { .. } => "TIP",
+			Message::GetHeaders { .. } => "GET_HEADERS",
+			Message::Headers { .. } => "HEADERS",
+			Message::GetParts { .. } => "GET_PARTS",
+			Message::Part { .. } => "PART",
+		}
+	}
+
+	/// The echo of a message of the chain: nothing, for any other.
+	pub fn chain_echo(&self) -> Option<&Cookie> {
+		match self {
+			Message::Tip { echo, .. }
+			| Message::GetHeaders { echo, .. }
+			| Message::Headers { echo, .. }
+			| Message::GetParts { echo, .. }
+			| Message::Part { echo, .. } => Some(echo),
+			_ => None,
 		}
 	}
 
 	/// The message as it is sent. No more than the first `MAX_PEERS`
-	/// addresses of a PEERS message are sent.
+	/// addresses of a PEERS message are sent, nor than the first
+	/// `MAX_HEADERS` headers of a HEADERS.
 	pub fn encode(&self) -> Vec<u8> {
 		let mut bytes = Vec::with_capacity(HEAD_LEN + ID_LEN + 2 * COOKIE_LEN);
 		bytes.extend_from_slice(&MAGIC);
@@ -223,6 +334,61 @@ impl Message {
 				bytes.extend_from_slice(echo);
 				bytes.extend_from_slice(cookie);
 			}
+			Message::Tip { echo, header } => {
+				bytes.push(TIP);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(&header.to_bytes());
+			}
+			Message::GetHeaders { echo, from, count } => {
+				bytes.push(GET_HEADERS);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(&from.to_be_bytes());
+				bytes.push(*count);
+			}
+			Message::Headers {
+				echo,
+				from,
+				headers,
+			} => {
+				let headers = &headers[..headers.len().min(MAX_HEADERS)];
+				bytes.reserve(headers.len() * header::BYTES);
+				bytes.push(HEADERS);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(&from.to_be_bytes());
+				bytes.push(headers.len() as u8);
+				for header in headers {
+					bytes.extend_from_slice(&header.to_bytes());
+				}
+			}
+			Message::GetParts {
+				echo,
+				id,
+				from,
+				count,
+			} => {
+				bytes.push(GET_PARTS);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				bytes.extend_from_slice(&from.to_be_bytes());
+				bytes.push(*count);
+			}
+			Message::Part {
+				echo,
+				id,
+				hash,
+				length,
+				index,
+				bytes: part,
+			} => {
+				bytes.reserve(ID_LEN * 2 + 6 + part.len());
+				bytes.push(PART);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				bytes.extend_from_slice(hash);
+				bytes.extend_from_slice(&length.to_be_bytes());
+				bytes.extend_from_slice(&index.to_be_bytes());
+				bytes.extend_from_slice(part);
+			}
 		}
 		bytes
 	}
@@ -242,6 +408,7 @@ impl Message {
 		// The parts of the body, and whether it is as long as its kind is.
 		let id = |at: usize| -> Id { body[at..at + ID_LEN].try_into().unwrap() };
 		let cookie = |at: usize| -> Cookie { body[at..at + COOKIE_LEN].try_into().unwrap() };
+		let number = |at: usize| u32::from_be_bytes(body[at..at + 4].try_into().unwrap());
 		let sized = |len: usize| {
 			if body.len() == len {
 				Ok(())
@@ -303,6 +470,78 @@ impl Message {
 					cookie: cookie(COOKIE_LEN),
 				})
 			}
+			TIP => {
+				sized(COOKIE_LEN + header::BYTES)?;
+				let header = body[COOKIE_LEN..].try_into().unwrap();
+				Ok(Message::Tip {
+					echo: cookie(0),
+					header: Header::from_bytes(header),
+				})
+			}
+			GET_HEADERS => {
+				sized(COOKIE_LEN + 5)?;
+				let count = body[COOKIE_LEN + 4];
+				if count == 0 || count > MAX_ASKED_HEADERS {
+					return Err(Invalid::Length);
+				}
+				Ok(Message::GetHeaders {
+					echo: cookie(0),
+					from: number(COOKIE_LEN),
+					count,
+				})
+			}
+			HEADERS => {
+				let count = *body.get(COOKIE_LEN + 4).ok_or(Invalid::Length)? as usize;
+				if count > MAX_HEADERS {
+					return Err(Invalid::Length);
+				}
+				sized(COOKIE_LEN + 5 + count * header::BYTES)?;
+				let headers = body[COOKIE_LEN + 5..]
+					.chunks_exact(header::BYTES)
+					.map(|header| Header::from_bytes(header.try_into().unwrap()))
+					.collect();
+				Ok(Message::Headers {
+					echo: cookie(0),
+					from: number(COOKIE_LEN),
+					headers,
+				})
+			}
+			GET_PARTS => {
+				sized(COOKIE_LEN + ID_LEN + 3)?;
+				let count = body[COOKIE_LEN + ID_LEN + 2];
+				if count == 0 || count > MAX_ASKED_PARTS {
+					return Err(Invalid::Length);
+				}
+				let from = COOKIE_LEN + ID_LEN;
+				Ok(Message::GetParts {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+					from: u16::from_be_bytes([body[from], body[from + 1]]),
+					count,
+				})
+			}
+			PART => {
+				// What is before the bytes of the part: and the part is
+				// as long as its place among so many bytes says.
+				let before = COOKIE_LEN + 2 * ID_LEN + 6;
+				if body.len() <= before {
+					return Err(Invalid::Length);
+				}
+				let length = number(COOKIE_LEN + 2 * ID_LEN);
+				let index = u16::from_be_bytes([body[before - 2], body[before - 1]]);
+				if length as usize > body::MOST {
+					return Err(Invalid::Length);
+				}
+				sized(before + part_len(length, index))?;
+				Ok(Message::Part {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+					hash: id(COOKIE_LEN + ID_LEN),
+					length,
+					index,
+					bytes: body[before..].to_vec(),
+				})
+			}
 			kind => Err(Invalid::Kind(kind)),
 		}
 	}
@@ -310,8 +549,10 @@ impl Message {
 
 #[cfg(test)]
 mod test {
+	use crate::header::Header;
 	use crate::message::{
-		ADDR_LEN, Invalid, MAX_PEERS, Message, canonical, decode_addr, encode_addr,
+		ADDR_LEN, Invalid, MAX_PEERS, Message, canonical, decode_addr, encode_addr, part_len,
+		parts as parts_of,
 	};
 	use std::net::SocketAddr;
 
@@ -351,7 +592,166 @@ mod test {
 				echo: [10; 16],
 				cookie: [11; 16],
 			},
+			Message::Tip {
+				echo: [15; 16],
+				header: header(1),
+			},
+			Message::GetHeaders {
+				echo: [16; 16],
+				from: 0x0102_0304,
+				count: 64,
+			},
+			Message::Headers {
+				echo: [17; 16],
+				from: 7,
+				headers: vec![],
+			},
+			Message::Headers {
+				echo: [18; 16],
+				from: 0x0102_0304,
+				headers: (2..6).map(header).collect(),
+			},
+			Message::GetParts {
+				echo: [19; 16],
+				id: [20; 32],
+				from: 0x0102,
+				count: 16,
+			},
+			Message::Part {
+				echo: [21; 16],
+				id: [22; 32],
+				hash: [23; 32],
+				length: 3000,
+				index: 2,
+				bytes: vec![24; 3000 - 2048],
+			},
+			Message::Part {
+				echo: [25; 16],
+				id: [26; 32],
+				hash: [27; 32],
+				length: 3000,
+				index: 0,
+				bytes: vec![28; 1024],
+			},
 		]
+	}
+
+	/// A header for the tests, which `of` tells from another.
+	fn header(of: u8) -> Header {
+		let mut bytes = [of; 236];
+		bytes[32..44].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]);
+		Header::from_bytes(&bytes)
+	}
+
+	#[test]
+	fn message_chain() {
+		// The messages of the chain, each thing at its place.
+		let messages = all();
+		let tip = messages[7].encode();
+		assert_eq!((tip.len(), tip[5]), (6 + 16 + 236, 7));
+		assert_eq!(tip[22..], header(1).to_bytes());
+		let asked = messages[8].encode();
+		assert_eq!((asked.len(), asked[5]), (27, 8));
+		assert_eq!(asked[22..], [1, 2, 3, 4, 64]);
+		let headers = messages[10].encode();
+		assert_eq!((headers.len(), headers[5]), (27 + 4 * 236, 9));
+		assert!(headers.len() < 1200);
+		assert_eq!(headers[22..27], [1, 2, 3, 4, 4]);
+		assert_eq!(headers[27 + 236..][..236], header(3).to_bytes());
+		let parts = messages[11].encode();
+		assert_eq!((parts.len(), parts[5]), (57, 10));
+		assert_eq!(parts[54..], [1, 2, 16]);
+		let part = messages[13].encode();
+		assert_eq!((part.len(), part[5]), (92 + 1024, 11));
+		assert!(part.len() < 1200);
+		assert_eq!(part[86..92], [0, 0, 0x0b, 0xb8, 0, 0]);
+		let names: Vec<&str> = messages[7..].iter().map(Message::name).collect();
+		assert_eq!(
+			names,
+			[
+				"TIP",
+				"GET_HEADERS",
+				"HEADERS",
+				"HEADERS",
+				"GET_PARTS",
+				"PART",
+				"PART"
+			]
+		);
+		// Each has an echo, and no message of the peers' has one that
+		// is the chain's.
+		assert_eq!(messages[7].chain_echo(), Some(&[15; 16]));
+		assert_eq!(messages[12].chain_echo(), Some(&[21; 16]));
+		assert!(
+			messages[..7]
+				.iter()
+				.all(|message| message.chain_echo().is_none())
+		);
+		assert!(
+			messages[7..]
+				.iter()
+				.all(|message| message.chain_echo().is_some())
+		);
+		// More headers than a message has are not sent.
+		let many = Message::Headers {
+			echo: [0; 16],
+			from: 1,
+			headers: (0..9).map(header).collect(),
+		};
+		assert_eq!(many.encode().len(), 27 + 4 * 236);
+		// How many parts there are of so many bytes, and how long each
+		// is.
+		assert_eq!(
+			(parts_of(0), parts_of(1), parts_of(1024), parts_of(1025)),
+			(0, 1, 1, 2)
+		);
+		assert_eq!(
+			(part_len(3000, 0), part_len(3000, 2), part_len(3000, 3)),
+			(1024, 952, 0)
+		);
+		assert_eq!(part_len(u32::MAX, u16::MAX), 1024);
+	}
+
+	#[test]
+	fn message_chain_strict() {
+		// A count of nothing, or of more than may be asked for.
+		let with = |message: &Message, at: usize, byte: u8| {
+			let mut bytes = message.encode();
+			bytes[at] = byte;
+			Message::decode(&bytes)
+		};
+		let messages = all();
+		for count in [0, 65, 255] {
+			assert_eq!(with(&messages[8], 26, count), Err(Invalid::Length));
+		}
+		for count in [0, 17] {
+			assert_eq!(with(&messages[11], 56, count), Err(Invalid::Length));
+		}
+		assert!(with(&messages[8], 26, 1).is_ok() && with(&messages[11], 56, 1).is_ok());
+		// More headers than a message has, or other than it says.
+		assert_eq!(with(&messages[10], 26, 5), Err(Invalid::Length));
+		assert_eq!(with(&messages[10], 26, 3), Err(Invalid::Length));
+		// A part of no bytes, of more bytes than its place has, of a
+		// place that there is not, or of more than a block may be.
+		let part = |length: u32, index: u16, len: usize| {
+			let part = Message::Part {
+				echo: [0; 16],
+				id: [1; 32],
+				hash: [2; 32],
+				length,
+				index,
+				bytes: vec![3; len],
+			};
+			Message::decode(&part.encode()).map(|_| ())
+		};
+		assert_eq!(part(1, 0, 1), Ok(()));
+		assert_eq!(part(2_000_000, 1953, 128), Ok(()));
+		assert_eq!(part(0, 0, 0), Err(Invalid::Length));
+		assert_eq!(part(5, 0, 0), Err(Invalid::Length));
+		assert_eq!(part(5, 0, 6), Err(Invalid::Length));
+		assert_eq!(part(5, 1, 1), Err(Invalid::Length));
+		assert_eq!(part(3000, 2, 1024), Err(Invalid::Length));
+		assert_eq!(part(2_000_001, 0, 1024), Err(Invalid::Length));
 	}
 
 	#[test]
@@ -471,7 +871,7 @@ mod test {
 		assert_eq!(Message::decode(b"hello there"), Err(Invalid::Magic));
 		assert_eq!(Message::decode(b"TABM\x02\x01"), Err(Invalid::Version(2)));
 		assert_eq!(Message::decode(b"TABM\x01\x00"), Err(Invalid::Kind(0)));
-		assert_eq!(Message::decode(b"TABM\x01\x09"), Err(Invalid::Kind(9)));
+		assert_eq!(Message::decode(b"TABM\x01\x0c"), Err(Invalid::Kind(12)));
 
 		// Each kind, a byte short and a byte long.
 		for message in all() {
@@ -560,11 +960,25 @@ mod test {
 			// that a message has.
 			if round % 4 != 0 && len >= 6 {
 				bytes[..5].copy_from_slice(b"TABM\x01");
-				bytes[5] = seed[2] % 8;
-				let lens = [70, 70, 38, 23, 41, 1175];
+				bytes[5] = seed[2] % 13;
+				let lens = [70, 70, 38, 23, 41, 1175, 258, 27, 263, 971, 57, 600, 1116];
 				bytes.truncate(lens[seed[3] as usize % lens.len()].min(len));
 				if bytes[5] == 4 && bytes.len() > 22 {
 					bytes[22] = ((bytes.len() - 23) / ADDR_LEN) as u8;
+				}
+				// The counts of the chain's messages, and the length
+				// that a part is of, are made what they may be, so that
+				// some of them are messages.
+				match (bytes[5], bytes.len()) {
+					(8, 27) => bytes[26] = 1 + seed[4] % 64,
+					(9, 27..) => bytes[26] = ((bytes.len() - 27) / 236) as u8,
+					(10, 57) => bytes[56] = 1 + seed[4] % 16,
+					(11, 93..) => {
+						let part = (bytes.len() - 92) as u32;
+						bytes[86..90].copy_from_slice(&part.to_be_bytes());
+						bytes[90..92].fill(0);
+					}
+					_ => {}
 				}
 			}
 			if let Ok(message) = Message::decode(&bytes) {

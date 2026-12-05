@@ -106,14 +106,19 @@ pub struct Filled<'a> {
 	pub circuit: &'a Circuit,
 	pub words: Vec<u32>,
 	pub public: Vec<u32>,
+	/// The table's program, if its circuit has one.
+	pub program: &'a [u32],
 }
 
 impl<'a> Filled<'a> {
-	fn new(circuit: &'a Circuit, words: Vec<u32>) -> Self {
+	/// A table of the rows `words`, with no public values and no
+	/// program.
+	pub fn new(circuit: &'a Circuit, words: Vec<u32>) -> Self {
 		Self {
 			circuit,
 			words,
 			public: Vec::new(),
+			program: &[],
 		}
 	}
 
@@ -122,7 +127,7 @@ impl<'a> Filled<'a> {
 		Table {
 			circuit: self.circuit,
 			words: &self.words,
-			program: &[],
+			program: self.program,
 			public: &self.public,
 		}
 	}

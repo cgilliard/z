@@ -91,6 +91,7 @@ jobs:
           - payments::test::payments_proven
           - work::test::work_main
           - worked::test::worked_main
+          - block::test::block_proven
     steps:
       # The repository names its objects by SHA-256, which the checkout
       # action cannot fetch: it is fetched by hand.
