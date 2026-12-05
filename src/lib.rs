@@ -1,25 +1,60 @@
 //! The node, as a library: the program is `main.rs`, and the tools use
 //! what is here too.
 
-// No code of the node is unsafe, but for the one call that the system
-// asks for where there is no other way: that one says so where it is.
+// No code of the node is unsafe, but for the few calls that cannot be
+// made otherwise: to the system, where it has no other way of being
+// asked, and to an instruction that not every processor has, for the
+// speed of whoever makes proofs. Each says so where it is.
 #![deny(unsafe_code)]
 
+pub mod alg;
+pub mod argument;
+pub mod ask;
 pub mod blake3;
+pub mod chains;
+pub mod circuit;
+pub mod climb;
+pub mod code;
+pub mod commit;
+pub mod compression;
 pub mod config;
 pub mod display;
 pub mod error;
+pub mod field;
 pub mod free;
+pub mod hash;
+pub mod hashes;
+pub mod items;
 pub mod logger;
+pub mod logic;
+pub mod machine;
+pub mod merkle;
 pub mod message;
+pub mod multilinear;
+pub mod node;
+pub mod outputs;
+pub mod par;
+pub mod payment;
+pub mod payments;
 pub mod peers;
 pub mod platform;
+pub mod product;
 pub mod random;
+pub mod recursion;
 pub mod request;
 pub mod server;
+pub mod signature;
+pub mod signed;
 pub mod stats;
 pub mod store;
+pub mod sumcheck;
+pub mod switch;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod time;
+pub mod transcript;
+pub mod tree;
 pub mod trie;
+pub mod weights;
+pub mod work;
+pub mod worked;

@@ -1,5 +1,7 @@
 //! What the tests of every part of the node share.
 
+use crate::field::F;
+use crate::random::Rng;
 use std::path::PathBuf;
 use std::sync::Once;
 use std::time::{Duration, SystemTime};
@@ -27,6 +29,14 @@ pub(crate) fn scratch(test: &str) -> PathBuf {
 	SWEPT.call_once(sweep);
 	let name = format!("{}{}-{}", PREFIX, std::process::id(), test);
 	std::env::temp_dir().join(name)
+}
+
+/// `count` elements of the field of no pattern: the same ones each time
+/// for a `seed`, and others for another.
+pub(crate) fn elements(seed: u8, count: usize) -> Vec<F> {
+	let mut rng = Rng::from_seed(&[seed; 32]);
+	let element = |_| F(u128::from_le_bytes(rng.bytes()));
+	(0..count).map(element).collect()
 }
 
 /// Takes away the directories of tests that are old enough to be left

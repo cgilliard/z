@@ -70,6 +70,44 @@ jobs:
       - name: Test the tools
         run: cargo test --manifest-path tools/Cargo.toml
 
+  # The tests that take too long to be run with the rest: each is marked
+  # to be passed over there, and has a task of its own here. They are
+  # built for speed, as what they do is long.
+  slow:
+    name: slow (${{ matrix.test }})
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        test:
+          - recursion::test::recursion_proven
+          - recursion::test::recursion_refuses_each
+          - recursion::test::recursion_full_size
+          - node::test::node_joined
+          - node::test::node_full_size
+          - node::test::node_full_proven
+          - chains::test::chains_proven
+          - signed::test::signed_proven
+          - payments::test::payments_proven
+          - work::test::work_main
+          - worked::test::worked_main
+    steps:
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+      - name: Test
+        run: cargo test --release --lib -- --ignored --exact "${{ matrix.test }}"
+
   format:
     name: format
     runs-on: ubuntu-24.04

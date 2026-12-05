@@ -16,21 +16,22 @@ const BLOCK_LEN: usize = 64;
 const CHUNK_LEN: usize = 1024;
 
 // What a compression is of, told to it in its flags.
-const CHUNK_START: u32 = 1 << 0;
-const CHUNK_END: u32 = 1 << 1;
+pub(crate) const CHUNK_START: u32 = 1 << 0;
+pub(crate) const CHUNK_END: u32 = 1 << 1;
 const PARENT: u32 = 1 << 2;
-const ROOT: u32 = 1 << 3;
-const KEYED_HASH: u32 = 1 << 4;
+pub(crate) const ROOT: u32 = 1 << 3;
+pub(crate) const KEYED_HASH: u32 = 1 << 4;
 const DERIVE_KEY_CONTEXT: u32 = 1 << 5;
 const DERIVE_KEY_MATERIAL: u32 = 1 << 6;
 
 /// The key of the plain hash, which has none of its own.
-const IV: [u32; 8] = [
+pub(crate) const IV: [u32; 8] = [
 	0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A, 0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
 ];
 
 /// Where each word of the message goes for the next round.
-const MSG_PERMUTATION: [usize; 16] = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+pub(crate) const MSG_PERMUTATION: [usize; 16] =
+	[2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
 
 /// The most chaining values that wait to be joined at once: one for each
 /// level of a tree over 2^64 bytes of 1,024 byte chunks.
@@ -96,7 +97,7 @@ fn permute(m: &mut [u32; 16]) {
 /// The compression function: seven rounds over the chaining value `cv` and
 /// one block of the message. The first eight words of what it returns are
 /// the next chaining value; all sixteen are a block of output.
-fn compress(
+pub(crate) fn compress(
 	cv: &[u32; 8],
 	block: &[u32; 16],
 	counter: u64,
@@ -254,6 +255,26 @@ impl Chunk {
 			flags: self.flags | self.start_flag() | CHUNK_END,
 		}
 	}
+}
+
+/// The keyed hash of `parts`, one after another, which together are no
+/// more than a chunk: what a [`Hasher`] gives for them, without the
+/// tree that it keeps for input of any length. There is nothing if
+/// they are more than a chunk.
+pub(crate) fn keyed_chunk(key: &[u8; KEY_LEN], parts: &[&[u8]]) -> Option<[u8; OUT_LEN]> {
+	let len: usize = parts.iter().map(|part| part.len()).sum();
+	if len > CHUNK_LEN {
+		return None;
+	}
+	let mut key_words = [0; 8];
+	words(key, &mut key_words);
+	let mut chunk = Chunk::new(&key_words, 0, KEYED_HASH);
+	for part in parts {
+		chunk.update(part);
+	}
+	let mut hash = [0; OUT_LEN];
+	chunk.output().root_bytes(&mut hash);
+	Some(hash)
 }
 
 /// The joining of the nodes whose chaining values are `left` and `right`.

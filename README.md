@@ -1,1 +1,5 @@
-# z
+# Tabernacle
+
+Tabernacle is an open-source, post-quantum-minded cryptocurrency implementation built around permanent archival preservation, UTXO-scaled validation, and native networking and naming primitives. Every full node cryptographically enforces possession of the unaltered American King James Version (AKJV) Bible, preserving that text across the network for future generations.
+
+The protocol targets ~9,500 transactions per 2 MB block and full validation of 180 million outputs in ~13 GB (~30 minutes on consumer hardware), scaling with active UTXO state rather than full block history (compared to ~700 GB for a full Bitcoin initial block download). The full node runs with ~256 MB of RAM in non-mining mode. It also includes proof of burn, payment proofs, a Namecoin-style naming system with certificate-based subnames for a post-quantum DNS alternative, base-layer eltoo payment channel primitives, native onion routing payments and consensus, and a per-block voting Merkle root supporting onion routing and future protocol extensions. Released purely as open-source code with a 100% fair launch: no premine, no ICO, no dev tax, and no insider allocations.
