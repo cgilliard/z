@@ -767,7 +767,8 @@ impl Peers {
 			| Message::GetHeaders { .. }
 			| Message::Headers { .. }
 			| Message::GetParts { .. }
-			| Message::Part { .. } => {}
+			| Message::Part { .. }
+			| Message::Have { .. } => {}
 		}
 		outcome
 	}

@@ -428,10 +428,20 @@ impl Plan {
 /// to be done once for those.
 pub fn commit_programs(template: &Params, tables: &[Table]) -> Committed {
 	let stated: Vec<Stated> = tables.iter().map(Stated::of).collect();
-	let plan = Plan::new(template, &stated);
-	assert!(plan.params.join.is_some(), "no program to commit to");
 	let with = tables.iter().filter(|table| table.circuit.program_cols > 0);
-	let whole = plan.programs.whole(with.map(|table| pack(table.program)));
+	let programs: Vec<&[u32]> = with.map(|table| table.program).collect();
+	commit_programs_of(template, &stated, &programs)
+}
+
+/// The same, for whoever has not the tables' rows: `stated` says what
+/// the tables are, and `programs` are the programs of those that have
+/// one, in their order.
+pub fn commit_programs_of(template: &Params, stated: &[Stated], programs: &[&[u32]]) -> Committed {
+	let plan = Plan::new(template, stated);
+	assert!(plan.params.join.is_some(), "no program to commit to");
+	let whole = plan
+		.programs
+		.whole(programs.iter().map(|program| pack(program)));
 	commit::commit_joiner(&plan.params, whole)
 }
 

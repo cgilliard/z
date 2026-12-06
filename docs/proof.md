@@ -30,6 +30,7 @@ Where a review inferred something it could not confirm, that is said.
 |---|---|---|
 | What is proven | The whole chain, by one proof a block: state transitions, signatures and proof of work | **[decided]** |
 | Scope | Payments, names, policies (covenants and channels), memory-hard work, XMSS keys: all from the start | **[decided]** |
+| Work | Ethash's, with items made from a cache of 16 MiB and the text read at every step: no header is checked without the text | **[decided]** |
 | Zero knowledge | None, anywhere | **[decided]** |
 | Field | One field, GF(2^128); witnesses are bits. No tower of subfields | **[decided]** |
 | Hash | BLAKE3 everywhere: Merkle trees, transcript, state, signatures | **[decided]** |
@@ -1241,15 +1242,18 @@ the order that the tree's work is done in.
 | chains | 1,072 a signature, and some 570 compressions | the 67 chains of a one-time signature, to their ends, and the ends taken in to the one-time key: sixteen rows a chain, of which only those with a step to do ask for a hash |
 | signature | one a signature, and five compressions | what was signed, its chains, the way up the key's tree, the key's hash, the entry, and the entry put into the set: each asked for |
 | work: text | 32,768 | the text, a window a row, as the table's program; read as a memory |
-| work: steps | 32,512, and as many compressions | the 128 items that the work of a header reads, each 254 steps from the text |
+| work: cache | 262,144 | the cache that items are made from, an entry a row, as the table's program; read as the text is |
+| work: items | 128, and three compressions each | the items that the work of a header reads: where each begins, from a window, and where it ends |
+| work: steps | 65,536 | the 512 steps of each item: a read of the cache and of the text, mixed in |
 | work: mix | 64 | the items and the windows mixed in, a read a row |
 | items of the logic | a few each | head, input, output; commit, reveal, update, sweep; an input under a policy, and each kind of condition |
 | items of the state, of the names | a few each | a thing done to the tree, added to the running hash |
 | ends | two a type | the registers at the thread's beginning and end, hashed to what the proof states |
 
-A block of a reward alone is then 32,512 compressions of work and a
-few hundred more: under 2^15 rows of the compression table, as a
-node's hashing is. An input is some 700 more, of which 570 are its
+A block of a reward alone is then 389 compressions of work and a
+few hundred more: under 2^10 rows of the compression table. (As
+first built, an item was 254 hashes, and the work was 32,512
+compressions: section 9 has what changed, and why.) An input is some 700 more, of which 570 are its
 signature's chains, and an output some 100. **[measure]**
 
 #### Policies
@@ -1407,11 +1411,14 @@ tested against that.
    seed, among which pairs: what the seed is the hash of and what the
    mix is hashed to is the block type's, which is next.
 
-   A header's work as the chain has it is 32,512 rows of steps and as
-   many compressions, each in a table of 32,768: so 256 compressions
-   are left in that table for the rest of the block type. Proven and
-   checked at the tests' parameters in 7 s. Outside a proof it is
-   10 ms.
+   A header's work as the chain has it was, as this was first built,
+   32,512 rows of steps and as many compressions, each in a table of
+   32,768. It is now 65,536 rows of steps, each a read of the cache
+   and of the text and no hash, with a row for each of the 128 items
+   that begins and ends it, and 389 compressions (section 9). A
+   step's row is within 256 words, 201 constraints: sixteen words
+   multiplied by the prime. Outside a proof a header's work is
+   3.5 ms.
 
    The text's program is committed to with the rows and can be no
    greater than they are: true of any proof with a header's work in
@@ -1465,7 +1472,8 @@ The prototype's check of an XMSS signature (67 WOTS chains of 15 rows,
 the hashes of the leaf and the path) and its check of work (254 steps
 an item, the text as a memory) are each driven by a program, with no
 kinds, and are kept as designs: here each asks the compression table
-for its hashes. **[decided]**
+for its hashes. **[decided]** (How an item of the work is made was
+changed after: section 9.)
 
 ## 8. Capacity
 
@@ -1608,12 +1616,184 @@ many of, and inputs under policies, whose rows are not yet counted.
 
 ## 9. Proof of work
 
-As the prototype has it: memory-hard in the style of Ethash, the
-table made from a seed text that every validating node keeps, the
-hashes BLAKE3. A block's proof shows the work of the header before
-it, making the 128 items that work reads from the text, in a table
-whose reads of the text are checked as a memory is, on the bus.
-**[decided]**; not reviewed beyond its circuit.
+Memory-hard in the style of Ethash, from a seed text that every
+validating node keeps, the hashes BLAKE3. The work's reads and its
+mixing are the prototype's. How an item of the table is made is not:
+the prototype hashed, a window of the text a step, and here an item
+is made as Ethash makes one, from a cache of 16 MiB, with a window
+of the text read at every step besides ("How an item is made, and
+why", below). **[decided]**
+
+A block's proof shows the work of the header before it: it makes the
+128 items that the work reads, each of 512 steps, in tables whose
+reads of the cache and of the text are checked as a memory is, on
+the bus.
+
+**No node checks a header without the text.** An item begins from a
+window of it and reads one at every step, each picked by what the
+item has come to: 65,664 reads of the text for one header's items,
+and 64 more that the work makes itself. The cache does not stand in
+for it, nor does the miner's table.
+
+### The miner's table
+
+Whoever checks a header makes the 128 items that its work reads, and
+no others: 3.5 ms. A miner tries nonce after nonce and cannot, so it
+makes every item once and keeps them: `2^24` items of 64 bytes, a
+gigabyte, and twice as many each epoch. A try is then a few
+compressions and 128 reads of the table.
+
+| | measured |
+|---|---|
+| making the cache, once as a node starts | 0.25 s |
+| making the table, 12 threads | 407,000 items a second: 41 s for `2^24` |
+| a try with the table | 11 µs |
+| a try with none, each item made | 3.5 ms |
+
+The node's miner **makes the table before it mines**, and does not
+mine without it meanwhile: the rest of the node runs as it does. It
+tells of how far it has come every ten seconds.
+
+The table is **kept in a file**, `pow.table` in the directory of
+the data, or the file that `--pow-table` names. The file is a mark,
+the number of steps, and the items in order: how many there are is
+how long it is. So it is written at its end as the items are made,
+and a table that was being made when the node stopped is gone on
+with from the items that the file has, as is one of an epoch
+before. Read back, a gigabyte takes half a second.
+
+Nothing in the file says that its items are right, and none of the
+chain's rules rest on it. When it is read, some items are made again
+and held against it (64 anywhere, 64 among the last written, and the
+last); a file that fails that is made again from the first item.
+And a nonce that the table finds is checked as any header's work is,
+with no table, before the block is given out: if it is not what the
+table said, the table is told of as wrong and used no more, and the
+miner goes on with each item made.
+
+Not done: more than one thread searching (the prover has the others
+while a proof is made); and a table that grows in the background
+before its epoch comes, so that the miner does not stop for it at
+the epoch's first block.
+
+### How an item is made, and why
+
+**What an item is.** From its number: the hash, under the number's
+key, of the window of the text that the number picks, twice over,
+which is sixteen words. Then 512 steps. Each reads an entry of the
+cache, picked by the first word, and a window of the text, picked
+by the tenth; and each word becomes the word after it, mixed with a
+word of the entry as Ethash mixes (FNV), and with a word of the
+window. The item is those sixteen words at the last, hashed under
+two keys of the number. The cache is `2^18` entries of sixteen
+words, 16 MiB, made once from the text's hash as Ethash makes its
+own: each entry from the one before, and then three times over each
+from the one before it and one that it picks.
+
+**Why not as the prototype made it.** The prototype made an item by
+254 hashes, a window each. Its sources give no reason of hardware
+for that number: an item was 256 steps, as Ethash's is of 256
+parents, and was made 254 so that 128 items fit a table of `2^15`
+rows. And what they argue for the table is that a hash is three
+compressions with it and some 32,500 without, "a gap no cheaper
+arithmetic closes". The numbers are right, and a compression that
+costs less costs less on both sides. But a hash with the table is
+not three compressions: it is those and 64 reads of memory, and the
+reads are what it costs. So the table is worth keeping only where
+one read of a pair of items costs less than making the pair, which
+was 508 compressions.
+
+On a processor it does, by hundreds (measured then: 12 µs a try
+with the table, 3.2 ms with none). On a chip made for hashing it is
+about even. A compression costs such a chip some 7 to 75 pJ
+(Bitcoin's best machines are at 13.5 J/TH, some 7 pJ for a
+compression of SHA-256; a machine that is sold for BLAKE3 is at
+225 pJ a hash, reckoned here at 30 to 75 pJ a compression). A read
+of 128 bytes from DRAM costs some 3 nJ at the memory, at 3 pJ a
+bit, and 12.5 nJ for the whole machine in the best that was sold
+for Ethash (2.4 GH/s at 1,920 W, each hash 64 reads). So making a
+pair was 3 to 38 nJ against 3 to 12.5 nJ for reading it. And it
+would not have stayed even: in eight years the machines that hash
+came from some 94 J/TH to 13.5, and what memory costs to read has
+come down far less. A chip that made each item and kept no table
+was the kind that gains, and chips that hash BLAKE3 are sold
+already.
+
+**What the cache does.** Making an item is now memory's work too:
+512 reads of the cache, at places not known until the item is
+being made. A chip does not read memory much better than another
+does. Making a pair is 1,024 reads of 64 bytes, against one read of
+128 from the table; and memory on a chip, where a cache of this
+size would be, is reckoned at a tenth of DRAM's cost for a bit
+(0.3 pJ against 3). So making a pair costs some fifty times the
+energy of reading it, and perhaps as little as sixteen times, by a
+rougher reckoning of what so small a memory costs to read.
+
+These are rough figures from what is published, and no better is
+claimed for them. Those who looked at Ethash's own cache in 2019
+(16 MB at first, 256 reads an item) found it enough for then and
+not for good, and would have had an item made of 512 reads: which
+is what an item is here. What is not guarded against by this: the
+cost of the hardware, as against its energy. Memory on a chip is
+cheap for what it carries, and a chip that keeps no table may cost
+no more for a hash a second than one that keeps it in DRAM. And the
+cache is of one size for good, where Ethash's grew: memory on chips
+gets cheaper, and the margin with it.
+
+**Why 512 steps and 16 MiB.** They are what the proof has room for
+at what the work cost to prove before. A program of a proof is to
+be smaller than the rows that it joins (section 3.2): the cache's
+program is `2^21` elements, and the steps of 128 items at 512 steps
+are `2^22`. With 256 steps the steps are no larger than the cache,
+and the cache would have to be 8 MiB.
+
+| | as the prototype | 256 steps, 8 MiB | **512 steps, 16 MiB** |
+|---|---|---|---|
+| a header's work checked | 3.2 ms | 1.9 ms | 3.5 ms |
+| the miner's table made | 90 s | 16 s | 41 s |
+| a block of a reward proven | 6.4 s | 3.9 s | 6.4 s |
+| a block and its node, the chain's proof | 22 to 23 s | not run | 22 to 25 s |
+| the node's rows, of `2^19` | 246,741 | 264,279 | 268,405 |
+| what a node keeps to check a header | the text | the text, 8 MiB | the text, 16 MiB |
+
+A step's row is 256 words and 201 rules, where a compression's is
+512 and 485: so 65,536 steps are proven for what 32,512
+compressions were. An item's own three hashes are a table of 512
+compressions. Measured on one machine, with nothing else running.
+
+**The table in memory on a chip.** There is a third way to mine:
+the whole table in memory on the chip that reads it. A gigabyte is
+some hundreds of square millimetres as chips are made now, one
+large chip; thirty-two are thirty times that, a wafer. The table
+doubles each year to that size so that it is "more than a chip can
+hold beside its logic", as the prototype's sources say. A wafer
+made whole, with tens of gigabytes of memory on it, is made now for
+other uses.
+
+It was reckoned here at a tenth of the energy of the others, and
+that is too little: a bit read across so much silicon is carried
+tens of millimetres, which alone costs some picojoules by a first
+reckoning, as much as a bit of DRAM. So at 32 GiB the three ways come to much the same
+energy, within what these figures are good for, and a wafer costs
+the most. It may be the hardware that this work comes to if what a
+wafer costs comes down far: it is not counted on. At a gigabyte, in
+the first year, one chip could hold the table, and would read it
+for less than DRAM is read.
+
+**Open: how large the table is at first.** For that reason a table
+of 4 or 8 GiB from the first block is worth weighing. It costs a
+miner memory, and minutes more to make the table: nothing of a
+header's check or a proof changes, since an item is the same
+whatever the table's size. **[open]**
+
+Not done: the commitment to the cache's program and the text's is
+made again with every block's proof, 0.7 s of it. Kept in memory it
+would be made once, for some hundreds of megabytes.
+
+Sources for the figures: Bitmain's specifications of the E9 (Ethash),
+the AL1 (BLAKE3) and the S21 XP (SHA-256); Least Authority's audit
+of ProgPoW (2019), for the 3 pJ and 0.3 pJ a bit, the design note of
+Ethash on its cache, and the 512 reads; Cerebras's of its WSE-3.
 
 ## 10. Speed, memory and `unsafe`
 
@@ -1709,11 +1889,14 @@ section 6), and where the level begins (124, section 4).
 10. **Whether the multiply instruction is required of a processor**
     (5, step 11): a ninth of a prover's time, against a node that
     runs on any x86-64.
-11. **A block that spends nothing, proven whole** (7, part 4): it has
-    no signatures' tables as built, so there are two shapes of such a
-    proof, and two programs for a node to know. One shape wants the
-    signatures' table to state the empty set from a row that asks for
-    no work. To be settled with the shapes of step 13.
+11. **A block that spends nothing, proven whole** (7, part 4):
+    settled in the leaf of section 12a. The root holds the logic to
+    the empty set by a mark, and the signatures' tables are there
+    with no row in use: one shape.
+12. **How large the miner's table is at first** (9): a gigabyte, as
+    the prototype has it, goes on one chip; 4 or 8 GiB would not.
+    How an item is made is settled there: from a cache, as Ethash
+    makes one, with the text read at every step.
 
 ## 12a. A node before the proofs are whole
 
@@ -1807,6 +1990,343 @@ that eight peers in turn do not send.
 Still to come for the first stage: a pool, transactions between
 nodes, and a way to make and sign one.
 
+### The second stage: a block with its proof
+
+Built, outside the node ([`proven`](../src/proven.rs)): a block's
+proof whole, and what holds it to the block. The tables of the
+payments and of the work of the header before are in one proof, with
+one table that hashes for all. Whoever checks it has the block and
+the outputs before it: it applies the block as it is outside a
+proof, and so has the registers that the logic is to begin from and
+end with, what is kept of the tree before and after, and the id of
+the header before; the proof is to state the hashes of those. The
+proof is of nothing of the block's own header but its height, and is
+made beside the search for a nonce.
+
+The first header of a network now holds the mix that its work comes
+to, with the nonce that is nothing, so that the block after it shows
+its work as any other's.
+
+Measured at the level of the chain (124 bits, codewords four times
+their messages), on the twelve threads that the other times here are
+of, with the work as the chain has it:
+
+| block | proven in | the opening | checked in |
+|---|---|---|---|
+| a reward alone | 6.6 s | 342 KB | 54 ms |
+| two inputs, two outputs | 12.5 s | 364 KB | 59 ms |
+
+and 3.1 GB at the most. The second is twice the first because the
+table that hashes is twice the size: a header's work leaves 251 of
+its 32,768 rows, which a reward with one output fits within, and
+little else does. So the size of a block's proof goes by steps: the
+next is at some forty-five inputs.
+
+A proof with other work than the chain's cannot be made: the text is
+then more than the tables.
+
+In the node: a block is sent and kept as its body with its proof
+after it, and a proof is bytes to the chain, which asks whoever
+makes and checks them (`chain::Proofs`) and takes no block whose
+proof that does not find to be one. A proof is checked once: not
+again when a branch is put back, nor when the chain is read from the
+store, where it is only seen that each block has one. The miner's
+thread has the proof made by a thread of its own beside the search
+for a nonce, and a nonce that is found first waits for it; one proof
+is made at a time, and one that the chain has moved on from is
+waited for and thrown away, as there is no stopping it yet. A node
+can be told that blocks have no proofs (`--no-proofs`), for trying
+it out.
+
+Run as two processes, one mining and one not, with the work as the
+chain has it and six zero bits: a block every 6.8 s, which is the
+time to prove one; each proof 394 KiB as it is sent, of which the
+opening is 342; and each block taken by the other node, its proof
+checked, some 75 ms after it was found. Both stopped at twelve
+blocks, started again from their stores, and went on.
+
+Payments: a node has a pool ([`pool`](../src/pool.rs)) of the
+transactions that are in no block yet. One is taken if it would hold
+in the next block, spends something, and spends nothing that another
+of the pool spends; when the chain has another last block the pool
+is gone through again. A transaction is given to a node by being put
+in a directory of the node's, which a thread of its own looks in
+every second. The miner fills its blocks from the pool, thirty-two
+inputs at the most by its own choice, and pays out with what a block
+is given what the transactions leave. A tool (`tabpay`, with the
+other tools) makes the hash of a key from a seed, for a node to mine
+to, and makes and signs a transaction from what it is told: it
+keeps nothing and knows no chain.
+
+Run as before, with the miner paying a key of the tool's: the first
+block's reward spent to two outputs, mined in the fourth block,
+whose proof took 12.7 s and is 430 KiB; then its change and another
+reward spent together, two inputs, 13.8 s and 435 KiB; a third
+transaction, which spent the first reward again, refused. Each block
+taken by the other node with its proof checked.
+
+Transactions go between nodes. A sixth message of the chain, HAVE,
+tells of transactions by their ids, thirty-two to a datagram; one
+that a node has not is asked for as a block is, in parts, as the
+body of a block that has it alone. A node tells its peers of each
+transaction that it takes into its pool, but the peer that it had it
+from, and tells each peer of the first of its pool now and then with
+its last header, so that a peer that came late has them. What was
+asked for once is not asked for again, whatever came of it. Run as
+before, with the transaction given to the node that does not mine:
+it was told of to the miner, asked for, taken, and mined in the next
+block but one, whose proof the first node then checked.
+
+The first two stages are then whole, for payments: a node that mines
+blocks of real payments, each with a proof at the level of the
+chain, which other nodes check before they take it. What they are
+not yet is the third: a node still applies every block itself.
+
+### The third stage: one proof of the chain
+
+**[decided]**, as it is being built. It is step 13, made of what
+there is.
+
+**How far a chain has come** ([`reach`](../src/reach.rs)) is its
+height, the root of its outputs and the next position, and the id of
+the header before its last block's. A header states the hash of it
+with its block in, which a node holds every header to.
+
+**The root** is one row in a block's proof
+([`items`](../src/items.rs)), and all that the proof states is its:
+the hashes of how far the chain had come before the block, and after.
+It does in the circuit what `held` did outside it, and more. It sends
+the logic's first registers, as a block of the next height begins,
+with what such a block is given, and receives the last, with nothing
+in hand and as much made as was spent and given; it sends what is
+kept of the tree at first and receives it at last, with the same
+things done as the logic asked; it asks the signatures' table for
+its set, or holds the logic to the set with nothing in it, by a mark
+that the prover gives, so that a block with no signature has the
+same tables as one with some (question 11 of section 12, answered);
+and it opens the header before the block's, to find that it goes on
+from the header that the chain held, states the hash that this proof
+begins from, and was worked among the pairs of its height. What a
+block is given and which pairs a height has are each a choice among
+ranges of heights, with how far the height is from each end of its
+range. A row within 512 words, 157 constraints, eleven hashes.
+
+**A leaf** ([`leaf`](../src/leaf.rs)) is a block's proof with that
+root: thirteen tables, of one of a few sizes, each size a program of
+its own. As built there are two: for a block that spends nothing,
+and for one of up to fifteen inputs.
+
+**The step is to be a node that checks a leaf and a node**: the
+block's proof, and the chain's proof as it was. A block's proof
+begins from what the proof before it ends with, which is what a join
+finds of two nodes; and a wrap of a leaf, measured, takes less than
+half of a node, so a node has room to check the chain's proof beside
+it. The first block's is a wrap alone, and every node is of the one
+shape, so what a step checks may be either.
+
+Measured at the level of the chain, while another prover had half of
+the machine (so the times are perhaps twice what they will be):
+
+| | the leaf | its wrap, of a node's 524,288 and 65,536 rows | the wrap |
+|---|---|---|---|
+| a reward alone | 11.4 s, 344 KB | 246,741 and 17,826 | 24.2 s, 392 KB, checked in 10 ms |
+| two inputs | 21.3 s, 369 KB | 266,601 and 19,565 | 25.5 s, 390 KB, checked in 20 ms |
+
+and 4.4 GB at the most.
+
+**The step** is built ([`node`](../src/node.rs)): a node that is
+given a node, by its name and the three hashes that it states, and a
+leaf's proof. It finds the node's name to be in the set, its proof
+to verify against that name and to state the three, the leaf's proof
+to verify against the program that is the step's own to know, and
+the node to end where the leaf begins: and states the set, the
+node's beginning and the leaf's end. A step goes by the size of its
+leaf, as a wrap does, so there are two programs for each size.
+
+**A chain's proof** ([`chained`](../src/chained.rs)) is then the
+first block's leaf, wrapped, and a step for each block after: made
+from the outputs before the block, the header before, the block's
+transactions and the proof as it was, and of nothing that waits for
+the block's own nonce. Whoever has a header and the proof with its
+block in finds the proof to be of a program of the set, and to state
+the set, where every chain begins, and what the header states.
+
+A chain of three blocks, the third with two inputs, at the level of
+the chain, again with half of the machine taken:
+
+| block | its proof | the node that takes it in | in all | checked in |
+|---|---|---|---|---|
+| 1, a reward: wrapped | 10.3 s | 25.6 s | 36.3 s | 10 ms |
+| 2, a reward: a step | 10.7 s | 26.3 s | 38.0 s | 10 ms |
+| 3, two inputs: a step | 20.8 s | 23.8 s | 46.0 s | 19 ms |
+
+The proof is some 390 KB whatever the height, and 4.9 GB is the most
+that making one took. The names of the four programs are made from
+their shapes when a prover is made: ten seconds, which the setup
+saves a node after its first start (below).
+
+**In the node**, a block's proof is now the chain's, with the block
+in. Whoever makes and checks proofs for a chain is given the proof
+that the block before has, to make the next from, and the block's
+own header, to check a proof against what it states. The miner's
+thread makes it beside its search, as before. A node still applies
+each block as well, and holds its header to state how far the chain
+has come with it: so what the proof says and what the node finds are
+held to one hash. The names of the programs are made when a proof is
+first made or checked, and not when the node starts.
+
+Run as two processes, again with another prover on the machine: a
+block every 37 to 40 s, each with a proof of the whole chain to it,
+406 to 416 KiB as it is sent whatever the height; each taken by the
+other node, the proof checked, 20 to 100 ms after it was found (the
+first after 14 s, which is the names being made); a payment given to
+the node that does not mine, told of, and mined two blocks on; and
+the store read again at the sixth block.
+
+**Beginning from the proof.** A node that is far behind the chain
+does not apply every block. It takes every header, as every node
+does, and checks each one's work and target and time. Then it takes
+one block, some way under the best header, whose proof is the
+chain's with that block in, and the outputs as they were after it.
+The proof is checked against what the header states, and the
+outputs are held to the same statement: their root, the next
+position, the height, the header before. From there it asks for the
+blocks after, and applies them as any node does.
+
+Three numbers set this, as the prototype has them:
+
+| setting | default | what it is |
+|---|---|---|
+| `--sync-point` | 144 | how many blocks under the best header the block is that a node begins from; 0: it never does |
+| `--sync-behind` | 1,008 | how many blocks behind a node is to be, to begin so though it could apply the blocks; 0: only when it is cut off (below) |
+| `--max-undo-blocks` | 1,008 | how many blocks can be taken back: what each did is kept for so many, and the outputs after each of those are given |
+
+The sync point is to be under the blocks that can be undone, and
+the blocks behind twice the sync point or more, so that a node that
+has just begun is not at once so far behind as to begin again.
+
+**Why under the best header, and not at it.** A node cannot take
+back the block that it began from, nor any before. A day under the
+best header, that is a block that is not taken back; at the best
+header it would be one that an ordinary change of branch takes
+back. The node applies the last day's blocks itself, and so has
+them, and what undoes them. And the outputs after a block that is a
+day old do not change while a node is taking them: any peer that
+has that block in its chain, and can still go back to it, gives the
+same.
+
+**What a node gives.** The outputs after any block of its chain
+from the lowest that it can go back to: they are the outputs as
+they are, with each block after that one taken back. They are
+written each after another in the order of their positions (72
+bytes each, after the next position and their count), and are asked
+for and sent in parts as a block is, by the hash of the block's id
+in a domain of its own. Those that were asked for of late are kept
+as they were (of four blocks), so that one who is part way through
+has all of them though the chain goes on.
+
+**The peer is not trusted.** Outputs that are not that chain's are
+not begun from, and the node asks another peer. After eight times
+that came to nothing it leaves it for ten minutes, and applies
+blocks meanwhile, as it would have.
+
+**The base, and being cut off.** The lowest block that a node can
+go back to is its base: the block that it began from, or the last
+that it still keeps the undoing of. A chain of more work that
+parted from its own before the base cannot be gone over to by
+taking blocks back. The node is cut off from it, and goes over by
+beginning again: from a block of that chain, the sync point under
+its best header or just above where they parted, whichever is
+higher. This is the one case in which it begins from a proof with
+`--sync-behind 0`.
+
+**When the headers are still coming.** A node asks for the block to
+begin from when it has the headers, and not before: while headers
+that it did not know have just come, it waits. A peer that only
+says that it has more, and sends none or sends what is known, keeps
+nothing waiting. A node with a chain that finds itself far behind
+has by then asked for the first few blocks after its own, and
+applies those before it begins further on.
+
+The block that a node began from, and the outputs after it, are
+kept in the store; a node that starts again reads them, and applies
+the blocks that it has after.
+
+Run as two processes, with a sync point of 2, 4 blocks behind and 3
+blocks to undo, so that it is seen in minutes. A node started with
+nothing when the chain was at its seventh block began from the
+fifth, applied the sixth and seventh, and was at the best header
+0.3 s after it started (it was given the setup). Stopped for ten
+blocks and started again, at the nineteenth block with the chain at
+the twenty-ninth, it applied the four blocks that it had asked for
+first, began again from the twenty-seventh, and applied the two
+after. Started once more, it read that from its store: 29 headers
+and 22 blocks kept, begun from the proof of block 27. A payment
+given to it between was passed on and mined.
+
+What this leaves open:
+
+- The outputs come in at most 65,536 parts of 1,024 bytes: so
+  about 930,000 outputs, as they are written now. More than that
+  wants them sent another way (by parts of the tree, each held to
+  the root).
+- A node does not say how far back it can go: one that is asked for
+  outputs that it has not answers nothing, and the node that asked
+  finds that out by waiting, and asks another.
+- The prototype also begins this way when the blocks cannot be had
+  from anyone. Here a node whose peers have none of the blocks that
+  it wants, and which is not far behind, asks in vain.
+- What undoes a block is kept in memory, and made again from the
+  store when a node starts: which applies every block that the
+  store has after the one that the node began from.
+- Every header is still taken and checked, from the first.
+
+### The setup
+
+A setup is the names of the chain's programs and nothing more: for
+each size of leaf, the root of its programs and the names of its
+wrap and its step. That is three hashes a size, 260 bytes in all
+with two sizes. Nothing is proven to make it (section 5); what takes
+the ten seconds is compiling the four programs of the nodes and
+committing to them, about four parts in ten the first and six the
+second.
+
+A node makes the names once and keeps them in a file beside its
+store, `setup`. They are right only for the circuits and the code
+that they were made from, so they are **kept under the hash of the
+program itself, as it is run**, with what the work goes by. Names
+that another build kept are not used by this one, whatever it was
+that changed, and are made again and written over. This is coarser
+than keeping each program by its own shape, as section 5 has it:
+any new build makes all four again. But that is ten seconds once,
+and it cannot be wrong, where a hash of the shapes alone says
+nothing of the code that compiles them.
+
+A file that is not whole (it ends with the hash of what it holds),
+or cannot be read, is passed over, and one that cannot be written
+is no error: the names are then made each time. The file is written
+beside itself and put in its place. And a prover checks its names
+whenever it proves: the name of the program is made with each
+proof, from the program, and a prover whose name for it is another
+makes no proof.
+
+The names are made, or read, beside the node as it starts, and not
+when the first proof is wanted: so a node without the file waits
+only if a block comes in its first ten seconds.
+
+Run as three processes. A node with no file told of the setup made
+11 to 16 s after it started (with another prover on the machine),
+and kept it. Started again, it read the file 80 ms after it was
+ready, and took the next block 60 ms after it was mined. A node
+with nothing but the file, started when the chain was at its fifth
+block, had begun from the proof 0.2 s after it started: against
+15.6 s before.
+
+Still as it was: the commitment to a node's program is made again
+with every proof, a second or two of the twenty-five or so that a
+node takes. To keep the committed programs would save that, at some
+hundreds of megabytes each.
+
 ## 13. The order to build in
 
 Each step is a module with tests of its own, and nothing depends on a
@@ -1842,7 +2362,8 @@ the checks, apart from the quick ones: as the prototype does.
 12. **The circuits of a block**: signatures; work; the walks of the
     state and the names; the control table; policies.
 13. **The root, the step and the beginning.**
-14. **The setup**, kept by the hash of what it is made from.
+14. **The setup**, kept by the hash of what it is made from (done:
+    section 12a, "The setup").
 15. **The reference prover**: a block's proof from a job, in parts
     that are timed.
 

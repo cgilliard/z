@@ -32,6 +32,11 @@
 //!  56  count    1    86  length   4
 //!                    90  index    2
 //!                    92  bytes, 1,024 or what is left
+//!
+//!   HAVE (12)
+//!   6  echo    16
+//!  22  count    1
+//!  23  ids     32 each
 //! ```
 //!
 //! An address is the sixteen bytes of an IPv6 address, which an IPv4 one
@@ -80,12 +85,18 @@
 //! parts of 1,024 bytes, the last being what is left. GET_PARTS asks
 //! for parts of those of the block of the header `id`, from the part
 //! `from` on, as many as `count`, which is no more than sixteen. Each
-//! PART says which part it is, how many bytes there are in all, and
-//! the hash of them all: so that the parts are known for parts of one
+//! PART says which part it is, how many bytes there are in all (a
+//! block is its body and its proof, [`crate::body::pack`]), and the
+//! hash of them all: so that the parts are known for parts of one
 //! thing, and the whole for whole. A header itself is as it is hashed,
 //! its numbers the least byte first ([`crate::header`]).
+//!
+//! HAVE tells of transactions that a node has and that are in no block
+//! yet, by their ids, no more than 32 to a message. One that is wanted
+//! is asked for as a block's transactions are, with GET_PARTS, by its
+//! id, and comes in parts: as the body of a block that has it alone
+//! ([`crate::body::encode`]).
 
-use crate::body;
 use crate::hash::Digest;
 use crate::header::{self, Header};
 use std::fmt;
@@ -107,6 +118,12 @@ pub const MAX_ASKED_HEADERS: u8 = 64;
 /// and the most parts that one GET_PARTS asks for.
 pub const PART_LEN: usize = 1024;
 pub const MAX_ASKED_PARTS: u8 = 16;
+/// The most bytes that a thing that comes in parts may be: as many
+/// as there are numbers for its parts. What a thing of each kind may
+/// be is for whoever asked for it to hold it to.
+pub const MOST_LENGTH: u32 = 1 << 26;
+/// The most ids in one HAVE message.
+pub const MAX_HAVE: usize = 32;
 
 /// How many parts there are of `length` bytes.
 pub fn parts(length: u32) -> u32 {
@@ -146,6 +163,7 @@ const GET_HEADERS: u8 = 8;
 const HEADERS: u8 = 9;
 const GET_PARTS: u8 = 10;
 const PART: u8 = 11;
+const HAVE: u8 = 12;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -202,6 +220,10 @@ pub enum Message {
 		length: u32,
 		index: u16,
 		bytes: Vec<u8>,
+	},
+	Have {
+		echo: Cookie,
+		ids: Vec<Digest>,
 	},
 }
 
@@ -273,6 +295,7 @@ impl Message {
 			Message::Headers { .. } => "HEADERS",
 			Message::GetParts { .. } => "GET_PARTS",
 			Message::Part { .. } => "PART",
+			Message::Have { .. } => "HAVE",
 		}
 	}
 
@@ -283,14 +306,15 @@ impl Message {
 			| Message::GetHeaders { echo, .. }
 			| Message::Headers { echo, .. }
 			| Message::GetParts { echo, .. }
-			| Message::Part { echo, .. } => Some(echo),
+			| Message::Part { echo, .. }
+			| Message::Have { echo, .. } => Some(echo),
 			_ => None,
 		}
 	}
 
 	/// The message as it is sent. No more than the first `MAX_PEERS`
 	/// addresses of a PEERS message are sent, nor than the first
-	/// `MAX_HEADERS` headers of a HEADERS.
+	/// `MAX_HEADERS` headers of a HEADERS, or `MAX_HAVE` ids of a HAVE.
 	pub fn encode(&self) -> Vec<u8> {
 		let mut bytes = Vec::with_capacity(HEAD_LEN + ID_LEN + 2 * COOKIE_LEN);
 		bytes.extend_from_slice(&MAGIC);
@@ -388,6 +412,16 @@ impl Message {
 				bytes.extend_from_slice(&length.to_be_bytes());
 				bytes.extend_from_slice(&index.to_be_bytes());
 				bytes.extend_from_slice(part);
+			}
+			Message::Have { echo, ids } => {
+				let ids = &ids[..ids.len().min(MAX_HAVE)];
+				bytes.reserve(ids.len() * ID_LEN);
+				bytes.push(HAVE);
+				bytes.extend_from_slice(echo);
+				bytes.push(ids.len() as u8);
+				for id in ids {
+					bytes.extend_from_slice(id);
+				}
 			}
 		}
 		bytes
@@ -529,7 +563,7 @@ impl Message {
 				}
 				let length = number(COOKIE_LEN + 2 * ID_LEN);
 				let index = u16::from_be_bytes([body[before - 2], body[before - 1]]);
-				if length as usize > body::MOST {
+				if length > MOST_LENGTH {
 					return Err(Invalid::Length);
 				}
 				sized(before + part_len(length, index))?;
@@ -540,6 +574,18 @@ impl Message {
 					length,
 					index,
 					bytes: body[before..].to_vec(),
+				})
+			}
+			HAVE => {
+				let count = *body.get(COOKIE_LEN).ok_or(Invalid::Length)? as usize;
+				if count == 0 || count > MAX_HAVE {
+					return Err(Invalid::Length);
+				}
+				sized(COOKIE_LEN + 1 + count * ID_LEN)?;
+				let ids = (0..count).map(|at| id(COOKIE_LEN + 1 + at * ID_LEN));
+				Ok(Message::Have {
+					echo: cookie(0),
+					ids: ids.collect(),
 				})
 			}
 			kind => Err(Invalid::Kind(kind)),
@@ -633,6 +679,10 @@ mod test {
 				index: 0,
 				bytes: vec![28; 1024],
 			},
+			Message::Have {
+				echo: [29; 16],
+				ids: vec![[30; 32], [31; 32]],
+			},
 		]
 	}
 
@@ -665,7 +715,7 @@ mod test {
 		assert_eq!((part.len(), part[5]), (92 + 1024, 11));
 		assert!(part.len() < 1200);
 		assert_eq!(part[86..92], [0, 0, 0x0b, 0xb8, 0, 0]);
-		let names: Vec<&str> = messages[7..].iter().map(Message::name).collect();
+		let names: Vec<&str> = messages[7..14].iter().map(Message::name).collect();
 		assert_eq!(
 			names,
 			[
@@ -692,6 +742,17 @@ mod test {
 				.iter()
 				.all(|message| message.chain_echo().is_some())
 		);
+		// HAVE: the ids, one after another.
+		let have = messages[14].encode();
+		assert_eq!((have.len(), have[5], have[22]), (23 + 64, 12, 2));
+		assert_eq!((&have[23..55], &have[55..]), (&[30; 32][..], &[31; 32][..]));
+		assert_eq!(messages[14].name(), "HAVE");
+		let full = Message::Have {
+			echo: [0; 16],
+			ids: vec![[1; 32]; 40],
+		};
+		assert_eq!(full.encode().len(), 23 + 32 * 32);
+		assert!(full.encode().len() < 1200);
 		// More headers than a message has are not sent.
 		let many = Message::Headers {
 			echo: [0; 16],
@@ -728,6 +789,10 @@ mod test {
 			assert_eq!(with(&messages[11], 56, count), Err(Invalid::Length));
 		}
 		assert!(with(&messages[8], 26, 1).is_ok() && with(&messages[11], 56, 1).is_ok());
+		// No ids, more than a message has, or other than it says.
+		for count in [0, 1, 3, 33] {
+			assert_eq!(with(&messages[14], 22, count), Err(Invalid::Length));
+		}
 		// More headers than a message has, or other than it says.
 		assert_eq!(with(&messages[10], 26, 5), Err(Invalid::Length));
 		assert_eq!(with(&messages[10], 26, 3), Err(Invalid::Length));
@@ -751,7 +816,9 @@ mod test {
 		assert_eq!(part(5, 0, 6), Err(Invalid::Length));
 		assert_eq!(part(5, 1, 1), Err(Invalid::Length));
 		assert_eq!(part(3000, 2, 1024), Err(Invalid::Length));
-		assert_eq!(part(2_000_001, 0, 1024), Err(Invalid::Length));
+		assert_eq!(part(3_048_580, 2977, 132), Ok(()));
+		assert_eq!(part(1 << 26, 65_535, 1024), Ok(()));
+		assert_eq!(part((1 << 26) + 1, 0, 1024), Err(Invalid::Length));
 	}
 
 	#[test]
@@ -871,7 +938,7 @@ mod test {
 		assert_eq!(Message::decode(b"hello there"), Err(Invalid::Magic));
 		assert_eq!(Message::decode(b"TABM\x02\x01"), Err(Invalid::Version(2)));
 		assert_eq!(Message::decode(b"TABM\x01\x00"), Err(Invalid::Kind(0)));
-		assert_eq!(Message::decode(b"TABM\x01\x0c"), Err(Invalid::Kind(12)));
+		assert_eq!(Message::decode(b"TABM\x01\x0d"), Err(Invalid::Kind(13)));
 
 		// Each kind, a byte short and a byte long.
 		for message in all() {
@@ -960,8 +1027,10 @@ mod test {
 			// that a message has.
 			if round % 4 != 0 && len >= 6 {
 				bytes[..5].copy_from_slice(b"TABM\x01");
-				bytes[5] = seed[2] % 13;
-				let lens = [70, 70, 38, 23, 41, 1175, 258, 27, 263, 971, 57, 600, 1116];
+				bytes[5] = seed[2] % 14;
+				let lens = [
+					70, 70, 38, 23, 41, 1175, 258, 27, 263, 971, 57, 600, 1116, 55, 1047,
+				];
 				bytes.truncate(lens[seed[3] as usize % lens.len()].min(len));
 				if bytes[5] == 4 && bytes.len() > 22 {
 					bytes[22] = ((bytes.len() - 23) / ADDR_LEN) as u8;
@@ -973,6 +1042,7 @@ mod test {
 					(8, 27) => bytes[26] = 1 + seed[4] % 64,
 					(9, 27..) => bytes[26] = ((bytes.len() - 27) / 236) as u8,
 					(10, 57) => bytes[56] = 1 + seed[4] % 16,
+					(12, 23..) => bytes[22] = ((bytes.len() - 23) / 32) as u8,
 					(11, 93..) => {
 						let part = (bytes.len() - 92) as u32;
 						bytes[86..90].copy_from_slice(&part.to_be_bytes());

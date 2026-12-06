@@ -15,6 +15,10 @@
 //! hashed. A body is read strictly: bytes that are not a body, in any
 //! way, are none, and there is one way to write each.
 //!
+//! A block is sent and kept as its body with its proof after it
+//! ([`pack`]): the proof is bytes here, and what they are is for
+//! whoever checks it ([`crate::proven`]).
+//!
 //! No header is over these bytes. A header says what its block spends
 //! and makes ([`crate::chain`]), and the signatures are not in that:
 //! so a body is known for its header's by being applied.
@@ -24,6 +28,34 @@ use crate::signature::{CHAINS, HEIGHT_MOST, Public, Signature};
 
 /// The most bytes that a body may be.
 pub const MOST: usize = 2_000_000;
+
+/// The most bytes that a block's proof may be, and that a block may be
+/// as it is sent and kept: its body's length, its body, and its proof.
+pub const PROOF_MOST: usize = 1 << 20;
+pub const BLOCK_MOST: usize = 4 + MOST + PROOF_MOST;
+
+/// A block as it is sent and kept: how many bytes its body is (4), the
+/// body, and then its proof, which is all the rest and may be nothing.
+pub fn pack(transactions: &[Transaction], proof: &[u8]) -> Vec<u8> {
+	let body = encode(transactions);
+	let mut bytes = Vec::with_capacity(4 + body.len() + proof.len());
+	bytes.extend((body.len() as u32).to_le_bytes());
+	bytes.extend(body);
+	bytes.extend(proof);
+	bytes
+}
+
+/// The transactions and the proof of the block that `bytes` are: none,
+/// if they are no block, or more than one may be.
+pub fn unpack(bytes: &[u8]) -> Option<(Vec<Transaction>, Vec<u8>)> {
+	let (length, rest) = bytes.split_at_checked(4)?;
+	let length = u32::from_le_bytes(length.try_into().ok()?) as usize;
+	let (body, proof) = rest.split_at_checked(length)?;
+	if proof.len() > PROOF_MOST {
+		return None;
+	}
+	Some((decode(body)?, proof.to_vec()))
+}
 
 /// The bytes of the body whose transactions are `transactions`.
 pub fn encode(transactions: &[Transaction]) -> Vec<u8> {
@@ -121,7 +153,7 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<Transaction>> {
 
 #[cfg(test)]
 mod test {
-	use crate::body::{MOST, decode, encode};
+	use crate::body::{BLOCK_MOST, MOST, PROOF_MOST, decode, encode, pack, unpack};
 	use crate::payment::{Input, Output, Transaction};
 	use crate::signature::{CHAINS, Public, Signature};
 
@@ -177,6 +209,34 @@ mod test {
 		let input = 32 + 16 + 1 + 8 + 8 + 4 + 32 + 32 * CHAINS + 32 * 4;
 		assert_eq!(encode(&[shaped(1, 4)]).len(), 4 + 4 + input + 2 * 60);
 		assert_eq!(input, 2373);
+	}
+
+	#[test]
+	fn body_packed() {
+		// A block is its body and its proof: read back as written,
+		// with a proof or with none.
+		let body = vec![shaped(1, 2), shaped(0, 0)];
+		for proof in [vec![], vec![7u8; 1000]] {
+			let bytes = pack(&body, &proof);
+			assert_eq!(bytes.len(), 4 + encode(&body).len() + proof.len());
+			assert_eq!(unpack(&bytes), Some((body.clone(), proof)));
+		}
+		assert_eq!(pack(&[], &[]), [4, 0, 0, 0, 0, 0, 0, 0]);
+		// What is no block: too short to say how long its body is, a
+		// body that is not all there or is none, a proof of more than
+		// one may be.
+		let bytes = pack(&body, &[1, 2, 3]);
+		for len in 0..bytes.len() - 3 {
+			assert_eq!(unpack(&bytes[..len]), None, "{} bytes", len);
+		}
+		let mut other = bytes.clone();
+		other[0] ^= 1;
+		assert_eq!(unpack(&other), None);
+		let most = pack(&[], &vec![0; PROOF_MOST]);
+		assert!(unpack(&most).is_some());
+		assert_eq!(most.len(), 4 + 4 + PROOF_MOST);
+		assert_eq!(BLOCK_MOST, 4 + MOST + PROOF_MOST);
+		assert_eq!(unpack(&pack(&[], &vec![0; PROOF_MOST + 1])), None);
 	}
 
 	#[test]

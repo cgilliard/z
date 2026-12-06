@@ -204,6 +204,13 @@ fn row<C: Ctx>(c: &mut C, height: usize) -> Row<C::V> {
 
 /// The table's circuit, for a set of `2^height` places.
 pub fn circuit(height: usize) -> Circuit {
+	circuit_of(height, true)
+}
+
+/// The same: which states the set as its public values, if `stated`
+/// is set, and otherwise is asked for it by another table of its
+/// proof.
+pub fn circuit_of(height: usize, stated: bool) -> Circuit {
 	let mut symbolic = Symbolic::new();
 	let made = row(&mut symbolic, height);
 	let at = |symbolic: &Symbolic, word: &_| symbolic.place(word);
@@ -295,6 +302,9 @@ pub fn circuit(height: usize) -> Circuit {
 	symbolic.receive(said);
 	// The set is what the table states: it asks its own last row for
 	// it, by the root that is its public values.
+	if !stated {
+		return symbolic.finish(0, 0);
+	}
 	let root = [0, 4].map(|word| Sum::of(Source::Public, word, 4));
 	symbolic.send_public(ask::signed(Sum::constant(F(SIGNED.into())), root));
 	symbolic.finish(0, 8)

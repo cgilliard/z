@@ -117,6 +117,18 @@ pub enum Domain {
 	/// The bytes of a block's transactions, as they are sent in parts:
 	/// by which the parts are known for parts of one thing.
 	Parts = 35,
+	/// How far a chain has come: what a header states, and what a
+	/// block's proof begins from and ends with.
+	Reach = 36,
+	/// What the outputs after a block are asked for by, of a node that
+	/// has them: the block's id.
+	StateOf = 37,
+	/// The names of a chain's programs as they are kept, and what they
+	/// are kept under.
+	Setup = 38,
+	/// The cache that the items of the work are made from: what its
+	/// entries are hashed under is the hash of the text in this domain.
+	WorkCache = 39,
 }
 
 impl Domain {

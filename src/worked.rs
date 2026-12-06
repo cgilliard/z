@@ -1,7 +1,8 @@
-//! The work of a header, as tables ([`crate::work`]): the text, the
-//! steps of the items that the work reads, and the mixing of them.
+//! The work of a header, as tables ([`crate::work`]): the text and
+//! the cache, the items that the work reads and the steps that they
+//! are made by, and the mixing of them.
 //!
-//! # The text, read as a memory
+//! # The text and the cache, read as memories
 //!
 //! A table of one row for each window, whose program is the text: a
 //! row's program has the window's number and its words. Whoever reads
@@ -18,17 +19,30 @@
 //! from no row of the text would have to go round every count that a
 //! word can be, which is more rows than a table has.
 //!
+//! The cache is a table of the same circuit, whose program is the
+//! cache: a row for each entry.
+//!
 //! # The steps
 //!
-//! A row is one step of an item: a key, the window that the key's
-//! second word picks, and the key after, which is the hash of the
-//! window under the key and is asked of the compression table. The
-//! rows of an item lie one after another, as the levels of a way up a
-//! tree do ([`crate::climb`]): the first says that it is the first,
-//! and has the key that the item's number begins from; each other has
-//! the key that the row before came to; and the last, which is as
-//! many steps from the first as an item is, says the item on the bus:
-//! its number, the key that it came to, and the key before.
+//! A row is one step of an item: the item's mix as the step finds it,
+//! the entry of the cache and the window of the text that the mix
+//! picks, and the mix as the step leaves it. The rows of an item lie
+//! one after another, as the levels of a way up a tree do
+//! ([`crate::climb`]): the first says that it is the first, and
+//! receives the mix that the item begins with; each other has the mix
+//! that the row before left; and the last, which is as many steps
+//! from the first as an item is, says the mix that it leaves, with
+//! the item's number.
+//!
+//! # The items
+//!
+//! A row is one item, where it begins and where it ends. It reads the
+//! window that the item's number picks, has it hashed under the
+//! number's key, and says the mix that the item begins with, which is
+//! that hash twice over: the first of the item's steps receives it.
+//! And it receives what the last of them leaves, has that hashed under
+//! the item's two keys, and says the item on the bus: its number, and
+//! the two hashes.
 //!
 //! # The mixing
 //!
@@ -49,13 +63,16 @@
 //!
 //! It says that it is not, and all of it is then nothing.
 
-use crate::ask::{COMPRESSION, ITEM, Lists, MIXED, Part, TEXT};
+use crate::ask::{BEGINS, CACHE, COMPRESSION, ITEM, Lists, MIXED, Part, STEPPED, TEXT};
 use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
 use crate::compression::{Call, Compressions};
 use crate::field::F;
 use crate::hash::Domain;
-use crate::work::{Item, MIX, Params, WINDOWS, begun, first, mixed, picked, picks, window};
+use crate::work::{
+	ENTRY, Item, MIX, Params, WINDOWS, begun, cache, end_key, first, mixed, picked, picks,
+	step_picks, stepped, window,
+};
 
 /// The flags of a hash of one block that is all of what is hashed.
 const FLAGS: u32 = KEYED_HASH | CHUNK_START | CHUNK_END | ROOT;
@@ -69,7 +86,9 @@ pub const PROGRAM: usize = 32;
 /// anything is said of. A row is no less than an element.
 const TEXT_ROW: usize = 4;
 
-/// The circuit of the text.
+/// The circuit of the text: and of the cache, which is read in the
+/// same way, and is a table of this circuit with a program of its
+/// own.
 pub fn text() -> Circuit {
 	let mut symbolic = Symbolic::new();
 	for _ in 0..TEXT_ROW {
@@ -85,6 +104,20 @@ pub fn text() -> Circuit {
 	symbolic.send(list(Sum::constant(F::ZERO)));
 	symbolic.receive(list(Sum::of(Source::Row, 0, 1)));
 	symbolic.finish(PROGRAM, 0)
+}
+
+/// The program of the cache of `2^log` entries: for each entry, that
+/// it is one, its number and its words. It is a program of the text's
+/// circuit, as the cache's table is a table of it.
+pub fn cache_program(log: u32) -> Vec<u32> {
+	let cache = cache(log);
+	let mut words = Vec::with_capacity(PROGRAM << log);
+	for at in 0..1usize << log {
+		words.extend([CACHE, at as u32]);
+		words.extend(cache.entry(at));
+		words.resize(PROGRAM * (at + 1), 0);
+	}
+	words
 }
 
 /// The program of the text: for each window, that it is one, its
@@ -109,17 +142,47 @@ mod step {
 	pub const COUNT: usize = 3;
 	/// The item's number.
 	pub const INDEX: usize = 4;
-	/// The key, and the key after.
+	/// The item's mix as the step finds it.
 	#[cfg(test)]
-	pub const KEY: usize = 5;
-	pub const NEXT: usize = 13;
-	/// The window, and how many times it had been read, before this
-	/// read and after.
+	pub const MIX: usize = 5;
+	/// The entry of the cache, and how many times it had been read,
+	/// before this read and after.
 	#[cfg(test)]
-	pub const WINDOW: usize = 21;
+	pub const ENTRY: usize = 21;
 	#[cfg(test)]
-	pub const READ: usize = 37;
-	pub const FREE: usize = 39;
+	pub const LOOKED: usize = 37;
+	/// The window, and how many times it had been read.
+	#[cfg(test)]
+	pub const WINDOW: usize = 39;
+	#[cfg(test)]
+	pub const READ: usize = 55;
+	/// The mix as the step leaves it.
+	pub const OUT: usize = 57;
+	pub const FREE: usize = 73;
+}
+
+/// Where the words of an item's row are.
+mod made {
+	/// The item's number: after whether the row is in use.
+	#[cfg(test)]
+	pub const INDEX: usize = 1;
+	/// The key that the item begins under, the window that its number
+	/// picks with how many times it had been read, and the hash.
+	#[cfg(test)]
+	pub const KEY: usize = 2;
+	#[cfg(test)]
+	pub const WINDOW: usize = 10;
+	#[cfg(test)]
+	pub const HASH: usize = 28;
+	/// The mix that the steps leave.
+	#[cfg(test)]
+	pub const MIX: usize = 36;
+	/// The two keys that it is hashed under, and the two hashes.
+	#[cfg(test)]
+	pub const KEYS: usize = 52;
+	#[cfg(test)]
+	pub const HALVES: usize = 68;
+	pub const FREE: usize = 84;
 }
 
 /// Where the words of a mixing row are, likewise.
@@ -201,28 +264,27 @@ fn counted<C: Ctx>(c: &mut C, run: &Run<C::V>, count: &C::V, at: usize, from: u3
 	held(c, count, &to, &run.ends);
 }
 
-/// A read of the text: the window that the low bits of `by` pick is
-/// `window`, which had been read `read[0]` times, and has now been
-/// read `read[1]`: one more, in a row that is in use.
+/// A read of a memory, the text or the cache: `of` is the kind of its
+/// rows on the bus, and how many of them there are. The row that the
+/// low bits of `by` pick is `words`, which had been read `read[0]`
+/// times, and has now been read `read[1]`: one more, in a row that is
+/// in use.
 fn read<C: Ctx>(
 	c: &mut C,
 	lists: &mut Lists<C::V>,
 	on: &C::V,
+	of: (u32, usize),
 	by: &C::V,
 	read: &[C::V],
-	window: &[C::V],
+	words: &[C::V],
 ) {
-	let (kind, low, one) = (
-		c.constant(TEXT),
-		c.constant(WINDOWS as u32 - 1),
-		c.constant(1),
-	);
+	let (kind, low, one) = (c.constant(of.0), c.constant(of.1 as u32 - 1), c.constant(1));
 	let head = vec![c.and(on, &kind), c.and(by, &low)];
 	let one = c.and(on, &one);
 	let after = c.add(&read[0], &one);
 	let differs = c.xor(&read[1], &after);
 	c.zero(&differs);
-	let parts = || window.chunks(4).map(|four| four.to_vec());
+	let parts = || words.chunks(4).map(|four| four.to_vec());
 	let list = |count: &C::V| -> Vec<Part<C::V>> {
 		[head.clone(), vec![count.clone()]]
 			.into_iter()
@@ -244,47 +306,124 @@ fn parts<V: Clone>(words: &[V]) -> impl Iterator<Item = Part<V>> + '_ {
 	words.chunks(4).map(|four| four.to_vec())
 }
 
-/// A step of an item, of which an item is `steps`.
-fn step_row<C: Ctx>(c: &mut C, steps: u32) -> Lists<C::V> {
+/// A step of an item, of which an item is `steps`, made from a cache
+/// of `2^log_cache` entries ([`crate::work::stepped`]).
+fn step_row<C: Ctx>(c: &mut C, steps: u32, log_cache: u32) -> Lists<C::V> {
 	let run = run(c);
 	let (count, index) = (c.free(), c.free());
-	let (key, next, window, reads) = (free(c, 8), free(c, 8), free(c, 16), free(c, 2));
+	let (mix, entry, looked) = (free(c, ENTRY), free(c, ENTRY), free(c, 2));
+	let (window, reads, out) = (free(c, 16), free(c, 2), free(c, ENTRY));
 	let mut lists = Lists::default();
 	counted(c, &run, &count, step::COUNT, 1, steps);
-	// The same item all the way: and the key is the one that the row
-	// before came to, or at the first, the one that the item's number
-	// begins from.
+	// The same item all the way: and the mix is what the row before
+	// left, or at the first, what the item begins with, which is
+	// received.
 	let was = c.of(Source::Before, step::INDEX);
 	held(c, &index, &was, &run.goes);
-	let (domain, nothing) = (c.constant(Domain::WorkItem as u32), c.constant(0));
-	for (at, word) in key.iter().enumerate() {
-		let was = c.of(Source::Before, step::NEXT + at);
+	for (at, word) in mix.iter().enumerate() {
+		let was = c.of(Source::Before, step::OUT + at);
 		held(c, word, &was, &run.goes);
-		let begins = [&domain, &index].get(at).copied().unwrap_or(&nothing);
-		held(c, word, begins, &run.starts);
 	}
-	// The window that the key picks, and its hash under the key.
-	read(c, &mut lists, &run.on, &key[1], &reads, &window);
-	let asked = [COMPRESSION, 64, FLAGS].map(|word| c.constant(word));
-	let asked = masked(c, &run.on, &asked);
-	let hash = [asked]
-		.into_iter()
-		.chain(parts(&key))
-		.chain(parts(&window))
-		.chain(parts(&next));
-	lists.sends.push(hash.collect());
-	// And at the last, the item: its number, the key that it came to
-	// and the key before.
-	let kind = c.constant(ITEM);
-	let head = masked(c, &run.ends, &[kind, index]);
-	let (last, before) = (masked(c, &run.ends, &next), masked(c, &run.ends, &key));
-	lists.sends.push(
-		[head]
-			.into_iter()
-			.chain(parts(&last))
-			.chain(parts(&before))
-			.collect(),
+	let kind = c.constant(BEGINS);
+	let head = masked(c, &run.starts, &[kind, index.clone()]);
+	let begun = masked(c, &run.starts, &mix);
+	lists
+		.receives
+		.push([head].into_iter().chain(parts(&begun)).collect());
+	// What the mix picks: an entry of the cache by its first word, and
+	// a window of the text by its tenth.
+	read(
+		c,
+		&mut lists,
+		&run.on,
+		(CACHE, 1 << log_cache),
+		&mix[0],
+		&looked,
+		&entry,
 	);
+	read(
+		c,
+		&mut lists,
+		&run.on,
+		(TEXT, WINDOWS),
+		&mix[9],
+		&reads,
+		&window,
+	);
+	// The mix after: each word is the word after it times the prime,
+	// with a word of the entry and a word of the window.
+	for (at, word) in out.iter().enumerate() {
+		let product = times_prime(c, &mix[(at + 1) % ENTRY]);
+		let with = c.xor(&entry[at], &window[at]);
+		let after = c.xor(&product, &with);
+		let differs = c.xor(word, &after);
+		c.zero(&differs);
+	}
+	// And at the last, what the steps leave.
+	let kind = c.constant(STEPPED);
+	let head = masked(c, &run.ends, &[kind, index]);
+	let left = masked(c, &run.ends, &out);
+	lists
+		.sends
+		.push([head].into_iter().chain(parts(&left)).collect());
+	lists
+}
+
+/// An item, where it begins and where it ends
+/// ([`crate::work::item_begun`], [`crate::work::item_ended`]).
+fn item_row<C: Ctx>(c: &mut C) -> Lists<C::V> {
+	let on = c.free();
+	let turned = c.rotr(&on, 1);
+	let uneven = c.xor(&on, &turned);
+	c.zero(&uneven);
+	let index = c.free();
+	let (key, window, reads, hash) = (free(c, 8), free(c, 16), free(c, 2), free(c, 8));
+	let (mix, keys, halves) = (free(c, ENTRY), free(c, 16), free(c, 16));
+	let mut lists = Lists::default();
+	// The three keys: the item's number under the domain's, and which
+	// of the three it is.
+	let (domain, nothing) = (c.constant(Domain::WorkItem as u32), c.constant(0));
+	for (which, key) in [&key[..], &keys[..8], &keys[8..]].into_iter().enumerate() {
+		let which = c.constant(which as u32);
+		for (at, word) in key.iter().enumerate() {
+			let to_be = [&domain, &index, &which]
+				.get(at)
+				.copied()
+				.unwrap_or(&nothing);
+			held(c, word, to_be, &on);
+		}
+	}
+	// The window that the number picks, hashed under the first key:
+	// and the mix that the item begins with, which is that twice over.
+	read(c, &mut lists, &on, (TEXT, WINDOWS), &index, &reads, &window);
+	let asked = [COMPRESSION, 64, FLAGS].map(|word| c.constant(word));
+	let asked = masked(c, &on, &asked);
+	let hashed = |key: &[C::V], block: &[C::V], given: &[C::V]| -> Vec<Part<C::V>> {
+		[asked.clone()]
+			.into_iter()
+			.chain(parts(key))
+			.chain(parts(block))
+			.chain(parts(given))
+			.collect()
+	};
+	lists.sends.push(hashed(&key, &window, &hash));
+	let kind = c.constant(BEGINS);
+	let head = masked(c, &on, &[kind, index.clone()]);
+	let twice = parts(&hash).chain(parts(&hash));
+	lists.sends.push([head].into_iter().chain(twice).collect());
+	// What the steps leave, hashed under the other two: the item.
+	let kind = c.constant(STEPPED);
+	let head = masked(c, &on, &[kind, index.clone()]);
+	lists
+		.receives
+		.push([head].into_iter().chain(parts(&mix)).collect());
+	lists.sends.push(hashed(&keys[..8], &mix, &halves[..8]));
+	lists.sends.push(hashed(&keys[8..], &mix, &halves[8..]));
+	let kind = c.constant(ITEM);
+	let head = masked(c, &on, &[kind, index]);
+	lists
+		.sends
+		.push([head].into_iter().chain(parts(&halves)).collect());
 	lists
 }
 
@@ -353,7 +492,16 @@ fn mix_row<C: Ctx>(c: &mut C, reads: u32) -> Lists<C::V> {
 			.receives
 			.push([head].into_iter().chain(parts(item)).collect());
 	}
-	read(c, &mut lists, &run.on, &picked[1], &read_counts, &window);
+	let text = (TEXT, WINDOWS);
+	read(
+		c,
+		&mut lists,
+		&run.on,
+		text,
+		&picked[1],
+		&read_counts,
+		&window,
+	);
 	// The mix after: each word times the prime, with a word of the
 	// items and a word of the window.
 	for (at, word) in mix.iter().enumerate() {
@@ -377,10 +525,19 @@ fn mix_row<C: Ctx>(c: &mut C, reads: u32) -> Lists<C::V> {
 	lists
 }
 
-/// The circuit of the steps of items that are `steps` steps each.
-pub fn steps(steps: u32) -> Circuit {
+/// The circuit of the steps of items that are `steps` steps each, made
+/// from a cache of `2^log_cache` entries.
+pub fn steps(steps: u32, log_cache: u32) -> Circuit {
 	let mut symbolic = Symbolic::new();
-	let lists = step_row(&mut symbolic, steps);
+	let lists = step_row(&mut symbolic, steps, log_cache);
+	lists.put(&mut symbolic);
+	symbolic.finish(0, 0)
+}
+
+/// The circuit of the items: where each begins, and ends.
+pub fn items() -> Circuit {
+	let mut symbolic = Symbolic::new();
+	let lists = item_row(&mut symbolic);
 	lists.put(&mut symbolic);
 	symbolic.finish(0, 0)
 }
@@ -425,16 +582,19 @@ fn rows(
 	words
 }
 
-/// The work of some headers, as it is gathered for a proof: each step
-/// of each item and each read a row, with the hashes that the steps
-/// ask for put with the table that does them, and each window's reads
-/// counted.
+/// The work of some headers, as it is gathered for a proof: each item
+/// a row, each step of it and each read a row, with the hashes that
+/// the items ask for put with the table that does them, and each
+/// window's reads counted, and each entry's of the cache.
 pub struct Work {
 	params: Params,
+	items: Vec<Vec<u32>>,
 	steps: Vec<Vec<u32>>,
 	mixes: Vec<Vec<u32>>,
-	/// How many times each window has been read.
+	/// How many times each window has been read, and each entry of
+	/// the cache.
 	read: Vec<u32>,
+	looked: Vec<u32>,
 	pub asked: Compressions,
 	/// The fewest rows that the steps' table is to have, as a power of
 	/// two.
@@ -446,9 +606,11 @@ impl Work {
 	pub fn new(params: Params) -> Self {
 		Self {
 			params,
+			items: Vec::new(),
 			steps: Vec::new(),
 			mixes: Vec::new(),
 			read: vec![0; WINDOWS],
+			looked: vec![0; 1 << params.log_cache],
 			asked: Compressions::new(),
 			least: 0,
 		}
@@ -466,19 +628,42 @@ impl Work {
 		[self.read[at] - 1, self.read[at]]
 	}
 
-	/// The item of the number `index`, each step of it a row.
+	/// A read of the entry `at` of the cache, likewise.
+	fn looked(&mut self, at: usize) -> [u32; 2] {
+		self.looked[at] += 1;
+		[self.looked[at] - 1, self.looked[at]]
+	}
+
+	/// A hash of one block under `key`, asked for: what it is.
+	fn hashed(&mut self, key: [u32; 8], block: [u32; 16]) -> [u32; 8] {
+		self.asked.push(Call {
+			cv: key,
+			block,
+			len: 64,
+			flags: FLAGS,
+		})
+	}
+
+	/// The item of the number `index`: a row, and each step of it a
+	/// row.
 	fn item(&mut self, index: u32) -> Item {
 		let mask = |set: bool| if set { !0 } else { 0 };
-		let (mut before, mut key) = ([0; 8], first(index));
+		let cache = cache(self.params.log_cache);
+		// Where it begins.
+		let (key, at) = (first(index), picked(index));
+		let text = window(at);
+		let hash = self.hashed(key, text);
+		let mut row = vec![!0, index];
+		row.extend(key);
+		row.extend(text);
+		row.extend(self.read(at));
+		row.extend(hash);
+		// Its steps.
+		let mut mix: [u32; ENTRY] = std::array::from_fn(|at| hash[at % 8]);
 		for count in 1..=self.params.steps {
-			let at = picked(key[1]);
-			let call = Call {
-				cv: key,
-				block: window(at),
-				len: 64,
-				flags: FLAGS,
-			};
-			let next = self.asked.push(call);
+			let (entry, at) = step_picks(&mix, self.params.log_cache);
+			let (entry_words, text) = (*cache.entry(entry), window(at));
+			let after = stepped(&mix, &entry_words, &text);
 			let mut free = vec![
 				!0,
 				mask(count == 1),
@@ -486,14 +671,23 @@ impl Work {
 				count,
 				index,
 			];
-			free.extend(key);
-			free.extend(next);
-			free.extend(call.block);
+			free.extend(mix);
+			free.extend(entry_words);
+			free.extend(self.looked(entry));
+			free.extend(text);
 			free.extend(self.read(at));
+			free.extend(after);
 			self.steps.push(free);
-			(before, key) = (key, next);
+			mix = after;
 		}
-		std::array::from_fn(|at| if at < 8 { key[at] } else { before[at - 8] })
+		// And where it ends.
+		let keys = [end_key(index, false), end_key(index, true)];
+		let halves = keys.map(|key| self.hashed(key, mix));
+		row.extend(mix);
+		row.extend(keys.concat());
+		row.extend(halves.concat());
+		self.items.push(row);
+		std::array::from_fn(|at| halves[at / 8][at % 8])
 	}
 
 	/// The mixing of one header's work, which begins from `seed`,
@@ -540,11 +734,25 @@ impl Work {
 		self.read.iter().flat_map(row).collect()
 	}
 
+	/// The rows of the cache's table: for each entry, how many times
+	/// it was read.
+	pub fn cache(&self) -> Vec<u32> {
+		let row = |count: &u32| std::iter::once(*count).chain([0; TEXT_ROW - 1]);
+		self.looked.iter().flat_map(row).collect()
+	}
+
+	/// The rows of the items' table.
+	pub fn items(&self, circuit: &Circuit) -> Vec<u32> {
+		rows(circuit, &self.items, made::FREE, 0, |concrete| {
+			item_row(concrete);
+		})
+	}
+
 	/// The rows of the steps' table.
 	pub fn steps(&self, circuit: &Circuit) -> Vec<u32> {
-		let steps = self.params.steps;
+		let (steps, log_cache) = (self.params.steps, self.params.log_cache);
 		rows(circuit, &self.steps, step::FREE, self.least, |concrete| {
-			step_row(concrete, steps);
+			step_row(concrete, steps, log_cache);
 		})
 	}
 
@@ -560,16 +768,20 @@ impl Work {
 #[cfg(test)]
 mod test {
 	use crate::argument::{Stated, commit_programs, prove, verify};
-	use crate::ask::{Lists, MIXED, TEXT};
+	use crate::ask::{CACHE, Lists, MIXED, TEXT};
 	use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic, Table, balanced};
 	use crate::commit::Params as Commitment;
 	use crate::compression;
 	use crate::transcript::Transcript;
 	use crate::work::{self, MIX, PRIME, Params, WINDOWS, item, picked, window};
 	use crate::worked::{
-		PROGRAM, Work, mix, mix_row, mixing, program, read, step, step_row, steps, text,
-		times_prime,
+		PROGRAM, Work, cache_program, item_row, items, made, mix, mix_row, mixing, program, read,
+		step, step_row, steps, text, times_prime,
 	};
+
+	/// How many rules hold an item's row, and a step's.
+	const ITEM_RULES: usize = 39;
+	const STEP_RULES: usize = 201;
 	use std::sync::OnceLock;
 
 	/// Work that is quick: few steps, few reads, a small table.
@@ -579,29 +791,35 @@ mod test {
 		log_items: 6,
 		log_most: 8,
 		epoch: 10,
+		log_cache: 6,
 	};
 
 	/// What is the same for every test, made once: the circuits of the
-	/// text, the steps, the mixing and the compressions, of what takes
-	/// what was mixed, and the text's program.
+	/// text, the items, the steps, the mixing and the compressions, of
+	/// what takes what was mixed, and the programs of the text and of
+	/// the cache.
 	struct Shared {
 		text: Circuit,
+		items: Circuit,
 		steps: Circuit,
 		mixing: Circuit,
 		compressions: Circuit,
 		taker: Circuit,
 		program: Vec<u32>,
+		cache: Vec<u32>,
 	}
 
 	fn shared() -> &'static Shared {
 		static MADE: OnceLock<Shared> = OnceLock::new();
 		MADE.get_or_init(|| Shared {
 			text: text(),
-			steps: steps(SMALL.steps),
+			items: items(),
+			steps: steps(SMALL.steps, SMALL.log_cache),
 			mixing: mixing(SMALL.reads),
 			compressions: compression::circuit(),
 			taker: taker(),
 			program: program(),
+			cache: cache_program(SMALL.log_cache),
 		})
 	}
 
@@ -651,35 +869,54 @@ mod test {
 		(rows.collect(), program.copied().collect())
 	}
 
-	/// The rows of every table: the text, the steps, the mixing, the
-	/// compressions, and what takes the mix. And last, the text's
-	/// program.
-	fn rows(work: &Work, taken: Vec<u32>) -> [Vec<u32>; 6] {
+	/// How many tables there are, and which each is.
+	const TABLES: usize = 7;
+	const CACHE_AT: usize = 1;
+	const ITEMS_AT: usize = 2;
+	const STEPS_AT: usize = 3;
+	const MIXING_AT: usize = 4;
+	const TAKEN_AT: usize = 6;
+
+	/// The rows of every table: the text, the cache, the items, the
+	/// steps, the mixing, the compressions, and what takes the mix.
+	/// And last, the programs of the text and of the cache.
+	type Rows = [Vec<u32>; TABLES + 2];
+
+	fn rows(work: &Work, taken: Vec<u32>) -> Rows {
 		let shared = shared();
 		let (text, program) = short(work);
 		[
 			text,
+			work.cache(),
+			work.items(&shared.items),
 			work.steps(&shared.steps),
 			work.mixing(&shared.mixing),
 			work.asked.rows(&shared.compressions),
 			taken,
 			program,
+			shared.cache.clone(),
 		]
 	}
 
 	/// Those rows as tables.
-	fn tables(rows: &[Vec<u32>; 6]) -> Vec<Table<'_>> {
+	fn tables(rows: &Rows) -> Vec<Table<'_>> {
 		let shared = shared();
 		let circuits = [
 			&shared.text,
+			&shared.text,
+			&shared.items,
 			&shared.steps,
 			&shared.mixing,
 			&shared.compressions,
 			&shared.taker,
 		];
-		let mut tables = Vec::with_capacity(5);
+		let mut tables = Vec::with_capacity(TABLES);
 		for (at, (circuit, words)) in circuits.into_iter().zip(rows).enumerate() {
-			let program: &[u32] = if at == 0 { &rows[5] } else { &[] };
+			let program: &[u32] = match at {
+				0 => &rows[TABLES],
+				CACHE_AT => &rows[TABLES + 1],
+				_ => &[],
+			};
 			tables.push(Table {
 				circuit,
 				words,
@@ -692,31 +929,46 @@ mod test {
 
 	/// Whether every table holds, and what they send is what they
 	/// receive.
-	fn holds(rows: &[Vec<u32>; 6]) -> bool {
+	fn holds(rows: &Rows) -> bool {
 		let tables = tables(rows);
 		tables.iter().all(|table| table.broken().is_none()) && balanced(&tables)
 	}
 
 	#[test]
 	fn worked_circuits() {
-		// The text is a word a row, with its program; a step is a
-		// narrow row, and a read a wide one, for its 34 products.
+		// The text is a word a row, with its program, and so is the
+		// cache; an item is a narrow row, a step a wider one, for its
+		// sixteen products, and a read the widest, for its 34.
 		let shared = shared();
-		let sizes = [&shared.text, &shared.steps, &shared.mixing]
+		let sizes = [&shared.text, &shared.items, &shared.steps, &shared.mixing]
 			.map(|circuit| (circuit.log_cols, circuit.constraints.len()));
-		assert_eq!(sizes, [(2, 0), (7, 53), (9, 408)]);
+		assert_eq!(sizes, [(2, 0), (7, ITEM_RULES), (8, STEP_RULES), (9, 408)]);
 		assert_eq!(
 			(shared.text.program_cols, shared.program.len()),
 			(PROGRAM, PROGRAM * WINDOWS)
 		);
 		assert_eq!(&shared.program[PROGRAM * 9..][..2], &[TEXT, 9]);
 		assert_eq!(shared.program[PROGRAM * 9 + 2..][..16], window(9));
-		// A step reads the text, asks for a hash and says an item; a
-		// read receives two items, reads the text, and says the mix.
-		let traffic = [&shared.text, &shared.steps, &shared.mixing]
+		// The cache's program is of the same kind: an entry a row.
+		assert_eq!(shared.cache.len(), PROGRAM << SMALL.log_cache);
+		assert_eq!(&shared.cache[PROGRAM * 9..][..2], &[CACHE, 9]);
+		let entry = work::cache(SMALL.log_cache).entry(9);
+		assert_eq!(shared.cache[PROGRAM * 9 + 2..][..16], entry[..]);
+		assert!(
+			shared.cache[PROGRAM * 9 + 18..PROGRAM * 10]
+				.iter()
+				.all(|word| *word == 0)
+		);
+		// An item reads the text, asks for three hashes, and says how
+		// it begins and what it is, having received what its steps
+		// left. A step receives how the item begins, at the first,
+		// reads the cache and the text, and says what it leaves, at
+		// the last. A read receives two items, reads the text, and
+		// says the mix.
+		let traffic = [&shared.text, &shared.items, &shared.steps, &shared.mixing]
 			.map(|circuit| (circuit.sends.len(), circuit.receives.len()));
-		assert_eq!(traffic, [(1, 1), (3, 1), (2, 3)]);
-		for circuit in [&shared.steps, &shared.mixing] {
+		assert_eq!(traffic, [(1, 1), (6, 2), (3, 3), (2, 3)]);
+		for circuit in [&shared.items, &shared.steps, &shared.mixing] {
 			assert!(circuit.muls.is_empty() && circuit.public_sends.is_empty());
 			assert_eq!((circuit.program_cols, circuit.public_words), (0, 0));
 		}
@@ -755,17 +1007,30 @@ mod test {
 		let (work, mix) = gathered();
 		assert_eq!(
 			mix,
-			work::mixing(SMALL.reads, 31, &SEED, |index| item(SMALL.steps, index))
+			work::mixing(SMALL.reads, 31, &SEED, |index| item(&SMALL, index))
 		);
-		// Two items a read, and a hash a step.
+		// Two items a read, each of five steps: and three hashes an
+		// item.
 		assert_eq!(work.counts(), (2 * 3 * 5, 3));
-		assert_eq!(work.asked.len(), 30);
-		// Each window that was read is counted: a step each, and a
-		// read each.
-		assert_eq!(work.text().iter().sum::<u32>(), 30 + 3);
+		assert_eq!(work.asked.len(), 6 * 3);
+		// Each window that was read is counted: one where each item
+		// begins, a step each, and a read each. And each entry of the
+		// cache: a step each.
+		assert_eq!(work.text().iter().sum::<u32>(), 6 + 30 + 3);
+		assert_eq!(work.cache().iter().sum::<u32>(), 30);
+		assert_eq!(work.cache().len(), 4 << SMALL.log_cache);
 		let all = rows(&work, taken(31, &SEED, &mix));
-		assert_eq!((all[1].len(), all[2].len()), (32 * 128, 4 * 512));
+		let sizes = [ITEMS_AT, STEPS_AT, MIXING_AT].map(|at| all[at].len());
+		assert_eq!(sizes, [8 * 128, 32 * 256, 4 * 512]);
 		assert!(holds(&all));
+		// An entry of the cache that is counted as read once more, or
+		// once less, than it was.
+		let read = all[CACHE_AT].iter().position(|count| *count > 0).unwrap();
+		for count in [0, 9] {
+			let mut other = all.clone();
+			other[CACHE_AT][read] = count;
+			assert!(!balanced(&tables(&other)));
+		}
 		// What was mixed is that mix, from that seed, among those
 		// pairs: and nothing else.
 		let mut other = mix;
@@ -787,16 +1052,17 @@ mod test {
 		assert_eq!(first, mix);
 		assert_ne!(second, mix);
 		assert_eq!(two.counts(), (60, 6));
+		assert_eq!(two.asked.len(), 12 * 3);
 		// Two headers' work in one set of tables, with the whole of
 		// the text: each is said, and one of them is not both.
 		let mut both = taken(31, &SEED, &first);
 		both.extend(taken(63, &seed, &second));
 		let mut all = rows(&two, both);
-		(all[0], all[5]) = (two.text(), shared().program.clone());
+		(all[0], all[TABLES]) = (two.text(), shared().program.clone());
 		assert_eq!(all[0].len(), 4 * WINDOWS);
 		assert!(holds(&all));
 		let mut one = all.clone();
-		one[4].truncate(64);
+		one[TAKEN_AT].truncate(64);
 		assert!(!balanced(&tables(&one)));
 	}
 
@@ -832,10 +1098,10 @@ mod test {
 	/// other than it is: with a bit of it turned, the row no longer
 	/// holds, or the row after does not, or what it sends and receives
 	/// is other than it was.
-	fn bound(all: &[Vec<u32>; 6], which: usize, row: usize, used: usize) -> Result<(), usize> {
+	fn bound(all: &Rows, which: usize, row: usize, used: usize) -> Result<(), usize> {
 		let circuit = tables(all)[which].circuit;
 		let cols = 1usize << circuit.log_cols;
-		let own = |rows: &[Vec<u32>; 6]| rows[which][cols * row..][..cols].to_vec();
+		let own = |rows: &Rows| rows[which][cols * row..][..cols].to_vec();
 		let before = traffic(circuit, &own(all));
 		for word in 0..used {
 			let mut altered = all.clone();
@@ -852,31 +1118,38 @@ mod test {
 
 	#[test]
 	fn worked_bound() {
-		// No word of a step or of a read can be other than it is: of
-		// the first row of a run, of one within it, and of the last.
+		// No word of an item, of a step or of a read can be other than
+		// it is: of the first row of a run, of one within it, and of
+		// the last.
 		let (work, mix) = gathered();
 		let all = rows(&work, taken(31, &SEED, &mix));
 		assert!(holds(&all));
-		let words = used(|concrete| drop(step_row(concrete, SMALL.steps)));
-		assert!(words > step::FREE && words <= 128);
+		let words = used(|concrete| drop(item_row(concrete)));
+		assert!(words > made::FREE && words <= 128, "{}", words);
+		for row in 0..3 {
+			assert_eq!(bound(&all, ITEMS_AT, row, words), Ok(()), "item {}", row);
+		}
+		let words = used(|concrete| drop(step_row(concrete, SMALL.steps, SMALL.log_cache)));
+		assert!(words > step::FREE && words <= 256, "{}", words);
 		for row in [0, 2, 4, 5] {
-			assert_eq!(bound(&all, 1, row, words), Ok(()), "step {}", row);
+			assert_eq!(bound(&all, STEPS_AT, row, words), Ok(()), "step {}", row);
 		}
 		let words = used(|concrete| drop(mix_row(concrete, SMALL.reads)));
 		assert!(words > mix::FREE && words <= 512);
 		for row in 0..3 {
-			assert_eq!(bound(&all, 2, row, words), Ok(()), "read {}", row);
+			assert_eq!(bound(&all, MIXING_AT, row, words), Ok(()), "read {}", row);
 		}
 	}
 
 	/// The work of one header with `change` made to what the prover
-	/// gives the steps' rows, or the reads': whether the tables that
-	/// the rows are of still hold.
+	/// gives the items' rows, the steps' or the reads': whether the
+	/// tables that the rows are of still hold.
 	fn forced(change: impl Fn(&mut Work)) -> bool {
 		let (mut work, _) = gathered();
 		change(&mut work);
 		let shared = shared();
 		let (steps, mixing) = (work.steps(&shared.steps), work.mixing(&shared.mixing));
+		let items = work.items(&shared.items);
 		let table = |circuit: &'static Circuit, words: &'_ [u32]| {
 			let table = Table {
 				circuit,
@@ -886,7 +1159,9 @@ mod test {
 			};
 			table.broken().is_none()
 		};
-		table(&shared.steps, &steps) && table(&shared.mixing, &mixing)
+		table(&shared.items, &items)
+			&& table(&shared.steps, &steps)
+			&& table(&shared.mixing, &mixing)
 	}
 
 	#[test]
@@ -901,12 +1176,21 @@ mod test {
 			work.steps[4][2] = 0;
 		}));
 		// One whose last row does not say that it is: the rows hold,
-		// and the item is said by nothing, so the read that wants it
-		// has it from nowhere. As a window that is not the text's is
-		// no matter of the rows, and is not what the text sends.
+		// and what its steps leave is said by nothing, so the item
+		// that wants it has it from nowhere. As a window that is not
+		// the text's is no matter of the rows, and is not what the
+		// text sends: nor is an entry that is not the cache's.
 		for change in [
 			|work: &mut Work| work.steps[4][2] = 0,
-			|work: &mut Work| work.steps[1][step::WINDOW] ^= 1,
+			|work: &mut Work| work.items[0][made::WINDOW] ^= 1,
+			|work: &mut Work| {
+				work.steps[4][step::ENTRY] ^= 1;
+				work.steps[4][step::OUT] ^= 1;
+			},
+			|work: &mut Work| {
+				work.steps[4][step::WINDOW + 2] ^= 1;
+				work.steps[4][step::OUT + 2] ^= 1;
+			},
 		] {
 			assert!(forced(change));
 			let (mut work, mix) = gathered();
@@ -917,31 +1201,77 @@ mod test {
 			work.steps[4][2] = 0;
 			work.steps[5][1] = 0;
 		}));
-		// One that does not begin from its number's key: of another
-		// number all the way, or with a key of the prover's own.
-		assert!(!forced(|work| work.steps[..5]
-			.iter_mut()
-			.for_each(|row| row[step::INDEX] ^= 1)));
-		assert!(!forced(|work| work.steps[0][step::KEY + 5] = 1));
-		assert!(!forced(|work| work.steps[0][step::KEY] = 0));
-		// One that changes its number on the way, or whose key is not
-		// the key that the row before came to.
+		// Steps that are of another number all the way hold as rows:
+		// and receive how no item begins.
+		let renumbered = |work: &mut Work| {
+			work.steps[..5]
+				.iter_mut()
+				.for_each(|row| row[step::INDEX] ^= 1);
+		};
+		assert!(forced(renumbered));
+		let (mut work, mix) = gathered();
+		renumbered(&mut work);
+		assert!(!balanced(&tables(&rows(&work, taken(31, &SEED, &mix)))));
+		// An item that does not begin under its number's key, or end
+		// under its two: with a key of the prover's own, or another
+		// number's, or the same key twice.
+		assert!(!forced(|work| work.items[0][made::KEY + 5] = 1));
+		assert!(!forced(|work| work.items[0][made::KEY] = 0));
+		assert!(!forced(|work| work.items[0][made::KEY + 1] ^= 1));
+		assert!(!forced(|work| work.items[0][made::KEY + 2] = 1));
+		assert!(!forced(|work| work.items[1][made::KEYS + 1] ^= 1));
+		assert!(!forced(|work| work.items[1][made::KEYS + 2] = 2));
+		assert!(!forced(|work| work.items[1][made::KEYS + 8 + 2] = 1));
+		assert!(!forced(|work| work.items[1][made::KEYS + 8 + 7] = 1));
+		// What it begins with is the bus's to hold, and what its steps
+		// left, and its hashes: an item with another holds as a row,
+		// and is not what was said.
+		for at in [
+			made::INDEX,
+			made::HASH + 3,
+			made::MIX + 9,
+			made::HALVES + 12,
+		] {
+			let change = |work: &mut Work| work.items[2][at] ^= 1;
+			let (mut work, mix) = gathered();
+			change(&mut work);
+			let items = work.items(&shared().items);
+			let table = Table {
+				circuit: &shared().items,
+				words: &items,
+				program: &[],
+				public: &[],
+			};
+			assert_eq!(table.broken().is_none(), at != made::INDEX, "word {}", at);
+			assert!(!balanced(&tables(&rows(&work, taken(31, &SEED, &mix)))));
+		}
+		// A step that changes its number on the way, or whose mix is
+		// not what the row before left.
 		assert!(!forced(|work| work.steps[2][step::INDEX] ^= 1));
-		assert!(!forced(|work| work.steps[2][step::KEY + 3] ^= 1));
+		assert!(!forced(|work| work.steps[2][step::MIX + 3] ^= 1));
+		// Or that leaves other than the mix with the entry and the
+		// window mixed in: each word from the word after it.
+		assert!(!forced(|work| work.steps[1][step::OUT + 5] ^= 1));
+		assert!(!forced(|work| work.steps[4][step::OUT + 15] ^= 1 << 31));
+		assert!(!forced(|work| work.steps[4][step::ENTRY + 7] ^= 1));
 		// A count that does not go up by one, or begins elsewhere.
 		assert!(!forced(|work| work.steps[2][step::COUNT] = 2));
 		assert!(!forced(|work| work.steps[0][step::COUNT] = 0));
 		// A row that goes on from one that is not in use: the first
 		// of the table, when the row before it is the last.
 		assert!(!forced(|work| work.steps[0][1] = 0));
-		// A read that is not counted as one more.
+		// A read that is not counted as one more: of the text, or of
+		// the cache.
 		assert!(!forced(|work| work.steps[1][step::READ + 1] += 1));
+		assert!(!forced(|work| work.steps[1][step::LOOKED + 1] += 1));
+		assert!(!forced(|work| work.items[1][made::WINDOW + 17] += 1));
 		// A row that is not in use and says that it begins an item.
 		assert!(!forced(|work| work
 			.steps
 			.push([vec![0, !0], vec![0; step::FREE - 2]].concat())));
 		// A mask that is not one bit in every place.
 		assert!(!forced(|work| work.steps[1][0] = 1));
+		assert!(!forced(|work| work.items[1][0] = 1));
 
 		// Work that begins from other than its seed, or that reads on
 		// from other than what the read before left.
@@ -988,6 +1318,7 @@ mod test {
 			&mut symbolic,
 			&mut lists,
 			&words[0],
+			(TEXT, WINDOWS),
 			&words[1],
 			&words[2..4],
 			&words[4..],
@@ -1012,6 +1343,7 @@ mod test {
 				&mut concrete,
 				&mut Lists::default(),
 				&taken[0],
+				(TEXT, WINDOWS),
 				&taken[1],
 				&taken[2..4],
 				&taken[4..],
@@ -1114,7 +1446,7 @@ mod test {
 		let (mut work, mix) = gathered();
 		work.at_least(7);
 		let all = rows(&work, taken(31, &SEED, &mix));
-		assert_eq!(all[1].len(), 128 * 128);
+		assert_eq!(all[STEPS_AT].len(), 128 * 256);
 		assert!(holds(&all));
 	}
 
@@ -1150,6 +1482,13 @@ mod test {
 		other[PROGRAM * 5 + 3] ^= 1;
 		let mut altered = tables.to_vec();
 		altered[0].program = &other;
+		// Nor with another cache.
+		let mut cache = tables[CACHE_AT].program.to_vec();
+		cache[PROGRAM * 5 + 3] ^= 1;
+		let mut recached = tables.to_vec();
+		recached[CACHE_AT].program = &cache;
+		let recached = commit_programs(&template(), &recached).root();
+		assert!(!takes(&recached));
 		let another = commit_programs(&template(), &altered).root();
 		(takes(&programs.root()), takes(&another))
 	}
@@ -1157,38 +1496,47 @@ mod test {
 	#[test]
 	#[ignore = "slow: a header's work as the chain has it, proven"]
 	fn worked_main() {
-		// 128 items of 254 steps: 32,512 rows of steps, and as many
-		// hashes, in tables of 32,768.
+		// 128 items of 512 steps: 65,536 rows of steps, in a table that
+		// they fill, and three hashes an item.
 		let params = Params::MAIN;
 		let mut work = Work::new(params);
 		let mask = params.mask_at(0);
 		let mix = work.push(mask, &SEED);
 		assert_eq!(
 			mix,
-			work::mixing(params.reads, mask, &SEED, |index| item(params.steps, index))
+			work::mixing(params.reads, mask, &SEED, |index| item(&params, index))
 		);
-		assert_eq!(work.counts(), (32_512, 64));
-		assert_eq!(work.asked.len(), 32_512);
-		let (steps, mixing) = (steps(params.steps), mixing(params.reads));
+		assert_eq!(work.counts(), (128 * params.steps as usize, 64));
+		assert_eq!(work.asked.len(), 384);
+		let steps = steps(params.steps, params.log_cache);
+		let mixing = mixing(params.reads);
 		let shared = shared();
-		let rows = [
+		let rows: Rows = [
 			work.text(),
+			work.cache(),
+			work.items(&shared.items),
 			work.steps(&steps),
 			work.mixing(&mixing),
 			work.asked.rows(&shared.compressions),
 			taken(mask, &SEED, &mix),
 			shared.program.clone(),
+			cache_program(params.log_cache),
 		];
-		assert_eq!((rows[1].len() >> 7, rows[3].len() >> 9), (32_768, 32_768));
+		let sizes = (
+			rows[STEPS_AT].len() >> 8,
+			rows[5].len() >> 9,
+			rows[CACHE_AT].len() >> 2,
+		);
+		assert_eq!(sizes, (128 * params.steps as usize, 512, 1 << 18));
 		let mut tables = tables(&rows);
-		(tables[1].circuit, tables[2].circuit) = (&steps, &mixing);
+		(tables[STEPS_AT].circuit, tables[MIXING_AT].circuit) = (&steps, &mixing);
 		assert!(tables.iter().all(|table| table.broken().is_none()) && balanced(&tables));
 		assert_eq!(proven(&tables), (true, false));
 		// And not of another mix.
 		let mut other = mix;
 		other[0] ^= 1;
 		let other = taken(mask, &SEED, &other);
-		tables[4].words = &other;
+		tables[TAKEN_AT].words = &other;
 		assert!(!proven(&tables).0);
 	}
 }

@@ -6,8 +6,8 @@
 //!
 //! # What is proven
 //!
-//! The tables of the work ([`crate::worked`]): the text, the steps of
-//! the items that the work reads, and its mixing. And one row that
+//! The tables of the work ([`crate::worked`]): the text and the cache,
+//! the items that the work reads and their steps, and its mixing. And one row that
 //! holds them to a header ([`crate::items`]): from what the header's
 //! work was done on and its nonce, the seed; what was mixed from that
 //! seed; and from the hash of that, the header's id. The proof states
@@ -35,14 +35,17 @@ use crate::work::{self, Params};
 use crate::worked::{self, Work};
 
 /// The circuits of every table that the block type is proven with, and
-/// the text's program: they are the same for every block.
+/// the programs of the text and of the cache: they are the same for
+/// every block. The cache's table is of the text's circuit.
 pub struct Circuits {
 	pub text: Circuit,
+	pub items: Circuit,
 	pub steps: Circuit,
 	pub mixing: Circuit,
 	pub compressions: Circuit,
 	pub worked: Item,
 	pub program: Vec<u32>,
+	pub cache: Vec<u32>,
 }
 
 impl Circuits {
@@ -50,11 +53,13 @@ impl Circuits {
 	pub fn new(params: &Params) -> Self {
 		Self {
 			text: worked::text(),
-			steps: worked::steps(params.steps),
+			items: worked::items(),
+			steps: worked::steps(params.steps, params.log_cache),
 			mixing: worked::mixing(params.reads),
 			compressions: compression::circuit(),
 			worked: Item::new(Kind::Worked),
 			program: worked::program(),
+			cache: worked::cache_program(params.log_cache),
 		}
 	}
 }
@@ -114,24 +119,33 @@ impl Block {
 		Self { work, said, row }
 	}
 
-	/// The tables of the proof: the text, the steps, the mixing, the
-	/// row that states the header, and the compressions.
-	pub fn tables<'a>(&self, circuits: &'a Circuits) -> Vec<Filled<'a>> {
+	/// The tables of the proof, but the one that hashes: the text, the
+	/// cache, the items, their steps, the mixing, and the row that
+	/// states the header.
+	pub fn own<'a>(&self, circuits: &'a Circuits) -> Vec<Filled<'a>> {
 		let mut text = Filled::new(&circuits.text, self.work.text());
 		text.program = &circuits.program;
 		let own = &circuits.worked;
 		let mut own = Filled::new(&own.circuit, own.rows(std::slice::from_ref(&self.row), 0));
 		own.public = self.said.public();
+		let mut cache = Filled::new(&circuits.text, self.work.cache());
+		cache.program = &circuits.cache;
 		vec![
 			text,
+			cache,
+			Filled::new(&circuits.items, self.work.items(&circuits.items)),
 			Filled::new(&circuits.steps, self.work.steps(&circuits.steps)),
 			Filled::new(&circuits.mixing, self.work.mixing(&circuits.mixing)),
 			own,
-			Filled::new(
-				&circuits.compressions,
-				self.work.asked.rows(&circuits.compressions),
-			),
 		]
+	}
+
+	/// The tables of the proof: those, and the compressions.
+	pub fn tables<'a>(&self, circuits: &'a Circuits) -> Vec<Filled<'a>> {
+		let mut tables = self.own(circuits);
+		let hashes = self.work.asked.rows(&circuits.compressions);
+		tables.push(Filled::new(&circuits.compressions, hashes));
+		tables
 	}
 }
 
@@ -155,6 +169,7 @@ mod test {
 		log_items: 6,
 		log_most: 8,
 		epoch: 10,
+		log_cache: 6,
 	};
 
 	fn circuits() -> &'static Circuits {
@@ -201,9 +216,10 @@ mod test {
 		assert_eq!((worked.public_words, worked.public_sends.len()), (9, 1));
 		// Five hashes: the seed, two for the mix and two for the id.
 		assert_eq!((worked.sends.len(), worked.receives.len()), (5, 2));
-		assert_eq!(block.work.asked.len(), 2 * 2 * 4 + 5);
+		// And three for each item that the work reads.
+		assert_eq!(block.work.asked.len(), 2 * 2 * 3 + 5);
 		let tables = block.tables(circuits);
-		assert_eq!(tables[3].public, block.said.public());
+		assert_eq!(tables[5].public, block.said.public());
 		assert!(holds(&tables));
 		// It states that id and those pairs, and no others: with a
 		// word of what it states other than it is, what the table
@@ -221,7 +237,7 @@ mod test {
 			};
 			(numbers(sends), numbers(receives))
 		};
-		let mut own = block.tables(circuits).swap_remove(3);
+		let mut own = block.tables(circuits).swap_remove(5);
 		let before = said(&own);
 		for word in [0, 7, 8] {
 			own.public[word] ^= 1;
@@ -281,7 +297,7 @@ mod test {
 		let header = worked(&params);
 		let block = Block::gather(&params, &header);
 		assert!(held(&block.said, &params, &header));
-		assert_eq!(block.work.asked.len(), 32_512 + 5);
+		assert_eq!(block.work.asked.len(), 3 * 128 + 5);
 		let circuits = Circuits::new(&params);
 		let tables = block.tables(&circuits);
 		assert!(holds(&tables));
@@ -303,7 +319,7 @@ mod test {
 		let takes = |said: &Said| {
 			let public = said.public();
 			let mut stated: Vec<Stated> = tables.iter().map(Filled::stated).collect();
-			stated[3].public = &public;
+			stated[5].public = &public;
 			let mut transcript = Transcript::new(b"block");
 			verify(&template, &stated, Some(&root), &proof, &mut transcript)
 		};

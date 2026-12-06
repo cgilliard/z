@@ -10,17 +10,37 @@
 //! lies over the next and every byte is in one or two. A window is
 //! picked by the low bits of a word, each as likely as another.
 //!
+//! # The cache
+//!
+//! Sixteen megabytes of what no one can tell from chance, made once
+//! from the text: [`Cache`]. An entry is sixteen words. The first is
+//! hashed from the text's hash, each other from the entry before it,
+//! and then three times over each is hashed again from the entry
+//! before it and one that it picks by its own first word: so that no
+//! entry is to be had without the others, and whoever makes items
+//! keeps the whole of it.
+//!
 //! # The items
 //!
-//! An item is made from its number and the text, and from no other
-//! item: from a key that is the number, each of some steps picks a
-//! window by the key and hashes it under the key, which gives the
-//! next key. The item is the last two keys. A miner keeps a table of
-//! them, which is the memory that the work is hard by: `2^24` items
-//! at first, a gigabyte, and twice as many each epoch until there are
-//! `2^29`. An item is the same in every epoch, so a table that grows
-//! keeps what it has, and which table a header's work is of follows
-//! from its height.
+//! An item is made from its number, the cache and the text, and from
+//! no other item. It begins as the hash, under a key that is the
+//! number, of the window that the number picks: twice over, which is
+//! sixteen words, the item's mix. Then some steps, each of which
+//! reads an entry of the cache and a window of the text, both picked
+//! by the mix as it is, and mixes them in. The item is the mix at the
+//! last, hashed under two keys.
+//!
+//! So an item cannot be made without reading the cache at places
+//! that are not known until it is being made, hundreds of times: and
+//! it is that, and not hashing, which a chip made for the purpose
+//! does no better than another. Nor can it be made without the text:
+//! every step reads a window of it, as unforeseen.
+//!
+//! A miner keeps a table of the items, which is the memory that the
+//! work is hard by: `2^24` items at first, a gigabyte, and twice as
+//! many each epoch until there are `2^29`. An item is the same in
+//! every epoch, so a table that grows keeps what it has, and which
+//! table a header's work is of follows from its height.
 //!
 //! # The work
 //!
@@ -31,20 +51,25 @@
 //! the seed is the result, which is held against a target.
 //!
 //! With the table a hash is a few compressions and some reads of
-//! memory. Without it, each item read is made from the text: so to
-//! check one header's work is some 32,000 compressions, tens of
-//! milliseconds, and reads most of the text. No part of the text can
-//! be left out by a node that checks.
+//! memory. Without it, each item read is made: so to check one
+//! header's work is some 32,000 reads of the cache and as many of the
+//! text, a few milliseconds, and reads most of the text. No part of
+//! the text can be left out by a node that checks, and the cache does
+//! not stand in for it.
 //!
 //! # What is ours
 //!
-//! The rules are the prototype's. What is hashed under which key is
-//! as [`crate::hash`] has it: an item's first key is its number under
-//! the domain's, and a window is picked by the key's second word,
-//! where the number is.
+//! The work's reads and its mixing are the prototype's, which are
+//! Ethash's. The prototype made an item by hashing alone, a window a
+//! step: here it is made as Ethash makes one, from a cache, with a
+//! window read at every step besides (`docs/proof.md`, section 9, has
+//! why). What is hashed under which key is as [`crate::hash`] has it:
+//! an item's keys are its number under the domain's, and the window
+//! that it begins from is picked by the number.
 
 use crate::blake3::keyed_chunk;
 use crate::hash::{Digest, Domain, hash_in};
+use std::sync::OnceLock;
 
 /// The text.
 pub static TEXT: &[u8] = include_bytes!("../resources/akjv.txt.gz");
@@ -69,7 +94,8 @@ pub type Item = [u32; 16];
 /// What the work goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Params {
-	/// How many steps an item is from its number.
+	/// How many steps an item is from its number: each a read of the
+	/// cache, and of the text.
 	pub steps: u32,
 	/// How many times the work reads: two items and a window each
 	/// time.
@@ -81,16 +107,19 @@ pub struct Params {
 	/// How many blocks an epoch is: the table is twice the size in
 	/// each, until it is at its most.
 	pub epoch: u32,
+	/// How many entries the cache has, as a power of two.
+	pub log_cache: u32,
 }
 
 impl Params {
 	/// What the chain goes by: a year to an epoch.
 	pub const MAIN: Params = Params {
-		steps: 254,
+		steps: 512,
 		reads: 64,
 		log_items: 24,
 		log_most: 29,
 		epoch: 144 * 365,
+		log_cache: 18,
 	};
 
 	/// How many items the table has at the height `height`, as a power
@@ -146,23 +175,147 @@ pub fn first(index: u32) -> [u32; 8] {
 	[Domain::WorkItem as u32, index, 0, 0, 0, 0, 0, 0]
 }
 
-/// A step of an item: the key after `key`, which is the hash under it
-/// of the window that its second word picks.
+/// The hash under `key` of the window that its second word picks: it
+/// is how an item begins, from the key that its number is.
 pub fn step(key: &[u32; 8]) -> [u32; 8] {
 	let under: [u8; 32] = bytes(key).try_into().expect("eight words");
 	let hash = keyed_chunk(&under, &[window_bytes(picked(key[1]))]).expect("a block");
 	words(&hash)
 }
 
-/// The item of the number `index`, `steps` steps from it: the last
-/// key, and the key before it.
-pub fn item(steps: u32, index: u32) -> Item {
-	assert!(steps > 0, "an item of no steps");
-	let (mut before, mut key) = ([0; 8], first(index));
-	for _ in 0..steps {
-		(before, key) = (key, step(&key));
+/// How many words an entry of the cache is: as many as an item.
+pub const ENTRY: usize = 16;
+/// How many times over the cache is hashed again, each entry with
+/// one that it picks.
+const ROUNDS: usize = 3;
+/// The largest cache that there is room to keep, as a power of two.
+const LOG_CACHE_MOST: usize = 28;
+
+/// The cache that items are made from: `2^log` entries.
+pub struct Cache {
+	log: u32,
+	words: Vec<u32>,
+}
+
+impl Cache {
+	/// Makes the cache of `2^log` entries: which is some millions of
+	/// compressions for the chain's, one after another.
+	pub fn new(log: u32) -> Self {
+		let text = hash_in(Domain::WorkCache, &[TEXT]);
+		let keys = [text, hash_in(Domain::WorkCache, &[&text])];
+		// Sixteen words of sixty-four bytes: a hash under each key.
+		let hashed = |block: &[u8]| -> [u32; ENTRY] {
+			let halves = keys.map(|key| keyed_chunk(&key, &[block]).expect("a block"));
+			words(&halves.concat())
+		};
+		let count = 1usize << log;
+		let mut entries: Vec<[u32; ENTRY]> = Vec::with_capacity(count);
+		entries.push(hashed(&[text, text].concat()));
+		for at in 1..count {
+			entries.push(hashed(&bytes(&entries[at - 1])));
+		}
+		for _ in 0..ROUNDS {
+			for at in 0..count {
+				let picked = entries[at][0] as usize & (count - 1);
+				let mut mixed = entries[(at + count - 1) % count];
+				for (word, other) in mixed.iter_mut().zip(entries[picked]) {
+					*word ^= other;
+				}
+				entries[at] = hashed(&bytes(&mixed));
+			}
+		}
+		Self {
+			log,
+			words: entries.into_iter().flatten().collect(),
+		}
 	}
-	std::array::from_fn(|at| if at < 8 { key[at] } else { before[at - 8] })
+
+	/// How many entries there are, as a power of two.
+	pub fn log(&self) -> u32 {
+		self.log
+	}
+
+	/// The entry `at`.
+	pub fn entry(&self, at: usize) -> &[u32; ENTRY] {
+		let words = &self.words[ENTRY * at..ENTRY * (at + 1)];
+		words.try_into().expect("sixteen words")
+	}
+
+	/// The item of the number `index`, `steps` steps from it.
+	pub fn item(&self, steps: u32, index: u32) -> Item {
+		assert!(steps > 0, "an item of no steps");
+		let mut mix = item_begun(index);
+		for _ in 0..steps {
+			let (entry, at) = step_picks(&mix, self.log);
+			mix = stepped(&mix, self.entry(entry), &window(at));
+		}
+		item_ended(index, &mix)
+	}
+}
+
+/// The cache of `2^log` entries, made when it is first wanted and
+/// kept for as long as the program runs: there is one of each size.
+pub fn cache(log: u32) -> &'static Cache {
+	static MADE: [OnceLock<Cache>; LOG_CACHE_MOST + 1] =
+		[const { OnceLock::new() }; LOG_CACHE_MOST + 1];
+	MADE[log as usize].get_or_init(|| Cache::new(log))
+}
+
+/// The mix that the item of the number `index` begins with: the hash
+/// of the window that the number picks, under the number's key, twice
+/// over.
+pub fn item_begun(index: u32) -> [u32; ENTRY] {
+	let hash = step(&first(index));
+	std::array::from_fn(|at| hash[at % 8])
+}
+
+/// What a step of an item picks, when the item's mix is `mix`: an
+/// entry of a cache of `2^log_cache` entries, by the low bits of the
+/// mix's first word, and a window of the text, by its tenth.
+pub fn step_picks(mix: &[u32; ENTRY], log_cache: u32) -> (usize, usize) {
+	(mix[0] as usize & ((1 << log_cache) - 1), picked(mix[9]))
+}
+
+/// An item's mix after a step: each word is the word after it mixed
+/// with a word of the entry, and with a word of the window. So a word
+/// takes in each word of an entry in its turn, as the steps go by.
+pub fn stepped(mix: &[u32; ENTRY], entry: &[u32; ENTRY], text: &[u32; 16]) -> [u32; ENTRY] {
+	std::array::from_fn(|at| fnv(mix[(at + 1) % ENTRY], entry[at]) ^ text[at])
+}
+
+/// The key that half an item is hashed under at the last: the first
+/// half, or the second.
+pub fn end_key(index: u32, second: bool) -> [u32; 8] {
+	[
+		Domain::WorkItem as u32,
+		index,
+		1 + u32::from(second),
+		0,
+		0,
+		0,
+		0,
+		0,
+	]
+}
+
+/// The item of the number `index`, when its mix has come to `mix`:
+/// the mix hashed under the item's two keys.
+pub fn item_ended(index: u32, mix: &[u32; ENTRY]) -> Item {
+	let block = bytes(mix);
+	let half = |second: bool| -> [u32; 8] {
+		let under: [u8; 32] = bytes(&end_key(index, second))
+			.try_into()
+			.expect("eight words");
+		words(&keyed_chunk(&under, &[&block]).expect("a block"))
+	};
+	let (first, second) = (half(false), half(true));
+	std::array::from_fn(|at| if at < 8 { first[at] } else { second[at - 8] })
+}
+
+/// The item of the number `index`, as work of the kind `params` has
+/// it: made from the cache, which is made first if it is not yet.
+pub fn item(params: &Params, index: u32) -> Item {
+	cache(params.log_cache).item(params.steps, index)
 }
 
 /// Two words mixed: FNV's step.
@@ -247,12 +400,14 @@ pub fn mixing(
 }
 
 /// The work of the header whose hash is `header`, at the height
-/// `height`, with the nonce `nonce`: with no table, each item made
-/// from the text.
+/// `height`, with the nonce `nonce`: with no table, each item made.
 pub fn work(params: &Params, height: u32, header: &Digest, nonce: &Digest) -> Worked {
 	let seed = seed(header, nonce);
 	let mask = params.mask_at(height);
-	let mix = mixing(params.reads, mask, &seed, |index| item(params.steps, index));
+	let cache = cache(params.log_cache);
+	let mix = mixing(params.reads, mask, &seed, |index| {
+		cache.item(params.steps, index)
+	});
 	ended(&mix, &seed)
 }
 
@@ -271,11 +426,12 @@ pub fn checked(
 
 #[cfg(test)]
 mod test {
+	use crate::blake3::keyed_chunk;
 	use crate::hash::{Domain, hash_in, hash_numbered};
 	use crate::work::{
-		Item, MIX, PRIME, Params, TEXT, WINDOW, WINDOWS, begins, begun, bytes, checked, claimed,
-		ended, first, fnv, item, mixed, mixing, picked, picks, seed, step, window, window_bytes,
-		work,
+		Cache, Item, MIX, PRIME, Params, TEXT, WINDOW, WINDOWS, begins, begun, bytes, cache,
+		checked, claimed, end_key, ended, first, fnv, item, item_begun, item_ended, mixed, mixing,
+		picked, picks, seed, step, step_picks, stepped, window, window_bytes, work,
 	};
 
 	/// Work that is quick: few steps, few reads, a small table.
@@ -285,6 +441,7 @@ mod test {
 		log_items: 6,
 		log_most: 8,
 		epoch: 10,
+		log_cache: 6,
 	};
 
 	#[test]
@@ -311,30 +468,109 @@ mod test {
 	}
 
 	#[test]
+	fn work_cache() {
+		// The cache is made from the text's hash: the first entry from
+		// that, each other from the entry before, and then three
+		// times over each from the entry before it and one that it
+		// picks. Here it is made again, of two entries, by hand.
+		let text = hash_in(Domain::WorkCache, &[TEXT]);
+		let keys = [text, hash_in(Domain::WorkCache, &[&text])];
+		let hashed = |block: &[u8]| -> Vec<u32> {
+			let halves = keys.map(|key| keyed_chunk(&key, &[block]).unwrap());
+			halves
+				.concat()
+				.chunks(4)
+				.map(|four| u32::from_le_bytes(four.try_into().unwrap()))
+				.collect()
+		};
+		let mut entries = vec![hashed(&[text, text].concat())];
+		entries.push(hashed(&bytes(&entries[0])));
+		for _ in 0..3 {
+			for at in 0..2 {
+				let picked = entries[at][0] as usize & 1;
+				let mixed: Vec<u32> = (0..16)
+					.map(|word| entries[1 - at][word] ^ entries[picked][word])
+					.collect();
+				entries[at] = hashed(&bytes(&mixed));
+			}
+		}
+		let made = Cache::new(1);
+		assert_eq!(made.log(), 1);
+		assert_eq!(
+			(&made.entry(0)[..], &made.entry(1)[..]),
+			(&entries[0][..], &entries[1][..])
+		);
+		// One of each size is made, once, and kept: and a cache of
+		// another size is another cache.
+		let kept = cache(6);
+		assert_eq!(kept.entry(63), Cache::new(6).entry(63));
+		assert!(std::ptr::eq(kept, cache(6)));
+		assert_ne!(kept.entry(0), kept.entry(1));
+		assert_ne!(kept.entry(0), cache(5).entry(0));
+	}
+
+	#[test]
 	fn work_items() {
-		// The first step is the numbered hash, in the items' domain, of
-		// the window that the number picks.
+		// An item begins as the numbered hash, in the items' domain,
+		// of the window that the number picks: twice over.
 		let index = 0x0003_8011;
 		let key = step(&first(index));
 		let numbered = hash_numbered(Domain::WorkItem, [index, 0, 0], &[window_bytes(0x11)]);
 		assert_eq!(bytes(&key), numbered);
-		// An item is the last two keys.
-		let second = step(&key);
-		let third = step(&second);
-		let made = item(3, index);
-		assert_eq!((&made[..8], &made[8..]), (&third[..], &second[..]));
-		// One step is the first key after its step, and the first key.
-		let one = item(1, index);
-		assert_eq!((&one[..8], &one[8..]), (&key[..], &first(index)[..]));
-		// Another number, or another count of steps, is another item.
-		assert_ne!(item(3, index + 1), made);
-		assert_ne!(item(4, index)[..8], made[..8]);
+		let begun = item_begun(index);
+		assert_eq!((&begun[..8], &begun[8..]), (&key[..], &key[..]));
+		// A step picks an entry of the cache by the low bits of the
+		// mix's first word, and a window by its tenth.
+		let mix: [u32; 16] = std::array::from_fn(|at| 0x8765_4321u32.rotate_left(at as u32));
+		assert_eq!(
+			step_picks(&mix, 6),
+			((mix[0] & 63) as usize, picked(mix[9]))
+		);
+		assert_eq!(step_picks(&mix, 18).0, (mix[0] & 0x3_ffff) as usize);
+		// And mixes them in: each word is the word after it, with a
+		// word of the entry and a word of the window.
+		let kept = cache(SMALL.log_cache);
+		let (entry, at) = step_picks(&begun, SMALL.log_cache);
+		let (entry, text) = (kept.entry(entry), window(at));
+		let after = stepped(&begun, entry, &text);
+		assert_eq!(after[0], fnv(begun[1], entry[0]) ^ text[0]);
+		assert_eq!(after[7], fnv(begun[8], entry[7]) ^ text[7]);
+		assert_eq!(after[15], fnv(begun[0], entry[15]) ^ text[15]);
+		// The item is the mix at the last, hashed under its two keys:
+		// which are its number's, as the first is, with which half it
+		// is.
+		let one = Params { steps: 1, ..SMALL };
+		let made = item(&one, index);
+		assert_eq!(made, item_ended(index, &after));
+		let half =
+			|which: u32| hash_numbered(Domain::WorkItem, [index, which, 0], &[&bytes(&after)]);
+		assert_eq!(
+			(bytes(&made[..8]), bytes(&made[8..])),
+			(half(1).to_vec(), half(2).to_vec())
+		);
+		assert_eq!((end_key(index, false)[2], end_key(index, true)[2]), (1, 2));
+		assert_eq!(end_key(index, true)[..2], first(index)[..2]);
+		// Two steps: the second from where the first left the mix.
+		let (entry, at) = step_picks(&after, SMALL.log_cache);
+		let twice = stepped(&after, kept.entry(entry), &window(at));
+		let two = Params { steps: 2, ..SMALL };
+		assert_eq!(item(&two, index), item_ended(index, &twice));
+		assert_eq!(kept.item(2, index), item(&two, index));
+		// Another number, another count of steps, or a cache of
+		// another size, is another item.
+		assert_ne!(item(&two, index + 1), item(&two, index));
+		assert_ne!(item(&one, index), item(&two, index));
+		let other = Params {
+			log_cache: 5,
+			..two
+		};
+		assert_ne!(item(&other, index), item(&two, index));
 	}
 
 	#[test]
 	#[should_panic(expected = "an item of no steps")]
 	fn work_no_steps() {
-		item(0, 1);
+		item(&Params { steps: 0, ..SMALL }, 1);
 	}
 
 	#[test]
@@ -374,7 +610,7 @@ mod test {
 		assert!(index % 2 == 0 && index < 64);
 		// Each word of the mix takes in a word of the two items, and
 		// a word of the window.
-		let (a, b): (Item, Item) = (item(2, 4), item(2, 5));
+		let (a, b): (Item, Item) = (item(&SMALL, 4), item(&SMALL, 5));
 		let text = window(9);
 		let after = mixed(&mix, [&a, &b], &text);
 		assert_eq!(after[3], fnv(mix[3], a[3]) ^ text[3]);
@@ -383,10 +619,10 @@ mod test {
 		let mut read = Vec::new();
 		let whole = mixing(2, 31, &seed, |index| {
 			read.push(index);
-			item(SMALL.steps, index)
+			item(&SMALL, index)
 		});
 		let (first, at) = picks(0, &seed, &mix, 31);
-		let made = |index: u32| item(SMALL.steps, index);
+		let made = |index: u32| item(&SMALL, index);
 		let once = mixed(&mix, [&made(first), &made(first + 1)], &window(at));
 		let (second, at) = picks(1, &seed, &once, 31);
 		let twice = mixed(&once, [&made(second), &made(second + 1)], &window(at));
@@ -403,7 +639,7 @@ mod test {
 		let worked = work(&SMALL, 3, &header, &nonce);
 		let began = seed(&header, &nonce);
 		assert_eq!(bytes(&began), hash_in(Domain::WorkSeed, &[&header, &nonce]));
-		let mix = mixing(SMALL.reads, 31, &began, |index| item(SMALL.steps, index));
+		let mix = mixing(SMALL.reads, 31, &began, |index| item(&SMALL, index));
 		assert_eq!(worked, ended(&mix, &began));
 		assert_eq!(worked.mix, hash_in(Domain::WorkMix, &[&bytes(&mix)]));
 		assert_eq!(
@@ -439,8 +675,8 @@ mod test {
 				.map(|byte| format!("{:02x}", byte))
 				.collect::<String>()
 		};
-		assert_eq!(hex(&worked.mix[..8]), "cee305c4c7cbf673");
-		assert_eq!(hex(&worked.result[..8]), "cc25133c9b2ca8a1");
+		assert_eq!(hex(&worked.mix[..8]), "3d5a1e582a70ab3c");
+		assert_eq!(hex(&worked.result[..8]), "655e0cbe563627ae");
 	}
 
 	#[test]

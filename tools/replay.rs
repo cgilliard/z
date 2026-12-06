@@ -300,7 +300,14 @@ fn cookie_of(message: &Message) -> Option<Cookie> {
 		| Message::GetPeers { cookie, .. }
 		| Message::Ping { cookie, .. }
 		| Message::Pong { cookie, .. } => Some(*cookie),
-		Message::Peers { .. } => None,
+		// Nor do the messages of the chain.
+		Message::Peers { .. }
+		| Message::Tip { .. }
+		| Message::GetHeaders { .. }
+		| Message::Headers { .. }
+		| Message::GetParts { .. }
+		| Message::Part { .. }
+		| Message::Have { .. } => None,
 	}
 }
 
@@ -311,7 +318,13 @@ fn echo_of(message: &Message) -> Option<Cookie> {
 		| Message::GetPeers { echo, .. }
 		| Message::Peers { echo, .. }
 		| Message::Ping { echo, .. }
-		| Message::Pong { echo, .. } => Some(*echo),
+		| Message::Pong { echo, .. }
+		| Message::Tip { echo, .. }
+		| Message::GetHeaders { echo, .. }
+		| Message::Headers { echo, .. }
+		| Message::GetParts { echo, .. }
+		| Message::Part { echo, .. }
+		| Message::Have { echo, .. } => Some(*echo),
 		Message::Hello { .. } => None,
 	}
 }
@@ -362,6 +375,39 @@ impl Sender {
 			},
 			Message::Ping { .. } => Message::Ping { cookie, echo },
 			Message::Pong { .. } => Message::Pong { echo, cookie },
+			// The messages of the chain are as the log has them, but
+			// for the echo.
+			Message::Tip { header, .. } => Message::Tip { echo, header },
+			Message::GetHeaders { from, count, .. } => Message::GetHeaders { echo, from, count },
+			Message::Headers { from, headers, .. } => Message::Headers {
+				echo,
+				from,
+				headers,
+			},
+			Message::GetParts {
+				id, from, count, ..
+			} => Message::GetParts {
+				echo,
+				id,
+				from,
+				count,
+			},
+			Message::Part {
+				id,
+				hash,
+				length,
+				index,
+				bytes,
+				..
+			} => Message::Part {
+				echo,
+				id,
+				hash,
+				length,
+				index,
+				bytes,
+			},
+			Message::Have { ids, .. } => Message::Have { echo, ids },
 		}
 	}
 
@@ -459,6 +505,14 @@ fn places(message: &Message) -> (Option<usize>, Option<usize>) {
 		Message::Peers { .. } => (Some(6), None),
 		Message::Ping { .. } => (Some(22), Some(6)),
 		Message::Pong { .. } => (Some(6), Some(22)),
+		// A message of the chain begins with its echo, and gives no
+		// cookie.
+		Message::Tip { .. }
+		| Message::GetHeaders { .. }
+		| Message::Headers { .. }
+		| Message::GetParts { .. }
+		| Message::Part { .. }
+		| Message::Have { .. } => (Some(6), None),
 	}
 }
 

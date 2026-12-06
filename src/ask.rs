@@ -62,6 +62,21 @@ pub const ITEM: u32 = 1 << 9;
 /// the mix.
 pub const MIXED: u32 = 1 << 10;
 
+/// How far a chain has come, before a block and after: what the root
+/// of a block's proof states ([`crate::items`]).
+pub const REACH: u32 = 1 << 11;
+
+/// An entry of the cache that items are made from, with how many
+/// times it has been read ([`crate::worked`]).
+pub const CACHE: u32 = 1 << 12;
+
+/// The mix that an item begins with: the item's number, and the mix.
+pub const BEGINS: u32 = 1 << 13;
+
+/// The mix that an item's steps leave: the item's number, and the
+/// mix.
+pub const STEPPED: u32 = 1 << 14;
+
 /// The list that says one compression. `head` is three words as one
 /// element: the kind, how many bytes of the block are hashed, and
 /// BLAKE3's flags. Then the chaining value, the block, and the first

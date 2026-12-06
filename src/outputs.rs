@@ -31,6 +31,9 @@ use crate::payment::{self, MEMO, Transaction};
 use crate::tree::{self, EMPTY, Tree};
 use std::collections::BTreeMap;
 
+/// How many bytes an output is, where all of them are written.
+const RECORD: usize = 72;
+
 /// How many levels the tree of outputs has.
 pub const HEIGHT: usize = 41;
 
@@ -177,6 +180,58 @@ impl Outputs {
 	/// The output at `position`, if one is there and not spent.
 	pub fn record(&self, position: u64) -> Option<&Record> {
 		self.records.get(&position)
+	}
+
+	/// The outputs as bytes, for a node that begins from them and
+	/// applies no block before: the next position (8), how many there
+	/// are (8), and each in the order of its position: the position
+	/// (8), what it is paid to (32), its bytes (20), its amount (8) and
+	/// the height that it was made at (4). Numbers are the lowest byte
+	/// first.
+	pub fn to_bytes(&self) -> Vec<u8> {
+		let mut bytes = Vec::with_capacity(16 + RECORD * self.records.len());
+		bytes.extend(self.next.to_le_bytes());
+		bytes.extend((self.records.len() as u64).to_le_bytes());
+		for (position, record) in &self.records {
+			bytes.extend(position.to_le_bytes());
+			bytes.extend(record.commitment);
+			bytes.extend(record.memo);
+			bytes.extend(record.amount.to_le_bytes());
+			bytes.extend(record.made.to_le_bytes());
+		}
+		bytes
+	}
+
+	/// The outputs that `bytes` are: none, if they are not outputs as
+	/// they are written, each at a position after the one before and
+	/// before the next that is to be taken. The tree is made again
+	/// from them, and so is its root: which is for whoever takes them
+	/// to hold to what a header states.
+	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let number = |at: usize| Some(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?));
+		let (next, count) = (number(0)?, number(8)?);
+		if next > CAPACITY || bytes.len() as u64 != 16 + count.checked_mul(RECORD as u64)? {
+			return None;
+		}
+		let mut outputs = Self::new();
+		outputs.next = next;
+		let mut last = None;
+		for record in bytes[16..].chunks_exact(RECORD) {
+			let position = u64::from_le_bytes(record[..8].try_into().ok()?);
+			if last.is_some_and(|last| position <= last) || position >= next {
+				return None;
+			}
+			last = Some(position);
+			let record = Record {
+				commitment: record[8..40].try_into().ok()?,
+				memo: record[40..60].try_into().ok()?,
+				amount: u64::from_le_bytes(record[60..68].try_into().ok()?),
+				made: u32::from_le_bytes(record[68..72].try_into().ok()?),
+			};
+			outputs.tree.put(u128::from(position), record.leaf());
+			outputs.records.insert(position, record);
+		}
+		Some(outputs)
 	}
 
 	/// Takes back a block that was applied: the outputs that it spent,
@@ -526,5 +581,62 @@ mod test {
 				.apply(2, 0, signed, &[spending(&[(0, 600)], vec![paid(600)], 0)])
 				.is_ok()
 		);
+	}
+
+	#[test]
+	fn outputs_bytes() {
+		// The outputs are read back as they were written: their root,
+		// their next position, and each of them. With none, and with
+		// some of which some are spent.
+		let none = Outputs::new();
+		assert_eq!(none.to_bytes(), [0; 16]);
+		assert_eq!(
+			Outputs::from_bytes(&[0; 16]).map(|outputs| outputs.root()),
+			Some(none.root())
+		);
+		let mut outputs = Outputs::new();
+		let made = spending(&[], (1..=5).map(|amount| paid(100 * amount)).collect(), 0);
+		outputs.apply(1, 1500, [0; 32], &[made]).unwrap();
+		let spent = spending(&[(1, 200), (3, 400)], vec![paid(600)], 0);
+		outputs.apply(2, 0, [0; 32], &[spent]).unwrap();
+		let bytes = outputs.to_bytes();
+		assert_eq!(bytes.len(), 16 + 72 * 4);
+		assert_eq!(
+			bytes[..16],
+			[6, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0]
+		);
+		let read = Outputs::from_bytes(&bytes).unwrap();
+		assert_eq!((read.root(), read.next()), (outputs.root(), 6));
+		for position in 0..6 {
+			assert_eq!(read.record(position), outputs.record(position));
+		}
+		assert!(read.record(1).is_none() && read.record(5).is_some());
+		// And they go on as the others do.
+		let onward = spending(&[(0, 100)], vec![paid(100)], 1);
+		let (mut one, mut other) = (outputs.clone(), read);
+		one.apply(3, 0, [0; 32], std::slice::from_ref(&onward))
+			.unwrap();
+		other.apply(3, 0, [0; 32], &[onward]).unwrap();
+		assert_eq!(one.root(), other.root());
+		// What is no outputs: cut short or with more, a count that is
+		// not how many there are, positions out of their order or not
+		// before the next, a next position past the last that there
+		// is.
+		assert!(Outputs::from_bytes(&bytes[..bytes.len() - 1]).is_none());
+		assert!(Outputs::from_bytes(&[&bytes[..], &[0]].concat()).is_none());
+		assert!(Outputs::from_bytes(&bytes[..15]).is_none());
+		let with = |at: usize, byte: u8| {
+			let mut other = bytes.clone();
+			other[at] = byte;
+			Outputs::from_bytes(&other).map(|outputs| outputs.root())
+		};
+		assert!(with(8, 3).is_none() && with(8, 5).is_none());
+		assert!(with(16, 2).is_none());
+		assert!(with(16 + 72, 0).is_none());
+		assert!(with(0, 5).is_none());
+		assert!(with(6, 1).is_none());
+		// Another output is other outputs, of another root.
+		assert_ne!(with(16 + 30, 0xff), Some(outputs.root()));
+		assert!(with(16 + 30, 0xff).is_some());
 	}
 }

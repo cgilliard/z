@@ -131,6 +131,7 @@ mod test {
 		log_items: 6,
 		log_most: 8,
 		epoch: 10,
+		log_cache: 6,
 	};
 
 	fn header() -> Header {

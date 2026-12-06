@@ -14,3 +14,8 @@ tabminer = { path = ".." }
 [[bin]]
 name = "tabreplay"
 path = "replay.rs"
+
+# Makes keys and transactions for a node, for trying it out.
+[[bin]]
+name = "tabpay"
+path = "pay.rs"

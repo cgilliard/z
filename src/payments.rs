@@ -44,7 +44,7 @@ use crate::argument::Stated;
 use crate::chains;
 use crate::circuit::{Circuit, Table};
 use crate::climb;
-use crate::compression;
+use crate::compression::{self, Compressions};
 use crate::hash::{Digest, Domain};
 use crate::items::{Doing, Item, Kind, Logic, SIGNED, Values, ended};
 use crate::logic::{PUT, Refused, Registers, TAKEN};
@@ -219,6 +219,9 @@ pub struct Block {
 	/// The rows of the two tables of ends, the logic's and the
 	/// state's.
 	rows: [Values; 2],
+	/// The compressions that those two rows ask for: which are asked
+	/// for only where the ends are tables of a proof.
+	of_ends: [Compressions; 2],
 }
 
 impl Block {
@@ -296,8 +299,9 @@ impl Block {
 			logic: [first, logic.registers],
 			kept: [before, doing.kept],
 		};
-		let (of_logic, _) = ended(&first.words(), &logic.registers.words(), &mut logic.asked);
-		let (of_state, _) = ended(&before.words(), &doing.kept.words(), &mut doing.asked);
+		let mut of_ends = [Compressions::new(), Compressions::new()];
+		let (of_logic, _) = ended(&first.words(), &logic.registers.words(), &mut of_ends[0]);
+		let (of_state, _) = ended(&before.words(), &doing.kept.words(), &mut of_ends[1]);
 		*outputs = after;
 		Ok(Self {
 			signatures,
@@ -305,6 +309,7 @@ impl Block {
 			doing,
 			ends,
 			rows: [of_logic, of_state],
+			of_ends,
 		})
 	}
 
@@ -377,6 +382,12 @@ impl Block {
 		let (signatures, logic, doing) = (&self.signatures, &self.logic, &self.doing);
 		let (climbs, changes, compressions) =
 			(&circuits.climbs, &circuits.changes, &circuits.compressions);
+		// A type's hashes, with those of the ends of its thread.
+		let with = |asked: &Compressions, ends: usize| {
+			let mut asked = asked.clone();
+			asked.append(&self.of_ends[ends]);
+			asked
+		};
 		let (mut tables, work) = match of {
 			Type::Signatures if signatures.is_empty() => return Vec::new(),
 			Type::Signatures => (
@@ -391,14 +402,14 @@ impl Block {
 				self.items(circuits),
 				vec![
 					Filled::new(climbs, logic.climbs.rows(climbs)),
-					Filled::new(compressions, logic.asked.rows(compressions)),
+					Filled::new(compressions, with(&logic.asked, 0).rows(compressions)),
 				],
 			),
 			Type::State => (
 				self.done(circuits),
 				vec![
 					Filled::new(changes, doing.changes.rows(changes)),
-					Filled::new(compressions, doing.asked.rows(compressions)),
+					Filled::new(compressions, with(&doing.asked, 1).rows(compressions)),
 				],
 			),
 		};
@@ -406,10 +417,28 @@ impl Block {
 		tables
 	}
 
-	/// The tables of one proof of the whole block: each type's own,
-	/// side by side, and one table for each kind of work, which does
-	/// it for all of them.
-	pub fn whole<'a>(&self, circuits: &'a Circuits) -> Vec<Filled<'a>> {
+	/// The compressions that all the types ask for, as one table does
+	/// them: but those of the ends of the threads, which are asked for
+	/// only where the ends are tables of the proof.
+	pub fn asked_bare(&self) -> Compressions {
+		let mut asked = self.logic.asked.clone();
+		asked.append(&self.doing.asked);
+		asked.append(&self.signatures.asked);
+		asked
+	}
+
+	/// The same, with those of the ends.
+	pub fn asked(&self) -> Compressions {
+		let mut asked = self.asked_bare();
+		asked.append(&self.of_ends[0]);
+		asked.append(&self.of_ends[1]);
+		asked
+	}
+
+	/// The tables of one proof of the whole block, but the one that
+	/// hashes: each type's own, side by side, and one table of the
+	/// ways up a tree and one of the changes, for all of them.
+	pub fn own<'a>(&self, circuits: &'a Circuits) -> Vec<Filled<'a>> {
 		let (signatures, logic, doing) = (&self.signatures, &self.logic, &self.doing);
 		let mut tables = self.signed(circuits);
 		tables.extend(self.items(circuits));
@@ -418,14 +447,19 @@ impl Block {
 		climbs.append(&signatures.climbs);
 		let mut changes = doing.changes.clone();
 		changes.append(&signatures.changes);
-		let mut asked = logic.asked.clone();
-		asked.append(&doing.asked);
-		asked.append(&signatures.asked);
 		tables.extend([
 			Filled::new(&circuits.climbs, climbs.rows(&circuits.climbs)),
 			Filled::new(&circuits.changes, changes.rows(&circuits.changes)),
-			Filled::new(&circuits.compressions, asked.rows(&circuits.compressions)),
 		]);
+		tables
+	}
+
+	/// The tables of one proof of the whole block: those, and the one
+	/// that hashes for all of them.
+	pub fn whole<'a>(&self, circuits: &'a Circuits) -> Vec<Filled<'a>> {
+		let mut tables = self.own(circuits);
+		let hashes = self.asked().rows(&circuits.compressions);
+		tables.push(Filled::new(&circuits.compressions, hashes));
 		tables
 	}
 }
@@ -578,13 +612,16 @@ mod test {
 		// One table hashes for all: as many compressions as the three
 		// types have between them.
 		let (signatures, logic, doing) = (&block.signatures, &block.logic, &block.doing);
-		let asked = signatures.asked.len() + logic.asked.len() + doing.asked.len();
-		// A hash for a head, 28 for an input and six for an output, and
-		// ten for the ends; and for each thing done to the tree one,
-		// and two for each level of the change, with four for the
-		// ends.
-		assert_eq!(logic.asked.len(), 2 + 2 * (7 + SIGNED) + 3 * 6 + 10);
-		assert_eq!(doing.asked.len(), 5 * (1 + 2 * HEIGHT) + 4);
+		let asked = signatures.asked.len() + logic.asked.len() + doing.asked.len() + 14;
+		// A hash for a head, 28 for an input and six for an output;
+		// and for each thing done to the tree one, and two for each
+		// level of the change. With ten for the ends of the logic's
+		// thread and four for those of the tree's, where they are
+		// tables of the proof.
+		assert_eq!(logic.asked.len(), 2 + 2 * (7 + SIGNED) + 3 * 6);
+		assert_eq!(doing.asked.len(), 5 * (1 + 2 * HEIGHT));
+		assert_eq!(block.asked().len(), asked);
+		assert_eq!(block.asked_bare().len(), asked - 14);
 		let cols = 1usize << circuits.compressions.log_cols;
 		assert_eq!(tables[10].words.len() / cols, asked.next_power_of_two());
 		assert_eq!(tables[10].stated().rows, 11);

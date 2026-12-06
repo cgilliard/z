@@ -45,18 +45,24 @@
 //! for a row it is given the words in that order. So whoever makes a
 //! row says what each named thing is, and not where it lies.
 
-use crate::ask::{CHANGE, CLIMB, COMPRESSION, LOGIC, Lists, MIXED, OUTPUTS, Part, STATED};
+use crate::ask::{
+	self, CHANGE, CLIMB, COMPRESSION, LOGIC, Lists, MIXED, OUTPUTS, Part, REACH, STATED,
+};
 use crate::blake3::{CHUNK_END, CHUNK_START, KEYED_HASH, ROOT};
+use crate::chain::{GIVEN, HIGHEST};
 use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
 use crate::climb::Ways;
 use crate::compression::Compressions;
 use crate::field::F;
 use crate::hash::{Digest, Domain, hash_in};
+use crate::header::Header;
 use crate::logic::{PUT, Refused, Registers, TAKEN, WORDS};
 use crate::outputs::{self, Kept};
 use crate::payment::{self, MEMO, Output};
+use crate::reach::Reach;
 use crate::signature::entry;
-use crate::tree::EMPTY;
+use crate::tree::{EMPTY, Tree};
+use crate::work::Params;
 use std::collections::BTreeMap;
 
 /// How many levels the tree of all that is known to be signed has.
@@ -269,6 +275,8 @@ pub enum Kind {
 	/// The work of the header before a block's: what it was mixed to,
 	/// and so the header's id.
 	Worked,
+	/// The root of a block's proof, for work of this kind.
+	Root(Params),
 }
 
 /// The head of a transaction. Nothing of the transaction before is
@@ -709,6 +717,328 @@ fn work<C: Ctx>(n: &mut Named<C>) {
 	);
 }
 
+/// Masks, one for each of `ranges`: of which, in a row that is in use,
+/// the one is set whose range `value` is within, and no other. Each
+/// range is its least and its greatest, and they and `value` are less
+/// than `2^31`. The masks are asked for as `names[0]`, and with them,
+/// as `names[1]`, how far `value` is from each end of its range.
+fn within<C: Ctx>(
+	n: &mut Named<C>,
+	names: [&'static str; 2],
+	value: &C::V,
+	ranges: &[(u32, u32)],
+) -> Vec<C::V> {
+	let masks = n.free(names[0], ranges.len());
+	let gaps = n.free(names[1], 2);
+	// Each one bit in every place, no two set, and one set in a row
+	// that is in use.
+	let mut any = n.c.constant(0);
+	for (at, mask) in masks.iter().enumerate() {
+		let turned = n.c.rotr(mask, 1);
+		let uneven = n.c.xor(mask, &turned);
+		n.c.zero(&uneven);
+		for other in &masks[..at] {
+			n.c.disjoint(mask, other);
+		}
+		any = n.c.xor(&any, mask);
+	}
+	let differs = n.c.xor(&any, &n.on);
+	n.c.zero(&differs);
+	// The ends of the range that is chosen: the value is no less than
+	// the one, and no greater than the other.
+	let least: Vec<u32> = ranges.iter().map(|range| range.0).collect();
+	let greatest: Vec<u32> = ranges.iter().map(|range| range.1).collect();
+	let (least, greatest) = (chosen(n, &masks, &least), chosen(n, &masks, &greatest));
+	let from = n.c.add(&least, &gaps[0]);
+	let differs = n.c.xor(&from, value);
+	n.c.zero(&differs);
+	let to = n.c.add(value, &gaps[1]);
+	let differs = n.c.xor(&to, &greatest);
+	n.c.zero(&differs);
+	n.small(&gaps[0]);
+	n.small(&gaps[1]);
+	masks
+}
+
+/// The one of `values` whose mask among `masks` is set: nothing, if
+/// none is.
+fn chosen<C: Ctx>(n: &mut Named<C>, masks: &[C::V], values: &[u32]) -> C::V {
+	let mut chosen = n.c.constant(0);
+	for (mask, value) in masks.iter().zip(values) {
+		let value = n.c.constant(*value);
+		let masked = n.c.and(mask, &value);
+		chosen = n.c.xor(&chosen, &masked);
+	}
+	chosen
+}
+
+/// The registers of the thread `thread` that a row receives, `count`
+/// words with the number, asked for as `name`.
+fn received<C: Ctx>(n: &mut Named<C>, name: &'static str, thread: u32, count: usize) -> Held<C::V> {
+	let kind = n.gated(thread);
+	let words = n.free(name, count);
+	let held = Held {
+		number: words[0].clone(),
+		parts: words[1..].chunks(4).map(|four| four.to_vec()).collect(),
+	};
+	let head = vec![kind, held.number.clone()];
+	n.lists.receives.push(
+		std::iter::once(head)
+			.chain(held.parts.iter().cloned())
+			.collect(),
+	);
+	held
+}
+
+/// The ranges of heights at which a block is given each amount, and
+/// those at which work is of each size of table: with the amounts, and
+/// with what leaves the pairs of each table.
+fn eras() -> (Vec<(u32, u32)>, Vec<u64>) {
+	GIVEN
+		.iter()
+		.map(|(least, greatest, given)| ((*least, *greatest), *given))
+		.unzip()
+}
+
+fn ages(work: &Params) -> (Vec<(u32, u32)>, Vec<u32>) {
+	let sizes = work.log_most - work.log_items;
+	let age = |age: u32| {
+		let greatest = match age == sizes {
+			true => HIGHEST,
+			false => (age + 1) * work.epoch - 1,
+		};
+		(
+			(age * work.epoch, greatest),
+			(1u32 << (work.log_items + age - 1)) - 1,
+		)
+	};
+	(0..=sizes).map(age).unzip()
+}
+
+/// The root of a block's proof: the one row that holds all of it to
+/// how far the chain has come ([`crate::reach`]), before the block and
+/// after. The table states the hashes of the two, as its public
+/// values, and is asked for them by itself.
+///
+/// From how far the chain had come, which the prover gives and the
+/// first hash is of:
+///
+/// - the logic begins as a block of the next height does, with what
+///   such a block is given, at the next position, and from the set of
+///   what is signed: which is the set that the signatures' table says,
+///   or with no signature, the set with nothing in it. The row sends
+///   the first registers of the logic's thread, and receives the last:
+///   with no transaction in hand, and as much made as was spent and
+///   given;
+/// - the tree of outputs begins at the root that the chain had, and
+///   has done to it what the logic asked: the row sends what is kept
+///   of it at first, and receives what is kept at last;
+/// - the header before the block's goes on from the header that the
+///   chain held, states the hash that this proof begins from, and was
+///   worked, among the pairs of its height: its id is made here, from
+///   what its work mixed.
+///
+/// And how far the chain has come with the block is the next height,
+/// the outputs as they were left, and that header's id: of which the
+/// second hash is.
+fn root<C: Ctx>(n: &mut Named<C>, work: &Params) {
+	let four = |words: &[C::V]| -> [Part<C::V>; 4] {
+		std::array::from_fn(|at| words[4 * at..][..4].to_vec())
+	};
+	let nothing = Vec::new;
+	// How far the chain had come: its height, its next position, the
+	// root of its outputs, and the header that it held.
+	let came = n.free("came", 3);
+	let (outputs, tip) = (n.free("outputs", 8), n.free("tip", 8));
+	n.small(&came[0]);
+	let from = n.domain(Domain::Reach);
+	let block = [
+		came.clone(),
+		outputs[..4].to_vec(),
+		outputs[4..].to_vec(),
+		tip[..4].to_vec(),
+	];
+	let half = n.hash("begin half", 64, FIRST, from, block);
+	let begin = n.hash(
+		"begin",
+		16,
+		LAST,
+		halves(&half),
+		[tip[4..].to_vec(), nothing(), nothing(), nothing()],
+	);
+
+	// The logic's first registers: nothing behind it and nothing in
+	// hand, the next height and the chain's next position, what a
+	// block of that height is given, and the set.
+	let kind = n.gated(LOGIC);
+	let first = n.free("first", 4);
+	n.c.zero(&first[0]);
+	let height = n.next(&came[0]);
+	n.same(&first[1], &height);
+	n.all_same(&first[2..], &came[1..]);
+	let given = n.free("given", 2);
+	let signed = n.free("signed", 8);
+	let (heights, amounts) = eras();
+	let era = within(n, ["era", "era gaps"], &first[1], &heights);
+	for (word, own) in given.iter().enumerate() {
+		let amounts: Vec<u32> = amounts
+			.iter()
+			.map(|amount| (amount >> (32 * word)) as u32)
+			.collect();
+		let to_be = chosen(n, &era, &amounts);
+		n.same(own, &to_be);
+	}
+	let mut list = vec![vec![kind]];
+	list.extend((0..5).map(|_| nothing()));
+	list.extend([first.clone(), given.clone()]);
+	list.extend((0..7).map(|_| nothing()));
+	list.extend(halves(&signed));
+	n.lists.sends.push(list);
+	// And its last: no transaction in hand, and as much made as was
+	// spent and given.
+	let last = received(n, "last", LOGIC, WORDS);
+	for word in &last.parts[at::COUNTS] {
+		n.c.zero(word);
+	}
+	for half in 0..2 {
+		let (id, body) = (
+			last.parts[at::ID + half].clone(),
+			last.parts[at::BODY + half].clone(),
+		);
+		n.all_same(&body, &id);
+	}
+	let (spent, made) = (last.parts[at::SPENT].clone(), last.parts[at::MADE].clone());
+	n.all_same(&made, &spent);
+
+	// The tree of outputs: from the root that the chain had, with
+	// nothing done to it, to where what the logic asked leaves it.
+	let kind = n.gated(OUTPUTS);
+	let kept = vec![
+		vec![kind],
+		outputs[..4].to_vec(),
+		outputs[4..].to_vec(),
+		nothing(),
+		nothing(),
+	];
+	n.lists.sends.push(kept);
+	let kept = received(n, "kept", OUTPUTS, outputs::WORDS);
+	for half in 0..2 {
+		let (done, asked) = (
+			kept.parts[2 + half].clone(),
+			last.parts[at::TREE + half].clone(),
+		);
+		n.all_same(&done, &asked);
+	}
+
+	// The set of what is signed: the signatures' table is asked for
+	// it, if there is any signature, and with none it is the set that
+	// has nothing in it.
+	let has = n.free("has", 1).swap_remove(0);
+	let turned = n.c.rotr(&has, 1);
+	let uneven = n.c.xor(&has, &turned);
+	n.c.zero(&uneven);
+	let none = n.c.xor(&n.on, &has);
+	let ones = n.c.constant(!0);
+	let off = n.c.xor(&n.on, &ones);
+	n.c.disjoint(&has, &off);
+	let kind = n.c.constant(ask::SIGNED);
+	let kind = n.c.and(&has, &kind);
+	let said: Vec<C::V> = signed.iter().map(|word| n.c.and(&has, word)).collect();
+	n.lists
+		.sends
+		.push(vec![vec![kind], said[..4].to_vec(), said[4..].to_vec()]);
+	let empty = words(&Tree::new(SIGNED, Domain::Signed).root());
+	for (word, empty) in signed.iter().zip(empty) {
+		let empty = n.c.constant(empty);
+		let differs = n.c.xor(word, &empty);
+		n.c.disjoint(&differs, &none);
+	}
+
+	// The header before the block's: what its work was done on is the
+	// hash of the header that the chain held, of the hash that this
+	// proof begins from, and of the rest of it, which is the prover's
+	// to give.
+	let (rest, nonce) = (n.free("rest", 8), n.free("nonce", 8));
+	let from = n.domain(Domain::HeaderWork);
+	let half = n.hash(
+		"work half",
+		64,
+		FIRST,
+		from,
+		four(&[tip.clone(), begin.clone()].concat()),
+	);
+	let [low, high] = halves(&rest);
+	let worked = n.hash(
+		"work",
+		32,
+		LAST,
+		halves(&half),
+		[low, high, nothing(), nothing()],
+	);
+	let block = four(&[worked, nonce].concat());
+	let from = n.domain(Domain::WorkSeed);
+	let seed = n.hash("seed", 64, WHOLE, from, block.clone());
+	// What was mixed from that seed, among which pairs: and so the
+	// header's mix, and its id.
+	let kind = n.gated(MIXED);
+	let mask = n.free("mask", 1).swap_remove(0);
+	let mix = n.free("mix", 32);
+	let mixing = halves(&seed)
+		.into_iter()
+		.chain(mix.chunks(4).map(|part| part.to_vec()));
+	n.lists.receives.push(
+		[vec![kind, mask.clone()]]
+			.into_iter()
+			.chain(mixing)
+			.collect(),
+	);
+	let from = n.domain(Domain::WorkMix);
+	let half = n.hash("mixed half", 64, FIRST, from, four(&mix[..16]));
+	let mixed = n.hash("mixed", 64, LAST, halves(&half), four(&mix[16..]));
+	let from = n.domain(Domain::Header);
+	let half = n.hash("id half", 64, FIRST, from, block);
+	let [low, high] = halves(&mixed);
+	let id = n.hash(
+		"id",
+		32,
+		LAST,
+		halves(&half),
+		[low, high, nothing(), nothing()],
+	);
+	// The pairs are those of that header's height.
+	let (heights, masks) = ages(work);
+	let age = within(n, ["age", "age gaps"], &came[0], &heights);
+	let to_be = chosen(n, &age, &masks);
+	n.same(&mask, &to_be);
+
+	// How far the chain has come with the block: the next height, the
+	// position that the logic left, the root that the tree was left
+	// with, and that header's id.
+	let after = n.free("after", 3);
+	n.same(&after[0], &first[1]);
+	n.all_same(&after[1..], &last.parts[at::MISC][2..]);
+	let from = n.domain(Domain::Reach);
+	let block = [
+		after,
+		kept.parts[0].clone(),
+		kept.parts[1].clone(),
+		id[..4].to_vec(),
+	];
+	let half = n.hash("end half", 64, FIRST, from, block);
+	let end = n.hash(
+		"end",
+		16,
+		LAST,
+		halves(&half),
+		[id[4..].to_vec(), nothing(), nothing(), nothing()],
+	);
+	let head = vec![n.gated(STATED), n.gated(REACH)];
+	let hashes = halves(&begin).into_iter().chain(halves(&end));
+	n.lists
+		.receives
+		.push(std::iter::once(head).chain(hashes).collect());
+}
+
 /// A row of the kind `kind`, written once.
 fn written<C: Ctx>(kind: Kind, n: &mut Named<C>) {
 	match kind {
@@ -719,6 +1049,7 @@ fn written<C: Ctx>(kind: Kind, n: &mut Named<C>) {
 		Kind::LogicEnds => ends(n, LOGIC, WORDS),
 		Kind::OutputsEnds => ends(n, OUTPUTS, outputs::WORDS),
 		Kind::Worked => work(n),
+		Kind::Root(params) => root(n, &params),
 	}
 }
 
@@ -756,6 +1087,13 @@ impl Item {
 				.chain([Sum::of(Source::Public, 8, 1)]);
 			symbolic.send_public(list.collect());
 			public = 9;
+		}
+		if matches!(kind, Kind::Root(_)) {
+			// The root states how far the chain had come, and has.
+			let head = Sum::constant(F(u128::from(STATED) | u128::from(REACH) << 32));
+			let hashes = (0..4).map(|at| Sum::of(Source::Public, 4 * at, 4));
+			symbolic.send_public(std::iter::once(head).chain(hashes).collect());
+			public = 16;
 		}
 		if let Some(thread) = thread {
 			let head = Sum::constant(F(u128::from(STATED) | u128::from(thread) << 32));
@@ -1052,6 +1390,148 @@ pub fn worked(
 	(values, public)
 }
 
+/// What the root's row is made from.
+pub struct Rooted<'a> {
+	/// How far the chain had come before the block.
+	pub came: &'a Reach,
+	/// The header before the block's, and what its work mixed.
+	pub before: &'a Header,
+	pub mix: &'a [u32],
+	/// The logic's last registers, and what is kept of the tree at
+	/// last.
+	pub last: &'a Registers,
+	pub kept: &'a Kept,
+	/// The root of the set of what is signed, if anything is.
+	pub signed: Option<Digest>,
+}
+
+/// Which of `ranges` `value` is within, as masks, and how far it is
+/// from each end of that range: all nothing, if it is within none.
+fn ranged(value: u32, ranges: &[(u32, u32)]) -> (Vec<u32>, Vec<u32>) {
+	let holds = |range: &&(u32, u32)| range.0 <= value && value <= range.1;
+	let found = ranges.iter().find(holds);
+	let masks = ranges
+		.iter()
+		.map(|range| if Some(range) == found { !0 } else { 0 });
+	let gaps = found.map_or(vec![0, 0], |range| vec![value - range.0, range.1 - value]);
+	(masks.collect(), gaps)
+}
+
+/// The row of the root of a block's proof, made from `of`, for work of
+/// the kind `work`: and what the table then states, as its public
+/// values, which is the hashes of how far the chain had come and of
+/// how far it has come with the block. The compressions that the row
+/// asks for are put with `asked`.
+pub fn rooted(of: &Rooted, work: &Params, asked: &mut Compressions) -> (Values, Vec<u32>) {
+	let (came, before, last) = (of.came, of.before, of.last);
+	let after = Reach {
+		height: came.height.wrapping_add(1),
+		next: last.next,
+		outputs: of.kept.root,
+		tip: before.id(),
+	};
+	let bytes =
+		|words: &[u32]| -> Vec<u8> { words.iter().flat_map(|word| word.to_le_bytes()).collect() };
+	// A hash of more than a block, with the half of it that the first
+	// block comes to.
+	let mut values = Values::new();
+	fn hashed(
+		asked: &mut Compressions,
+		values: &mut Values,
+		names: [&'static str; 2],
+		domain: Domain,
+		data: &[u8],
+	) -> Digest {
+		let from = asked.len();
+		let hash = asked.hash(domain, data);
+		values.insert(names[0], asked.given(from).to_vec());
+		values.insert(names[1], words(&hash));
+		hash
+	}
+	let reach = |reach: &Reach| -> Vec<u8> {
+		let all = reach.words();
+		[&bytes(&all[..3])[..], &[0; 4], &bytes(&all[3..])].concat()
+	};
+	values.insert("on", vec![!0]);
+	values.insert("came", came.words()[..3].to_vec());
+	values.insert("outputs", words(&came.outputs));
+	values.insert("tip", words(&came.tip));
+	let begin = hashed(
+		asked,
+		&mut values,
+		["begin half", "begin"],
+		Domain::Reach,
+		&reach(came),
+	);
+	values.insert(
+		"first",
+		vec![0, after.height, came.next as u32, (came.next >> 32) as u32],
+	);
+	let (heights, amounts) = eras();
+	let (era, gaps) = ranged(after.height, &heights);
+	let given = era
+		.iter()
+		.zip(&amounts)
+		.find(|(mask, _)| **mask != 0)
+		.map_or(0, |(_, amount)| *amount);
+	values.insert("given", wide(u128::from(given), 2));
+	values.insert("era", era);
+	values.insert("era gaps", gaps);
+	let empty = Tree::new(SIGNED, Domain::Signed).root();
+	values.insert("signed", words(&of.signed.unwrap_or(empty)));
+	values.insert("has", vec![if of.signed.is_some() { !0 } else { 0 }]);
+	values.insert("last", last.words().to_vec());
+	values.insert("kept", of.kept.words().to_vec());
+	// The header before, from the rest of it on.
+	values.insert("rest", words(&before.rest()));
+	values.insert("nonce", words(&before.nonce));
+	let on = hashed(
+		asked,
+		&mut values,
+		["work half", "work"],
+		Domain::HeaderWork,
+		&[&came.tip[..], &begin, &before.rest()].concat(),
+	);
+	let seed = asked.hash(Domain::WorkSeed, &[&on[..], &before.nonce].concat());
+	values.insert("seed", words(&seed));
+	let (heights, masks) = ages(work);
+	let (age, gaps) = ranged(came.height, &heights);
+	let mask = age
+		.iter()
+		.zip(&masks)
+		.find(|(set, _)| **set != 0)
+		.map_or(0, |(_, mask)| *mask);
+	values.insert("mask", vec![mask]);
+	values.insert("age", age);
+	values.insert("age gaps", gaps);
+	values.insert("mix", of.mix.to_vec());
+	let mixed = hashed(
+		asked,
+		&mut values,
+		["mixed half", "mixed"],
+		Domain::WorkMix,
+		&bytes(of.mix),
+	);
+	let id = hashed(
+		asked,
+		&mut values,
+		["id half", "id"],
+		Domain::Header,
+		&[&on[..], &before.nonce, &mixed].concat(),
+	);
+	values.insert("after", after.words()[..3].to_vec());
+	let after = Reach { tip: id, ..after };
+	let end = hashed(
+		asked,
+		&mut values,
+		["end half", "end"],
+		Domain::Reach,
+		&reach(&after),
+	);
+	let public = words(&begin).into_iter().chain(words(&end)).collect();
+	(values, public)
+}
+
 /// The row of the ends of a thread that runs from the registers whose
 /// words are `first` to those whose words are `last`, and what the
 /// table then states: the hashes of the two, as its public values. The
@@ -1144,16 +1624,21 @@ impl Doing {
 #[cfg(test)]
 mod test {
 	use crate::ask::{LOGIC, OUTPUTS};
+	use crate::chain::subsidy;
 	use crate::circuit::{Circuit, Ctx, Source, Sum, Symbolic, Table, balanced};
 	use crate::climb;
 	use crate::compression::{self, Compressions};
+	use crate::field::F;
 	use crate::hash::{Digest, Domain};
-	use crate::items::{Doing, Item, Kind, Logic, SIGNED, Values, ended, words};
+	use crate::header::Header;
+	use crate::items::{Doing, Item, Kind, Logic, Rooted, SIGNED, Values, ended, rooted, words};
 	use crate::logic::{PUT, Refused, Registers, TAKEN};
 	use crate::outputs::{self, Kept};
 	use crate::payment::{Output, Transaction, commitment};
+	use crate::reach::Reach;
 	use crate::signature::entry;
 	use crate::tree::{EMPTY, Tree};
+	use crate::work::{self, Params};
 	use std::sync::OnceLock;
 
 	/// The tables of the three kinds of item, and the circuits of the
@@ -1805,6 +2290,344 @@ mod test {
 			&mut Compressions::new(),
 		);
 		assert!(!checked(&logic_public));
+	}
+
+	/// Work that is quick, for the root's tests.
+	const WORK: Params = Params {
+		steps: 2,
+		reads: 2,
+		log_items: 6,
+		log_most: 8,
+		epoch: 10,
+		log_cache: 6,
+	};
+
+	/// What a root's row is made from, for a block after a chain that
+	/// had come to the height `height`: the block makes one output, of
+	/// what it is given.
+	struct Scene {
+		came: Reach,
+		before: Header,
+		mix: Vec<u32>,
+		first: Registers,
+		last: Registers,
+		kept: Kept,
+	}
+
+	fn scene(height: u32) -> Scene {
+		let tree = Tree::new(outputs::HEIGHT, Domain::Outputs);
+		let came = Reach {
+			height,
+			next: 100,
+			outputs: tree.root(),
+			tip: [7; 32],
+		};
+		// The header before: which names the header that the chain
+		// held, states how far the chain had come, and was worked.
+		let mut before = Header {
+			before: came.tip,
+			height,
+			time: 1_800_000_000,
+			body: [2; 32],
+			state: [3; 32],
+			statement: came.hash(),
+			aux: [5; 32],
+			mix: [0; 32],
+			nonce: [6; 32],
+		};
+		let seed = work::seed(&before.work(), &before.nonce);
+		let mix = work::mixing(WORK.reads, WORK.mask_at(height), &seed, |index| {
+			work::item(&WORK, index)
+		});
+		before.mix = work::ended(&mix, &seed).mix;
+		// The block: one output, of what a block of the next height is
+		// given.
+		let given = subsidy(height + 1).max(1);
+		let empty = Tree::new(SIGNED, Domain::Signed).root();
+		let first = Registers::begin(height + 1, 100, subsidy(height + 1), empty).unwrap();
+		let paid = Output {
+			key: [1; 32],
+			amount: given,
+			memo: [2; 20],
+		};
+		let (last, kept) = match subsidy(height + 1) {
+			0 => (first, Kept::begin(came.outputs)),
+			_ => {
+				let id = Transaction::id_of(&[], std::slice::from_ref(&paid));
+				let (last, leaf) = first
+					.head([0, 0, 1, 0, 0], id)
+					.unwrap()
+					.output(&paid)
+					.unwrap();
+				let kept = Kept::begin(came.outputs)
+					.step(PUT, 100, &leaf, &tree.beside(100))
+					.unwrap();
+				(last, kept)
+			}
+		};
+		Scene {
+			came,
+			before,
+			mix: mix.to_vec(),
+			first,
+			last,
+			kept,
+		}
+	}
+
+	/// The root's row of `scene`, with `change` made to what the
+	/// prover gives it: the table's circuit, its row, and what it then
+	/// states.
+	fn rooted_with(
+		scene: &Scene,
+		signed: Option<Digest>,
+		change: &dyn Fn(&mut Values),
+	) -> (&'static Item, Vec<u32>, Vec<u32>) {
+		static ROOT: OnceLock<Item> = OnceLock::new();
+		let item = ROOT.get_or_init(|| Item::new(Kind::Root(WORK)));
+		let of = Rooted {
+			came: &scene.came,
+			before: &scene.before,
+			mix: &scene.mix,
+			last: &scene.last,
+			kept: &scene.kept,
+			signed,
+		};
+		let (mut values, public) = rooted(&of, &WORK, &mut Compressions::new());
+		change(&mut values);
+		(item, item.rows(&[values], 0), public)
+	}
+
+	/// Whether that row holds.
+	fn root_holds(scene: &Scene, signed: Option<Digest>, change: &dyn Fn(&mut Values)) -> bool {
+		let (item, rows, public) = rooted_with(scene, signed, change);
+		let table = Table {
+			circuit: &item.circuit,
+			words: &rows,
+			program: &[],
+			public: &public,
+		};
+		table.broken().is_none()
+	}
+
+	/// A list of the thread `kind`, of the registers whose words are
+	/// `words`, as it is on the bus.
+	fn threaded(kind: u32, words: &[u32]) -> Vec<u128> {
+		let element = |words: &[u32]| {
+			words
+				.iter()
+				.rev()
+				.fold(0u128, |whole, word| whole << 32 | u128::from(*word))
+		};
+		let head = u128::from(kind) | u128::from(words[0]) << 32;
+		std::iter::once(head)
+			.chain(words[1..].chunks(4).map(element))
+			.collect()
+	}
+
+	#[test]
+	fn items_root() {
+		// The root's row: it holds, states how far the chain had come
+		// and has, and says on the bus what the rest of the proof is
+		// held to.
+		let scene = scene(12);
+		let (item, rows, public) = rooted_with(&scene, None, &|_| {});
+		let circuit = &item.circuit;
+		assert_eq!((circuit.log_cols, circuit.constraints.len()), ROOT_SIZE);
+		assert_eq!((circuit.public_words, circuit.public_sends.len()), (16, 1));
+		assert!(item.used() <= 512);
+		let after = Reach {
+			height: 13,
+			next: 101,
+			outputs: scene.kept.root,
+			tip: scene.before.id(),
+		};
+		assert!(scene.before.worked(&WORK).is_some());
+		let stated: Vec<u32> = [scene.came.hash(), after.hash()]
+			.iter()
+			.flat_map(|hash| words(hash))
+			.collect();
+		assert_eq!(public, stated);
+		let table = Table {
+			circuit,
+			words: &rows,
+			program: &[],
+			public: &public,
+		};
+		assert!(table.broken().is_none());
+		let (sends, receives) = table.traffic();
+		let numbers = |lists: &[Vec<F>]| -> Vec<Vec<u128>> {
+			lists
+				.iter()
+				.map(|list| list.iter().map(|element| element.0).collect())
+				.collect()
+		};
+		let (sends, receives) = (numbers(&sends), numbers(&receives));
+		// It sends the logic's first registers, as a block of that
+		// height begins, and what is kept of the tree at first: and
+		// receives the last of each.
+		assert!(sends.contains(&threaded(LOGIC, &scene.first.words())));
+		assert!(sends.contains(&threaded(OUTPUTS, &Kept::begin(scene.came.outputs).words())));
+		assert!(receives.contains(&threaded(LOGIC, &scene.last.words())));
+		assert!(receives.contains(&threaded(OUTPUTS, &scene.kept.words())));
+		// Eleven hashes: two for each reach, two for what the work
+		// was done on, the seed, two for the mix and two for the id.
+		// It asks no set of the signatures' table, having none. And
+		// with what the row sends, what the table itself does: the
+		// two hashes that it states.
+		assert_eq!(sends.len(), 2 + 11 + 1);
+		assert_eq!(receives.len(), 2 + 1 + 1);
+		// With a set, it asks for that set.
+		let (_, rows, public) = rooted_with(&scene, Some([9; 32]), &|_| {});
+		let table = Table {
+			circuit,
+			words: &rows,
+			program: &[],
+			public: &public,
+		};
+		assert!(table.broken().is_none());
+		let said = vec![
+			u128::from(crate::ask::SIGNED),
+			u128::from_le_bytes([9; 16]),
+			u128::from_le_bytes([9; 16]),
+		];
+		assert!(numbers(&table.traffic().0).contains(&said));
+	}
+
+	/// How many words a row of the root has, as a power of two, and
+	/// how many constraints.
+	const ROOT_SIZE: (usize, usize) = (9, 157);
+
+	#[test]
+	fn items_root_heights() {
+		// At each height where what a block is given changes, and
+		// where the work's table does: the row holds with what is so
+		// there, and with nothing else.
+		let span = 183_960;
+		for height in [
+			0,
+			1,
+			8,
+			9,
+			10,
+			19,
+			20,
+			21,
+			5000,
+			span - 1,
+			span,
+			2 * span - 1,
+			2 * span,
+			2 * span + 52_560_000 - 1,
+			2 * span + 52_560_000,
+		] {
+			let scene = scene(height);
+			assert!(root_holds(&scene, None, &|_| {}), "height {}", height);
+			assert_eq!(scene.first.spent, u128::from(subsidy(height + 1)));
+			// Given a coin more, or the pairs of another table.
+			assert!(
+				!root_holds(&scene, None, &|values| values.get_mut("given").unwrap()
+					[0] ^= 1),
+				"height {}",
+				height
+			);
+			assert!(
+				!root_holds(&scene, None, &|values| values.get_mut("mask").unwrap()
+					[0] ^= 64),
+				"height {}",
+				height
+			);
+		}
+		// Said to be of another span than its height is in: there is
+		// no telling how far it is from the ends of that.
+		let scene = scene(12);
+		let other = |values: &mut Values| {
+			values.insert("era", vec![0, !0, 0, 0]);
+			values.insert(
+				"given",
+				vec![
+					(500 * crate::chain::COIN) as u32,
+					((500 * crate::chain::COIN) >> 32) as u32,
+				],
+			);
+			values.insert(
+				"era gaps",
+				vec![13u32.wrapping_sub(span + 1), 2 * span - 13],
+			);
+		};
+		assert!(!root_holds(&scene, None, &other));
+		let other = |values: &mut Values| {
+			values.insert("age", vec![!0, 0, 0]);
+			values.insert("mask", vec![31]);
+			values.insert("age gaps", vec![12, 9u32.wrapping_sub(12)]);
+		};
+		assert!(!root_holds(&scene, None, &other));
+		// Of two spans at once, or of none.
+		assert!(!root_holds(&scene, None, &|values| drop(
+			values.insert("era", vec![!0, !0, 0, 0])
+		)));
+		assert!(!root_holds(&scene, None, &|values| drop(
+			values.insert("era", vec![0; 4])
+		)));
+		assert!(!root_holds(&scene, None, &|values| drop(
+			values.insert("age", vec![0, !0, !0])
+		)));
+		assert!(!root_holds(&scene, None, &|values| drop(
+			values.insert("age", vec![0, 1, 0])
+		)));
+	}
+
+	#[test]
+	fn items_root_rules() {
+		// Each thing that the root holds a block's proof to, tried by
+		// a prover who gives whatever might get by.
+		let scene = scene(12);
+		let fails = |change: &dyn Fn(&mut Values)| !root_holds(&scene, None, change);
+		let set = |name: &'static str, at: usize, to: u32| {
+			move |values: &mut Values| values.get_mut(name).unwrap()[at] = to
+		};
+		let turned = |name: &'static str, at: usize| {
+			move |values: &mut Values| values.get_mut(name).unwrap()[at] ^= 1
+		};
+		assert!(!fails(&|_| {}));
+		// A logic that begins at another height than the next, at
+		// another position than the chain's, or with outputs covered.
+		assert!(fails(&set("first", 1, 12)));
+		assert!(fails(&set("first", 1, 14)));
+		assert!(fails(&turned("first", 2)));
+		assert!(fails(&turned("first", 3)));
+		assert!(fails(&set("first", 0, 1)));
+		// One that ends with something of a transaction to come, with
+		// parts that did not come to its id, or with more made than was
+		// spent and given, or less.
+		for count in 0..4 {
+			assert!(fails(&set("last", 17 + count, 1)), "count {}", count);
+		}
+		assert!(fails(&turned("last", 1)));
+		assert!(fails(&turned("last", 9 + 7)));
+		assert!(fails(&turned("last", 25)));
+		assert!(fails(&turned("last", 29 + 3)));
+		// A tree that had other things done to it than the logic
+		// asked.
+		assert!(fails(&turned("kept", 9)));
+		assert!(fails(&turned("kept", 16)));
+		// With no signature, a set that has something in it: and a
+		// mark of whether there is any that is neither.
+		assert!(fails(&turned("signed", 0)));
+		assert!(fails(&set("has", 0, 1)));
+		// With one, the set is whatever the signatures' table says.
+		assert!(root_holds(&scene, Some([9; 32]), &|_| {}));
+		// How far the chain has come, said to be other than the next
+		// height and the position that the logic left.
+		assert!(fails(&turned("after", 0)));
+		assert!(fails(&turned("after", 1)));
+		assert!(fails(&turned("after", 2)));
+		// A height that is more than a height may be.
+		let high = self::scene(12);
+		assert!(!root_holds(&high, None, &|values| {
+			values.get_mut("came").unwrap()[0] = 1 << 31;
+			values.get_mut("first").unwrap()[1] = (1 << 31) + 1;
+		}));
 	}
 
 	#[test]

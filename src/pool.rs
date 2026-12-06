@@ -1,0 +1,372 @@
+//! The transactions that a node has and that are in no block yet: from
+//! which a miner fills the blocks that it makes.
+//!
+//! A transaction is taken into the pool if it would hold in the next
+//! block, by the outputs as they are: it is signed, what it spends is
+//! there and was made in a block before, it makes no more than it
+//! spends, and it spends nothing that a transaction of the pool spends
+//! already. It spends something: what makes outputs from nothing is
+//! the miner's own, and no transaction that is sent.
+//!
+//! What a transaction leaves, its inputs less its outputs, is the
+//! miner's to take in the block that holds it ([`fees`]): which a
+//! block must, as a block makes all of what it spends and is given.
+//!
+//! When the chain has another last block, the pool is gone through
+//! again ([`Pool::settle`]): what the block spent is spent, and a
+//! transaction that would no longer hold is let go.
+//!
+//! Nothing here reads a clock, a socket or a file.
+
+use crate::body;
+use crate::hash::Digest;
+use crate::logic::Refused;
+use crate::outputs::Outputs;
+use crate::payment::{MEMO, Output, Transaction};
+use std::collections::HashSet;
+
+/// The most transactions that the pool holds.
+pub const MOST: usize = 4096;
+
+/// Why a transaction is not taken into the pool.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unwanted {
+	/// It is in the pool already.
+	Known,
+	/// It spends nothing.
+	NoInput,
+	/// It spends what a transaction of the pool spends.
+	Spent,
+	/// The pool holds as many as it may.
+	Full,
+	/// It would not hold in a block: by this rule.
+	Refused(Refused),
+}
+
+/// The pool.
+#[derive(Default)]
+pub struct Pool {
+	/// The transactions, in the order that they came, each with its
+	/// id.
+	held: Vec<(Digest, Transaction)>,
+	/// The positions that they spend.
+	spent: HashSet<u64>,
+}
+
+/// What `transactions` leave between them: their inputs less their
+/// outputs, which the block that holds them is to pay out besides what
+/// it is given.
+pub fn fees(transactions: &[Transaction]) -> u64 {
+	transactions.iter().map(Transaction::fee).sum()
+}
+
+/// Whether `transaction` would hold in a block of the height `height`,
+/// by itself, when the outputs before that block are `outputs`: as
+/// such a block is applied, with what the transaction leaves paid out
+/// beside it.
+fn holds(transaction: &Transaction, outputs: &Outputs, height: u32) -> Result<(), Refused> {
+	let left = Transaction {
+		inputs: Vec::new(),
+		outputs: vec![Output {
+			key: [0; 32],
+			amount: transaction.fee(),
+			memo: [0; MEMO],
+		}],
+	};
+	let mut block = vec![transaction.clone()];
+	block.extend(Some(left).filter(|left| left.outputs[0].amount > 0));
+	outputs
+		.clone()
+		.apply(height, 0, [0; 32], &block)
+		.map(|_| ())
+}
+
+impl Pool {
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// How many transactions the pool holds.
+	pub fn len(&self) -> usize {
+		self.held.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.held.is_empty()
+	}
+
+	/// The transaction of the id `id`, if the pool holds it.
+	pub fn get(&self, id: &Digest) -> Option<&Transaction> {
+		self.held
+			.iter()
+			.find(|(held, _)| held == id)
+			.map(|(_, transaction)| transaction)
+	}
+
+	/// The ids of the transactions, in the order that they came: the
+	/// first `most` of them.
+	pub fn ids(&self, most: usize) -> Vec<Digest> {
+		self.held.iter().take(most).map(|(id, _)| *id).collect()
+	}
+
+	/// Takes `transaction`, if it would hold in a block of the height
+	/// `height`, when the outputs before that block are `outputs`: its
+	/// id is given.
+	pub fn take(
+		&mut self,
+		transaction: Transaction,
+		outputs: &Outputs,
+		height: u32,
+	) -> Result<Digest, Unwanted> {
+		if transaction.inputs.is_empty() {
+			return Err(Unwanted::NoInput);
+		}
+		let id = transaction.id();
+		if self.get(&id).is_some() {
+			return Err(Unwanted::Known);
+		}
+		if transaction
+			.inputs
+			.iter()
+			.any(|input| self.spent.contains(&input.position))
+		{
+			return Err(Unwanted::Spent);
+		}
+		if self.held.len() >= MOST {
+			return Err(Unwanted::Full);
+		}
+		holds(&transaction, outputs, height).map_err(Unwanted::Refused)?;
+		self.spent
+			.extend(transaction.inputs.iter().map(|input| input.position));
+		self.held.push((id, transaction));
+		Ok(id)
+	}
+
+	/// The transactions for a block, in the order that they came: as
+	/// many as have no more than `inputs` inputs between them, and are
+	/// no more than `bytes` bytes as a block's body.
+	pub fn chosen(&self, inputs: usize, bytes: usize) -> Vec<Transaction> {
+		let (mut chosen, mut spent, mut size) = (Vec::new(), 0, 4);
+		for (_, transaction) in &self.held {
+			spent += transaction.inputs.len();
+			// As it is in a body, less the four bytes that say how many
+			// transactions the body has.
+			size += body::encode(std::slice::from_ref(transaction)).len() - 4;
+			if spent > inputs || size > bytes {
+				break;
+			}
+			chosen.push(transaction.clone());
+		}
+		chosen
+	}
+
+	/// Goes through the pool again, now that the outputs are `outputs`
+	/// and the next block is of the height `height`: a transaction
+	/// that would no longer hold is let go. How many were is given.
+	pub fn settle(&mut self, outputs: &Outputs, height: u32) -> usize {
+		let held = std::mem::take(&mut self.held);
+		let before = held.len();
+		self.spent.clear();
+		for (_, transaction) in held {
+			let _ = self.take(transaction, outputs, height);
+		}
+		before - self.held.len()
+	}
+}
+
+#[cfg(test)]
+mod test {
+	use crate::body;
+	use crate::logic::Refused;
+	use crate::outputs::Outputs;
+	use crate::payment::{Input, Output, Transaction, commitment};
+	use crate::pool::{MOST, Pool, Unwanted, fees};
+	use crate::signature::Secret;
+	use std::sync::OnceLock;
+
+	fn key() -> &'static Secret {
+		static KEY: OnceLock<Secret> = OnceLock::new();
+		KEY.get_or_init(|| Secret::new(&[6; 32], 3))
+	}
+
+	fn paid(amount: u64, memo: u8) -> Output {
+		Output {
+			key: key().public().hash(),
+			amount,
+			memo: [memo; 20],
+		}
+	}
+
+	/// A transaction that spends the outputs of the tests' key at
+	/// `spent`, each a position and an amount, and makes `outputs`:
+	/// signed by the leaf `leaf`.
+	fn spending(spent: &[(u64, u64)], outputs: Vec<Output>, leaf: u32) -> Transaction {
+		let public = key().public();
+		let named: Vec<_> = spent
+			.iter()
+			.map(|(position, amount)| (commitment(&public.hash(), *amount), *position))
+			.collect();
+		let id = Transaction::id_of(&named, &outputs);
+		let input = |(position, amount): &(u64, u64)| Input {
+			key: public,
+			amount: *amount,
+			position: *position,
+			signature: key().sign(leaf, &id),
+		};
+		Transaction {
+			inputs: spent.iter().map(input).collect(),
+			outputs,
+		}
+	}
+
+	/// Outputs after one block, which made four of 100 each, at the
+	/// positions from nothing on.
+	fn outputs() -> Outputs {
+		let mut outputs = Outputs::new();
+		let made = Transaction {
+			inputs: Vec::new(),
+			outputs: (0..4).map(|memo| paid(100, memo)).collect(),
+		};
+		outputs.apply(1, 400, [0; 32], &[made]).unwrap();
+		outputs
+	}
+
+	#[test]
+	fn pool_takes() {
+		// A transaction that would hold in the next block is taken:
+		// one that leaves something, and one that leaves nothing.
+		let outputs = outputs();
+		let mut pool = Pool::new();
+		assert!(pool.is_empty());
+		let first = spending(&[(0, 100)], vec![paid(60, 9), paid(30, 9)], 0);
+		let second = spending(&[(1, 100), (2, 100)], vec![paid(200, 9)], 1);
+		let id = pool.take(first.clone(), &outputs, 2).unwrap();
+		assert_eq!(id, first.id());
+		assert_eq!(pool.take(second.clone(), &outputs, 2), Ok(second.id()));
+		assert_eq!((pool.len(), pool.is_empty()), (2, false));
+		assert_eq!(pool.get(&id), Some(&first));
+		assert_eq!(pool.get(&[9; 32]), None);
+		assert_eq!(pool.ids(8), [first.id(), second.id()]);
+		assert_eq!(pool.ids(1), [first.id()]);
+		// What they leave between them is the block's to pay out.
+		assert_eq!((first.fee(), second.fee()), (10, 0));
+		assert_eq!(fees(&[first.clone(), second.clone()]), 10);
+		assert_eq!(fees(&[]), 0);
+		// For a block: in the order that they came, as far as there is
+		// room for their inputs, and for their bytes.
+		assert_eq!(pool.chosen(8, body::MOST), [first.clone(), second.clone()]);
+		assert_eq!(pool.chosen(3, body::MOST), [first.clone(), second.clone()]);
+		assert_eq!(pool.chosen(2, body::MOST), std::slice::from_ref(&first));
+		assert!(pool.chosen(0, body::MOST).is_empty());
+		let size = body::encode(std::slice::from_ref(&first)).len();
+		assert_eq!(pool.chosen(8, size), std::slice::from_ref(&first));
+		assert!(pool.chosen(8, size - 1).is_empty());
+		// A block of them holds, with what they leave paid out.
+		let mut block = pool.chosen(8, body::MOST);
+		block.push(Transaction {
+			inputs: Vec::new(),
+			outputs: vec![paid(10 + 50, 7)],
+		});
+		assert!(outputs.clone().apply(2, 50, [0; 32], &block).is_ok());
+	}
+
+	#[test]
+	fn pool_refuses() {
+		// What is not taken, and why.
+		let outputs = outputs();
+		let mut pool = Pool::new();
+		let first = spending(&[(0, 100)], vec![paid(90, 9)], 0);
+		pool.take(first.clone(), &outputs, 2).unwrap();
+		let refused = |pool: &mut Pool, transaction: Transaction| {
+			let before = pool.len();
+			let refused = pool.take(transaction, &outputs, 2).unwrap_err();
+			assert_eq!(pool.len(), before);
+			refused
+		};
+		// One that the pool has; one that spends what another of the
+		// pool spends; one that spends nothing.
+		assert_eq!(refused(&mut pool, first.clone()), Unwanted::Known);
+		let again = spending(&[(0, 100), (1, 100)], vec![paid(200, 9)], 1);
+		assert_eq!(refused(&mut pool, again), Unwanted::Spent);
+		let from_nothing = Transaction {
+			inputs: Vec::new(),
+			outputs: vec![paid(5, 9)],
+		};
+		assert_eq!(refused(&mut pool, from_nothing), Unwanted::NoInput);
+		// One that would not hold in a block: it makes more than it
+		// spends, spends what is not there, or of another amount, or
+		// twice; makes an output of nothing; or is not signed.
+		let more = spending(&[(1, 100)], vec![paid(101, 9)], 1);
+		assert_eq!(
+			refused(&mut pool, more),
+			Unwanted::Refused(Refused::Amounts)
+		);
+		let absent = spending(&[(9, 100)], vec![paid(100, 9)], 1);
+		assert_eq!(
+			refused(&mut pool, absent),
+			Unwanted::Refused(Refused::NotThere)
+		);
+		let other = spending(&[(1, 99)], vec![paid(99, 9)], 1);
+		assert_eq!(
+			refused(&mut pool, other),
+			Unwanted::Refused(Refused::NotThere)
+		);
+		let twice = spending(&[(1, 100), (1, 100)], vec![paid(200, 9)], 1);
+		assert_eq!(
+			refused(&mut pool, twice),
+			Unwanted::Refused(Refused::NotThere)
+		);
+		let nothing = spending(&[(1, 100)], vec![paid(0, 9)], 1);
+		assert_eq!(
+			refused(&mut pool, nothing),
+			Unwanted::Refused(Refused::NoAmount)
+		);
+		let mut unsigned = spending(&[(1, 100)], vec![paid(100, 9)], 1);
+		unsigned.outputs[0].memo[0] ^= 1;
+		assert_eq!(
+			refused(&mut pool, unsigned),
+			Unwanted::Refused(Refused::Unsigned)
+		);
+		// One that spends what the very next block could not: an
+		// output of that block's own height.
+		let fresh = spending(&[(1, 100)], vec![paid(100, 9)], 1);
+		assert_eq!(
+			pool.take(fresh.clone(), &outputs, 1),
+			Err(Unwanted::Refused(Refused::TooNew))
+		);
+		assert_eq!(pool.take(fresh, &outputs, 2).map(|_| ()), Ok(()));
+		// And when it holds as many as it may, no more.
+		pool.held.resize(MOST, pool.held[0].clone());
+		let late = spending(&[(2, 100)], vec![paid(100, 9)], 2);
+		assert_eq!(pool.take(late, &outputs, 2), Err(Unwanted::Full));
+	}
+
+	#[test]
+	fn pool_settles() {
+		// When a block is applied, what it spent is spent: its own
+		// transactions are let go, and so is one that spends what one
+		// of them spent. The rest stay, and what was let go is free to
+		// be spent no longer.
+		let mut outputs = outputs();
+		let mut pool = Pool::new();
+		let first = spending(&[(0, 100)], vec![paid(100, 9)], 0);
+		let second = spending(&[(1, 100)], vec![paid(100, 9)], 1);
+		let third = spending(&[(2, 100)], vec![paid(100, 9)], 2);
+		for transaction in [&first, &second, &third] {
+			pool.take(transaction.clone(), &outputs, 2).unwrap();
+		}
+		assert_eq!(pool.settle(&outputs, 2), 0);
+		// A block with the first, and with another transaction that
+		// spends what the second does.
+		let other = spending(&[(1, 100)], vec![paid(50, 8), paid(50, 8)], 3);
+		outputs
+			.apply(2, 0, [0; 32], &[first.clone(), other])
+			.unwrap();
+		assert_eq!(pool.settle(&outputs, 3), 2);
+		assert_eq!((pool.len(), pool.get(&third.id())), (1, Some(&third)));
+		assert_eq!(pool.spent.len(), 1);
+		// What the block made can be spent in a block after it.
+		let onward = spending(&[(4, 100)], vec![paid(100, 7)], 4);
+		assert_eq!(pool.take(onward.clone(), &outputs, 3), Ok(onward.id()));
+	}
+}

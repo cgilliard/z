@@ -275,6 +275,93 @@ impl Nodes {
 		Some(self.finish(compiler, stated))
 	}
 
+	/// The tables of a step: of a node, and of a leaf of the kind
+	/// `leaf` that begins where the node ends. It is how a chain's
+	/// proof goes on by a block: the node is the chain's proof as it
+	/// was, and the leaf the block's.
+	///
+	/// With `shown`, they are of the set, the node and the leaf's proof
+	/// that it gives. There is nothing if the node's name is not in the
+	/// set, or a proof is seen not to be one as its check runs: what
+	/// is not as it should be, and is not seen not to be, leaves rows
+	/// that do not hold. With nothing shown, the tables are of nothing,
+	/// and are wanted for their programs, which are those of every
+	/// step with a leaf of this kind.
+	///
+	/// The node may be of any program of the set: a wrap, a join or a
+	/// step. So the first block of a chain is wrapped, and each after
+	/// it is a step from the proof before.
+	pub fn step(&self, leaf: &Leaf, shown: Option<(&Set, Child, &Proof)>) -> Option<Compiled> {
+		let words = leaf.stated.iter().map(|table| table.public.len());
+		assert!(
+			words.eq([2 * WORDS]
+				.into_iter()
+				.chain(vec![0; leaf.stated.len() - 1])),
+			"a leaf that does not say where it begins and ends, and no more"
+		);
+		let mut compiler = Compiler::new(self.state());
+		let alg = &mut compiler;
+		let set = shown.as_ref().map_or([0; 32], |(set, ..)| set.root());
+		let child = shown.as_ref().map(|(_, child, _)| child);
+		// What the node states: the three hashes are given, and their
+		// hash is made. Its name is in the set that it states.
+		let said = Said {
+			set,
+			begin: child.map_or([0; 32], |child| child.begin),
+			end: child.map_or([0; 32], |child| child.end),
+		};
+		let (had, hash) = alg.hash(&said.elements());
+		let root = Rooted::held([had[0], had[1]], set);
+		let (name, place, siblings) = match &shown {
+			Some((set, child, _)) => {
+				let (place, siblings) = set.way(&child.name)?;
+				(child.name, place, siblings)
+			}
+			None => ([0; 32], 0, vec![[0; 32]; self.set]),
+		};
+		assert!(siblings.len() == self.set, "a set of another height");
+		let name = alg.member(&name, place, &siblings, &root);
+		// Its proof verifies against its name, and states the hash of
+		// the three.
+		let stated = public(&said.hash());
+		alg.begin(self.state());
+		let proof = child.map(|child| child.proof);
+		let checked = alg.check(&self.template, &self.stated(&stated), Some(&name), proof)?;
+		for (four, half) in checked[0].chunks(4).zip(hash.halves()) {
+			let whole = element(alg, four);
+			alg.same(&whole, &half)?;
+		}
+		// The leaf: its proof verifies against the program that is
+		// this step's own to know, and where it begins and ends is as
+		// the check took it in.
+		alg.begin(leaf.state);
+		let programs = leaf.programs.as_ref().map(Rooted::fixed);
+		let proof = shown.as_ref().map(|(.., proof)| *proof);
+		let checked = alg.check(leaf.template, leaf.stated, programs.as_ref(), proof)?;
+		let mut ends = Vec::with_capacity(4);
+		for four in checked[0].chunks(4) {
+			ends.push(element(alg, four));
+		}
+		// The node ends where the leaf begins.
+		for at in 0..2 {
+			alg.same(&had[4 + at], &ends[at])?;
+		}
+		// What the step states: the set, the node's beginning, and the
+		// leaf's end.
+		let said = Said {
+			set,
+			begin: said.begin,
+			end: digest(&leaf.stated[0].public[WORDS..]),
+		};
+		let (taken, hash) = alg.hash(&said.elements());
+		let held = had[..4].iter().chain(&ends[2..]);
+		for (taken, held) in taken.iter().zip(held) {
+			alg.same(taken, held)?;
+		}
+		let stated = alg.state(&hash);
+		Some(self.finish(compiler, stated))
+	}
+
 	/// The tables of a join of two nodes.
 	///
 	/// With `shown`, they are of the two nodes that it gives, the first
@@ -802,6 +889,90 @@ mod test {
 			..states
 		};
 		assert!(!nodes.verify(&name, &other, &proof));
+	}
+
+	#[test]
+	#[ignore = "slow: a leaf wrapped, and steps from it, each proven"]
+	fn node_stepped() {
+		// A chain's proof, a block at a time: the first leaf wrapped,
+		// and each after it a step from the proof before.
+		let (nodes, template) = (nodes(), self::small());
+		let circuit = circuit();
+		let nothing = [0; 2 * WORDS];
+		let shape = [Stated {
+			circuit: &circuit,
+			rows: 2,
+			public: &nothing,
+		}];
+		let wrap_name = nodes.name(&nodes.wrap(&kind(&shape, &template), None).unwrap());
+		let shaped = nodes.step(&kind(&shape, &template), None).unwrap();
+		let step_name = nodes.name(&shaped);
+		assert_ne!(wrap_name, step_name);
+		let set = Set::new(2, &[wrap_name, step_name]);
+		let states = |begin: u8, end: u8| Said {
+			set: set.root(),
+			begin: at(begin),
+			end: at(end),
+		};
+		// The first leaf, wrapped.
+		let (words, stated) = leaf(0, 1);
+		let (proof, _) = proven(&circuit, &words, &stated);
+		let said = [Stated {
+			public: &stated,
+			..shape[0]
+		}];
+		let made = nodes
+			.wrap(&kind(&said, &template), Some((&proof, &set.root())))
+			.unwrap();
+		let (first, name) = nodes.prove(&made);
+		assert_eq!(name, wrap_name);
+		// A step from a node that ends at `from`, by a leaf from there
+		// to `to`: its tables, if there are any.
+		let step = |node: &Proof, name: Digest, began: u8, from: u8, leaf_from: u8, to: u8| {
+			let (words, stated) = leaf(leaf_from, to);
+			let (proof, _) = proven(&circuit, &words, &stated);
+			let said = [Stated {
+				public: &stated,
+				..shape[0]
+			}];
+			let child = Child {
+				proof: node,
+				name,
+				begin: at(began),
+				end: at(from),
+			};
+			nodes.step(&kind(&said, &template), Some((&set, child, &proof)))
+		};
+		let made = step(&first, wrap_name, 0, 1, 1, 2).unwrap();
+		assert!(holds(&made));
+		assert_eq!(made.programs(), shaped.programs());
+		assert_eq!(made.stated(), states(0, 2).hash());
+		let (second, name) = nodes.prove(&made);
+		assert_eq!(name, step_name);
+		assert!(nodes.verify(&name, &states(0, 2), &second));
+		// It is a proof of that run and no other, under that name and
+		// no other.
+		assert!(!nodes.verify(&name, &states(0, 1), &second));
+		assert!(!nodes.verify(&name, &states(1, 2), &second));
+		assert!(!nodes.verify(&wrap_name, &states(0, 2), &second));
+		// And a step from a step.
+		let made = step(&second, step_name, 0, 2, 2, 3).unwrap();
+		assert!(holds(&made));
+		let (third, name) = nodes.prove(&made);
+		assert_eq!(name, step_name);
+		assert!(nodes.verify(&name, &states(0, 3), &third));
+
+		// A leaf that does not begin where the node ends: no tables, or
+		// tables that do not hold.
+		let apart = step(&second, step_name, 0, 2, 3, 4);
+		assert!(apart.is_none_or(|made| !holds(&made)));
+		// A node that is said to end elsewhere than it does, or to be
+		// of another program, or of one that is not in the set.
+		let elsewhere = step(&second, step_name, 0, 3, 3, 4);
+		assert!(elsewhere.is_none_or(|made| !holds(&made)));
+		let other = step(&second, wrap_name, 0, 2, 2, 3);
+		assert!(other.is_none_or(|made| !holds(&made)));
+		assert!(step(&second, [7; 32], 0, 2, 2, 3).is_none());
 	}
 
 	#[test]

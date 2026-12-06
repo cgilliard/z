@@ -50,6 +50,17 @@ pub const DEFAULT_BEGAN: u64 = 1_796_083_200;
 /// How many of its highest bits are nothing in the first target, by
 /// default, and at the most that it may be set to.
 pub const DEFAULT_WORK_ZEROS: u32 = 12;
+/// What the file of the miner's table of the work is called, in the
+/// directory of the data, unless another is given.
+pub const POW_TABLE_FILE: &str = "pow.table";
+/// How many blocks under the best header a node begins from, when it
+/// takes the chain by its proof: a day of them.
+pub const DEFAULT_SYNC_POINT: usize = 144;
+/// How many blocks behind a node is to be, to take the chain so: a
+/// week of them.
+pub const DEFAULT_SYNC_BEHIND: usize = 1008;
+/// How many blocks can be taken back: a week of them.
+pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
 pub const MAX_WORK_ZEROS: usize = 64;
 /// The most that a count may be set to: of peers, or of requests that
 /// wait. More would be more than a machine has the memory for.
@@ -85,6 +96,11 @@ pub enum Usage {
 	/// Two flags, with the values they have, that cannot both be so:
 	/// the first is more than the second, and may not be.
 	TooMany(&'static str, usize, &'static str, usize),
+	/// The same: the first is not less than the second, and is to be.
+	NotUnder(&'static str, usize, &'static str, usize),
+	/// The same: the first is less than twice the second, and may not
+	/// be.
+	NotTwice(&'static str, usize, &'static str, usize),
 	/// A file of configuration that could not be read, and why.
 	ConfigFile(PathBuf, std::io::Error),
 	/// A file of configuration, the number of a line of it, and what is
@@ -126,6 +142,22 @@ impl fmt::Display for Usage {
 				most_flag,
 				display::commas(*most as u64)
 			),
+			Usage::NotUnder(flag, value, over_flag, over) => write!(
+				f,
+				"{} is {}, which is not less than {}, which is {}",
+				flag,
+				display::commas(*value as u64),
+				over_flag,
+				display::commas(*over as u64)
+			),
+			Usage::NotTwice(flag, value, half_flag, half) => write!(
+				f,
+				"{} is {}, which is less than twice {}, which is {}",
+				flag,
+				display::commas(*value as u64),
+				half_flag,
+				display::commas(*half as u64)
+			),
 			Usage::NoDirectory(flag, dir) => {
 				write!(f, "{}: no such directory '{}'", flag, dir.display())
 			}
@@ -154,10 +186,13 @@ fn expected(flag: &str) -> Option<&'static str> {
 		"--request-log-queue"
 		| "--max-live-peers"
 		| "--max-peers-per-host"
-		| "--max-peers-per-network" => "a whole number from 1 to 1,048,576",
-		"--max-outbound-peers" | "--max-stored-peers" | "--max-unconfirmed-peers" => {
-			"a whole number, 1,048,576 at the most"
-		}
+		| "--max-peers-per-network"
+		| "--max-undo-blocks" => "a whole number from 1 to 1,048,576",
+		"--max-outbound-peers"
+		| "--max-stored-peers"
+		| "--max-unconfirmed-peers"
+		| "--sync-point"
+		| "--sync-behind" => "a whole number, 1,048,576 at the most",
 		"--mine-to" => "the hash of a key, as 64 digits of base sixteen",
 		"--began" => "a whole number of seconds since the start of 1970",
 		"--work-zeros" => "a whole number, 64 at the most",
@@ -250,6 +285,9 @@ pub struct NodeConfig {
 	/// With none, they pay what nobody has the key of, which is for
 	/// trying the node out and for nothing else.
 	pub mine_to: Option<[u8; 32]>,
+	/// The file that the miner's table of the work is kept in: with
+	/// none, it is `pow.table` in the directory of the data.
+	pub pow_table: Option<PathBuf>,
 	/// When the chain of the node's network began, in seconds since
 	/// the start of 1970: the nodes of a network all have the one.
 	pub began: u64,
@@ -257,6 +295,24 @@ pub struct NodeConfig {
 	/// first block after the beginning: the nodes of a network all
 	/// have the one.
 	pub work_zeros: u32,
+	/// Whether blocks are taken without their proofs, and mined
+	/// without one being made: which is for trying the node out, and
+	/// is no chain that another node need take.
+	pub no_proofs: bool,
+	/// How many blocks under the best header the block is that a node
+	/// begins from, when it takes the chain by its proof and the
+	/// outputs, and applies no block before: nothing, if it never
+	/// does.
+	pub sync_point: usize,
+	/// How many blocks the node is to be under the best header, at
+	/// the least, to take the chain so though it could apply the
+	/// blocks: nothing, if it does so only when it cannot go over to
+	/// the best chain by taking blocks back.
+	pub sync_behind: usize,
+	/// How many blocks can be taken back: what each did is kept for
+	/// so many, and the outputs as they were after each of those are
+	/// given to a node that begins from one.
+	pub max_undo_blocks: usize,
 	/// Whether each datagram that is received or sent is logged, with the
 	/// thread that takes it, in the main log and on the standard error.
 	pub debug: bool,
@@ -291,8 +347,13 @@ impl Default for NodeConfig {
 			data_path: None,
 			no_mine: false,
 			mine_to: None,
+			pow_table: None,
 			began: DEFAULT_BEGAN,
 			work_zeros: DEFAULT_WORK_ZEROS,
+			no_proofs: false,
+			sync_point: DEFAULT_SYNC_POINT,
+			sync_behind: DEFAULT_SYNC_BEHIND,
+			max_undo_blocks: DEFAULT_MAX_UNDO_BLOCKS,
 			debug: false,
 		}
 	}
@@ -529,9 +590,18 @@ impl NodeConfig {
 				Some("--verbose-request-log") => config.verbose_request_log = true,
 				Some("--no-mine") => config.no_mine = true,
 				Some("--mine-to") => config.mine_to = Some(hash(a, "--mine-to")?),
+				Some("--pow-table") => config.pow_table = Some(path(a, "--pow-table")?),
 				Some("--began") => config.began = number(a, "--began")?,
 				Some("--work-zeros") => {
 					config.work_zeros = count(a, "--work-zeros", 0, MAX_WORK_ZEROS)? as u32
+				}
+				Some("--no-proofs") => config.no_proofs = true,
+				Some("--sync-point") => config.sync_point = count(a, "--sync-point", 0, MAX_COUNT)?,
+				Some("--sync-behind") => {
+					config.sync_behind = count(a, "--sync-behind", 0, MAX_COUNT)?
+				}
+				Some("--max-undo-blocks") => {
+					config.max_undo_blocks = count(a, "--max-undo-blocks", 1, MAX_COUNT)?
 				}
 				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Usage::Help),
@@ -551,6 +621,13 @@ impl NodeConfig {
 	/// Where the log of statistics is written; see `main_log_path`.
 	pub fn stat_log_path(&self, logs_path: &Path) -> PathBuf {
 		log_path(&self.stat_log, logs_path, "stat.log")
+	}
+
+	/// The file of the miner's table of the work: in `dir`, which is
+	/// the directory of the data, unless a file was given.
+	pub fn pow_table_path(&self, dir: &Path) -> PathBuf {
+		let named = || dir.join(POW_TABLE_FILE);
+		self.pow_table.clone().unwrap_or_else(named)
 	}
 
 	/// Where the log of requests is written; see `main_log_path`.
@@ -627,6 +704,9 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	check_log("--main-log", &config.main_log)?;
 	check_log("--stat-log", &config.stat_log)?;
 	check_log("--request-log", &config.request_log)?;
+	// The table of the work is made if it is not there, as a log is:
+	// in a directory that is.
+	check_log("--pow-table", &config.pow_table)?;
 	// The peers that the node seeks are among those it has at once: with
 	// as many of the one as of the other, none that come are taken.
 	if config.max_outbound_peers > config.max_live_peers {
@@ -635,6 +715,31 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 			config.max_outbound_peers,
 			"--max-live-peers",
 			config.max_live_peers,
+		));
+	}
+	// A node that begins from a block gives the outputs after it to
+	// the next that does, and applies the blocks after it: so that
+	// block is one that can still be gone back to, and a node that is
+	// just past it is not at once so far behind as to begin again.
+	let (point, behind, undo) = (
+		config.sync_point,
+		config.sync_behind,
+		config.max_undo_blocks,
+	);
+	if point >= undo {
+		return Err(Usage::NotUnder(
+			"--sync-point",
+			point,
+			"--max-undo-blocks",
+			undo,
+		));
+	}
+	if point > 0 && behind > 0 && behind < 2 * point {
+		return Err(Usage::NotTwice(
+			"--sync-behind",
+			behind,
+			"--sync-point",
+			point,
 		));
 	}
 	Ok(())
@@ -650,6 +755,9 @@ pub fn help() -> String {
 	let peer_age = display::age(DEFAULT_PEER_MAX_AGE);
 	let store_interval = display::age(DEFAULT_PEER_STORE_INTERVAL);
 	let (began, zeros) = (display::commas(DEFAULT_BEGAN), DEFAULT_WORK_ZEROS);
+	let point = display::commas(DEFAULT_SYNC_POINT as u64);
+	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
+	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
 	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
@@ -701,8 +809,13 @@ General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
   --mine-to <hex>                 Hash of the key that mined blocks pay [default: nobody's]
+  --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]
   --began <s>                     Second since 1970 the network began [default: {began}]
   --work-zeros <n>                Zero bits in the network's first target [default: {zeros}]
+  --no-proofs                     Take blocks without their proofs, and mine without proving
+  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: {point}]
+  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
+  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
   --help, -h                      Print this message and exit
   --version, -V                   Print the version and exit
 "
@@ -1326,14 +1439,34 @@ mod test {
 		assert!(lines[40].starts_with("  --mine-to <hex> "));
 		assert_eq!(
 			lines[41],
-			"  --began <s>                     Second since 1970 the network began [default: 1,796,083,200]"
+			"  --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]"
 		);
 		assert_eq!(
 			lines[42],
+			"  --began <s>                     Second since 1970 the network began [default: 1,796,083,200]"
+		);
+		assert_eq!(
+			lines[43],
 			"  --work-zeros <n>                Zero bits in the network's first target [default: 12]"
 		);
-		assert!(lines[43].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 45);
+		assert_eq!(
+			lines[44],
+			"  --no-proofs                     Take blocks without their proofs, and mine without proving"
+		);
+		assert_eq!(
+			lines[45],
+			"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
+		);
+		assert_eq!(
+			lines[46],
+			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 1,008]"
+		);
+		assert_eq!(
+			lines[47],
+			"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
+		);
+		assert!(lines[48].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 50);
 		assert_eq!(
 			lines[25],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1365,7 +1498,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 31);
+		assert_eq!(flags.len(), 36);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1568,9 +1701,120 @@ mod test {
 	}
 
 	#[test]
+	fn config_pow_table() {
+		// Where the miner's table of the work is kept: in the
+		// directory of the data, unless a file is given.
+		let c = parse(&[]).unwrap();
+		assert_eq!(c.pow_table, None);
+		assert_eq!(
+			c.pow_table_path(Path::new("/data")),
+			PathBuf::from("/data/pow.table")
+		);
+		let c = parse(&["--pow-table", "/fast/the.table"]).unwrap();
+		assert_eq!(c.pow_table, Some(PathBuf::from("/fast/the.table")));
+		assert_eq!(
+			c.pow_table_path(Path::new("/data")),
+			PathBuf::from("/fast/the.table")
+		);
+		let r = parse(&["--pow-table"]);
+		assert!(matches!(r, Err(Usage::MissingValue("--pow-table"))));
+		// The file need not be there, only the directory that it is
+		// to be in.
+		let dir = crate::testing::scratch("config_pow_table");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let given = |path: PathBuf| NodeConfig {
+			pow_table: Some(path),
+			..NodeConfig::default()
+		};
+		assert!(check_config(&given(dir.join("pow.table"))).is_ok());
+		assert!(check_config(&given(PathBuf::from("pow.table"))).is_ok());
+		let missing = dir.join("missing");
+		let r = check_config(&given(missing.join("pow.table")));
+		assert!(matches!(r, Err(Usage::NoDirectory("--pow-table", p)) if p == missing));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn config_sync() {
+		// Where a node begins from, when it takes the chain by its
+		// proof; how far behind it is to be for that; and how many
+		// blocks it can take back.
+		let c = parse(&[]).unwrap();
+		assert_eq!(
+			(c.sync_point, c.sync_behind, c.max_undo_blocks),
+			(144, 1008, 1008)
+		);
+		assert!(check_config(&c).is_ok());
+		let given = |args: &[&str]| {
+			let c = parse(args).unwrap();
+			let told = check_config(&c).err().map(|usage| usage.to_string());
+			((c.sync_point, c.sync_behind, c.max_undo_blocks), told)
+		};
+		let args = [
+			"--sync-point",
+			"10",
+			"--sync-behind",
+			"20",
+			"--max-undo-blocks",
+			"11",
+		];
+		assert_eq!(given(&args), ((10, 20, 11), None));
+		// Never: and only when it cannot go over another way.
+		assert_eq!(given(&["--sync-point", "0"]), ((0, 1008, 1008), None));
+		assert_eq!(given(&["--sync-behind", "0"]), ((144, 0, 1008), None));
+		assert_eq!(given(&["--sync-point", "0", "--sync-behind", "1"]).1, None);
+		assert_eq!(
+			given(&["--sync-point", "600", "--sync-behind", "0"]).1,
+			None
+		);
+		// The block that is begun from is one that can be gone back
+		// to.
+		let told = "--sync-point is 144, which is not less than --max-undo-blocks, which is 144";
+		assert_eq!(
+			given(&["--max-undo-blocks", "144"]).1.as_deref(),
+			Some(told)
+		);
+		let told =
+			"--sync-point is 2,000, which is not less than --max-undo-blocks, which is 1,008";
+		let args = ["--sync-point", "2000", "--sync-behind", "4000"];
+		assert_eq!(given(&args).1.as_deref(), Some(told));
+		assert_eq!(given(&["--max-undo-blocks", "145"]).1, None);
+		// And a node that has just begun is not so far behind as to
+		// begin again.
+		let told = "--sync-behind is 200, which is less than twice --sync-point, which is 144";
+		assert_eq!(given(&["--sync-behind", "200"]).1.as_deref(), Some(told));
+		let told = "--sync-behind is 1,008, which is less than twice --sync-point, which is 600";
+		assert_eq!(given(&["--sync-point", "600"]).1.as_deref(), Some(told));
+		assert_eq!(given(&["--sync-behind", "288"]).1, None);
+		// What each takes.
+		for flag in ["--sync-point", "--sync-behind"] {
+			let told = parse(&[flag, "many"]).unwrap_err().to_string();
+			let expected = format!(
+				"invalid value 'many' for {}: it takes a whole number, 1,048,576 at the most",
+				flag
+			);
+			assert_eq!(told, expected);
+			assert!(parse(&[flag, "1048577"]).is_err() && parse(&[flag, "1048576"]).is_ok());
+		}
+		let told = parse(&["--max-undo-blocks", "0"]).unwrap_err().to_string();
+		assert_eq!(
+			told,
+			"invalid value '0' for --max-undo-blocks: it takes a whole number from 1 to 1,048,576"
+		);
+		assert_eq!(
+			parse(&["--max-undo-blocks", "1"]).unwrap().max_undo_blocks,
+			1
+		);
+	}
+
+	#[test]
 	fn config_chain() {
 		// What the node mines to, and the network that it is of.
 		let c = parse(&[]).unwrap();
+		// Blocks have proofs, unless the node is told that they do not.
+		assert!(!c.no_proofs);
+		assert!(parse(&["--no-proofs"]).unwrap().no_proofs);
 		assert_eq!(
 			(c.mine_to, c.began, c.work_zeros),
 			(None, 1_796_083_200, 12)
