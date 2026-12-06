@@ -39,6 +39,19 @@
 //! of the signatures' type, and no such tables in a proof of the
 //! whole: and its logic is held to begin from the set that is empty,
 //! where no entry is found.
+//!
+//! # Some of a block at a time
+//!
+//! A block that is more than one proof holds is proven in parts, each
+//! of a run of its items in their order ([`crate::leaf`]). The block
+//! is gone through ([`Going`]) a run at a time, and each run is
+//! gathered as a block is: with a set of what is signed that is of
+//! the run's own inputs, and threads that begin where the run before
+//! left them. A run may end anywhere, between two transactions or
+//! within one: what is in hand of a transaction is in the registers,
+//! which go from one run to the next. How much of each table an item
+//! takes is counted first ([`Going::taken`]), so that whoever proves
+//! knows where each run is to end.
 
 use crate::argument::Stated;
 use crate::chains;
@@ -46,12 +59,16 @@ use crate::circuit::{Circuit, Table};
 use crate::climb;
 use crate::compression::{self, Compressions};
 use crate::hash::{Digest, Domain};
-use crate::items::{Doing, Item, Kind, Logic, SIGNED, Values, ended};
+use crate::items::{Doing, Item, Kind, Logic, Naming, SIGNED, Values, ended};
 use crate::logic::{PUT, Refused, Registers, TAKEN};
+use crate::name::Op;
+use crate::names::{self, Names};
 use crate::outputs::{Kept, Outputs};
 use crate::payment::Transaction;
+use crate::policy;
 use crate::signed::{self, Signatures};
 use crate::tree::{EMPTY, Tree};
+use std::ops::{Add, AddAssign};
 
 /// The circuits of every table that a block of payments is proven
 /// with: they are the same for every block.
@@ -166,6 +183,8 @@ pub fn public(hashes: &[Digest]) -> Vec<u32> {
 pub struct Ends {
 	pub logic: [Registers; 2],
 	pub kept: [Kept; 2],
+	/// What is kept of the tree of names, before and after.
+	pub named: [names::Kept; 2],
 }
 
 /// Whether what the proofs of a block state, `said`, is of a block:
@@ -209,12 +228,425 @@ pub fn held(said: &Said, ends: &Ends) -> Result<(), Refused> {
 	Ok(())
 }
 
-/// A block of payments, gathered: every row of every table that it is
-/// proven with.
+/// How many rows of each table something takes: of those tables whose
+/// rows go by what a block has in it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Rows {
+	pub chains: usize,
+	pub signed: usize,
+	pub head: usize,
+	pub input: usize,
+	pub output: usize,
+	pub done: usize,
+	pub climbs: usize,
+	pub changes: usize,
+	pub compressions: usize,
+	/// The operations on names: the commits, the reveals, the updates
+	/// and the sweeps. And the things done to the tree of names.
+	pub names: [usize; 5],
+	/// The inputs under policies, their conditions, and the
+	/// conditions' keys.
+	pub policies: [usize; 3],
+}
+
+impl Rows {
+	fn all(&self) -> [usize; 17] {
+		let own = [
+			self.chains,
+			self.signed,
+			self.head,
+			self.input,
+			self.output,
+			self.done,
+			self.climbs,
+			self.changes,
+			self.compressions,
+		];
+		std::array::from_fn(|at| match at {
+			0..9 => own[at],
+			9..14 => self.names[at - 9],
+			_ => self.policies[at - 14],
+		})
+	}
+
+	/// Whether there is room for it in `room`: no more rows of any
+	/// table.
+	pub fn within(&self, room: &Rows) -> bool {
+		self.all()
+			.iter()
+			.zip(room.all())
+			.all(|(own, room)| *own <= room)
+	}
+}
+
+impl Add for Rows {
+	type Output = Rows;
+
+	fn add(self, other: Rows) -> Rows {
+		Rows {
+			chains: self.chains + other.chains,
+			signed: self.signed + other.signed,
+			head: self.head + other.head,
+			input: self.input + other.input,
+			output: self.output + other.output,
+			done: self.done + other.done,
+			climbs: self.climbs + other.climbs,
+			changes: self.changes + other.changes,
+			compressions: self.compressions + other.compressions,
+			names: std::array::from_fn(|at| self.names[at] + other.names[at]),
+			policies: std::array::from_fn(|at| self.policies[at] + other.policies[at]),
+		}
+	}
+}
+
+impl AddAssign for Rows {
+	fn add_assign(&mut self, other: Rows) {
+		*self = *self + other;
+	}
+}
+
+/// One item of a block: the head of the transaction of this number,
+/// or its input, its input under a policy, its output or its
+/// operation on names of the second number. An input under a policy
+/// is one item with its conditions and their keys: so all of it is in
+/// one part of a block's proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Step {
+	Head(usize),
+	Input(usize, usize),
+	Spend(usize, usize),
+	Output(usize, usize),
+	Operation(usize, usize),
+}
+
+/// A block of payments as it is gone through for its proofs: some of
+/// its items at a time, in their order.
+pub struct Going<'a> {
+	/// The outputs before the block, which have what each input
+	/// spends: and as the block leaves them.
+	outputs: &'a Outputs,
+	after: Outputs,
+	transactions: &'a [Transaction],
+	/// The id of each, and the hash of its covered outputs.
+	ids: Vec<Digest>,
+	covers: Vec<Digest>,
+	steps: Vec<Step>,
+	/// How many items have been gone through.
+	at: usize,
+	/// The tree of outputs, the logic's registers and what is kept of
+	/// the tree, as those items left them. The set that the registers
+	/// have is of no account: each run has its own.
+	tree: Tree,
+	registers: Registers,
+	kept: Kept,
+	/// The names, and what is kept of their tree, as those items left
+	/// them.
+	names: Names,
+	named: names::Kept,
+}
+
+impl<'a> Going<'a> {
+	/// The block of `transactions` at the height `height`, which is
+	/// given `given`, when the outputs before it are `outputs` and
+	/// the names `names`: with none of it gone through. A block that
+	/// is refused is not gone through at all: it is applied here as it
+	/// is outside a proof ([`Outputs::apply_with`]), which is what
+	/// refuses it.
+	pub fn begin(
+		outputs: &'a Outputs,
+		names: &Names,
+		height: u32,
+		given: u64,
+		transactions: &'a [Transaction],
+	) -> Result<Self, Refused> {
+		// A signature that is none has no rows to be gathered as.
+		if !transactions.iter().all(Transaction::signed) {
+			return Err(Refused::Unsigned);
+		}
+		let mut after = outputs.clone();
+		after.apply_with(&mut names.clone(), height, given, [0; 32], transactions)?;
+		let mut steps = Vec::new();
+		for (number, transaction) in transactions.iter().enumerate() {
+			let (inputs, outputs) = (transaction.inputs.len(), transaction.outputs.len());
+			steps.push(Step::Head(number));
+			steps.extend((0..inputs).map(|input| Step::Input(number, input)));
+			let policies = 0..transaction.policies.len();
+			steps.extend(policies.map(|spend| Step::Spend(number, spend)));
+			steps.extend((0..outputs).map(|output| Step::Output(number, output)));
+			let operations = 0..transaction.operations.len();
+			steps.extend(operations.map(|operation| Step::Operation(number, operation)));
+		}
+		Ok(Self {
+			outputs,
+			after,
+			transactions,
+			ids: transactions.iter().map(Transaction::id).collect(),
+			covers: transactions.iter().map(Transaction::cover).collect(),
+			steps,
+			at: 0,
+			tree: outputs.tree().clone(),
+			registers: Registers::begin(height, outputs.next(), given, [0; 32])?,
+			kept: Kept::begin(outputs.root()),
+			named: names::Kept::begin(names.root()),
+			names: names.clone(),
+		})
+	}
+
+	/// How many items the block has, and how many are still to be gone
+	/// through.
+	pub fn len(&self) -> usize {
+		self.steps.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.steps.is_empty()
+	}
+
+	pub fn left(&self) -> usize {
+		self.steps.len() - self.at
+	}
+
+	/// The outputs as the whole block leaves them.
+	pub fn after(&self) -> &Outputs {
+		&self.after
+	}
+
+	/// The logic's registers and what is kept of the tree, as the
+	/// items gone through left them.
+	pub fn came_to(&self) -> (Registers, Kept) {
+		(self.registers, self.kept)
+	}
+
+	/// What is kept of the tree of names, as they left it.
+	pub fn named(&self) -> names::Kept {
+		self.named
+	}
+
+	/// What each item of the block takes of each table, in the block's
+	/// order: each gathered by itself, and let go. Nothing is gone
+	/// through by this.
+	pub fn taken(&self) -> Result<Vec<Rows>, Refused> {
+		let mut going = Self {
+			outputs: self.outputs,
+			after: self.after.clone(),
+			transactions: self.transactions,
+			ids: self.ids.clone(),
+			covers: self.covers.clone(),
+			steps: self.steps.clone(),
+			at: self.at,
+			tree: self.tree.clone(),
+			registers: self.registers,
+			kept: self.kept,
+			names: self.names.clone(),
+			named: self.named,
+		};
+		let mut taken = Vec::with_capacity(going.left());
+		while going.left() > 0 {
+			taken.push(going.run(1)?.rows());
+		}
+		Ok(taken)
+	}
+
+	/// Goes through the next `count` items, and gathers them: every row
+	/// of every table that the run is proven with. Its set of what is
+	/// signed is of its own inputs, and its threads begin where the
+	/// items before it left them.
+	pub fn run(&mut self, count: usize) -> Result<Block, Refused> {
+		assert!(count <= self.left(), "more items than the block has left");
+		let steps = &self.steps[self.at..self.at + count];
+		// The set of what is signed: an entry for each input of the
+		// run, for each key that signs for an input under a policy,
+		// and for each update of a name, in their order.
+		let mut signatures = Signatures::new(SIGNED);
+		for step in steps {
+			match *step {
+				Step::Input(number, input) => {
+					let input = &self.transactions[number].inputs[input];
+					let (key, id) = (&input.key, &self.ids[number]);
+					signatures.push(&key.seed, key.height, id, &input.signature);
+				}
+				Step::Spend(number, spend) => {
+					let spend = &self.transactions[number].policies[spend];
+					let (id, cover) = (&self.ids[number], &self.covers[number]);
+					for (key, signature, message) in spend.signatures(id, cover) {
+						signatures.push(&key.seed, key.height, &message, signature);
+					}
+				}
+				Step::Operation(number, operation) => {
+					let operation = &self.transactions[number].operations[operation];
+					if let Op::Update {
+						record,
+						key,
+						signature,
+					} = operation
+					{
+						signatures.push(&key.seed, key.height, &record.to_sign(), signature);
+					}
+				}
+				_ => {}
+			}
+		}
+		// And each item again, as a row.
+		let first = Registers {
+			signed: signatures.root(),
+			..self.registers
+		};
+		let (before, named) = (self.kept, self.named);
+		let (mut logic, mut doing) = (Logic::begin(first), Doing::begin(before));
+		let mut naming = Naming::begin(named);
+		let mut place = 0u128;
+		for step in steps {
+			match *step {
+				Step::Head(number) => {
+					let transaction = &self.transactions[number];
+					let policies = transaction.policies.len();
+					let counts = [
+						(transaction.inputs.len() + policies) as u32,
+						policies as u32,
+						transaction.outputs.len() as u32,
+						transaction.operations.len() as u32,
+						transaction.covered,
+					];
+					logic.head(counts, self.ids[number], &self.covers[number])?;
+				}
+				Step::Input(number, input) => {
+					let input = &self.transactions[number].inputs[input];
+					let found = self.outputs.record(input.position);
+					let record = found.ok_or(Refused::NotThere)?;
+					let beside = signatures.set().beside(place);
+					let (key, index) = (input.key.hash(), input.signature.leaf);
+					let leaf = logic.input(
+						&key,
+						input.amount,
+						&record.memo,
+						record.made,
+						input.position,
+						index,
+						place,
+						&beside,
+					)?;
+					let at = u128::from(input.position);
+					doing.step(TAKEN, input.position, &leaf, &self.tree.beside(at))?;
+					self.tree.put(at, EMPTY);
+					place += 1;
+				}
+				Step::Spend(number, spend) => {
+					let spend = &self.transactions[number].policies[spend];
+					let found = self.outputs.record(spend.position);
+					let record = found.ok_or(Refused::NotThere)?;
+					// Where each of its signers' entries lies in the
+					// set: one after another, as they were put there.
+					let (id, cover) = (&self.ids[number], &self.covers[number]);
+					let signers = spend.signatures(id, cover).len() as u128;
+					let ways: Vec<(u128, Vec<Digest>)> = (place..place + signers)
+						.map(|place| (place, signatures.set().beside(place)))
+						.collect();
+					place += signers;
+					let leaf = logic.spend(spend, &record.memo, record.made, &ways)?;
+					let at = u128::from(spend.position);
+					doing.step(TAKEN, spend.position, &leaf, &self.tree.beside(at))?;
+					self.tree.put(at, EMPTY);
+				}
+				Step::Output(number, output) => {
+					let outputs = &self.transactions[number].outputs;
+					let (at, output) = (output, &outputs[output]);
+					let position = logic.registers.next;
+					// One that is covered, with the hash of the
+					// covered ones after it.
+					let leaf = match logic.registers.covered as usize {
+						0 => logic.output(output)?,
+						covered => {
+							let rest = policy::cover(&outputs[at + 1..at + covered]);
+							logic.held(output, &rest)?
+						}
+					};
+					let at = u128::from(position);
+					doing.step(PUT, position, &leaf, &self.tree.beside(at))?;
+					self.tree.put(at, leaf);
+				}
+				Step::Operation(number, operation) => {
+					match &self.transactions[number].operations[operation] {
+						Op::Commit { commit, memo } => {
+							let position = logic.registers.next;
+							let leaf = logic.commit(commit, memo)?;
+							let at = u128::from(position);
+							doing.step(PUT, position, &leaf, &self.tree.beside(at))?;
+							self.tree.put(at, leaf);
+						}
+						Op::Reveal {
+							record,
+							salt,
+							position,
+						} => {
+							let found = self.outputs.record(*position);
+							let found = found.ok_or(Refused::NoCommitment)?;
+							let (memo, made) = (&found.memo, found.made);
+							let leaf = logic.reveal(record, salt, memo, made, *position)?;
+							let at = u128::from(*position);
+							doing.step(TAKEN, *position, &leaf, &self.tree.beside(at))?;
+							self.tree.put(at, EMPTY);
+							let at_name = record.name.place();
+							let beside = self.names.beside(at_name);
+							naming.step(at_name, &EMPTY, &record.hash(), &beside)?;
+							self.names.put(*record);
+						}
+						Op::Update {
+							record, signature, ..
+						} => {
+							let old = self.names.updated(record)?;
+							let beside = signatures.set().beside(place);
+							logic.update(record, &old, signature.leaf, place, &beside)?;
+							place += 1;
+							let at_name = record.name.place();
+							let beside = self.names.beside(at_name);
+							naming.step(at_name, &old.hash(), &record.hash(), &beside)?;
+							self.names.put(*record);
+						}
+						Op::Sweep { position } => {
+							let found = self.outputs.record(*position);
+							let found = found.ok_or(Refused::NotThere)?;
+							let (memo, made) = (&found.memo, found.made);
+							let leaf = logic.sweep(&found.commitment, memo, made, *position)?;
+							let at = u128::from(*position);
+							doing.step(TAKEN, *position, &leaf, &self.tree.beside(at))?;
+							self.tree.put(at, EMPTY);
+						}
+					}
+				}
+			}
+		}
+		// The ends of the threads.
+		let ends = Ends {
+			logic: [first, logic.registers],
+			kept: [before, doing.kept],
+			named: [named, naming.kept],
+		};
+		let mut of_ends = [Compressions::new(), Compressions::new()];
+		let (of_logic, _) = ended(&first.words(), &logic.registers.words(), &mut of_ends[0]);
+		let (of_state, _) = ended(&before.words(), &doing.kept.words(), &mut of_ends[1]);
+		(self.registers, self.kept) = (logic.registers, doing.kept);
+		self.named = naming.kept;
+		self.at += count;
+		Ok(Block {
+			signatures,
+			logic,
+			doing,
+			naming,
+			ends,
+			rows: [of_logic, of_state],
+			of_ends,
+		})
+	}
+}
+
+/// A block of payments, or a run of one, gathered: every row of every
+/// table that it is proven with.
 pub struct Block {
 	pub signatures: Signatures,
 	pub logic: Logic,
 	pub doing: Doing,
+	/// What is done to the tree of names.
+	pub naming: Naming,
 	pub ends: Ends,
 	/// The rows of the two tables of ends, the logic's and the
 	/// state's.
@@ -228,89 +660,47 @@ impl Block {
 	/// Applies the block of `transactions` at the height `height`,
 	/// which is given `given`, to `outputs` ([`Outputs::apply`]), and
 	/// gathers it. A block that is refused is not gathered, and leaves
-	/// the outputs as they were.
+	/// the outputs as they were. It is a block of payments, where no
+	/// name is registered: one that reveals a name is gone through
+	/// with the names ([`Going`]).
 	pub fn gather(
 		outputs: &mut Outputs,
 		height: u32,
 		given: u64,
 		transactions: &[Transaction],
 	) -> Result<Self, Refused> {
-		// A signature that is none has no rows to be gathered as.
-		if !transactions.iter().all(Transaction::signed) {
-			return Err(Refused::Unsigned);
-		}
-		// The set of what is signed: an entry for each input, in the
-		// block's order.
-		let mut signatures = Signatures::new(SIGNED);
-		for transaction in transactions {
-			let id = transaction.id();
-			for input in &transaction.inputs {
-				signatures.push(&input.key.seed, input.key.height, &id, &input.signature);
-			}
-		}
-		// The block as it is outside a proof: which is what refuses it.
-		let mut after = outputs.clone();
-		let applied = after.apply(height, given, signatures.root(), transactions)?;
-		// And each step of it again, as a row.
-		let mut tree = outputs.tree().clone();
-		let first = Registers::begin(height, outputs.next(), given, signatures.root())?;
-		let before = Kept::begin(outputs.root());
-		let (mut logic, mut doing) = (Logic::begin(first), Doing::begin(before));
-		let mut place = 0u128;
-		for transaction in transactions {
-			let counts = [
-				transaction.inputs.len() as u32,
-				0,
-				transaction.outputs.len() as u32,
-				0,
-				0,
-			];
-			logic.head(counts, transaction.id())?;
-			for input in &transaction.inputs {
-				let record = *outputs.record(input.position).ok_or(Refused::NotThere)?;
-				let beside = signatures.set().beside(place);
-				let (key, index) = (input.key.hash(), input.signature.leaf);
-				let leaf = logic.input(
-					&key,
-					input.amount,
-					&record.memo,
-					record.made,
-					input.position,
-					index,
-					place,
-					&beside,
-				)?;
-				let at = u128::from(input.position);
-				doing.step(TAKEN, input.position, &leaf, &tree.beside(at))?;
-				tree.put(at, EMPTY);
-				place += 1;
-			}
-			for output in &transaction.outputs {
-				let position = logic.registers.next;
-				let leaf = logic.output(output)?;
-				let at = u128::from(position);
-				doing.step(PUT, position, &leaf, &tree.beside(at))?;
-				tree.put(at, leaf);
-			}
-		}
-		debug_assert!(logic.registers == applied.logic && doing.kept == applied.kept);
-		// The ends of the two threads.
-		let ends = Ends {
-			logic: [first, logic.registers],
-			kept: [before, doing.kept],
-		};
-		let mut of_ends = [Compressions::new(), Compressions::new()];
-		let (of_logic, _) = ended(&first.words(), &logic.registers.words(), &mut of_ends[0]);
-		let (of_state, _) = ended(&before.words(), &doing.kept.words(), &mut of_ends[1]);
+		let mut going = Going::begin(outputs, &Names::new(), height, given, transactions)?;
+		let block = going.run(going.left())?;
+		let after = going.after;
+		debug_assert!(block.ends.kept[1].root == after.root());
 		*outputs = after;
-		Ok(Self {
-			signatures,
-			logic,
-			doing,
-			ends,
-			rows: [of_logic, of_state],
-			of_ends,
-		})
+		Ok(block)
+	}
+
+	/// How many rows of each table it takes: of those tables that one
+	/// proof of all of it has, with one table of each kind of work for
+	/// all, and without what the ends of its threads ask for.
+	pub fn rows(&self) -> Rows {
+		let (signatures, logic, doing) = (&self.signatures, &self.logic, &self.doing);
+		let naming = &self.naming;
+		let asked = [&logic.asked, &doing.asked, &signatures.asked, &naming.asked];
+		let changes = [&doing.changes, &signatures.changes, &naming.changes];
+		Rows {
+			chains: signatures.chains.len(),
+			signed: signatures.len(),
+			head: logic.rows[0].len(),
+			input: logic.rows[1].len(),
+			output: logic.rows[2].len(),
+			done: doing.rows.len(),
+			climbs: logic.climbs.len() + signatures.climbs.len(),
+			changes: changes.iter().map(|changes| changes.len()).sum(),
+			compressions: asked.iter().map(|asked| asked.len()).sum(),
+			names: std::array::from_fn(|at| match at {
+				4 => naming.rows.len(),
+				_ => logic.rows[3 + at].len(),
+			}),
+			policies: std::array::from_fn(|at| logic.rows[7 + at].len()),
+		}
 	}
 
 	/// What the proofs of the block state.
@@ -424,6 +814,7 @@ impl Block {
 		let mut asked = self.logic.asked.clone();
 		asked.append(&self.doing.asked);
 		asked.append(&self.signatures.asked);
+		asked.append(&self.naming.asked);
 		asked
 	}
 
@@ -472,9 +863,10 @@ mod test {
 	use crate::hash::Domain;
 	use crate::items::SIGNED;
 	use crate::logic::{Refused, Registers};
+	use crate::names::Names;
 	use crate::outputs::{HEIGHT, Kept, Outputs};
 	use crate::payment::{Input, Output, Transaction, commitment};
-	use crate::payments::{Block, Circuits, Ends, Filled, Said, Type, held, public};
+	use crate::payments::{Block, Circuits, Ends, Filled, Going, Rows, Said, Type, held, public};
 	use crate::signature::Secret;
 	use crate::transcript::Transcript;
 	use crate::tree::Tree;
@@ -520,6 +912,8 @@ mod test {
 		Transaction {
 			inputs: spent.iter().enumerate().map(input).collect(),
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -547,6 +941,132 @@ mod test {
 	fn holds(tables: &[Filled]) -> bool {
 		let tables: Vec<Table> = tables.iter().map(Filled::table).collect();
 		tables.iter().all(|table| table.broken().is_none()) && balanced(&tables)
+	}
+
+	#[test]
+	fn payments_runs() {
+		// A block gone through some items at a time: each run is
+		// gathered as a block is, with a set of its own, and begins
+		// where the run before left off. So wherever the runs end,
+		// between two transactions or within one, they come to what
+		// the block gathered whole comes to.
+		let mut outputs = Outputs::new();
+		let reward = spending(&[], vec![paid(600), paid(400)], 0);
+		Block::gather(&mut outputs, 1, 1000, &[reward]).unwrap();
+		let block = [
+			spending(&[(0, 600), (1, 400)], vec![paid(700), paid(250)], 0),
+			spending(&[], vec![paid(57)], 0),
+		];
+		let mut after = outputs.clone();
+		let whole = Block::gather(&mut after, 2, 7, &block).unwrap();
+		let going = Going::begin(&outputs, &Names::new(), 2, 7, &block).unwrap();
+		// Seven items: a head, two inputs and two outputs, and a head
+		// and an output.
+		assert_eq!((going.len(), going.left()), (7, 7));
+		assert!(!going.is_empty());
+		assert_eq!(going.after().root(), after.root());
+		let taken = going.taken().unwrap();
+		assert_eq!(taken.len(), 7);
+		// What each item takes: a head, a row and a hash; an input, a
+		// signature, a row of each thread, and its ways; an output, a
+		// row of each thread and the change.
+		let head = Rows {
+			head: 1,
+			compressions: 1,
+			..Rows::default()
+		};
+		assert_eq!((taken[0], taken[5]), (head, head));
+		let (input, output) = (taken[1], taken[3]);
+		assert_eq!((input.signed, input.input, input.done), (1, 1, 1));
+		assert_eq!((input.chains, input.head, input.output), (1072, 0, 0));
+		assert_eq!(input.climbs, SIGNED + 2);
+		assert_eq!(input.changes, SIGNED + HEIGHT);
+		assert_eq!((output.output, output.done, output.changes), (1, 1, HEIGHT));
+		assert_eq!((output.chains, output.signed, output.climbs), (0, 0, 0));
+		assert_eq!((taken[4], taken[6]), (output, output));
+		// All together, they take what the block does.
+		let sum = |taken: &[Rows]| taken.iter().fold(Rows::default(), |sum, rows| sum + *rows);
+		assert_eq!(sum(&taken), whole.rows());
+		assert!(sum(&taken[..3]).within(&whole.rows()));
+		assert!(!whole.rows().within(&sum(&taken[..6])));
+		let circuits = circuits();
+		let same = |ours: &Registers, theirs: &Registers| {
+			let ours = Registers {
+				signed: theirs.signed,
+				..*ours
+			};
+			assert_eq!(ours, *theirs);
+		};
+		for runs in [vec![2, 1, 4], vec![7], vec![3, 0, 2, 2], vec![1; 7]] {
+			let proven = runs.len() == 3;
+			let mut going = Going::begin(&outputs, &Names::new(), 2, 7, &block).unwrap();
+			let mut at = 0;
+			let mut last: Option<Ends> = None;
+			for count in runs {
+				let (first, before) = going.came_to();
+				let run = going.run(count).unwrap();
+				assert_eq!(run.rows(), sum(&taken[at..at + count]));
+				at += count;
+				// It holds, as a block does (which is looked at for
+				// runs that end within a transaction, and not for all,
+				// as it takes a while): and what it states is of where
+				// its threads begin and end.
+				assert!(!proven || holds(&run.whole(circuits)));
+				let ends = run.ends;
+				same(&first, &ends.logic[0]);
+				assert_eq!(before, ends.kept[0]);
+				assert_eq!(going.came_to().1, ends.kept[1]);
+				same(&going.came_to().0, &ends.logic[1]);
+				let said = run.said();
+				assert_eq!(said.logic, [ends.logic[0].hash(), ends.logic[1].hash()]);
+				assert_eq!(said.outputs, [ends.kept[0].hash(), ends.kept[1].hash()]);
+				// Its set is of its own inputs, and the logic begins
+				// from it.
+				let inputs = run.rows().input;
+				assert_eq!(
+					(run.signatures.len(), said.signed.is_some()),
+					(inputs, inputs > 0)
+				);
+				assert_eq!(ends.logic[0].signed, run.signatures.root());
+				// It begins where the run before ended, but for the
+				// set.
+				if let Some(last) = last {
+					same(&last.logic[1], &ends.logic[0]);
+					assert_eq!(last.kept[1], ends.kept[0]);
+					assert_eq!(ends.logic[0].number, last.logic[1].number);
+				}
+				last = Some(ends);
+			}
+			// And all of them end where the block does.
+			assert_eq!(going.left(), 0);
+			let last = last.unwrap();
+			same(&last.logic[1], &whole.ends.logic[1]);
+			assert_eq!(last.kept[1], whole.ends.kept[1]);
+			assert!(last.logic[1].whole() && last.logic[1].made == last.logic[1].spent);
+		}
+		// A run within a transaction leaves it in hand.
+		let mut going = Going::begin(&outputs, &Names::new(), 2, 7, &block).unwrap();
+		let run = going.run(2).unwrap();
+		let left = run.ends.logic[1];
+		assert!(!left.whole());
+		assert_eq!((left.inputs, left.outputs, left.id), (1, 2, block[0].id()));
+		// A block that is refused is not gone through: and what an
+		// item takes is not counted of one.
+		let twice = [block[0].clone(), block[0].clone()];
+		assert_eq!(
+			Going::begin(&outputs, &Names::new(), 2, 7, &twice).err(),
+			Some(Refused::NotThere)
+		);
+		let mut unsigned = block.clone();
+		unsigned[0].inputs[0].signature = key().sign(0, &[9; 32]);
+		assert_eq!(
+			Going::begin(&outputs, &Names::new(), 2, 7, &unsigned).err(),
+			Some(Refused::Unsigned)
+		);
+		assert_eq!(
+			Going::begin(&outputs, &Names::new(), 2, 8, &block).err(),
+			Some(Refused::Amounts)
+		);
 	}
 
 	#[test]
@@ -612,16 +1132,16 @@ mod test {
 		// One table hashes for all: as many compressions as the three
 		// types have between them.
 		let (signatures, logic, doing) = (&block.signatures, &block.logic, &block.doing);
-		let asked = signatures.asked.len() + logic.asked.len() + doing.asked.len() + 14;
-		// A hash for a head, 28 for an input and six for an output;
+		let asked = signatures.asked.len() + logic.asked.len() + doing.asked.len() + 16;
+		// A hash for a head, 28 for an input and seven for an output;
 		// and for each thing done to the tree one, and two for each
-		// level of the change. With ten for the ends of the logic's
+		// level of the change. With twelve for the ends of the logic's
 		// thread and four for those of the tree's, where they are
 		// tables of the proof.
-		assert_eq!(logic.asked.len(), 2 + 2 * (7 + SIGNED) + 3 * 6);
+		assert_eq!(logic.asked.len(), 2 + 2 * (7 + SIGNED) + 3 * 7);
 		assert_eq!(doing.asked.len(), 5 * (1 + 2 * HEIGHT));
 		assert_eq!(block.asked().len(), asked);
-		assert_eq!(block.asked_bare().len(), asked - 14);
+		assert_eq!(block.asked_bare().len(), asked - 16);
 		let cols = 1usize << circuits.compressions.log_cols;
 		assert_eq!(tables[10].words.len() / cols, asked.next_power_of_two());
 		assert_eq!(tables[10].stated().rows, 11);

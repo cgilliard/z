@@ -306,6 +306,7 @@ fn cookie_of(message: &Message) -> Option<Cookie> {
 		| Message::GetHeaders { .. }
 		| Message::Headers { .. }
 		| Message::GetParts { .. }
+		| Message::GetState { .. }
 		| Message::Part { .. }
 		| Message::Have { .. } => None,
 	}
@@ -323,6 +324,7 @@ fn echo_of(message: &Message) -> Option<Cookie> {
 		| Message::GetHeaders { echo, .. }
 		| Message::Headers { echo, .. }
 		| Message::GetParts { echo, .. }
+		| Message::GetState { echo, .. }
 		| Message::Part { echo, .. }
 		| Message::Have { echo, .. } => Some(*echo),
 		Message::Hello { .. } => None,
@@ -408,6 +410,19 @@ impl Sender {
 				bytes,
 			},
 			Message::Have { ids, .. } => Message::Have { echo, ids },
+			Message::GetState {
+				block,
+				piece,
+				from,
+				count,
+				..
+			} => Message::GetState {
+				echo,
+				block,
+				piece,
+				from,
+				count,
+			},
 		}
 	}
 
@@ -511,6 +526,7 @@ fn places(message: &Message) -> (Option<usize>, Option<usize>) {
 		| Message::GetHeaders { .. }
 		| Message::Headers { .. }
 		| Message::GetParts { .. }
+		| Message::GetState { .. }
 		| Message::Part { .. }
 		| Message::Have { .. } => (Some(6), None),
 	}

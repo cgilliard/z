@@ -37,18 +37,20 @@
 //! hold, all is put back as it was.
 
 use crate::body;
-use crate::error::Error;
+use crate::error::{Code, Error};
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::{self, Header};
 use crate::logic::Refused;
-use crate::outputs::{Outputs, Record};
+use crate::name;
+use crate::names::{self, Names};
+use crate::outputs::{self, Outputs, Record, Under};
 use crate::payment::Transaction;
 use crate::reach::Reach;
-use crate::store::{Store, Txn};
+use crate::store::{Snapshot, Store, Txn};
 use crate::target::{Schedule, Target, Work};
 use crate::tree::{HEIGHT_MOST, Tree};
 use crate::work::{self, Params};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// How many seconds after now a header's time may be.
@@ -101,13 +103,14 @@ pub fn state_of(outputs: &Digest, names: &Digest) -> Digest {
 }
 
 /// How far the chain has come with the block of `header` in, when the
-/// outputs after it are `outputs`: which the header is to state
-/// ([`crate::reach`]).
-pub fn reached(header: &Header, outputs: &Outputs) -> Reach {
+/// outputs after it are `outputs` and the root of the names is
+/// `names`: which the header is to state ([`crate::reach`]).
+pub fn reached(header: &Header, outputs: &Outputs, names: &Digest) -> Reach {
 	Reach {
 		height: header.height,
 		next: outputs.next(),
 		outputs: outputs.root(),
+		names: *names,
 		tip: header.before,
 	}
 }
@@ -171,13 +174,32 @@ struct Known {
 	header: Header,
 	/// The work of its chain, from the beginning to it.
 	sum: Work,
-	/// Its block's transactions, if they are had: which are held to
-	/// the rules when the block is applied, and not before.
+	/// Its block's transactions, if they are in mind: which are held
+	/// to the rules when the block is applied, and not before.
 	body: Option<Vec<Transaction>>,
 	/// The block's proof, as it came with them: and whether it was
 	/// checked, which it is once and not again.
 	proof: Vec<u8>,
 	checked: bool,
+	/// Whether the block is in the store: it is then read from there
+	/// when it is wanted, and need not be in mind.
+	kept: bool,
+}
+
+impl Known {
+	/// Whether the block's transactions are had: in mind, or in the
+	/// store.
+	fn had(&self) -> bool {
+		self.body.is_some() || self.kept
+	}
+}
+
+/// The blocks that are not in mind: as a store has them.
+pub trait Blocks: Send + Sync {
+	/// The block of the header `id`, as it was kept ([`body::pack`]).
+	fn block(&self, id: &Digest) -> Option<Vec<u8>>;
+	/// Whether there is one.
+	fn has(&self, id: &Digest) -> bool;
 }
 
 /// Whoever makes the proofs of blocks, and checks them: each for the
@@ -185,13 +207,15 @@ struct Known {
 /// when the outputs before it are `outputs`. A proof is bytes to the
 /// chain, and what they are is for this to say ([`crate::proven`]).
 pub trait Proofs: Send + Sync {
-	/// The proof of the block of `body` after the header `before`:
-	/// none, if the block is one that has none. `was` is the proof
-	/// that the block of `before` has, if it has one: as a proof of a
-	/// chain is made from the proof of the chain before.
+	/// The proof of the block of `body` after the header `before`,
+	/// when the outputs and the names before it are `outputs` and
+	/// `names`: none, if the block is one that has none. `was` is the
+	/// proof that the block of `before` has, if it has one: as a proof
+	/// of a chain is made from the proof of the chain before.
 	fn make(
 		&self,
 		outputs: &Outputs,
+		names: &Names,
 		before: &Header,
 		body: &[Transaction],
 		was: Option<&[u8]>,
@@ -200,6 +224,39 @@ pub trait Proofs: Send + Sync {
 	/// a while and is not yet done: so that the first proof does not
 	/// wait for it.
 	fn ready(&self) {}
+	/// How many of `pooled`, from the first, a block after the header
+	/// `before` is to have, for its proof to be made of no more than
+	/// `most` leaves: when `last` comes after them in it, if anything
+	/// does. The first is counted though it is more than that by
+	/// itself. Nothing, if it is not known before the proof is made:
+	/// whoever fills a block then goes by something else. It is for
+	/// whoever mines, to choose how long a block's proof is to take:
+	/// and no rule of what a block may be.
+	fn room(
+		&self,
+		_outputs: &Outputs,
+		_names: &Names,
+		_before: &Header,
+		_pooled: &[Transaction],
+		_last: Option<&Transaction>,
+		_most: usize,
+	) -> Option<usize> {
+		None
+	}
+	/// The leaves that the proof of the block of `body` after the
+	/// header `before` would be of, in their order: each by which of
+	/// the sizes that a leaf may be of it is. None, if there is no
+	/// telling: or no such block. It is for whoever mines, to know
+	/// what one thing more in a block would cost.
+	fn plan(
+		&self,
+		_outputs: &Outputs,
+		_names: &Names,
+		_before: &Header,
+		_body: &[Transaction],
+	) -> Option<Vec<usize>> {
+		None
+	}
 	/// Whether `proof` is one, of the block of the header `header`.
 	fn check(
 		&self,
@@ -211,19 +268,75 @@ pub trait Proofs: Send + Sync {
 	) -> bool;
 }
 
+/// What the names had at each place that a block put a record at,
+/// before it: by which the block is taken back.
+pub type Named = Vec<(u128, Option<name::Record>)>;
+
+/// What takes a block back: the outputs that it spent, the next
+/// position before it, and what the names had before it.
+pub type Undo = (Vec<(u64, Record)>, u64, Named);
+
 /// A block that is applied, and what takes it back: the outputs that
-/// it spent, and the next position as it was before it.
+/// it spent, the next position as it was before it, and what the
+/// names had where it put a record.
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Applied {
 	id: Digest,
 	taken: Vec<(u64, Record)>,
 	next: u64,
+	named: Named,
+}
+
+/// What became of the state when the chain went from one block to
+/// another: a block applied, a block taken back, or the chain begun
+/// from a block by its proof. It is what whoever keeps the state
+/// writes, so that what is kept is the state after some block, whole,
+/// and is read when a node starts in the stead of every block being
+/// applied again ([`save_state`], [`load`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Change {
+	/// Which change of this chain's it is, the first being one: each
+	/// is one more than the last.
+	pub seq: u64,
+	/// The block that the state was after, and the block that it is
+	/// after now, with that block's height.
+	pub from: Digest,
+	pub to: Digest,
+	pub height: u32,
+	/// The next position, after.
+	pub next: u64,
+	/// Whether the state is begun anew: nothing that was kept of it
+	/// before is of the state after. All of it is here: or with
+	/// `staged`, none of it, the state after being what was kept
+	/// piece by piece as it came ([`save_piece`]), which is the state
+	/// from now.
+	pub anew: bool,
+	pub staged: bool,
+	/// The height of the block that the node began from by a proof,
+	/// and of the lowest block that it can go back to.
+	pub begun: u32,
+	pub base: u32,
+	/// Each position whose output is another than it was: and the
+	/// output that is there now, if one is.
+	pub records: Vec<(u64, Option<Record>)>,
+	/// Each part of the tree whose hash is another, by its level and
+	/// its place: and the hash now, if the part is not empty.
+	pub nodes: Vec<((u8, u64), Option<Digest>)>,
+	/// Each place of the names whose record is another than it was,
+	/// and the record that is there now, if one is: and each part of
+	/// the names' tree whose hash is another.
+	pub named: Named,
+	pub naming: Vec<((u8, u128), Option<Digest>)>,
+	/// What takes the block `to` back, if it was applied: the outputs
+	/// that it spent, the next position before it, and what the names
+	/// had before it. With none, the block after `to` was taken back,
+	/// and what took it back is kept no longer.
+	pub undo: Option<Undo>,
 }
 
 /// The chain.
 pub struct Chain {
 	network: Network,
-	/// The root of the names: of which there are none yet.
-	names: Digest,
 	known: HashMap<Digest, Known>,
 	/// The headers that are known after each.
 	after: HashMap<Digest, Vec<Digest>>,
@@ -243,9 +356,26 @@ pub struct Chain {
 	/// from the beginning.
 	begun: u32,
 	outputs: Outputs,
+	/// The names that are registered, as they are after the last
+	/// block.
+	names: Names,
 	/// The headers whose transactions were forgotten, for not holding,
 	/// since that was last asked.
 	forgotten: Vec<Digest>,
+	/// What became of the state, each time that the chain went from
+	/// one block to another, since that was last asked: and how many
+	/// times it has, which each is numbered by.
+	changes: Vec<Change>,
+	seq: u64,
+	/// The number of the change by which the state was last begun
+	/// anew: what a store had of the state before that is not what
+	/// the outputs are over.
+	anew: u64,
+	/// The blocks that are not in mind, where there is a store that
+	/// has them: and the headers whose blocks are in mind, and are
+	/// not yet known to be in it.
+	blocks: Option<Arc<dyn Blocks>>,
+	held: HashSet<Digest>,
 	/// Who checks the proofs of blocks, if blocks are to have them.
 	proofs: Option<Arc<dyn Proofs>>,
 	/// Whether a proof is taken for one without being checked: as it
@@ -301,18 +431,24 @@ impl Chain {
 			body: Some(Vec::new()),
 			proof: Vec::new(),
 			checked: true,
+			kept: false,
 		};
 		Self {
 			network,
-			names: Tree::new(HEIGHT_MOST, Domain::Names).root(),
 			known: HashMap::from([(began, first)]),
 			after: HashMap::new(),
 			below: vec![began],
 			applied: Vec::new(),
 			undo: UNDO,
 			begun: 0,
-			outputs: Outputs::new(),
+			outputs: Outputs::new().marked(),
+			names: Names::new().marked(),
 			forgotten: Vec::new(),
+			changes: Vec::new(),
+			seq: 0,
+			anew: 0,
+			blocks: None,
+			held: HashSet::new(),
 			proofs: None,
 			trusting: false,
 		}
@@ -331,14 +467,30 @@ impl Chain {
 		self.proofs.clone()
 	}
 
+	/// The transactions of the block of the header `id`, and its
+	/// proof, if the block is had: from mind, or read from the store.
+	/// Nothing, too, for one that the store has and that is no block
+	/// as it is kept.
+	fn read(&self, id: &Digest) -> Option<(Vec<Transaction>, Vec<u8>)> {
+		let known = self.known.get(id)?;
+		if let Some(body) = &known.body {
+			return Some((body.clone(), known.proof.clone()));
+		}
+		let kept = self.blocks.as_ref().filter(|_| known.kept)?;
+		body::unpack(&kept.block(id)?)
+	}
+
+	/// Whether the transactions of the block of the header `id` are
+	/// had.
+	pub fn has(&self, id: &Digest) -> bool {
+		self.known.get(id).is_some_and(Known::had)
+	}
+
 	/// The proof of the block of the header `id`, as it came with the
 	/// block: if the block is had, and has one.
-	pub fn proof(&self, id: &Digest) -> Option<&[u8]> {
-		let known = self.known.get(id)?;
-		known
-			.body
-			.as_ref()
-			.map(|_| &known.proof[..])
+	pub fn proof(&self, id: &Digest) -> Option<Vec<u8>> {
+		self.read(id)
+			.map(|(_, proof)| proof)
 			.filter(|proof| !proof.is_empty())
 	}
 
@@ -346,7 +498,10 @@ impl Chain {
 	/// transactions are had: with its proof ([`body::pack`]).
 	pub fn block(&self, id: &Digest) -> Option<Vec<u8>> {
 		let known = self.known.get(id)?;
-		Some(body::pack(known.body.as_ref()?, &known.proof))
+		if let Some(body) = &known.body {
+			return Some(body::pack(body, &known.proof));
+		}
+		self.blocks.as_ref().filter(|_| known.kept)?.block(id)
 	}
 
 	/// The id of the last block of the chain that is kept to.
@@ -375,6 +530,15 @@ impl Chain {
 		self.begun
 	}
 
+	/// The next position as it was before the block of the chain at
+	/// the height `height`: which is the position that the block's
+	/// first output took. None, of a block that the chain cannot be
+	/// taken back past, or has not.
+	pub fn next_before(&self, height: u32) -> Option<u64> {
+		let above = height.checked_sub(self.base())?.checked_sub(1)?;
+		self.applied.get(above as usize).map(|applied| applied.next)
+	}
+
 	/// Whether the chain is at its beginning, with no block after: as
 	/// it is when a node first starts.
 	pub fn fresh(&self) -> bool {
@@ -394,6 +558,71 @@ impl Chain {
 		let over = self.applied.len().saturating_sub(self.undo);
 		let gone = self.applied.drain(..over);
 		self.below.extend(gone.map(|applied| applied.id));
+		// What is kept of the state is told of the base with the
+		// change that is last.
+		let base = self.base();
+		if let Some(last) = self.changes.last_mut() {
+			last.base = base;
+		}
+	}
+
+	/// What became of the state each time that the chain went from one
+	/// block to another, since this was last asked: for whoever keeps
+	/// the state, to write in that order.
+	pub fn changes(&mut self) -> Vec<Change> {
+		std::mem::take(&mut self.changes)
+	}
+
+	/// Notes that the state went from being after the block `from` to
+	/// being as it is, in which the outputs at `positions` and the
+	/// names at `places` may be other than they were: with what takes
+	/// the last block back, if it was applied.
+	fn changed(&mut self, from: Digest, positions: &[u64], places: &[u128], undo: Option<Undo>) {
+		// The names, and each part of their tree that is on the way
+		// up from one of them.
+		let named: Named = places
+			.iter()
+			.map(|place| (*place, self.names.at(*place)))
+			.collect();
+		let levels = 0..=name::HEIGHT;
+		let ways = places
+			.iter()
+			.flat_map(|place| levels.clone().map(move |level| (level, *place)));
+		let parts: BTreeSet<(usize, u128)> = ways
+			.map(|(level, place)| (level, place.checked_shr(level as u32).unwrap_or(0)))
+			.collect();
+		let part = |(level, at): (usize, u128)| ((level as u8, at), self.names.node(level, at));
+		let naming = parts.into_iter().map(part).collect();
+		let record = |position: &u64| (*position, self.outputs.record(*position));
+		let records: Vec<_> = positions.iter().map(record).collect();
+		// Each part of the tree that is on the way up from one of
+		// them.
+		let levels = 0..=outputs::HEIGHT;
+		let ways = positions
+			.iter()
+			.flat_map(|position| levels.clone().map(move |level| (level, *position)));
+		let spots: BTreeSet<(usize, u64)> = ways
+			.map(|(level, position)| (level, position.checked_shr(level as u32).unwrap_or(0)))
+			.collect();
+		let node = |(level, at): (usize, u64)| ((level as u8, at), self.outputs.node(level, at));
+		self.seq += 1;
+		let change = Change {
+			seq: self.seq,
+			from,
+			to: self.best(),
+			height: self.height(),
+			next: self.outputs.next(),
+			anew: false,
+			staged: false,
+			begun: self.begun,
+			base: self.base(),
+			records,
+			nodes: spots.into_iter().map(node).collect(),
+			named,
+			naming,
+			undo,
+		};
+		self.changes.push(change);
 	}
 
 	/// The id of the block of that chain at the height `height`.
@@ -478,21 +707,146 @@ impl Chain {
 		self.outputs.to_bytes()
 	}
 
-	/// The outputs as they were after the block of the header `id`,
-	/// the same way: if that block is of the chain that is kept to,
-	/// and is not below the base. They are the outputs as they are,
-	/// with each block after that one taken back.
-	pub fn snapshot_at(&self, id: &Digest) -> Option<Vec<u8>> {
+	/// The outputs and the names as they were after the block of the
+	/// header `id`: if that block is of the chain that is kept to, and
+	/// is not below the base. They are those as they are, with each
+	/// block after that one taken back: a copy, which is of what is in
+	/// mind and no more.
+	pub fn view_at(&self, id: &Digest) -> Option<(Outputs, Names)> {
 		let height = self.known.get(id)?.header.height;
 		let above = height.checked_sub(self.base())? as usize;
 		if self.at(height) != Some(*id) {
 			return None;
 		}
-		let mut outputs = self.outputs.clone();
+		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
 		for applied in self.applied[above..].iter().rev() {
 			outputs.undo(&applied.taken, applied.next);
+			names.undo(&applied.named);
 		}
-		Some(outputs.to_bytes())
+		Some((outputs, names))
+	}
+
+	/// Those outputs as bytes ([`Outputs::to_bytes`]).
+	pub fn snapshot_at(&self, id: &Digest) -> Option<Vec<u8>> {
+		self.view_at(id).map(|(outputs, _)| outputs.to_bytes())
+	}
+
+	/// Whether the header `id` states that the outputs after its block
+	/// have a tree of the root `root`, that the next position is
+	/// `next`, and that the names have a tree of the root `names`: as
+	/// whoever is given those piece by piece is to know before any
+	/// piece is taken for one of them.
+	pub fn states(&self, id: &Digest, next: u64, root: &Digest, names: &Digest) -> bool {
+		let Some(header) = self.header(id) else {
+			return false;
+		};
+		let reach = Reach {
+			height: header.height,
+			next,
+			outputs: *root,
+			names: *names,
+			tip: header.before,
+		};
+		reach.hash() == header.statement && state_of(root, names) == header.state
+	}
+
+	/// Sets the chain over what a store has of it by now: `state`,
+	/// which has all that became of the state up to the change of the
+	/// number `seq`, and `blocks`. What the chain had in mind and the
+	/// store now has is let go: the outputs and the hashes of their
+	/// tree that were put up to that change, and the blocks. They are
+	/// read from the store when they are wanted.
+	pub fn rebase(
+		&mut self,
+		state: (Arc<dyn Under>, Arc<dyn names::Under>),
+		blocks: Arc<dyn Blocks>,
+		seq: u64,
+	) {
+		// A store that has not yet the state as it was begun anew has
+		// one that is not this chain's.
+		if seq >= self.anew {
+			self.outputs.rebase(state.0, seq);
+			self.names.rebase(state.1, seq);
+		}
+		let kept: Vec<Digest> = self
+			.held
+			.iter()
+			.filter(|id| blocks.has(id))
+			.copied()
+			.collect();
+		for id in kept {
+			self.held.remove(&id);
+			if let Some(known) = self.known.get_mut(&id) {
+				(known.body, known.proof, known.kept) = (None, Vec::new(), true);
+			}
+		}
+		self.blocks = Some(blocks);
+	}
+
+	/// How much is in mind that a store would have: outputs, names
+	/// and hashes of their trees, and blocks.
+	pub fn in_mind(&self) -> (usize, usize) {
+		let state = self.outputs.in_mind() + self.names.in_mind();
+		(state, self.held.len())
+	}
+
+	/// Sets a chain that has applied nothing at the block that a
+	/// state was kept after, with that state: the outputs, and what
+	/// takes back each of the last blocks, by its height. Nothing, and
+	/// the chain is as it was, if they are not the state after that
+	/// block: its header is not known, or does not state those
+	/// outputs, or what takes a block back is not of the block of that
+	/// height before it.
+	fn resume(
+		&mut self,
+		at: &At,
+		(outputs, names): (Outputs, Names),
+		undo: Vec<(u32, Applied)>,
+	) -> Option<()> {
+		if !self.fresh() {
+			return None;
+		}
+		let header = &self.known.get(&at.id)?.header;
+		let named = names.root();
+		let stated = reached(header, &outputs, &named).hash() == header.statement;
+		let state = state_of(&outputs.root(), &named) == header.state;
+		if header.height != at.height || outputs.next() != at.next || !stated || !state {
+			return None;
+		}
+		// The blocks that can be taken back: the last that are kept
+		// of, one after another up to that block, and no more than
+		// this chain takes back.
+		let mut applied: Vec<Applied> = Vec::new();
+		let (mut id, mut height) = (at.id, at.height);
+		for (of, taken) in undo.into_iter().rev() {
+			if applied.len() == self.undo || of != height || taken.id != id {
+				break;
+			}
+			id = self.known.get(&id)?.header.before;
+			height = height.checked_sub(1)?;
+			applied.push(taken);
+		}
+		applied.reverse();
+		// And the headers from the beginning to the block before
+		// them, which is the base.
+		let mut below = vec![id];
+		while self.known.get(below.last()?)?.header.height > 0 {
+			below.push(self.known[below.last()?].header.before);
+		}
+		below.reverse();
+		if below.len() as u32 != height + 1 || below[0] != self.below[0] {
+			return None;
+		}
+		for id in below
+			.iter()
+			.chain(applied.iter().map(|applied| &applied.id))
+		{
+			self.known.get_mut(id)?.checked = true;
+		}
+		self.begun = at.begun;
+		(self.below, self.applied) = (below, applied);
+		(self.outputs, self.names) = (outputs, names);
+		Some(())
 	}
 
 	/// Begins from the block of the header `id`, with `outputs` as the
@@ -506,26 +860,44 @@ impl Chain {
 	/// their next position. So whoever gave them, they are the
 	/// outputs of that chain.
 	pub fn begin_at(&mut self, id: &Digest, outputs: Outputs) -> Result<(), Invalid> {
+		self.begin(id, (outputs, Names::new()), false)
+	}
+
+	/// The same, with outputs that are over what a store has kept of
+	/// them as they came, piece by piece ([`save_piece`]): none of
+	/// them is in mind, and what is kept is told only that the state
+	/// is that from now.
+	pub fn begin_over(&mut self, id: &Digest, state: (Outputs, Names)) -> Result<(), Invalid> {
+		self.begin(id, state, true)
+	}
+
+	fn begin(
+		&mut self,
+		id: &Digest,
+		(outputs, names): (Outputs, Names),
+		staged: bool,
+	) -> Result<(), Invalid> {
 		let known = self.known.get(id).ok_or(Invalid::NoHeader)?;
 		if !self.begins_at(id) {
 			return Err(Invalid::Begun);
 		}
 		let (header, proofs) = (&known.header, self.proofs.as_ref().ok_or(Invalid::Proof)?);
-		let (body, before) = (known.body.as_ref(), self.known.get(&header.before));
-		let (Some(body), Some(before)) = (body, before) else {
+		let (block, before) = (self.read(id), self.known.get(&header.before));
+		let (Some((body, proof)), Some(before)) = (block, before) else {
 			return Err(Invalid::Proof);
 		};
 		let held = match self.trusting {
-			true => !known.proof.is_empty(),
-			false => proofs.check(&outputs, &before.header, header, body, &known.proof),
+			true => !proof.is_empty(),
+			false => proofs.check(&outputs, &before.header, header, &body, &proof),
 		};
 		if !held {
 			return Err(Invalid::Proof);
 		}
-		if reached(header, &outputs).hash() != header.statement {
+		let named = names.root();
+		if reached(header, &outputs, &named).hash() != header.statement {
 			return Err(Invalid::Statement);
 		}
-		if state_of(&outputs.root(), &self.names) != header.state {
+		if state_of(&outputs.root(), &named) != header.state {
 			return Err(Invalid::State);
 		}
 		// The headers of its chain, from the beginning to it.
@@ -544,9 +916,49 @@ impl Chain {
 			.get_mut(id)
 			.expect("a header that is known")
 			.checked = true;
+		let from = self.best();
 		self.begun = self.known[id].header.height;
-		(self.below, self.outputs) = (below, outputs);
+		// All of the state is another, and is all in mind until it is
+		// kept: what is kept of it is written from nothing, and what a
+		// store had of the state before is not under it.
+		self.seq += 1;
+		self.anew = self.seq;
+		let (mut outputs, mut names) = (outputs.marked(), names.marked());
+		outputs.restamp(self.seq);
+		names.restamp(self.seq);
+		(self.below, self.outputs, self.names) = (below, outputs, names);
 		self.applied.clear();
+		let state = &self.outputs;
+		let record = |(position, record): (u64, Record)| (position, Some(record));
+		let node = |((level, at), hash): ((usize, u64), Digest)| ((level as u8, at), Some(hash));
+		let (records, nodes) = match staged {
+			true => (Vec::new(), Vec::new()),
+			false => (state.records(), state.nodes()),
+		};
+		// The names, which are all in mind where the state is not
+		// what was kept as it came.
+		let (named, naming) = match staged {
+			true => (Vec::new(), Vec::new()),
+			false => self.names.minded(),
+		};
+		let part = |((level, at), hash): ((usize, u128), Option<Digest>)| ((level as u8, at), hash);
+		let change = Change {
+			seq: self.seq,
+			from,
+			to: *id,
+			height: self.begun,
+			next: state.next(),
+			anew: true,
+			staged,
+			begun: self.begun,
+			base: self.begun,
+			records: records.into_iter().map(record).collect(),
+			nodes: nodes.into_iter().map(node).collect(),
+			named,
+			naming: naming.into_iter().map(part).collect(),
+			undo: None,
+		};
+		self.changes.push(change);
 		Ok(())
 	}
 
@@ -555,14 +967,19 @@ impl Chain {
 		&self.outputs
 	}
 
+	/// The names as they are after the last block.
+	pub fn names(&self) -> &Names {
+		&self.names
+	}
+
 	/// The header of the id `id`, if it is known.
 	pub fn header(&self, id: &Digest) -> Option<&Header> {
 		self.known.get(id).map(|known| &known.header)
 	}
 
 	/// The transactions of the block of the id `id`, if they are had.
-	pub fn body(&self, id: &Digest) -> Option<&[Transaction]> {
-		self.known.get(id)?.body.as_deref()
+	pub fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+		self.read(id).map(|(body, _)| body)
 	}
 
 	/// The work of the chain from the beginning to the header `id`.
@@ -643,6 +1060,7 @@ impl Chain {
 			body: None,
 			proof: Vec::new(),
 			checked: false,
+			kept: false,
 		};
 		self.known.insert(id, known);
 		self.after.entry(header.before).or_default().push(id);
@@ -668,14 +1086,14 @@ impl Chain {
 				most = at;
 			}
 			let after = self.after.get(&at).into_iter().flatten();
-			onward.extend(after.filter(|after| self.known[*after].body.is_some()));
+			onward.extend(after.filter(|after| self.known[*after].had()));
 		}
 		// And back from there, to the chain.
 		let mut way = Vec::new();
 		let mut at = most;
 		while !self.kept(&at) {
 			let known = &self.known[&at];
-			known.body.as_ref()?;
+			known.had().then_some(())?;
 			way.push(at);
 			at = known.header.before;
 		}
@@ -687,33 +1105,42 @@ impl Chain {
 	/// block of the chain that is kept to, and whose transactions are
 	/// had.
 	fn apply(&mut self, id: &Digest) -> Result<(), Invalid> {
-		let known = &self.known[id];
-		let (header, body) = (
-			&known.header,
-			known.body.as_ref().expect("a body that is had"),
-		);
+		// The block, from mind or from the store: one that the store
+		// has and that is no block is as one that does not hold.
+		let (body, proof) = self.read(id).ok_or(Invalid::Malformed)?;
+		let (body, known) = (&body[..], &self.known[id]);
+		let header = &known.header;
 		// Its proof, if blocks are to have one: which is checked once,
 		// against the outputs as they are before it.
 		if let (Some(proofs), false) = (&self.proofs, known.checked) {
 			let before = &self.known[&header.before].header;
 			let held = match self.trusting {
-				true => !known.proof.is_empty(),
-				false => proofs.check(&self.outputs, before, header, body, &known.proof),
+				true => !proof.is_empty(),
+				false => proofs.check(&self.outputs, before, header, body, &proof),
 			};
 			if !held {
 				return Err(Invalid::Proof);
 			}
 		}
 		let next = self.outputs.next();
-		let spent = body.iter().flat_map(|transaction| &transaction.inputs);
+		self.outputs.stamp(self.seq + 1);
+		self.names.stamp(self.seq + 1);
+		// What takes it back: each output that it spends, by an input
+		// or by an operation on names, and what the names have where
+		// it puts a record.
+		let spent = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
 		let record = |position: u64| {
 			self.outputs
 				.record(position)
-				.map(|record| (position, *record))
+				.map(|record| (position, record))
 		};
-		let taken: Vec<(u64, Record)> = spent.filter_map(|input| record(input.position)).collect();
+		let taken: Vec<(u64, Record)> = body.iter().flat_map(spent).filter_map(record).collect();
+		let operations = body.iter().flat_map(|transaction| &transaction.operations);
+		let named = self.names.before(operations);
 		let given = subsidy(header.height);
-		let done = self.outputs.apply(header.height, given, [0; 32], body);
+		let done = self
+			.outputs
+			.apply_with(&mut self.names, header.height, given, [0; 32], body);
 		let done = done.map_err(Invalid::Refused)?;
 		// What it spends and makes, and what it leaves, are to be what
 		// the header says: or it is taken back.
@@ -724,12 +1151,12 @@ impl Chain {
 				Invalid::Body,
 			),
 			(
-				state_of(&self.outputs.root(), &self.names),
+				state_of(&self.outputs.root(), &self.names.root()),
 				header.state,
 				Invalid::State,
 			),
 			(
-				reached(header, &self.outputs).hash(),
+				reached(header, &self.outputs, &self.names.root()).hash(),
 				header.statement,
 				Invalid::Statement,
 			),
@@ -737,6 +1164,7 @@ impl Chain {
 		for (is, to_be, invalid) in said {
 			if is != to_be {
 				self.outputs.undo(&taken, next);
+				self.names.undo(&named);
 				return Err(invalid);
 			}
 		}
@@ -744,11 +1172,19 @@ impl Chain {
 			.get_mut(id)
 			.expect("a header that is known")
 			.checked = true;
+		// What it did to the state: the outputs that it spent are
+		// there no more, and those that it made are.
+		let from = self.best();
+		let spent = taken.iter().map(|(position, _)| *position);
+		let positions: Vec<u64> = spent.chain(next..self.outputs.next()).collect();
+		let places: Vec<u128> = named.iter().map(|(place, _)| *place).collect();
 		self.applied.push(Applied {
 			id: *id,
-			taken,
+			taken: taken.clone(),
 			next,
+			named: named.clone(),
 		});
+		self.changed(from, &positions, &places, Some((taken, next, named)));
 		Ok(())
 	}
 
@@ -756,7 +1192,15 @@ impl Chain {
 	/// is given.
 	fn take_back(&mut self) -> Digest {
 		let last = self.applied.pop().expect("a block that is applied");
+		let made = last.next..self.outputs.next();
+		self.outputs.stamp(self.seq + 1);
+		self.names.stamp(self.seq + 1);
 		self.outputs.undo(&last.taken, last.next);
+		self.names.undo(&last.named);
+		let spent = last.taken.iter().map(|(position, _)| *position);
+		let positions: Vec<u64> = spent.chain(made).collect();
+		let places: Vec<u128> = last.named.iter().map(|(place, _)| *place).collect();
+		self.changed(last.id, &positions, &places, None);
 		last.id
 	}
 
@@ -785,10 +1229,39 @@ impl Chain {
 		proof: Vec<u8>,
 	) -> Result<bool, Invalid> {
 		let known = self.known.get_mut(id).ok_or(Invalid::NoHeader)?;
-		if known.body.is_some() {
+		if known.had() {
 			return Ok(false);
 		}
 		(known.body, known.proof) = (Some(body), proof);
+		self.held.insert(*id);
+		self.advance(id)
+	}
+
+	/// Goes over to the chain through the header `id`, whose block is
+	/// had, if that is one of more work than the chain that is kept
+	/// to, all of whose blocks are had: whether the chain is at
+	/// another block for it.
+	///
+	/// A block on the way that does not hold is forgotten, and the way
+	/// is tried again without it: so that the blocks before it, which
+	/// hold, are gone over to if they are still more work than the
+	/// chain that is kept to, and are not left unapplied for one that
+	/// came after them. What did not hold is told of, wherever the
+	/// chain came to.
+	fn advance(&mut self, id: &Digest) -> Result<bool, Invalid> {
+		let was = self.best();
+		let mut failed = None;
+		while let Err(invalid) = self.advance_once(id) {
+			failed.get_or_insert(invalid);
+		}
+		match failed {
+			Some(invalid) => Err(invalid),
+			None => Ok(self.best() != was),
+		}
+	}
+
+	/// The same, once: all of the way, or none of it.
+	fn advance_once(&mut self, id: &Digest) -> Result<bool, Invalid> {
 		let Some(way) = self.way(id) else {
 			return Ok(false);
 		};
@@ -818,7 +1291,8 @@ impl Chain {
 					self.apply(id).expect("a block that was applied");
 				}
 				let known = self.known.get_mut(id).expect("a header that is known");
-				(known.body, known.proof) = (None, Vec::new());
+				(known.body, known.proof, known.kept) = (None, Vec::new(), false);
+				self.held.remove(id);
 				self.forgotten.push(*id);
 				return Err(invalid);
 			}
@@ -848,7 +1322,7 @@ impl Chain {
 			let (mut way, mut at) = (Vec::new(), *id);
 			while !self.kept(&at) && !spurned.contains(&at) {
 				let known = &self.known[&at];
-				if known.body.is_none() {
+				if !known.had() {
 					way.push(at);
 				}
 				at = known.header.before;
@@ -882,22 +1356,24 @@ impl Chain {
 		aux: Digest,
 	) -> Result<Block, Invalid> {
 		let (before, height) = (self.best(), self.height() + 1);
-		let mut outputs = self.outputs.clone();
-		let done = outputs.apply(height, subsidy(height), [0; 32], &transactions);
+		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
+		let given = subsidy(height);
+		let done = outputs.apply_with(&mut names, height, given, [0; 32], &transactions);
 		let done = done.map_err(Invalid::Refused)?;
+		let named = names.root();
 		let header = Header {
 			before,
 			height,
 			time: time.max(self.middle(&before) + 1),
 			body: body_of(&done.logic.spends, &done.logic.makes),
-			state: state_of(&outputs.root(), &self.names),
+			state: state_of(&outputs.root(), &named),
 			statement: [0; 32],
 			aux,
 			mix: [0; 32],
 			nonce: [0; 32],
 		};
 		let mut header = header;
-		header.statement = reached(&header, &outputs).hash();
+		header.statement = reached(&header, &outputs, &named).hash();
 		Ok(Block {
 			header,
 			body: transactions,
@@ -986,16 +1462,688 @@ pub fn forget_body(txn: &mut Txn, id: &Digest) -> Result<(), Error> {
 /// number ([`Chain::keep_undo`]): a week of them.
 pub const UNDO: usize = 1008;
 
-/// What the store has the base under: the block that a node began
-/// from, and the outputs after it.
-const CHAIN_TABLE: &str = "chain";
-const BASE_KEY: &[u8] = b"base";
+/// The tables that the state is kept in: the outputs by their
+/// positions, the hashes of their tree by level and place, and what
+/// takes each of the last blocks back, by its height. And what says
+/// which block the state is after.
+const OUTPUTS_TABLE: &str = "outputs";
+const TREE_TABLE: &str = "tree";
+const NAMES_TABLE: &str = "names";
+const NAMED_TABLE: &str = "named";
+const COMMITS_TABLE: &str = "commits";
+const STATE_TABLES: [&str; 5] = [
+	OUTPUTS_TABLE,
+	TREE_TABLE,
+	NAMES_TABLE,
+	NAMED_TABLE,
+	COMMITS_TABLE,
+];
 
-/// Puts in the store that the node began from the block of the header
-/// `id`, with the outputs after it as `outputs` are
-/// ([`Outputs::to_bytes`]).
-pub fn save_base(txn: &mut Txn, id: &Digest, outputs: &[u8]) -> Result<(), Error> {
-	txn.put(CHAIN_TABLE, BASE_KEY, &[&id[..], outputs].concat())
+/// The tables of a state, of the number `number`: of the outputs and
+/// of their tree, of the names and of theirs, and of which outputs
+/// are commitments to names, each by its position, with the height
+/// that it was made at. The last has nothing that the first has not:
+/// it is kept so that the commitments that are past their time are
+/// found without every output being read.
+fn state_tables(number: u32) -> [String; 5] {
+	STATE_TABLES.map(|name| format!("{}.{}", name, number))
+}
+
+/// Keeps in the table `commits` whether the output at `position` is a
+/// commitment to a name: `record`, or none if the output is there no
+/// more.
+fn save_commitment(
+	txn: &mut Txn,
+	commits: &str,
+	position: u64,
+	record: Option<&Record>,
+) -> Result<(), Error> {
+	let key = position.to_be_bytes();
+	match record.filter(|record| record.amount == 0) {
+		Some(record) => txn.put(commits, &key, &record.made.to_le_bytes()),
+		None => txn.delete(commits, &key).map(|_| ()),
+	}
+}
+
+/// Which tables the state is in, and which a state that is coming
+/// piece by piece: each by its number. When what was coming is the
+/// state, its tables are the state's, and those that were are of no
+/// state. So are those of what was coming and comes no more. What is
+/// in tables of no state is taken out a little at a time
+/// ([`sweep`]): there may be much of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Tables {
+	state: u32,
+	coming: u32,
+}
+
+impl Tables {
+	/// Those of a store that says nothing of it.
+	const FIRST: Self = Self {
+		state: 0,
+		coming: 1,
+	};
+
+	fn to_bytes(self) -> [u8; 8] {
+		let mut bytes = [0; 8];
+		bytes[..4].copy_from_slice(&self.state.to_le_bytes());
+		bytes[4..].copy_from_slice(&self.coming.to_le_bytes());
+		bytes
+	}
+
+	/// Those that `kept` says, as a store kept it: none, if it is not
+	/// what one keeps.
+	fn from_kept(kept: Option<Vec<u8>>) -> Option<Self> {
+		let Some(bytes) = kept else {
+			return Some(Self::FIRST);
+		};
+		let bytes: &[u8; 8] = bytes.as_slice().try_into().ok()?;
+		let tables = Self {
+			state: u32::from_le_bytes(bytes[..4].try_into().ok()?),
+			coming: u32::from_le_bytes(bytes[4..].try_into().ok()?),
+		};
+		Some(tables).filter(|tables| tables.state < tables.coming)
+	}
+
+	/// Those of the store that `txn` is of.
+	fn of(txn: &Txn) -> Result<Self, Error> {
+		let kept = txn.table(STATE_TABLE)?.get(TABLES_KEY)?;
+		Self::from_kept(kept).ok_or(Code::StoreCorrupt.into())
+	}
+
+	fn save(self, txn: &mut Txn) -> Result<(), Error> {
+		txn.put(STATE_TABLE, TABLES_KEY, &self.to_bytes())
+	}
+
+	/// The number of the table `name`, if it is one of a state.
+	fn number(name: &str) -> Option<u32> {
+		let named = |table: &&str| name.strip_prefix(*table)?.strip_prefix('.');
+		STATE_TABLES.iter().find_map(named)?.parse().ok()
+	}
+}
+
+/// A piece of a state that is coming from other nodes, to be kept
+/// until all of it has come: some of the outputs, with their
+/// positions, and some hashes of the tree, with their levels and
+/// places.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Piece {
+	pub records: Vec<(u64, Record)>,
+	pub nodes: Vec<((u8, u64), Digest)>,
+	/// And some of the names, with their places, and some hashes of
+	/// their tree.
+	pub named: Vec<(u128, name::Record)>,
+	pub naming: Vec<((u8, u128), Digest)>,
+}
+
+/// Takes every key out of the table `name`.
+fn empty(txn: &mut Txn, name: &str) -> Result<(), Error> {
+	for key in keys(txn, name, b"", |_| true)? {
+		txn.delete(name, &key)?;
+	}
+	Ok(())
+}
+
+/// Puts `piece` with what the store has of a state that is coming.
+pub fn save_piece(txn: &mut Txn, piece: &Piece) -> Result<(), Error> {
+	let [outputs, tree, names, named, commits] = state_tables(Tables::of(txn)?.coming);
+	for (position, record) in &piece.records {
+		txn.put(&outputs, &position.to_be_bytes(), &record.to_bytes())?;
+		if record.amount == 0 {
+			save_commitment(txn, &commits, *position, Some(record))?;
+		}
+	}
+	for ((level, place), hash) in &piece.nodes {
+		txn.put(&tree, &node_key(*level, *place), hash)?;
+	}
+	for (place, record) in &piece.named {
+		txn.put(&names, &place.to_be_bytes(), &record.to_bytes())?;
+	}
+	for ((level, place), hash) in &piece.naming {
+		txn.put(&named, &part_key(*level, *place), hash)?;
+	}
+	Ok(())
+}
+
+/// Lets go of what the store has of a state that was coming: what
+/// comes after is kept in other tables, and those are of no state.
+pub fn unstage(txn: &mut Txn) -> Result<(), Error> {
+	let mut tables = Tables::of(txn)?;
+	let mut any = false;
+	for name in state_tables(tables.coming) {
+		any |= !txn.table(&name)?.is_empty();
+	}
+	if any {
+		tables.coming += 1;
+		tables.save(txn)?;
+	}
+	Ok(())
+}
+
+/// Takes out of `store` some of what is in tables of no state, no more
+/// than `most` keys: whether there may be more.
+pub fn sweep(store: &mut Store, most: usize) -> Result<bool, Error> {
+	let names = store.table_names()?;
+	let mut txn = store.begin();
+	let tables = Tables::of(&txn)?;
+	let of_none = |name: &&String| {
+		Tables::number(name).is_some_and(|number| number != tables.state && number != tables.coming)
+	};
+	let mut left = most;
+	for name in names.iter().filter(of_none) {
+		let taken = std::cell::Cell::new(0);
+		let some = keys(&txn, name, b"", |_| {
+			taken.set(taken.get() + 1);
+			taken.get() <= left
+		})?;
+		for key in &some {
+			txn.delete(name, key)?;
+		}
+		left -= some.len();
+		if left == 0 {
+			break;
+		}
+	}
+	if left < most {
+		txn.commit()?;
+	}
+	Ok(left == 0)
+}
+
+const UNDO_TABLE: &str = "undo";
+const STATE_TABLE: &str = "state";
+const AT_KEY: &[u8] = b"at";
+const TABLES_KEY: &[u8] = b"tables";
+
+/// Which block the state that is kept is after: with its height, the
+/// next position, and the height of the block that the node began
+/// from by a proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct At {
+	id: Digest,
+	height: u32,
+	next: u64,
+	begun: u32,
+}
+
+impl At {
+	fn to_bytes(self) -> Vec<u8> {
+		let mut bytes = self.id.to_vec();
+		bytes.extend(self.height.to_le_bytes());
+		bytes.extend(self.next.to_le_bytes());
+		bytes.extend(self.begun.to_le_bytes());
+		bytes
+	}
+
+	fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let bytes: &[u8; 48] = bytes.try_into().ok()?;
+		Some(Self {
+			id: bytes[..32].try_into().ok()?,
+			height: u32::from_le_bytes(bytes[32..36].try_into().ok()?),
+			next: u64::from_le_bytes(bytes[36..44].try_into().ok()?),
+			begun: u32::from_le_bytes(bytes[44..].try_into().ok()?),
+		})
+	}
+}
+
+/// What a part of the tree is kept under: its level, and its place
+/// with the highest byte first, so that the parts of a level are in
+/// the order of their places.
+fn node_key(level: u8, at: u64) -> [u8; 9] {
+	let mut key = [level; 9];
+	key[1..].copy_from_slice(&at.to_be_bytes());
+	key
+}
+
+/// What takes a block back, as it is kept: the block's id, the next
+/// position before it, and each output that it spent, with its
+/// position.
+/// How many bytes what the names had at a place is, as it is kept:
+/// the place (16), whether there was a record (1), and the record,
+/// or as many bytes of nothing.
+const NAMED_BYTES: usize = 17 + name::Record::BYTES;
+
+fn undo_bytes(id: &Digest, taken: &[(u64, Record)], next: u64, named: &Named) -> Vec<u8> {
+	let mut bytes = id.to_vec();
+	bytes.extend(next.to_le_bytes());
+	bytes.extend((taken.len() as u32).to_le_bytes());
+	for (position, record) in taken {
+		bytes.extend(position.to_le_bytes());
+		bytes.extend(record.to_bytes());
+	}
+	for (place, record) in named {
+		bytes.extend(place.to_le_bytes());
+		bytes.push(u8::from(record.is_some()));
+		let record = record.map_or([0; name::Record::BYTES], |record| record.to_bytes());
+		bytes.extend(record);
+	}
+	bytes
+}
+
+fn undo_from(bytes: &[u8]) -> Option<Applied> {
+	let (head, rest) = bytes.split_at_checked(44)?;
+	let each = 8 + Record::BYTES;
+	let count = u32::from_le_bytes(head[40..].try_into().ok()?) as usize;
+	let (taken, named) = rest.split_at_checked(count.checked_mul(each)?)?;
+	if named.len() % NAMED_BYTES != 0 {
+		return None;
+	}
+	let one = |bytes: &[u8]| -> Option<(u64, Record)> {
+		let position = u64::from_le_bytes(bytes[..8].try_into().ok()?);
+		Some((position, Record::from_bytes(&bytes[8..])?))
+	};
+	let had = |bytes: &[u8]| -> Option<(u128, Option<name::Record>)> {
+		let place = u128::from_le_bytes(bytes[..16].try_into().ok()?);
+		match bytes[16] {
+			0 => Some((place, None)).filter(|_| bytes[17..].iter().all(|byte| *byte == 0)),
+			1 => Some((place, Some(name::Record::from_bytes(&bytes[17..])?))),
+			_ => None,
+		}
+	};
+	Some(Applied {
+		id: head[..32].try_into().ok()?,
+		next: u64::from_le_bytes(head[32..40].try_into().ok()?),
+		taken: taken.chunks_exact(each).map(one).collect::<Option<_>>()?,
+		named: named
+			.chunks_exact(NAMED_BYTES)
+			.map(had)
+			.collect::<Option<_>>()?,
+	})
+}
+
+/// The key of a part of the names' tree: its level, and its place.
+fn part_key(level: u8, at: u128) -> [u8; 17] {
+	let mut key = [0; 17];
+	key[0] = level;
+	key[1..].copy_from_slice(&at.to_be_bytes());
+	key
+}
+
+/// Every key of the table `name` from `start` on, while `wanted` says
+/// so of it.
+fn keys(
+	txn: &Txn,
+	name: &str,
+	start: &[u8],
+	wanted: impl Fn(&[u8]) -> bool,
+) -> Result<Vec<Vec<u8>>, Error> {
+	let mut keys = Vec::new();
+	txn.table(name)?.scan(start, &mut |key, _| {
+		let keep = wanted(key);
+		if keep {
+			keys.push(key.to_vec());
+		}
+		keep
+	})?;
+	Ok(keys)
+}
+
+/// Puts in the store what became of the state: so that what the store
+/// has of the state is the state after the block that `change` came
+/// to. It is to be the change after the one that was last put there:
+/// the store's state is after the block that this one is from, or
+/// there is none yet, or this one begins it anew. Otherwise nothing is
+/// written, and the store is told of as not what it should be.
+pub fn save_state(txn: &mut Txn, change: &Change) -> Result<(), Error> {
+	let at = txn.table(STATE_TABLE)?.get(AT_KEY)?;
+	let at = at.map(|bytes| At::from_bytes(&bytes).ok_or(Code::StoreCorrupt));
+	let at = at.transpose()?;
+	let follows = at.is_none_or(|at| at.id == change.from);
+	if !follows && !change.anew {
+		return Err(Code::StoreCorrupt.into());
+	}
+	// Begun anew: what was kept of the state is let go. If the state
+	// after is what came piece by piece, the tables that it came to
+	// are the state's from now, and those that were are of no state.
+	let mut tables = Tables::of(txn)?;
+	if change.anew {
+		empty(txn, UNDO_TABLE)?;
+		match change.staged {
+			true => {
+				tables = Tables {
+					state: tables.coming,
+					coming: tables.coming + 1,
+				};
+				tables.save(txn)?;
+			}
+			false => {
+				for name in state_tables(tables.state) {
+					empty(txn, &name)?;
+				}
+			}
+		}
+	}
+	let [outputs, tree, names, named, commits] = state_tables(tables.state);
+	for (place, record) in &change.named {
+		let key = place.to_be_bytes();
+		match record {
+			Some(record) => txn.put(&names, &key, &record.to_bytes())?,
+			None => {
+				txn.delete(&names, &key)?;
+			}
+		}
+	}
+	for ((level, place), hash) in &change.naming {
+		let key = part_key(*level, *place);
+		match hash {
+			Some(hash) => txn.put(&named, &key, hash)?,
+			None => {
+				txn.delete(&named, &key)?;
+			}
+		}
+	}
+	for (position, record) in &change.records {
+		let key = position.to_be_bytes();
+		match record {
+			Some(record) => txn.put(&outputs, &key, &record.to_bytes())?,
+			None => {
+				txn.delete(&outputs, &key)?;
+			}
+		}
+		save_commitment(txn, &commits, *position, record.as_ref())?;
+	}
+	for ((level, place), hash) in &change.nodes {
+		let key = node_key(*level, *place);
+		match hash {
+			Some(hash) => txn.put(&tree, &key, hash)?,
+			None => {
+				txn.delete(&tree, &key)?;
+			}
+		}
+	}
+	// What takes the block back, if it was applied: or the block after
+	// it taken back, and what did that kept no longer. And nothing of
+	// a block at or under the base.
+	match &change.undo {
+		Some((taken, next, named)) => {
+			let bytes = undo_bytes(&change.to, taken, *next, named);
+			txn.put(UNDO_TABLE, &change.height.to_be_bytes(), &bytes)?;
+		}
+		None if !change.anew => {
+			let after = change.height.saturating_add(1);
+			txn.delete(UNDO_TABLE, &after.to_be_bytes())?;
+		}
+		None => {}
+	}
+	let base = change.base.to_be_bytes();
+	for key in keys(txn, UNDO_TABLE, b"", |key| key <= &base[..])? {
+		txn.delete(UNDO_TABLE, &key)?;
+	}
+	let at = At {
+		id: change.to,
+		height: change.height,
+		next: change.next,
+		begun: change.begun,
+	};
+	txn.put(STATE_TABLE, AT_KEY, &at.to_bytes())
+}
+
+/// What a store has of the state and of the blocks, as one commit
+/// left it: read where it is wanted, and never all of it. A store
+/// that cannot be read is not one that a node goes on with, and
+/// whoever reads from it stops there.
+pub struct Stored {
+	store: Snapshot,
+	/// The tables that the outputs and their tree are in, and the
+	/// names and theirs.
+	tables: [String; 5],
+	/// And those that a state that is coming piece by piece is in.
+	coming: [String; 5],
+}
+
+/// What a store has of a state that is coming piece by piece
+/// ([`save_piece`]), as one commit left it: which is read as the
+/// state is, and is the state once all of it has come and a chain has
+/// begun from it ([`Chain::begin_over`]).
+pub struct Staged(Arc<Stored>);
+
+impl Stored {
+	/// What `store` has, as its last commit left it.
+	pub fn of(store: &Store) -> Arc<Self> {
+		let store = store.reader().snapshot();
+		let kept = store
+			.table(STATE_TABLE)
+			.and_then(|table| table.get(TABLES_KEY));
+		let kept = kept.unwrap_or_else(|err| unread(&err));
+		let tables = Tables::from_kept(kept);
+		let tables = tables.unwrap_or_else(|| unread(&Code::StoreCorrupt.into()));
+		Arc::new(Self {
+			store,
+			tables: state_tables(tables.state),
+			coming: state_tables(tables.coming),
+		})
+	}
+
+	/// What it has of a state that is coming.
+	pub fn staged(self: &Arc<Self>) -> Arc<Staged> {
+		Arc::new(Staged(Arc::clone(self)))
+	}
+
+	/// The value of `key` in the table `name`.
+	fn get(&self, name: &str, key: &[u8]) -> Option<Vec<u8>> {
+		let table = self.store.table(name).unwrap_or_else(|err| unread(&err));
+		table.get(key).unwrap_or_else(|err| unread(&err))
+	}
+
+	/// Gives `visit` each key of the table `name` from `start` on,
+	/// with its value, for as long as it says to go on.
+	fn scan(&self, name: &str, start: &[u8], visit: &mut dyn FnMut(&[u8], &[u8]) -> bool) {
+		let table = self.store.table(name).unwrap_or_else(|err| unread(&err));
+		table.scan(start, visit).unwrap_or_else(|err| unread(&err));
+	}
+
+	/// The output at `position`, in the tables `of`.
+	fn record_in(&self, of: &[String; 5], position: u64) -> Option<Record> {
+		let kept = self.get(&of[0], &position.to_be_bytes())?;
+		Some(Record::from_bytes(&kept).unwrap_or_else(|| unread(&Code::StoreCorrupt.into())))
+	}
+
+	fn node_in(&self, of: &[String; 5], level: usize, place: u64) -> Option<Digest> {
+		let kept = self.get(&of[1], &node_key(level as u8, place))?;
+		Some(
+			kept.try_into()
+				.unwrap_or_else(|_| unread(&Code::StoreCorrupt.into())),
+		)
+	}
+
+	fn records_in(
+		&self,
+		of: &[String; 5],
+		from: u64,
+		until: u64,
+		visit: &mut dyn FnMut(u64, Record),
+	) {
+		self.scan(&of[0], &from.to_be_bytes(), &mut |key, value| {
+			let position = <[u8; 8]>::try_from(key).map(u64::from_be_bytes);
+			match (position, Record::from_bytes(value)) {
+				(Ok(position), Some(_)) if position >= until => false,
+				(Ok(position), Some(record)) => {
+					visit(position, record);
+					true
+				}
+				_ => unread(&Code::StoreCorrupt.into()),
+			}
+		});
+	}
+
+	fn commitments_in(&self, of: &[String; 5], visit: &mut dyn FnMut(u64, u32) -> bool) {
+		self.scan(&of[4], b"", &mut |key, value| {
+			let position = <[u8; 8]>::try_from(key).map(u64::from_be_bytes);
+			let made = <[u8; 4]>::try_from(value).map(u32::from_le_bytes);
+			match (position, made) {
+				(Ok(position), Ok(made)) => visit(position, made),
+				_ => unread(&Code::StoreCorrupt.into()),
+			}
+		});
+	}
+
+	fn nodes_in(&self, of: &[String; 5], visit: &mut dyn FnMut((usize, u64), Digest)) {
+		self.scan(&of[1], b"", &mut |key, value| {
+			let place = key
+				.get(1..)
+				.and_then(|place| <[u8; 8]>::try_from(place).ok());
+			match (key.first(), place, Digest::try_from(value)) {
+				(Some(level), Some(place), Ok(hash)) => {
+					visit((usize::from(*level), u64::from_be_bytes(place)), hash);
+					true
+				}
+				_ => unread(&Code::StoreCorrupt.into()),
+			}
+		});
+	}
+}
+
+/// Stops the thread that could not read the store.
+fn unread(err: &Error) -> ! {
+	panic!("the store could not be read: {}", err)
+}
+
+impl Under for Stored {
+	fn record(&self, position: u64) -> Option<Record> {
+		self.record_in(&self.tables, position)
+	}
+
+	fn node(&self, level: usize, place: u64) -> Option<Digest> {
+		self.node_in(&self.tables, level, place)
+	}
+
+	fn records(&self, from: u64, until: u64, visit: &mut dyn FnMut(u64, Record)) {
+		self.records_in(&self.tables, from, until, visit);
+	}
+
+	fn nodes(&self, visit: &mut dyn FnMut((usize, u64), Digest)) {
+		self.nodes_in(&self.tables, visit);
+	}
+
+	fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool) {
+		self.commitments_in(&self.tables, visit);
+	}
+}
+
+impl Stored {
+	/// The record of the name at `place`, in the tables `of`.
+	fn name_in(&self, of: &[String; 5], place: u128) -> Option<name::Record> {
+		let kept = self.get(&of[2], &place.to_be_bytes())?;
+		let record = name::Record::from_bytes(&kept);
+		Some(record.unwrap_or_else(|| unread(&Code::StoreCorrupt.into())))
+	}
+
+	fn part_in(&self, of: &[String; 5], level: usize, place: u128) -> Option<Digest> {
+		let kept = self.get(&of[3], &part_key(level as u8, place))?;
+		Some(
+			kept.try_into()
+				.unwrap_or_else(|_| unread(&Code::StoreCorrupt.into())),
+		)
+	}
+
+	fn names_in(
+		&self,
+		of: &[String; 5],
+		from: u128,
+		last: u128,
+		visit: &mut dyn FnMut(u128, name::Record),
+	) {
+		self.scan(&of[2], &from.to_be_bytes(), &mut |key, value| {
+			let place = <[u8; 16]>::try_from(key).map(u128::from_be_bytes);
+			match (place, name::Record::from_bytes(value)) {
+				(Ok(place), Some(_)) if place > last => false,
+				(Ok(place), Some(record)) => {
+					visit(place, record);
+					true
+				}
+				_ => unread(&Code::StoreCorrupt.into()),
+			}
+		});
+	}
+}
+
+impl names::Under for Stored {
+	fn record(&self, place: u128) -> Option<name::Record> {
+		self.name_in(&self.tables, place)
+	}
+
+	fn node(&self, level: usize, place: u128) -> Option<Digest> {
+		self.part_in(&self.tables, level, place)
+	}
+
+	fn records(&self, from: u128, last: u128, visit: &mut dyn FnMut(u128, name::Record)) {
+		self.names_in(&self.tables, from, last, visit);
+	}
+}
+
+impl names::Under for Staged {
+	fn record(&self, place: u128) -> Option<name::Record> {
+		self.0.name_in(&self.0.coming, place)
+	}
+
+	fn node(&self, level: usize, place: u128) -> Option<Digest> {
+		self.0.part_in(&self.0.coming, level, place)
+	}
+
+	fn records(&self, from: u128, last: u128, visit: &mut dyn FnMut(u128, name::Record)) {
+		self.0.names_in(&self.0.coming, from, last, visit);
+	}
+}
+
+impl Under for Staged {
+	fn record(&self, position: u64) -> Option<Record> {
+		self.0.record_in(&self.0.coming, position)
+	}
+
+	fn node(&self, level: usize, place: u64) -> Option<Digest> {
+		self.0.node_in(&self.0.coming, level, place)
+	}
+
+	fn records(&self, from: u64, until: u64, visit: &mut dyn FnMut(u64, Record)) {
+		self.0.records_in(&self.0.coming, from, until, visit);
+	}
+
+	fn nodes(&self, visit: &mut dyn FnMut((usize, u64), Digest)) {
+		self.0.nodes_in(&self.0.coming, visit);
+	}
+
+	fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool) {
+		self.0.commitments_in(&self.0.coming, visit);
+	}
+}
+
+impl Blocks for Stored {
+	fn block(&self, id: &Digest) -> Option<Vec<u8>> {
+		self.get(BODIES_TABLE, id)
+	}
+
+	fn has(&self, id: &Digest) -> bool {
+		let table = self.store.table(BODIES_TABLE);
+		let table = table.unwrap_or_else(|err| unread(&err));
+		let length = table.value_len(id).unwrap_or_else(|err| unread(&err));
+		length.is_some()
+	}
+}
+
+/// Which block a state that was kept is after, and what takes back
+/// each of the last blocks that this is kept of, by its height, the
+/// highest last.
+type State = (At, Vec<(u32, Applied)>);
+
+/// What the store has of that, if it has a state.
+fn load_state(store: &Store) -> Result<Option<State>, Error> {
+	let Some(at) = store.table(STATE_TABLE)?.get(AT_KEY)? else {
+		return Ok(None);
+	};
+	let at = At::from_bytes(&at).ok_or(Code::StoreCorrupt)?;
+	let (mut whole, mut undo) = (true, Vec::new());
+	store.table(UNDO_TABLE)?.scan(b"", &mut |key, value| {
+		let height = <[u8; 4]>::try_from(key).map(u32::from_be_bytes);
+		match (height, undo_from(value)) {
+			(Ok(height), Some(applied)) => undo.push((height, applied)),
+			_ => whole = false,
+		}
+		whole
+	})?;
+	if !whole {
+		return Err(Code::StoreCorrupt.into());
+	}
+	Ok(Some((at, undo)))
 }
 
 /// A chain as it was read from a store.
@@ -1011,6 +2159,10 @@ pub struct Loaded {
 	/// The headers whose transactions the store has, and which are not
 	/// transactions, or do not hold: to be taken out of it.
 	pub bad: Vec<Digest>,
+	/// The height of the block that the state was kept after, if the
+	/// store had the state: the blocks up to it were not applied
+	/// again, and those that the store has after it were.
+	pub state: Option<u32>,
 }
 
 /// The chain of `network` that the store has: its beginning alone, if
@@ -1038,49 +2190,58 @@ pub fn load(
 		}
 		true
 	})?;
+	// The chain is over what the store has: the outputs and their
+	// tree, which are read where they are wanted, and the blocks,
+	// which are known to be there and are read when they are wanted.
+	let stored = Stored::of(store);
+	chain.blocks = Some(stored.clone());
 	let bodies = store.table(BODIES_TABLE)?;
-	let mut bad = Vec::new();
-	// The block that the node began from, if it began from a proof:
-	// with the outputs after it, as they were kept.
-	if let Some(base) = store.table(CHAIN_TABLE)?.get(BASE_KEY)? {
-		let split = base.split_at_checked(32);
-		let begun = split.and_then(|(id, outputs)| {
-			let id: Digest = id.try_into().ok()?;
-			let block = bodies.get(&id).ok().flatten()?;
-			chain.take_packed(&id, &block).ok()?;
-			chain.begin_at(&id, Outputs::from_bytes(outputs)?).ok()
-		});
-		if begun.is_none() {
-			strays += 1;
+	for id in &taken {
+		if bodies.value_len(id)?.is_some() {
+			chain.known.get_mut(id).ok_or(Code::Fault)?.kept = true;
 		}
 	}
-	// The lowest first: so that a block is applied after the block
-	// before it, and one that does not hold is found not to by itself.
-	// A block that is taken before the one that it goes on from waits,
-	// and is applied with it: and if it then does not hold, the other
-	// is taken back with it, and would be told of as bad too.
+	// The state, as it was kept: the chain is then at the block that
+	// it is after, with no block applied to come to it.
+	let mut state = None;
+	match load_state(store)? {
+		Some((at, undo)) => {
+			let outputs = Outputs::over(at.next, stored.clone());
+			let state_kept = (outputs, Names::over(stored.clone()));
+			chain
+				.resume(&at, state_kept, undo)
+				.ok_or(Code::StoreCorrupt)?;
+			state = Some(at.height);
+		}
+		None => {
+			chain.outputs = Outputs::over(0, stored.clone());
+			chain.names = Names::over(stored.clone());
+		}
+	}
+	// The blocks that the store has after that one are applied, as
+	// any are: the lowest first, so that a block is applied after the
+	// block before it, and one that does not hold is found not to by
+	// itself.
 	let height = |id: &Digest| chain.header(id).map_or(0, |header| header.height);
-	let mut by_height = taken.clone();
+	let mut by_height: Vec<Digest> = taken.iter().filter(|id| chain.has(id)).copied().collect();
 	by_height.sort_by_key(|id| (height(id), *id));
 	for id in &by_height {
-		let Some(bytes) = bodies.get(id)? else {
-			continue;
-		};
-		if chain.take_packed(id, &bytes).is_err() {
-			bad.push(*id);
-		}
+		// One that does not hold is forgotten, and is among the bad
+		// for that: whichever block it was that was being gone over
+		// to when it was found.
+		let _ = chain.advance(id);
 	}
-	// A block that waited and then did not hold is among the bad too.
-	bad.extend(chain.forgotten());
+	let mut bad = chain.forgotten();
 	bad.sort();
 	bad.dedup();
 	chain.trusting = false;
-	let held = |id: &&Digest| chain.body(id).is_some();
+	let held = |id: &&Digest| chain.has(id);
 	Ok(Loaded {
 		headers: taken.len(),
 		bodies: taken.iter().filter(held).count(),
 		strays,
 		bad,
+		state,
 		chain,
 	})
 }
@@ -1090,16 +2251,20 @@ pub(crate) mod test {
 	use crate::body;
 	use crate::chain::Proofs;
 	use crate::chain::{
-		AHEAD, Block, COIN, Chain, Invalid, Network, UNDO, body_of, forget_body, load, save_base,
-		save_body, save_header, state_of, subsidy,
+		AHEAD, Block, COIN, Chain, Invalid, Network, Piece, Stored, UNDO, body_of, forget_body,
+		load, save_body, save_header, save_piece, save_state, state_of, subsidy, sweep, unstage,
 	};
 	use crate::hash::Digest;
 	use crate::header::Header;
 	use crate::logic::Refused;
-	use crate::outputs::Outputs;
+	use crate::name::{Name, Op, Record};
+	use crate::names::Names;
+	use crate::outputs::{Outputs, Under};
 	use crate::payment::{Input, Output, Transaction, commitment};
+	use crate::policy::{Condition, Policy, Shown, Spend};
 	use crate::signature::Secret;
 	use crate::store::Store;
+	use crate::sync::{named_nodes, named_top};
 	use crate::target::{Schedule, Target, Work};
 	use crate::testing::scratch;
 	use crate::work::{Params, claimed};
@@ -1120,6 +2285,12 @@ pub(crate) mod test {
 		/// Each proof that was made: of a block of which height, and
 		/// with which proof of the block before.
 		pub(crate) made: Mutex<Vec<(u32, Option<Vec<u8>>)>>,
+		/// How many transactions it says that a block is to have, of
+		/// those that it is asked about: nothing, and it does not
+		/// say. And each time that it was asked: of how many, whether
+		/// with one after them, and for how many leaves at the most.
+		pub(crate) room: AtomicUsize,
+		pub(crate) asked: Mutex<Vec<(usize, bool, usize)>>,
 	}
 
 	impl Stamped {
@@ -1128,6 +2299,8 @@ pub(crate) mod test {
 				checks: AtomicUsize::new(0),
 				takes,
 				made: Mutex::new(Vec::new()),
+				room: AtomicUsize::new(0),
+				asked: Mutex::new(Vec::new()),
 			})
 		}
 
@@ -1141,6 +2314,7 @@ pub(crate) mod test {
 		fn make(
 			&self,
 			_: &Outputs,
+			_: &Names,
 			before: &Header,
 			body: &[Transaction],
 			was: Option<&[u8]>,
@@ -1160,6 +2334,37 @@ pub(crate) mod test {
 		) -> bool {
 			self.checks.fetch_add(1, Ordering::Relaxed);
 			self.takes && proof == Self::stamp(before, header.height, body)
+		}
+
+		fn room(
+			&self,
+			_: &Outputs,
+			_: &Names,
+			_: &Header,
+			pooled: &[Transaction],
+			last: Option<&Transaction>,
+			most: usize,
+		) -> Option<usize> {
+			let room = self.room.load(Ordering::Relaxed);
+			let asked = (pooled.len(), last.is_some(), most);
+			self.asked.lock().unwrap().push(asked);
+			Some(room.min(pooled.len())).filter(|_| room > 0)
+		}
+
+		/// One leaf: and a second, of another size, if the block
+		/// has an operation on names, or an input under a policy.
+		fn plan(
+			&self,
+			_: &Outputs,
+			_: &Names,
+			_: &Header,
+			body: &[Transaction],
+		) -> Option<Vec<usize>> {
+			let parted = |transaction: &Transaction| {
+				!transaction.operations.is_empty() || !transaction.policies.is_empty()
+			};
+			let named = body.iter().any(parted);
+			Some([0, 2][..1 + usize::from(named)].to_vec())
 		}
 	}
 
@@ -1202,6 +2407,8 @@ pub(crate) mod test {
 		Transaction {
 			inputs: Vec::new(),
 			outputs: vec![paid(amount, memo)],
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -1224,6 +2431,8 @@ pub(crate) mod test {
 		Transaction {
 			inputs: spent.iter().enumerate().map(input).collect(),
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -1292,11 +2501,14 @@ pub(crate) mod test {
 		);
 		assert_eq!(first.body, body_of(&[0; 32], &[0; 32]));
 		let chain = Chain::new(network);
-		assert_eq!(first.state, state_of(&Outputs::new().root(), &chain.names));
+		assert_eq!(
+			first.state,
+			state_of(&Outputs::new().root(), &chain.names.root())
+		);
 		assert_eq!((chain.best(), chain.height()), (first.id(), 0));
 		assert_eq!((chain.at(0), chain.at(1)), (Some(first.id()), None));
 		assert_eq!(chain.header(&first.id()), Some(&first));
-		assert_eq!(chain.body(&first.id()), Some(&[][..]));
+		assert_eq!(chain.body(&first.id()), Some(Vec::new()));
 		assert_eq!(chain.work(&first.id()), Some(Work::default()));
 		assert_eq!(chain.target_after(&first.id()), Some(Target::of_zeros(3)));
 		assert_eq!(chain.target_after(&[1; 32]), None);
@@ -1355,7 +2567,7 @@ pub(crate) mod test {
 		);
 		assert_eq!(
 			header.state,
-			state_of(&chain.outputs().root(), &chain.names)
+			state_of(&chain.outputs().root(), &chain.names.root())
 		);
 		// Each block is as much work as its target says, on a chain
 		// that is on time: and the chain's work is the sum.
@@ -1538,11 +2750,15 @@ pub(crate) mod test {
 			.unwrap();
 		assert_eq!(
 			other.header.statement,
-			super::reached(&other.header, &{
-				let mut after = chain.outputs().clone();
-				after.apply(3, given, [0; 32], &other.body).unwrap();
-				after
-			})
+			super::reached(
+				&other.header,
+				&{
+					let mut after = chain.outputs().clone();
+					after.apply(3, given, [0; 32], &other.body).unwrap();
+					after
+				},
+				&chain.names.root()
+			)
 			.hash()
 		);
 		other.header.statement[0] ^= 1;
@@ -1676,6 +2892,9 @@ pub(crate) mod test {
 		let empty = load(&store, network(), None, UNDO).unwrap();
 		assert_eq!((empty.headers, empty.bodies, empty.strays), (0, 0, 0));
 		assert_eq!(empty.chain.best(), network().beginning().id());
+		// (A chain that was read has the store to read from, for as
+		// long as there is the chain.)
+		drop(empty);
 
 		let (mut ours, mut theirs) = (Chain::new(network()), Chain::new(network()));
 		let mut blocks = Vec::new();
@@ -1725,22 +2944,25 @@ pub(crate) mod test {
 		txn.put(super::HEADERS_TABLE, b"what", b"is this").unwrap();
 		txn.put(super::HEADERS_TABLE, &[0; 36], &blocks[0].header.to_bytes())
 			.unwrap();
-		// Transactions that are none, and some that are not the
-		// block's: and with the fourth block's not its own, the chain
-		// is as far as the third.
-		txn.put(super::BODIES_TABLE, &other[0].header.id(), b"not a block")
-			.unwrap();
+		// Transactions that are not the block's: with the fourth
+		// block's not its own, the chain is as far as the third. And
+		// what is no block at all, of a header that is not on the way
+		// to the chain: which is not read, and so is not found out,
+		// until it is wanted.
+		let side = other[0].header.id();
+		txn.put(super::BODIES_TABLE, &side, b"not a block").unwrap();
 		save_body(&mut txn, &blocks[3].header.id(), &[reward(given, 5)]).unwrap();
 		txn.commit().unwrap();
 		let loaded = load(&store, network(), None, UNDO).unwrap();
-		assert_eq!((loaded.headers, loaded.bodies, loaded.strays), (6, 3, 2));
-		let mut bad = [blocks[3].header.id(), other[0].header.id()];
-		bad.sort();
+		assert_eq!((loaded.headers, loaded.bodies, loaded.strays), (6, 4, 2));
+		let bad = [blocks[3].header.id()];
 		assert_eq!(loaded.bad, bad);
 		assert_eq!(
 			(loaded.chain.height(), loaded.chain.best()),
 			(3, blocks[2].header.id())
 		);
+		assert!(loaded.chain.has(&side) && loaded.chain.body(&side).is_none());
+		assert_eq!(loaded.chain.block(&side), Some(b"not a block".to_vec()));
 		let elsewhere = Network {
 			named: [1; 32],
 			..network()
@@ -1758,7 +2980,7 @@ pub(crate) mod test {
 		txn.commit().unwrap();
 		let loaded = load(&store, network(), None, UNDO).unwrap();
 		assert!(loaded.bad.is_empty());
-		assert_eq!((loaded.bodies, loaded.chain.height()), (3, 3));
+		assert_eq!((loaded.bodies, loaded.chain.height()), (4, 3));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -1813,7 +3035,7 @@ pub(crate) mod test {
 		let proof_of = |chain: &Chain, block: &Block| {
 			let before = chain.header(&block.header.before).unwrap();
 			stamped
-				.make(chain.outputs(), before, &block.body, None)
+				.make(chain.outputs(), chain.names(), before, &block.body, None)
 				.unwrap()
 		};
 		let own = mined(&ours, vec![reward(given, 1)]);
@@ -1838,7 +3060,7 @@ pub(crate) mod test {
 		// A block is sent and kept with its proof, and taken so.
 		let packed = ours.block(&id).unwrap();
 		assert_eq!(packed, body::pack(&own.body, &proof));
-		assert_eq!(ours.proof(&id), Some(&proof[..]));
+		assert_eq!(ours.proof(&id), Some(proof.clone()));
 		assert_eq!(
 			(ours.proof(&[9; 32]), ours.proof(&ours.at(0).unwrap())),
 			(None, None)
@@ -1939,7 +3161,7 @@ pub(crate) mod test {
 			let id = theirs.take_header(&block.header, due(8)).unwrap();
 			let before = *theirs.header(&block.header.before).unwrap();
 			let proof = stamped
-				.make(theirs.outputs(), &before, &block.body, None)
+				.make(theirs.outputs(), theirs.names(), &before, &block.body, None)
 				.unwrap();
 			assert_eq!(theirs.take_block(&id, block.body.clone(), proof), Ok(true));
 			(block, theirs.snapshot())
@@ -2093,7 +3315,20 @@ pub(crate) mod test {
 		for kept in [fourth, id] {
 			super::save_encoded(&mut txn, &kept, &ours.block(&kept).unwrap()).unwrap();
 		}
-		save_base(&mut txn, &fourth, &snapshots[3]).unwrap();
+		// And the state, as it became when the chain began from the
+		// fourth block and when it took the fifth.
+		let changes = ours.changes();
+		assert_eq!(changes.len(), 2);
+		assert!(changes[0].anew && !changes[1].anew);
+		assert_eq!(
+			(changes[0].to, changes[0].height, changes[0].begun),
+			(fourth, 4, 4)
+		);
+		assert_eq!(changes[0].records.len(), 4);
+		assert_eq!(changes[0].undo, None);
+		for change in &changes {
+			save_state(&mut txn, change).unwrap();
+		}
 		txn.commit().unwrap();
 		stamped.checks.store(0, Ordering::Relaxed);
 		let loaded = load(&store, network(), Some(stamped.clone()), UNDO).unwrap();
@@ -2116,13 +3351,17 @@ pub(crate) mod test {
 		assert_eq!(loaded.chain.begun(), 4);
 		assert_eq!(loaded.chain.outputs().root(), theirs.outputs().root());
 		assert_eq!(stamped.checks.load(Ordering::Relaxed), 0);
-		// A base that is none is passed over: and the blocks after it
-		// then have nothing to go on from.
+		// A node that begins anew from another block has nothing kept
+		// of the state that it had: what is written is all of the
+		// state after that one.
 		let mut txn = store.begin();
-		save_base(&mut txn, &fourth, b"no outputs").unwrap();
-		txn.commit().unwrap();
-		let loaded = load(&store, network(), Some(stamped.clone()), UNDO).unwrap();
-		assert_eq!((loaded.chain.height(), loaded.strays), (0, 1));
+		let mut anew = changes[0].clone();
+		anew.records.truncate(1);
+		anew.nodes.clear();
+		save_state(&mut txn, &anew).unwrap();
+		let rows = |name: &str| super::keys(&txn, name, b"", |_| true).unwrap().len();
+		assert_eq!((rows("outputs.0"), rows("tree.0"), rows("undo")), (1, 0, 0));
+		drop(txn);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -2228,6 +3467,948 @@ pub(crate) mod test {
 		assert_eq!((chain.height(), chain.base()), (8, 8));
 		assert!(chain.snapshot_at(&was).is_some());
 		assert!(chain.snapshot_at(&chain.at(7).unwrap()).is_none());
+	}
+
+	#[test]
+	fn chain_state() {
+		// What becomes of the state is kept as the chain goes: and a
+		// chain is read at the block that the state is after, with no
+		// block applied again. It goes on from there, and back.
+		let given = 1500 * COIN;
+		let (mut store, dir) = store("chain_state");
+		let mut ours = Chain::new(network());
+		let mut blocks = Vec::new();
+		for memo in 1..=3 {
+			blocks.push(mined(&ours, vec![reward(given, memo)]));
+			assert_eq!(taken(&mut ours, &blocks[memo as usize - 1]), Ok(true));
+		}
+		let spend = spending(&[(1, given)], vec![paid(given, 9)], 0);
+		blocks.push(mined(&ours, vec![spend, reward(given, 4)]));
+		assert_eq!(taken(&mut ours, &blocks[3]), Ok(true));
+		// A change for each block: from the block before to it, with
+		// the outputs that are others than they were, each part of the
+		// tree on the way up from one, and what takes the block back.
+		let changes = ours.changes();
+		assert_eq!(changes.len(), 4);
+		assert!(ours.changes().is_empty());
+		assert_eq!(changes[0].from, network().beginning().id());
+		let last = &changes[3];
+		let ends = (blocks[2].header.id(), blocks[3].header.id());
+		assert_eq!((last.from, last.to, last.height), (ends.0, ends.1, 4));
+		assert_eq!(
+			(last.next, last.anew, last.begun, last.base),
+			(5, false, 0, 0)
+		);
+		assert!(last.records.contains(&(1, None)));
+		let made: Vec<u64> = last
+			.records
+			.iter()
+			.filter(|(_, record)| record.is_some())
+			.map(|(position, _)| *position)
+			.collect();
+		assert_eq!(made, [3, 4]);
+		assert_eq!(last.records[1].1, ours.outputs().record(3));
+		let undo = last.undo.as_ref().unwrap();
+		assert_eq!((undo.0.len(), undo.0[0].0, undo.1), (1, 1, 3));
+		assert!(last.nodes.contains(&((41, 0), Some(ours.outputs().root()))));
+		assert!(last.nodes.contains(&((0, 1), None)));
+		assert_eq!(
+			last.nodes
+				.iter()
+				.filter(|((level, _), _)| *level == 0)
+				.count(),
+			3
+		);
+
+		// Kept, with the headers and no block: and read.
+		let mut txn = store.begin();
+		for block in &blocks {
+			save_header(&mut txn, &block.header).unwrap();
+		}
+		for change in &changes {
+			save_state(&mut txn, change).unwrap();
+		}
+		// A change that is not the one after what is kept is not
+		// written.
+		assert!(save_state(&mut txn, &changes[1]).is_err());
+		txn.commit().unwrap();
+		let same = |read: &Chain, ours: &Chain| {
+			assert_eq!((read.height(), read.best()), (ours.height(), ours.best()));
+			let (had, have) = (read.outputs(), ours.outputs());
+			assert_eq!((had.root(), had.next()), (have.root(), have.next()));
+			for position in 0..have.next() + 1 {
+				assert_eq!(had.record(position), have.record(position));
+				assert_eq!(had.beside(position), have.beside(position));
+			}
+			assert_eq!(had.nodes(), have.nodes());
+		};
+		let loaded = load(&store, network(), None, UNDO).unwrap();
+		assert_eq!((loaded.headers, loaded.bodies, loaded.strays), (4, 0, 0));
+		assert_eq!(loaded.state, Some(4));
+		let mut read = loaded.chain;
+		same(&read, &ours);
+		assert_eq!((read.base(), read.begun()), (0, 0));
+		assert!(read.changes().is_empty());
+		// One that keeps what takes back fewer blocks goes back no
+		// further than those.
+		let short = load(&store, network(), None, 3).unwrap().chain;
+		same(&short, &ours);
+		assert_eq!(short.base(), 1);
+
+		// It goes on from there.
+		let fifth = mined(&read, vec![reward(given, 5)]);
+		assert_eq!(taken(&mut read, &fifth), Ok(true));
+		assert_eq!(taken(&mut ours, &fifth), Ok(true));
+		same(&read, &ours);
+		// And back: to a branch of more work that parted after the
+		// second block, by taking back three that were applied before
+		// the chain was read.
+		let mut other = Chain::new(network());
+		for block in &blocks[..2] {
+			assert_eq!(taken(&mut other, block), Ok(true));
+		}
+		let mut branch = Vec::new();
+		for memo in 60..64 {
+			branch.push(mined(&other, vec![reward(given, memo)]));
+			assert_eq!(taken(&mut other, &branch[memo as usize - 60]), Ok(true));
+		}
+		for (at, block) in branch.iter().enumerate() {
+			let id = read.take_header(&block.header, due(8)).unwrap();
+			assert_eq!(read.take_body(&id, block.body.clone()), Ok(at == 3));
+		}
+		same(&read, &other);
+		// Three blocks taken back, each a change with nothing to take
+		// it back by, and four applied: after the one that went on.
+		let changes = read.changes();
+		assert_eq!(changes.len(), 1 + 3 + 4);
+		let backs: Vec<bool> = changes.iter().map(|change| change.undo.is_none()).collect();
+		assert_eq!(backs, [false, true, true, true, false, false, false, false]);
+		assert_eq!(
+			(changes[3].to, changes[3].height),
+			(blocks[1].header.id(), 2)
+		);
+		// Kept in their turn, and read: the chain is the other.
+		let mut txn = store.begin();
+		for block in branch.iter().chain([&fifth]) {
+			save_header(&mut txn, &block.header).unwrap();
+		}
+		for change in &changes {
+			save_state(&mut txn, change).unwrap();
+		}
+		txn.commit().unwrap();
+		let again = load(&store, network(), None, UNDO).unwrap().chain;
+		same(&again, &other);
+		// What takes back the blocks that it has is what is kept: the
+		// six of this chain, and none of the one that was left.
+		let txn = store.begin();
+		let kept = super::keys(&txn, "undo", b"", |_| true).unwrap();
+		let heights: Vec<Vec<u8>> = (1u32..=6)
+			.map(|height| height.to_be_bytes().to_vec())
+			.collect();
+		assert_eq!(kept, heights);
+		assert_eq!(
+			super::keys(&txn, "outputs.0", b"", |_| true).unwrap().len(),
+			6
+		);
+		drop(txn);
+
+		// A state that is not the state after its block is none: the
+		// store is not as it was left, and no chain is read from it.
+		let mut txn = store.begin();
+		txn.put("state", b"at", b"no state").unwrap();
+		txn.commit().unwrap();
+		assert!(load(&store, network(), None, UNDO).is_err());
+		let mut txn = store.begin();
+		let mut at = super::At {
+			id: other.best(),
+			height: 6,
+			next: 9,
+			begun: 0,
+		};
+		txn.put("state", b"at", &at.to_bytes()).unwrap();
+		txn.commit().unwrap();
+		assert!(load(&store, network(), None, UNDO).is_err());
+		at.next = other.outputs().next();
+		at.id = blocks[3].header.id();
+		let mut txn = store.begin();
+		txn.put("state", b"at", &at.to_bytes()).unwrap();
+		txn.commit().unwrap();
+		assert!(load(&store, network(), None, UNDO).is_err());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn chain_staged() {
+		// Outputs that come piece by piece are kept beside the state
+		// that a node has, and are the state when it begins from them:
+		// with none of them in mind.
+		let given = 1500 * COIN;
+		let (mut store, dir) = store("chain_staged");
+		let stamped = Stamped::new(true);
+		let proven = || Chain::new(network()).proven_by(stamped.clone());
+		let mut theirs = proven();
+		let mut blocks = Vec::new();
+		let grow = |theirs: &mut Chain, transactions: Vec<Transaction>| {
+			let block = mined(theirs, transactions);
+			let id = theirs.take_header(&block.header, due(12)).unwrap();
+			let before = *theirs.header(&block.header.before).unwrap();
+			let proof = stamped
+				.make(theirs.outputs(), theirs.names(), &before, &block.body, None)
+				.unwrap();
+			assert_eq!(theirs.take_block(&id, block.body.clone(), proof), Ok(true));
+			(block, theirs.outputs().clone())
+		};
+		let mut after = Vec::new();
+		for memo in 1..=3 {
+			let (block, outputs) = grow(&mut theirs, vec![reward(given, memo)]);
+			blocks.push(block);
+			after.push(outputs);
+		}
+		let spend = spending(&[(1, given)], vec![paid(given, 9)], 0);
+		for transactions in [vec![spend, reward(given, 4)], vec![reward(given, 5)]] {
+			let (block, outputs) = grow(&mut theirs, transactions);
+			blocks.push(block);
+			after.push(outputs);
+		}
+		// The outputs after each block that the chain can go back to
+		// are in view: as they were then.
+		let id = |at: usize| blocks[at].header.id();
+		for (at, outputs) in after.iter().enumerate() {
+			let (view, names) = theirs.view_at(&id(at)).unwrap();
+			assert_eq!((view.root(), view.next()), (outputs.root(), outputs.next()));
+			assert_eq!(view.records(), outputs.records());
+			assert_eq!(view.nodes(), outputs.nodes());
+			// And the block's header states them, and no others: with
+			// no names, as there are none.
+			let none = names.root();
+			assert_eq!(none, Names::new().root());
+			assert!(theirs.states(&id(at), view.next(), &view.root(), &none));
+			assert!(!theirs.states(&id(at), view.next() + 1, &view.root(), &none));
+			assert!(!theirs.states(&id(at), view.next(), &[9; 32], &none));
+			assert!(!theirs.states(&id(at), view.next(), &view.root(), &[9; 32]));
+			let other = (at + 1) % blocks.len();
+			assert!(!theirs.states(&id(other), view.next(), &view.root(), &none));
+		}
+		assert!(theirs.view_at(&[9; 32]).is_none());
+		let none = Names::new().root();
+		assert!(!theirs.states(&[9; 32], 0, &Outputs::new().root(), &none));
+		let (first, _) = theirs.view_at(&theirs.at(0).unwrap()).unwrap();
+		assert_eq!((first.next(), first.root()), (0, Outputs::new().root()));
+		let mut short = proven();
+		for block in &blocks {
+			let id = short.take_header(&block.header, due(12)).unwrap();
+			short.take_packed(&id, &theirs.block(&id).unwrap()).unwrap();
+		}
+		short.keep_undo(2);
+		assert!(short.view_at(&id(1)).is_none() && short.view_at(&id(2)).is_some());
+
+		// A node with a store, that knows the headers: what comes of
+		// the outputs after the fourth block is kept, some at a time.
+		let mut ours = proven();
+		let mut txn = store.begin();
+		for block in &blocks {
+			ours.take_header(&block.header, due(12)).unwrap();
+			save_header(&mut txn, &block.header).unwrap();
+		}
+		txn.commit().unwrap();
+		let (third, fourth) = (&after[2], &after[3]);
+		let narrow = |((level, place), hash): ((usize, u64), Digest)| ((level as u8, place), hash);
+		let pieces = |outputs: &Outputs| {
+			let (records, nodes) = (outputs.records(), outputs.nodes());
+			let nodes: Vec<_> = nodes.into_iter().map(narrow).collect();
+			let (some, rest) = nodes.split_at(nodes.len() / 2);
+			let first = Piece {
+				nodes: some.to_vec(),
+				..Piece::default()
+			};
+			let second = Piece {
+				records,
+				nodes: rest.to_vec(),
+				..Piece::default()
+			};
+			[first, second]
+		};
+		let stage = |store: &mut Store, outputs: &Outputs| {
+			for piece in pieces(outputs) {
+				let mut txn = store.begin();
+				save_piece(&mut txn, &piece).unwrap();
+				txn.commit().unwrap();
+			}
+			Stored::of(store)
+		};
+		let stored = stage(&mut store, third);
+		let over = Outputs::over(third.next(), stored.staged());
+		assert_eq!(
+			(over.root(), over.records()),
+			(third.root(), third.records())
+		);
+		// The state that the node has is not that: it has none.
+		assert_eq!((stored.record(0), stored.node(0, 0)), (None, None));
+		// They are not the outputs after the fourth block, and the
+		// chain begins from nothing of them: they are let go, and
+		// others kept.
+		let packed = theirs.block(&id(3)).unwrap();
+		assert_eq!(ours.take_packed(&id(3), &packed), Ok(false));
+		assert_eq!(
+			ours.begin_over(&id(3), (over, Names::new())),
+			Err(Invalid::Statement)
+		);
+		assert!(ours.fresh() && ours.changes().is_empty());
+		drop(stored);
+		let mut txn = store.begin();
+		unstage(&mut txn).unwrap();
+		txn.commit().unwrap();
+		let staged = Stored::of(&store).staged();
+		assert_eq!((staged.record(0), staged.node(0, 0)), (None, None));
+		drop(staged);
+		let stored = stage(&mut store, fourth);
+		let over = Outputs::over(fourth.next(), stored.staged());
+		assert_eq!(over.in_mind(), 0);
+		assert_eq!(ours.begin_over(&id(3), (over, Names::new())), Ok(()));
+		assert_eq!((ours.height(), ours.base(), ours.best()), (4, 4, id(3)));
+		assert_eq!(ours.outputs().root(), fourth.root());
+		assert_eq!(ours.in_mind().0, 0);
+		// What is to be kept says only that they are the state now.
+		let changes = ours.changes();
+		assert_eq!(changes.len(), 1);
+		let change = &changes[0];
+		assert!(change.anew && change.staged && change.undo.is_none());
+		assert!(change.records.is_empty() && change.nodes.is_empty());
+		assert_eq!((change.to, change.height, change.next), (id(3), 4, 5));
+		drop(stored);
+		let mut txn = store.begin();
+		save_state(&mut txn, change).unwrap();
+		txn.commit().unwrap();
+		let stored = Stored::of(&store);
+		assert_eq!(stored.record(0), fourth.record(0));
+		assert_eq!((stored.record(1), stored.record(5)), (None, None));
+		assert_eq!(stored.node(41, 0), Some(fourth.root()));
+		let staged = stored.staged();
+		assert_eq!((staged.record(0), staged.node(41, 0)), (None, None));
+		drop(staged);
+		ours.rebase((stored.clone(), stored.clone()), stored.clone(), change.seq);
+		assert_eq!(ours.in_mind().0, 0);
+		assert_eq!(ours.outputs().records(), fourth.records());
+		// It goes on from there, and is read from the store as it was
+		// left: begun from that block.
+		let packed = theirs.block(&id(4)).unwrap();
+		assert_eq!(ours.take_packed(&id(4), &packed), Ok(true));
+		let mut seq = 0;
+		drop(stored);
+		let stored = kept(&mut store, &mut ours, &[&blocks[3], &blocks[4]], &mut seq);
+		assert_eq!(stored.record(6), after[4].record(6));
+		drop(stored);
+		let read = load(&store, network(), Some(stamped.clone()), UNDO).unwrap();
+		assert_eq!(read.state, Some(5));
+		let read = read.chain;
+		assert_eq!((read.height(), read.base(), read.begun()), (5, 4, 4));
+		assert_eq!(read.outputs().root(), theirs.outputs().root());
+		assert_eq!(read.outputs().records(), theirs.outputs().records());
+		assert_eq!(read.in_mind().0, 0);
+		drop(read);
+		// A state that comes after is kept beside that one in its
+		// turn: and when it is the state, the one before is of no
+		// state.
+		let rows = |txn: &crate::store::Txn, name: &str| {
+			super::keys(txn, name, b"", |_| true).unwrap().len()
+		};
+		let mut txn = store.begin();
+		// (The first that came, and was let go, is still there.)
+		assert_eq!((rows(&txn, "outputs.0"), rows(&txn, "outputs.1")), (0, 3));
+		assert_eq!((rows(&txn, "outputs.2"), rows(&txn, "outputs.3")), (5, 0));
+		assert_eq!(rows(&txn, "undo"), 1);
+		for piece in pieces(fourth) {
+			save_piece(&mut txn, &piece).unwrap();
+		}
+		assert_eq!((rows(&txn, "outputs.2"), rows(&txn, "outputs.3")), (5, 4));
+		let mut anew = change.clone();
+		anew.from = id(4);
+		save_state(&mut txn, &anew).unwrap();
+		assert_eq!((rows(&txn, "outputs.2"), rows(&txn, "outputs.3")), (5, 4));
+		assert_eq!(rows(&txn, "undo"), 0);
+		// And what was coming and comes no more is of none: what
+		// comes after is kept apart from it.
+		save_piece(&mut txn, &pieces(&after[4])[1]).unwrap();
+		assert_eq!(rows(&txn, "outputs.4"), 5);
+		unstage(&mut txn).unwrap();
+		unstage(&mut txn).unwrap();
+		save_piece(&mut txn, &pieces(third)[1]).unwrap();
+		assert_eq!((rows(&txn, "outputs.4"), rows(&txn, "outputs.5")), (5, 3));
+		assert_eq!(rows(&txn, "outputs.6"), 0);
+		txn.commit().unwrap();
+		let stored = Stored::of(&store);
+		let mut records = Vec::new();
+		stored.records(0, u64::MAX, &mut |position, record| {
+			records.push((position, record))
+		});
+		assert_eq!(records, fourth.records());
+		assert_eq!(stored.staged().record(1), third.record(1));
+		assert_eq!((stored.record(1), fourth.record(1)), (None, None));
+		drop(stored);
+		// What is in tables of no state is taken out, some at a time:
+		// and nothing of the state, or of what is coming.
+		let before = |store: &mut Store| {
+			let txn = store.begin();
+			let all = [
+				"outputs.1",
+				"tree.1",
+				"outputs.2",
+				"tree.2",
+				"outputs.4",
+				"tree.4",
+			];
+			let left: usize = all.iter().map(|name| rows(&txn, name)).sum();
+			let kept = ["outputs.3", "tree.3", "outputs.5", "tree.5"];
+			let kept: Vec<usize> = kept.iter().map(|name| rows(&txn, name)).collect();
+			(left, kept)
+		};
+		let (all, kept) = before(&mut store);
+		assert!(all > 2 * 42 && kept[0] == 4 && kept[2] == 3);
+		assert!(sweep(&mut store, 10).unwrap());
+		assert_eq!(before(&mut store), (all - 10, kept.clone()));
+		assert!(sweep(&mut store, all - 10).unwrap());
+		assert_eq!(before(&mut store), (0, kept.clone()));
+		assert!(!sweep(&mut store, 10).unwrap());
+		assert_eq!(before(&mut store), (0, kept));
+		// And the store is read as it was left.
+		let read = load(&store, network(), Some(stamped.clone()), UNDO).unwrap();
+		assert_eq!((read.chain.height(), read.chain.begun()), (5, 4));
+		assert_eq!(read.chain.outputs().root(), theirs.outputs().root());
+		drop(read);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn chain_policies() {
+		// An output under a policy through a chain that has no
+		// proofs: made in one block, spent in the next by showing a
+		// leaf of the policy, kept as bytes and read back, and there
+		// again when the block that spent it is taken back.
+		let given = 1500 * COIN;
+		let policy = Policy(vec![vec![Condition::Signed {
+			by: 1,
+			keys: vec![key().public().hash()],
+		}]]);
+		let under = Output {
+			key: policy.root(),
+			amount: given,
+			memo: [1; 20],
+		};
+		let made = Transaction {
+			outputs: vec![under],
+			..Transaction::default()
+		};
+		let mut chain = Chain::new(network());
+		let first = mined(&chain, vec![made]);
+		assert_eq!(taken(&mut chain, &first), Ok(true));
+		let mut spent = Transaction {
+			outputs: vec![paid(given, 2)],
+			policies: vec![Spend::of(&policy, 0, given, 0).unwrap()],
+			covered: 1,
+			..Transaction::default()
+		};
+		let signer = Some((key().public(), key().sign(0, &spent.id())));
+		spent.policies[0].shown = vec![Shown::Signers(vec![signer])];
+		let block = mined(&chain, vec![spent.clone(), reward(given, 3)]);
+		assert_eq!(taken(&mut chain, &block), Ok(true));
+		assert_eq!(chain.outputs().record(0), None);
+		assert_eq!(chain.outputs().next(), 3);
+		// The body as it is kept: with the input, and what it shows.
+		let id = block.header.id();
+		assert_eq!(chain.body(&id).unwrap()[0], spent);
+		assert_eq!(
+			body::decode(&body::encode(&block.body)),
+			Some(block.body.clone())
+		);
+		// What takes the block back has the output that it spent.
+		let changes = chain.changes();
+		let undo = changes[1].undo.as_ref().unwrap();
+		assert_eq!(undo.0.len(), 1);
+		assert_eq!(undo.0[0].0, 0);
+		// One whose signer did not sign is no block.
+		let mut forged = spent.clone();
+		let other = Some((key().public(), key().sign(1, &[9; 32])));
+		forged.policies[0].shown = vec![Shown::Signers(vec![other])];
+		let mut wrong = Chain::new(network());
+		assert_eq!(taken(&mut wrong, &first), Ok(true));
+		assert!(
+			wrong
+				.build(vec![forged, reward(given, 3)], due(2), [0; 32])
+				.is_err()
+		);
+		// A branch of more work, which parts after the first block:
+		// the chain goes over to it, and the output is there again.
+		let mut other = Chain::new(network());
+		assert_eq!(taken(&mut other, &first), Ok(true));
+		for tag in 20..22 {
+			let block = mined(&other, vec![reward(given, tag)]);
+			assert_eq!(taken(&mut other, &block), Ok(true));
+			let _ = taken(&mut chain, &block);
+		}
+		assert_eq!(chain.best(), other.best());
+		assert_eq!(chain.outputs().root(), other.outputs().root());
+		let again = chain.outputs().record(0).unwrap();
+		assert_eq!(again.commitment, commitment(&policy.root(), given));
+	}
+
+	#[test]
+	fn chain_named() {
+		// A name through a chain: committed to in one block, revealed
+		// in the next, and handed on in a third. The names are of the
+		// state that a header names; they are kept in a store, and
+		// read from it; and they are taken back with a block.
+		let given = 1500 * COIN;
+		let (mut store, dir) = store("chain_named");
+		let owner = key().public();
+		let alice = Record {
+			name: Name::new("alice").unwrap(),
+			owner: owner.hash(),
+			value: [3; 32],
+			memo: [4; 32],
+		};
+		let later = Record {
+			owner: [9; 32],
+			..alice
+		};
+		let (salt, memo) = ([8; 32], [6; 20]);
+		let with = |operations: Vec<Op>, tag: u8| Transaction {
+			inputs: Vec::new(),
+			outputs: vec![paid(given, tag)],
+			operations,
+			..Transaction::default()
+		};
+		let operations = [
+			vec![Op::Commit {
+				commit: alice.commit(&salt),
+				memo,
+			}],
+			vec![Op::Reveal {
+				record: alice,
+				salt,
+				position: 1,
+			}],
+			vec![Op::Update {
+				record: later,
+				key: owner,
+				signature: key().sign(0, &later.to_sign()),
+			}],
+		];
+		let mut chain = Chain::new(network());
+		let mut blocks = Vec::new();
+		let none = Names::new().root();
+		for (at, operations) in operations.into_iter().enumerate() {
+			let block = mined(&chain, vec![with(operations, at as u8 + 1)]);
+			assert_eq!(taken(&mut chain, &block), Ok(true));
+			// The header names the state: the outputs, and the names.
+			let state = state_of(&chain.outputs().root(), &chain.names().root());
+			assert_eq!(block.header.state, state);
+			let reach = super::reached(&block.header, chain.outputs(), &chain.names().root());
+			assert_eq!(block.header.statement, reach.hash());
+			assert_eq!(chain.names().root() == none, at == 0);
+			blocks.push(block);
+		}
+		assert_eq!(chain.names().record(&alice.name), Some(later));
+		assert_eq!(
+			(chain.outputs().record(1), chain.outputs().next()),
+			(None, 4)
+		);
+		// What became of the state, a block at a time: the names that
+		// are other than they were, each hash of their tree on the way
+		// up, and what the names had before, to take the block back.
+		let changes = chain.changes();
+		let place = alice.name.place();
+		assert_eq!(changes.len(), 3);
+		assert!(changes[0].named.is_empty() && changes[0].naming.is_empty());
+		assert_eq!(changes[1].named, [(place, Some(alice))]);
+		assert_eq!(changes[2].named, [(place, Some(later))]);
+		assert_eq!(changes[1].naming.len(), 129);
+		assert_eq!(changes[2].naming[0], ((0, place), Some(later.hash())));
+		assert_eq!(
+			changes[2].naming[128],
+			((128, 0), Some(chain.names().root()))
+		);
+		let had = |change: &super::Change| change.undo.as_ref().map(|undo| undo.2.clone());
+		assert_eq!(had(&changes[0]), Some(Vec::new()));
+		assert_eq!(had(&changes[1]), Some(vec![(place, None)]));
+		assert_eq!(had(&changes[2]), Some(vec![(place, Some(alice))]));
+		// The reveal's commitment is among what the block spent.
+		assert_eq!(changes[1].undo.as_ref().unwrap().0.len(), 1);
+
+		// Kept, the chain is over the store, with no name in mind: and
+		// one that is read from the store has them.
+		let commitments = |store: &Store| {
+			let (stored, mut all) = (Stored::of(store), Vec::new());
+			stored.commitments(&mut |position, made| {
+				all.push((position, made));
+				true
+			});
+			all
+		};
+		let mut txn = store.begin();
+		for block in &blocks {
+			save_header(&mut txn, &block.header).unwrap();
+			save_body(&mut txn, &block.header.id(), &block.body).unwrap();
+		}
+		// Which outputs are commitments to names is kept with them:
+		// the one that the first block made, until it was revealed.
+		save_state(&mut txn, &changes[0]).unwrap();
+		txn.commit().unwrap();
+		assert_eq!(commitments(&store), [(1, 1)]);
+		let mut txn = store.begin();
+		for change in &changes[1..] {
+			save_state(&mut txn, change).unwrap();
+		}
+		txn.commit().unwrap();
+		assert_eq!(commitments(&store), []);
+		let stored = Stored::of(&store);
+		assert!(chain.in_mind().0 > 129);
+		chain.rebase((stored.clone(), stored.clone()), stored.clone(), 3);
+		assert_eq!(chain.in_mind(), (0, 0));
+		assert_eq!(chain.names().record(&alice.name), Some(later));
+		assert_eq!(chain.names().beside(place).len(), 128);
+		// They are read from the store in the order of their places.
+		assert_eq!(chain.names().range(0, u128::MAX), [(place, later)]);
+		assert_eq!(chain.names().range(0, place - 1), []);
+		assert_eq!(chain.names().range(place + 1, u128::MAX), []);
+		drop(stored);
+		// Names that come piece by piece are kept beside those, and
+		// are read as names are: the state that the store has is as
+		// it was.
+		let mut coming = Names::new();
+		let bob = Record {
+			name: Name::new("bob").unwrap(),
+			..alice
+		};
+		coming.put(alice);
+		coming.put(bob);
+		let all = coming.range(0, u128::MAX);
+		let whole = ((128, 0), coming.root());
+		let top = Piece {
+			naming: named_top(&[whole]).1,
+			..Piece::default()
+		};
+		let output = |amount: u64| crate::outputs::Record {
+			commitment: [1; 32],
+			memo: [0; 20],
+			amount,
+			made: 3,
+		};
+		let piece = Piece {
+			records: vec![(7, output(0)), (8, output(5))],
+			naming: named_nodes(whole.0, &all).1,
+			named: all.clone(),
+			..Piece::default()
+		};
+		for piece in [&top, &piece] {
+			let mut txn = store.begin();
+			save_piece(&mut txn, piece).unwrap();
+			txn.commit().unwrap();
+		}
+		let stored = Stored::of(&store);
+		let over = Names::over(stored.staged());
+		assert_eq!((over.root(), over.in_mind()), (coming.root(), 0));
+		assert_eq!(over.range(0, u128::MAX), all);
+		for (place, record) in &all {
+			assert_eq!(over.record(&record.name), Some(*record));
+			assert_eq!(over.beside(*place), coming.beside(*place));
+		}
+		assert_eq!(Names::over(stored.clone()).root(), chain.names().root());
+		// And of the outputs that came, which are commitments.
+		let mut coming = Vec::new();
+		stored.staged().commitments(&mut |position, made| {
+			coming.push((position, made));
+			true
+		});
+		assert_eq!((coming, commitments(&store)), (vec![(7, 3)], Vec::new()));
+		drop((over, stored));
+		let mut txn = store.begin();
+		unstage(&mut txn).unwrap();
+		txn.commit().unwrap();
+		let read = load(&store, network(), None, UNDO).unwrap();
+		assert_eq!((read.state, read.bad.len()), (Some(3), 0));
+		let mut read = read.chain;
+		assert_eq!(read.names().root(), chain.names().root());
+		assert_eq!(read.names().record(&alice.name), Some(later));
+		assert_eq!(read.in_mind().0, 0);
+		// The body, as it was kept: with its operation.
+		let body = read.body(&blocks[2].header.id()).unwrap();
+		assert_eq!(body, blocks[2].body);
+
+		// A branch of more work, which parts after the first block and
+		// has nothing of the name: the chain goes over to it, and the
+		// name is not registered. Its commitment is there again.
+		let mut other = Chain::new(network());
+		assert_eq!(taken(&mut other, &blocks[0]), Ok(true));
+		let mut branch = Vec::new();
+		for tag in 20..23 {
+			let block = mined(&other, vec![reward(given, tag)]);
+			assert_eq!(taken(&mut other, &block), Ok(true));
+			branch.push(block);
+		}
+		for (at, block) in branch.iter().enumerate() {
+			assert_eq!(taken(&mut read, block), Ok(at == 2));
+		}
+		assert_eq!(read.best(), other.best());
+		assert_eq!(
+			(read.names().root(), read.names().record(&alice.name)),
+			(none, None)
+		);
+		assert_eq!(read.outputs().root(), other.outputs().root());
+		assert!(read.outputs().record(1).is_some());
+		// Kept so: two blocks taken back and three applied, each a
+		// change, the names with them.
+		let changes = read.changes();
+		assert_eq!(changes.len(), 5);
+		assert_eq!(changes[0].named, [(place, Some(alice))]);
+		assert_eq!(changes[1].named, [(place, None)]);
+		assert!(changes[2..].iter().all(|change| change.named.is_empty()));
+		let mut txn = store.begin();
+		for block in &branch {
+			save_header(&mut txn, &block.header).unwrap();
+			save_body(&mut txn, &block.header.id(), &block.body).unwrap();
+		}
+		for change in &changes {
+			save_state(&mut txn, change).unwrap();
+		}
+		txn.commit().unwrap();
+		assert_eq!(commitments(&store), [(1, 1)]);
+		drop(read);
+		let mut again = load(&store, network(), None, UNDO).unwrap().chain;
+		assert_eq!((again.best(), again.names().root()), (other.best(), none));
+		assert_eq!(again.names().record(&alice.name), None);
+		// And the name is revealed on this branch, its commitment
+		// being that branch's too, and in its time.
+		let reveal = Op::Reveal {
+			record: alice,
+			salt,
+			position: 1,
+		};
+		let block = mined(&again, vec![with(vec![reveal], 30)]);
+		assert_eq!(taken(&mut again, &block), Ok(true));
+		assert_eq!(again.names().record(&alice.name), Some(alice));
+		// A block whose header names another state than its
+		// operations leave is not one: and leaves the names as they
+		// were.
+		let update = Op::Update {
+			record: later,
+			key: owner,
+			signature: key().sign(0, &later.to_sign()),
+		};
+		let mut wrong = mined(&again, vec![with(vec![update], 31)]);
+		wrong.header.state = state_of(&again.outputs().root(), &none);
+		assert!(again.mine(&mut wrong.header, 0, 10_000));
+		assert_eq!(taken(&mut again, &wrong), Err(Invalid::State));
+		assert_eq!(again.names().record(&alice.name), Some(alice));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// Puts in `store` the headers of `blocks`, what `chain` has of
+	/// their blocks, and what became of its state since this was last
+	/// done: and gives the store as it then is, with the number of the
+	/// last change that it has, which `seq` is left as.
+	fn kept(store: &mut Store, chain: &mut Chain, blocks: &[&Block], seq: &mut u64) -> Arc<Stored> {
+		let mut txn = store.begin();
+		for block in blocks {
+			let id = block.header.id();
+			save_header(&mut txn, &block.header).unwrap();
+			if let Some(bytes) = chain.block(&id) {
+				super::save_encoded(&mut txn, &id, &bytes).unwrap();
+			}
+		}
+		for change in chain.changes() {
+			save_state(&mut txn, &change).unwrap();
+			*seq = change.seq;
+		}
+		txn.commit().unwrap();
+		Stored::of(store)
+	}
+
+	#[test]
+	fn chain_over() {
+		// A chain over a store has in mind what the store has not yet,
+		// and no more: the outputs, the hashes of their tree and the
+		// blocks are read from the store when they are wanted.
+		let given = 1500 * COIN;
+		let (mut store, dir) = store("chain_over");
+		let stamped = Stamped::new(true);
+		let proven = || Chain::new(network()).proven_by(stamped.clone());
+		let grow = |chain: &mut Chain, transactions: Vec<Transaction>| {
+			let block = mined(chain, transactions);
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			let before = *chain.header(&block.header.before).unwrap();
+			let proof = stamped
+				.make(chain.outputs(), chain.names(), &before, &block.body, None)
+				.unwrap();
+			assert_eq!(
+				chain.take_block(&id, block.body.clone(), proof.clone()),
+				Ok(true)
+			);
+			(block, proof)
+		};
+		// Two chains of the same blocks: one that is to be over the
+		// store, and one that is all in mind, to hold it to.
+		let (mut ours, mut whole) = (proven(), proven());
+		let mut blocks = Vec::new();
+		for memo in 1..=3 {
+			blocks.push(grow(&mut ours, vec![reward(given, memo)]).0);
+		}
+		let spend = spending(&[(1, given)], vec![paid(given, 9)], 0);
+		blocks.push(grow(&mut ours, vec![spend, reward(given, 4)]).0);
+		let give = |chain: &mut Chain, from: &Chain, block: &Block| {
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			chain.take_packed(&id, &from.block(&id).unwrap())
+		};
+		for block in &blocks {
+			assert_eq!(give(&mut whole, &ours, block), Ok(true));
+		}
+		let same = |ours: &Chain, whole: &Chain| {
+			assert_eq!((ours.best(), ours.height()), (whole.best(), whole.height()));
+			let (had, have) = (ours.outputs(), whole.outputs());
+			assert_eq!((had.root(), had.next()), (have.root(), have.next()));
+			for position in 0..have.next() + 1 {
+				assert_eq!(had.record(position), have.record(position));
+				assert_eq!(had.beside(position), have.beside(position));
+			}
+			for height in 1..=whole.height() {
+				let id = whole.at(height).unwrap();
+				assert_eq!(ours.block(&id), whole.block(&id), "block {}", height);
+				assert_eq!(ours.body(&id), whole.body(&id));
+				assert_eq!(ours.proof(&id), whole.proof(&id));
+				assert!(ours.has(&id));
+			}
+		};
+		same(&ours, &whole);
+		// All of it is in mind, until the store has it.
+		let (outputs, held) = ours.in_mind();
+		assert!(outputs > 42 && held == 4, "{:?}", ours.in_mind());
+		let mut seq = 0;
+		let all: Vec<&Block> = blocks.iter().collect();
+		let stored = kept(&mut store, &mut ours, &all, &mut seq);
+		assert_eq!(seq, 4);
+		ours.rebase((stored.clone(), stored.clone()), stored.clone(), seq);
+		assert_eq!(ours.in_mind(), (0, 0));
+		same(&ours, &whole);
+		// The store has not yet what a block does that is applied
+		// after: that is in mind, and the rest is not.
+		let (fifth, _) = grow(&mut ours, vec![reward(given, 5)]);
+		assert_eq!(give(&mut whole, &ours, &fifth), Ok(true));
+		same(&ours, &whole);
+		let (outputs, held) = ours.in_mind();
+		assert!(
+			outputs > 0 && outputs < 2 * 42 && held == 1,
+			"{:?}",
+			ours.in_mind()
+		);
+		// A store that has less than the chain has put is one that the
+		// chain is set over all the same: what it has not is kept in
+		// mind.
+		ours.rebase((stored.clone(), stored.clone()), stored.clone(), seq);
+		assert_eq!(ours.in_mind(), (outputs, 1));
+		same(&ours, &whole);
+
+		// Another chain, of more work, that parted after the second
+		// block: its last block comes first with a proof that is none.
+		// The chain goes back three blocks, on along the other, finds
+		// that block not to hold, and puts all back as it was: with
+		// the blocks that it took back read from the store.
+		let mut rivals = proven();
+		for block in &blocks[..2] {
+			assert_eq!(give(&mut rivals, &whole, block), Ok(true));
+		}
+		let rival: Vec<(Block, Vec<u8>)> = (60..64)
+			.map(|memo| grow(&mut rivals, vec![reward(given, memo)]))
+			.collect();
+		for (at, (block, proof)) in rival.iter().enumerate() {
+			let id = ours.take_header(&block.header, due(12)).unwrap();
+			let proof = if at == 3 {
+				b"no proof".to_vec()
+			} else {
+				proof.clone()
+			};
+			let took = ours.take_block(&id, block.body.clone(), proof);
+			assert_eq!(
+				took,
+				if at == 3 {
+					Err(Invalid::Proof)
+				} else {
+					Ok(false)
+				}
+			);
+		}
+		same(&ours, &whole);
+		assert!(!ours.has(&rival[3].0.header.id()));
+		// And with the proof that is one, it goes over.
+		let last = rival[3].0.header.id();
+		assert_eq!(
+			ours.take_block(&last, rival[3].0.body.clone(), rival[3].1.clone()),
+			Ok(true)
+		);
+		same(&ours, &rivals);
+		// Kept, and the chain set over it: nothing is in mind, and the
+		// blocks of both chains are there to be read.
+		let mut all: Vec<&Block> = rival.iter().map(|(block, _)| block).collect();
+		all.push(&fifth);
+		let stored = kept(&mut store, &mut ours, &all, &mut seq);
+		ours.rebase((stored.clone(), stored.clone()), stored.clone(), seq);
+		assert_eq!(ours.in_mind(), (0, 0));
+		same(&ours, &rivals);
+		let fifth_id = fifth.header.id();
+		assert_eq!(ours.block(&fifth_id), whole.block(&fifth_id));
+		// And a chain that is read from that store is the same, with
+		// nothing in mind.
+		let loaded = load(&store, network(), Some(stamped.clone()), UNDO).unwrap();
+		assert_eq!(
+			(loaded.headers, loaded.bodies, loaded.state),
+			(9, 9, Some(6))
+		);
+		same(&loaded.chain, &rivals);
+		assert_eq!(loaded.chain.in_mind(), (0, 0));
+
+		// A node that begins anew from a block has all of that state
+		// in mind until it is kept: and is not set over what a store
+		// had of the state before, which is of another chain.
+		let mut late = proven();
+		for block in &blocks {
+			assert_eq!(give(&mut late, &whole, block), Ok(true));
+		}
+		for (block, _) in &rival {
+			late.take_header(&block.header, due(12)).unwrap();
+		}
+		late.changes();
+		assert_eq!(
+			late.take_packed(&last, &rivals.block(&last).unwrap()),
+			Ok(false)
+		);
+		let begun = Outputs::from_bytes(&rivals.snapshot()).unwrap();
+		assert_eq!(late.begin_at(&last, begun), Ok(()));
+		let root = rivals.outputs().root();
+		assert_eq!(late.outputs().root(), root);
+		let before = Stored::of(&store);
+		late.rebase((stored.clone(), stored.clone()), before, 0);
+		assert_eq!(late.outputs().root(), root);
+		assert!(late.in_mind().0 > 42);
+		for position in 0..rivals.outputs().next() + 1 {
+			assert_eq!(
+				late.outputs().record(position),
+				rivals.outputs().record(position)
+			);
+		}
+		// Kept, in a store of its own: and then it is over that.
+		let (mut other, other_dir) = self::store("chain_over_late");
+		let mut seq = 0;
+		let stored = kept(&mut other, &mut late, &[], &mut seq);
+		assert!(seq > 0);
+		late.rebase((stored.clone(), stored.clone()), stored, seq);
+		assert_eq!(late.in_mind().0, 0);
+		assert_eq!(late.outputs().root(), root);
+		for position in 0..rivals.outputs().next() + 1 {
+			assert_eq!(
+				late.outputs().record(position),
+				rivals.outputs().record(position)
+			);
+		}
+		let _ = fs::remove_dir_all(&dir);
+		let _ = fs::remove_dir_all(&other_dir);
 	}
 
 	#[test]

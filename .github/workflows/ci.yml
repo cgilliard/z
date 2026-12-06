@@ -96,6 +96,9 @@ jobs:
           - proven::test::proven_blocks
           - leaf::test::leaf_wrapped
           - chained::test::chained_blocks
+          - chained::test::chained_named
+          - chained::test::chained_policies
+          - chained::test::chained_built_in
           - table::test::table_main
     steps:
       # The repository names its objects by SHA-256, which the checkout

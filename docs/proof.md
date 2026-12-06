@@ -37,7 +37,7 @@ Where a review inferred something it could not confirm, that is said.
 | Signatures | XMSS over BLAKE3, height 4, leaves used as the prototype uses them | **[decided]** |
 | Security | Proven, not conjectured; level 124 at the least and 127 at the most, as section 4 defines it | **[decided]** in kind, **[measure]** which |
 | A block's limit | Its size in bytes. No limit on what its proof covers | **[decided]** |
-| A block's proof | Typed leaves in any number, joined by one join | **[decided]** |
+| A block's proof | Typed leaves in any number, joined by one join. As built: leaves of every type together, each a run of the block's items, taken in by the chain's step one after another (12a) | **[decided]**, and **[built]** otherwise |
 | The reference prover | Proves a simple block in under a minute on an ordinary processor, as the prototype does | **[decided]** |
 | `unsafe` | Only where the prover's speed needs it, each use marked. None on the verifier's path | **[decided]** |
 | Setup | Programs are compiled from shapes. Nothing is proven to make a setup | **[proposed]** |
@@ -860,6 +860,17 @@ A block of large consolidations has more state leaves for each logic
 leaf than a block of payments has. Nothing runs out: an unusual mix
 costs proving time (the last leaf of each type is part empty), and
 never room in the block. Section 8 has the numbers.
+
+**As built**, a large block is not yet proven so. It is cut into
+runs of its items, and each run is a leaf with the tables of every
+type in it, as a simple block's one proof has them ("A block in
+parts", section 12a). That gives a block of any size, and a
+transaction of any size, with two rows and no new program of the
+recursion. What it does not give is what the types are for: a
+signature's proof that is made before its block is known and kept
+when the chain has a new last block, and leaves that fit an unusual
+mix. Nothing built rules the types out: a part already finds each
+signature by a way up a set, to a root that it is given.
 
 ### One join
 
@@ -1874,8 +1885,10 @@ section 6), and where the level begins (124, section 4).
 3. **The signed set** (6): its height, how a join lifts, what a
    lookup costs.
 4. **Leaf sizes and the wrap** (6): which sizes, and wrap against
-   join variants.
-5. **Policies** (7): proposed, as items of the logic's thread.
+   join variants. Five sizes are built, three of them parts (12a);
+   none is measured against another.
+5. **Policies** (7): the rules are built, outside a proof (12a,
+   "Policies"); their rows are proposed there.
 6. **The state's trees and this repository's store**: the outputs'
    tree (41 levels) and the names' tree (128) are the prototype's.
    Whether `trie.rs` here is to hold them, and what a proof needs of
@@ -2056,7 +2069,10 @@ inputs at the most by its own choice, and pays out with what a block
 is given what the transactions leave. A tool (`tabpay`, with the
 other tools) makes the hash of a key from a seed, for a node to mine
 to, and makes and signs a transaction from what it is told: it
-keeps nothing and knows no chain.
+keeps nothing and knows no chain. (That was the way before the node
+had a wallet. The directory and the tool are both gone since: a
+transaction is the wallet's to make, at the node's prompt, as below
+under "The prompt" and "The wallet".)
 
 Run as before, with the miner paying a key of the tool's: the first
 block's reward spent to two outputs, mined in the fourth block,
@@ -2088,7 +2104,8 @@ not yet is the third: a node still applies every block itself.
 there is.
 
 **How far a chain has come** ([`reach`](../src/reach.rs)) is its
-height, the root of its outputs and the next position, and the id of
+height, the root of its outputs and the next position, the root of
+its names (since "Names", below), and the id of
 the header before its last block's. A header states the hash of it
 with its block in, which a node holds every header to.
 
@@ -2109,12 +2126,17 @@ from the header that the chain held, states the hash that this proof
 begins from, and was worked among the pairs of its height. What a
 block is given and which pairs a height has are each a choice among
 ranges of heights, with how far the height is from each end of its
-range. A row within 512 words, 157 constraints, eleven hashes.
+range. A row of 520 words, 218 constraints, nineteen hashes
+(sixty-one of the constraints and eight of the hashes are for a
+block in parts and for the names, below; eight of the words are the
+hash of the covered outputs, which the registers have for the
+policies).
 
 **A leaf** ([`leaf`](../src/leaf.rs)) is a block's proof with that
-root: thirteen tables, of one of a few sizes, each size a program of
+root: fifteen tables, of one of a few sizes, each size a program of
 its own. As built there are two: for a block that spends nothing,
-and for one of up to fifteen inputs.
+and for one of up to fifteen inputs. A block that is more than those
+hold is several leaves ("A block in parts", below).
 
 **The step is to be a node that checks a leaf and a node**: the
 block's proof, and the chain's proof as it was. A block's proof
@@ -2161,9 +2183,151 @@ the chain, again with half of the machine taken:
 | 3, two inputs: a step | 20.8 s | 23.8 s | 46.0 s | 19 ms |
 
 The proof is some 390 KB whatever the height, and 4.9 GB is the most
-that making one took. The names of the four programs are made from
-their shapes when a prover is made: ten seconds, which the setup
-saves a node after its first start (below).
+that making one took. The names of the programs (four then, seven
+with the parts' steps) are made from their shapes when a prover is
+made: ten seconds then and thirteen now, which the setup saves a
+node after its first start (below).
+
+**A block in parts.** A block that no leaf holds is cut into
+**runs** of its items, in their order, and each run is a leaf. The
+chain's proof takes the leaves in one after another, a step for
+each, as it takes blocks in.
+
+- **How far a block has come** ([`reach`](../src/reach.rs)) is what
+  one run leaves for the next: the logic's registers, what is kept
+  of the tree of outputs, and the id of the header before the
+  block's. Its hash is in a domain of its own, so it is the hash of
+  no reach.
+- **The first run's leaf is rooted**, as a whole block's is: the
+  same tables, the same program. By a mark that the prover gives,
+  the root does not end the block. The rules of a block's end are
+  then not held (no transaction in hand, as much made as spent and
+  given, the tree done to as the logic asked), and the leaf states
+  how far the block has come, in the stead of how far the chain
+  has.
+- **Each run after is a part**: eighteen tables, with no root and
+  none of the work's, the tables of the operations on names
+  ("Names", below) and of the inputs under policies ("Policies"),
+  and one row of its own
+  ([`items`](../src/items.rs), 143 constraints, eighteen hashes).
+  The row is given how far the block had come, states the hash of
+  that, and sends the registers and what is kept as the first of the
+  two threads. It receives the last of each. By the same mark it
+  ends the block, under the rules that the root would have held it
+  to, and states how far the chain has come with it; or does not,
+  and states how far the block has come.
+- **So the kinds of hash are what holds a block together.** A leaf
+  begins from one kind and ends with one: a reach or a block part
+  way. A chain's proof that begins where every chain begins and
+  ends with what a header states is then, between any two reaches,
+  one rooted leaf that ends the block, or a rooted leaf, parts, and
+  a part that ends it: each beginning where the one before ended.
+  Part way through a block it states what no header does, and is
+  no block's proof.
+- **A run ends anywhere**: between two transactions or within one.
+  What is in hand of a transaction (its id, what its parts have come
+  to, how many inputs and outputs are still to come) is in the
+  registers, which go from part to part. So a transaction has any
+  number of inputs and outputs, as a block has any number of
+  transactions: the limit of either is the block's bytes.
+- **Each leaf has its own set of what is signed**, of the inputs of
+  its own run. The set is no part of how far a block has come: a
+  part's row gives the logic the root of its own set, as the root
+  does.
+
+Where the runs end is told before any is proven: each item is
+gathered by itself and what it takes of each table counted (a
+signature is 1,072 rows of chains and some 570 compressions, an
+output 41 rows of changes and some 90), and each leaf takes as many
+items as it has room for. A block that a rooted size holds is one
+leaf, as before. Otherwise the first leaf is of the rooted size that
+takes the most, and each after is of the size of part that takes
+the most of what is left.
+
+| size | rooted | inputs | outputs | compressions |
+|---|---|---|---|---|
+| 0 | yes | none | 4 | 1,024 |
+| 1 | yes | 15 | 32 | 65,536 |
+| 2 | a part | none | 8 | 8,192 |
+| 3 | a part | none | 512 | 65,536 |
+| 4 | a part | 15 | 32 | 65,536 |
+
+A rooted size has a wrap and a step, and a size of part a step
+alone, since no chain begins with a part: seven programs in the
+set, which has room for thirty-two. (The small part came with the
+names: it is what a few items more than a leaf holds are proven in,
+in two seconds where the larger takes twelve.)
+
+Measured at the level of the chain, on the twelve threads, with
+nothing else on the machine. A fourth block after the three above,
+of one transaction with forty outputs: the first leaf has its head
+and thirty-two of them, and a part the other eight.
+
+| | its proof | the step that takes it in |
+|---|---|---|
+| the first leaf, of size 1 | 16.1 s | 15.4 s |
+| the part, of the size for 512 outputs | 12.1 s | 14.8 s |
+
+59.6 s in all, against 22.8 to 32.0 s for the three blocks before
+it, which are one leaf each; the proof 419 KB as it is sent, as
+theirs are, and checked in 9 ms. A part costs what its size costs,
+whatever is in it: some 27 s for each fifteen inputs more, or each
+512 outputs. (With the small part, which those eight outputs fit,
+the same block is 49.2 s: the part's proof 1.8 s.)
+
+Run as two processes, one mining. A payment of one input and forty
+outputs, given to the node that does not mine, was mined in the
+fourth block: proven in 65.6 s, where the blocks about it took 24
+to 25 s, 409 KiB as it is sent, and taken by the other node with its
+proof checked. And a payment that spent sixteen rewards at once, in
+the twentieth: fifteen of its inputs in the first leaf and the
+sixteenth in a part, with its output and the transaction that takes
+what the block is given; 68.3 s, 406 KiB. The node that mined held
+5.7 GB at the most, with its table of the work.
+
+**How much a miner puts in a block.** What a block may be is its
+bytes, and a block that is full would be of very many leaves: at
+half a minute each, an hour of proving and more. So a miner limits
+what it takes of its pool, by its own choice and by no rule of what
+a block may be: to as many transactions as leave the block's proof
+of no more leaves than the node is told (`--max-block-leaves`, 4
+unless told otherwise). It asks whoever proves, who counts what
+each transaction of the pool takes of each table and tells where
+the runs would end, with the transaction that pays the miner after
+them: the same reckoning that the proof is then made by, so that
+what is counted is what is proven. Four leaves are some two
+minutes on this machine, and sixty inputs, or fifteen and some
+1,500 outputs; one is a block as it was before there were parts.
+A transaction that is more than that by itself is taken all the
+same, as the first of a block and with nothing after it but the
+miner's own, and is not left for ever. The prototype has the same
+setting by another count (`--max-block-signatures`, 256): here it
+is leaves, since a leaf is what the time goes by, whatever is in
+it.
+
+Run with one leaf to a block, and sixteen payments of one input
+given to the miner at once: the next block had fifteen of them,
+which with the miner's own is what one leaf holds (sixteen heads),
+proven in 31.3 s; and the block after had the sixteenth.
+
+What this leaves open:
+
+- **The leaves are proven one after another**, and each waits for
+  the step before it. On more machines the leaves could be proven
+  side by side, since every value between them is known first, and
+  wrapped and joined as a tree: the parts state where they begin
+  and end as a join wants. The set has no wrap of a part and no
+  join in it yet.
+- **Nothing is kept when the chain has a new last block**: every
+  leaf of a block is of that block. The typed leaves of section 6
+  are what would keep the signatures.
+- **A nonce that is found waits for all of it.** That a miner is to
+  hash for a small block first, and go over to a fuller one when
+  its proof is whole (section 6), is not built: until it is, a
+  miner that takes many transactions is late with its block, by as
+  much as `--max-block-leaves` allows.
+- **Which sizes** is not measured. A part of few outputs costs as
+  much as one of 512.
 
 **In the node**, a block's proof is now the chain's, with the block
 in. Whoever makes and checks proofs for a chain is given the proof
@@ -2215,20 +2379,60 @@ day old do not change while a node is taking them: any peer that
 has that block in its chain, and can still go back to it, gives the
 same.
 
-**What a node gives.** The outputs after any block of its chain
-from the lowest that it can go back to: they are the outputs as
-they are, with each block after that one taken back. They are
-written each after another in the order of their positions (72
-bytes each, after the next position and their count), and are asked
-for and sent in parts as a block is, by the hash of the block's id
-in a domain of its own. Those that were asked for of late are kept
-as they were (of four blocks), so that one who is part way through
-has all of them though the chain goes on.
+**The outputs come in pieces.** They are not sent whole, and are
+never whole in the memory of the node that gives them or of the one
+that takes them. The outputs' tree is cut where it is ten levels
+high: a *piece* is the outputs of 1,024 positions that lie
+together, and has a root, the hash of its part of the tree.
 
-**The peer is not trusted.** Outputs that are not that chain's are
-not begun from, and the node asks another peer. After eight times
-that came to nothing it leaves it for ten minutes, and applies
-blocks meanwhile, as it would have.
+1. The node asks for the **roots**: the next position, and the root
+   of each piece up to it (32 bytes a piece). From those alone it
+   makes the root of the whole tree, and holds that and the next
+   position to what the block's header states. So the roots are
+   known to be that chain's before a single output has come.
+2. It asks for the **pieces**, eight at a time. A piece is its
+   outputs, each with where it is in the piece (66 bytes an output,
+   67 KiB at the most). The node hashes the piece's part of the tree
+   from them and holds it to the piece's root. A piece whose
+   outputs are all spent has the root of an empty part, and is not
+   asked for.
+3. Each piece that holds is put in the store as it comes, with the
+   hashes that were made from it, beside the state that the node
+   has; the hashes above the pieces go there with the roots. None of
+   it is kept in mind.
+4. When every piece is in the store and the block has come, the
+   chain begins from that block **over** what was kept: the block's
+   proof is checked, and the store is told only that those are the
+   state from now.
+
+Roots and pieces are asked for by a seventh message of the chain,
+GET_STATE (the block, which piece, and which parts of it), and come
+in parts as a block does, each under an id of its own.
+
+**The names come with them**, in pieces of their own: "Names, in
+the node", below. The roots have what gives the root of the names'
+tree too, and the header states the two roots together, so neither
+is taken for the chain's without the other.
+
+**What a node gives.** The roots and the pieces of the outputs
+after any block of its chain from the lowest that it can go back
+to. It makes each as it is asked for, from the outputs as they are
+with each block after that one taken back: a view that costs what
+those blocks did, and no more. A piece is read from the store as
+one run of positions. The last pieces that were made are kept as
+they were made (32 of them), for the parts that are asked for
+after; the view is let go when the chain goes on, and made again if
+it is wanted, being the same whenever it is made.
+
+**The peer is not trusted, and one bad piece costs one piece.**
+Roots that are not what the header states are not that chain's:
+the node leaves that peer's and looks again for a block to begin
+from. A piece that is not what its root says, or does not come, is
+asked for again, of another peer in turn, and nothing else that
+came is lost by it. After sixteen such, or eight times that the
+whole came to nothing, it leaves it for ten minutes, and applies
+blocks meanwhile, as it would have. What the store had of outputs
+that come no more is let go.
 
 **The base, and being cut off.** The lowest block that a node can
 go back to is its base: the block that it began from, or the last
@@ -2248,9 +2452,10 @@ nothing waiting. A node with a chain that finds itself far behind
 has by then asked for the first few blocks after its own, and
 applies those before it begins further on.
 
-The block that a node began from, and the outputs after it, are
-kept in the store; a node that starts again reads them, and applies
-the blocks that it has after.
+The block that a node began from, and the outputs after it, are in
+the store; a node that starts again reads them, and applies the
+blocks that it has after. One that is stopped while the outputs
+are still coming has none of them when it starts, and asks again.
 
 Run as two processes, with a sync point of 2, 4 blocks behind and 3
 blocks to undo, so that it is seen in minutes. A node started with
@@ -2264,30 +2469,49 @@ after. Started once more, it read that from its store: 29 headers
 and 22 blocks kept, begun from the proof of block 27. A payment
 given to it between was passed on and mined.
 
+Run again with the outputs in pieces, the same way. A node started
+with nothing at the seventh block began from the fifth as soon as
+its setup was made, by two askings (the roots, and the one piece
+that so few outputs are), and applied the two blocks after. Killed
+outright and started, it was at the eighth block with the state as
+it was kept. Stopped for eleven blocks, it applied one, began again
+from the twenty-fifth, and so went from one set of tables to the
+next; killed and started once more, it read the state as it was
+kept at the twenty-seventh block, begun from the proof of block
+25. In the tests, outputs of two pieces, one of them 67 parts, are
+taken the same way, and a piece that is not its root's is taken
+from another peer.
+
 What this leaves open:
 
-- The outputs come in at most 65,536 parts of 1,024 bytes: so
-  about 930,000 outputs, as they are written now. More than that
-  wants them sent another way (by parts of the tree, each held to
-  the root).
+- The roots are one thing, of 32 bytes for each 1,024 positions
+  that there have ever been, and no more than 64 MiB: two thousand
+  million positions. Past that the roots want roots of their own.
+- A node that is stopped part way through the outputs begins them
+  again. To go on from what it had, it would keep the roots and
+  which pieces had come.
+- The pieces are asked of the peer that told of the chain, and of
+  others only when one fails. They could be asked of several from
+  the first.
 - A node does not say how far back it can go: one that is asked for
   outputs that it has not answers nothing, and the node that asked
   finds that out by waiting, and asks another.
 - The prototype also begins this way when the blocks cannot be had
   from anyone. Here a node whose peers have none of the blocks that
   it wants, and which is not far behind, asks in vain.
-- What undoes a block is kept in memory, and made again from the
-  store when a node starts: which applies every block that the
-  store has after the one that the node began from.
+- What undoes a block was kept in memory alone, and made again
+  when a node started by applying every block that the store had:
+  it is kept in the store now ("The state, kept", below).
 - Every header is still taken and checked, from the first.
 
 ### The setup
 
 A setup is the names of the chain's programs and nothing more: for
 each size of leaf, the root of its programs and the names of its
-wrap and its step. That is three hashes a size, 260 bytes in all
-with two sizes. Nothing is proven to make it (section 5); what takes
-the ten seconds is compiling the four programs of the nodes and
+wrap and its step. That is three hashes a size, 548 bytes in all
+with five sizes (a size of part has a step alone, and nothing for
+the other two). Nothing is proven to make it (section 5); what takes
+the thirteen seconds is compiling the seven programs of the nodes and
 committing to them, about four parts in ten the first and six the
 second.
 
@@ -2298,7 +2522,7 @@ program itself, as it is run**, with what the work goes by. Names
 that another build kept are not used by this one, whatever it was
 that changed, and are made again and written over. This is coarser
 than keeping each program by its own shape, as section 5 has it:
-any new build makes all four again. But that is ten seconds once,
+any new build makes all seven again. But that is thirteen seconds once,
 and it cannot be wrong, where a hash of the shapes alone says
 nothing of the code that compiles them.
 
@@ -2312,7 +2536,7 @@ makes no proof.
 
 The names are made, or read, beside the node as it starts, and not
 when the first proof is wanted: so a node without the file waits
-only if a block comes in its first ten seconds.
+only if a block comes in its first thirteen seconds.
 
 Run as three processes. A node with no file told of the setup made
 11 to 16 s after it started (with another prover on the machine),
@@ -2322,10 +2546,1021 @@ with nothing but the file, started when the chain was at its fifth
 block, had begun from the proof 0.2 s after it started: against
 15.6 s before.
 
+### The setup is built in
+
+That was the way until the names were seen to be the same for every
+node, and what making them costs a node that never proves: twenty
+seconds and a gigabyte of memory at its first start, of which some
+eighty megabytes stayed with it after, where it rests at sixty-five.
+And the key that they were kept under, the hash of the program, had
+every new build make the same names again, whatever had changed.
+
+So the names are **built into the node**. They are in a file of
+text, [`resources/setup.txt`](../resources/setup.txt): the work that
+they are of, a line of three names for each size of leaf, and the
+hash of all of it. The node is built with that file in it
+([`Setup::built_in`](../src/chained.rs)), and a node of the chain's
+work makes its prover from those names at once. Nothing is made as
+it starts, and nothing is kept beside the store: the file `setup` of
+a data directory is of no use any more. A chain of other work than
+the names are of (a test's) has them made as before, which at such
+sizes is quick.
+
+**The file is made, and not written: and making it is no part of
+building the node.** A tool makes the names from the circuits
+(`tabsetup`, with the other tools), and a script runs it:
+
+```
+scripts/setup.sh              makes the names, and writes resources/setup.txt
+cargo build --release         the node is built with that file in it
+git add resources/setup.txt   it is committed with the change that it is of
+```
+
+That is to be done **whenever a circuit is other than it was**, or
+the code that compiles one, or the sizes of leaf, or the chain's
+work. `scripts/setup.sh --check` makes the names and says whether
+those that are built in are the same; the test `chained_built_in`
+is that too, with the slow tests, and so is run for every change.
+
+**What a node does whose names are not its programs'**, as one that
+was built after a circuit changed and before the file was made
+again. It does not go another way than the others: it does not go,
+and says why.
+
+- It proves nothing. The name of a program is made with each proof,
+  from the program, and a prover whose name for it is another gives
+  no proof ([`Unproven::Named`](../src/chained.rs)): "The names of
+  the chain's programs that are built in are not this build's: no
+  block can be proven."
+- It takes no block. A proof states the set of the names, and is of
+  one of them: a node of other names has neither. "A block's proof
+  is of a program that this node has no name for: the block is not
+  taken." Each is told of once.
+
+Both were run, with nodes built to have wrong names: one that mined
+found a block, proved it, and gave it up, with the first line, again
+and again; one that followed a node of the right names took none of
+its blocks, with the second.
+
+Run as two processes, with the names built in: a node that does not
+mine had its prover 54 ms after it was ready, at 64 MB, and
+was at 69 MB with two blocks taken; the node that mined proved them
+as before. Neither data directory has a `setup`.
+
 Still as it was: the commitment to a node's program is made again
 with every proof, a second or two of the twenty-five or so that a
 node takes. To keep the committed programs would save that, at some
 hundreds of megabytes each.
+
+### The state, kept
+
+A node keeps its state in its store, and reads it when it starts:
+no block is applied again to come to where the chain was.
+
+**What is kept.** Each output that is not spent, by its position;
+each hash of the outputs' tree that is not of an empty part, by its
+level and place; what takes back each of the last blocks, by its
+height, for as many blocks as can be taken back; and which block
+all of that is the state after, with the next position. (And the
+names with the hashes of their tree, the same way: "Names", below.)
+
+**How.** Each time the chain goes from one block to another (a
+block applied, a block taken back, the chain begun from a block by
+its proof) it notes what became of the state: the outputs that are
+others than they were, the parts of the tree on the way up from
+them, and what takes the block back. The thread that writes puts
+each of these in the store in the order that the chain came to
+them, each in a transaction with whatever else waited, after the
+block itself. So the store has the state after some block, whole,
+whenever the node stops, however it stops. A change says which
+block the state was after before it, and one that is not the next
+after what the store has is not written: the node stops there, and
+does not keep a state that is no block's.
+
+What is to be kept is asked for by whoever has the chain, while it
+has it: two threads that each move the chain do not ask out of
+turn.
+
+**Starting.** The headers are read, as before. The state is read
+as it is, with nothing hashed again, and is held to the header of
+the block that it is said to be after: the root of its tree and the
+next position are what that header states. The chain is then at
+that block, able to go back as far as what takes blocks back was
+kept. The blocks that the store has after it, if the node stopped
+between a block and its state, are applied as any are. A store with
+blocks and no state, as an earlier build left it, has every block
+applied once, and the state kept from then on.
+
+Run as two processes: a miner and a node that follows it, each
+killed outright at the fifth block, with a payment in that block,
+and started again. Each was at the fifth block as it started, read
+its setup and (the miner) its table, and went on to the sixth.
+
+**What is in mind, and what is not.** A node does not hold its
+state in memory, nor its blocks. The outputs and the hashes of
+their tree are *over* the store: one that is wanted is read from
+the store as its last commit left it, and only what a block has
+done since, which the store has not yet, is in mind. An output that
+was spent is kept there as spent, and a part of the tree that
+became empty as empty, since the store may still have them
+otherwise. When the thread that writes has put a change in the
+store, it says so, with the number of that change: and whoever has
+the chain sets it over the store as it then is, and lets go of
+whatever was put up to that change. A copy of the outputs, as one
+is taken to prove a block from, is a copy of that little and no
+more.
+
+Blocks are the same. A block that comes is in mind until the store
+has it, and is read from the store after: to be given to a peer, to
+make the next block's proof from its proof, or to be applied again
+where the chain goes back to it. What a node has of every block, as
+long as it runs, is its header.
+
+**A state that comes in pieces** is not in mind either. It is kept
+in tables of its own as it comes, beside those of the state that
+the node has (the names too, and which outputs are commitments
+to names): the tables are numbered, and the store says which
+number is the state's and which is what is coming. When the chain
+begins from what came, the one change that is written says that the
+tables it came to are the state's from now, in one transaction with
+the block that the state is after. Nothing is copied. The tables
+that were the state's are then of no state, as are those of
+outputs that were coming and come no more: the thread that writes
+takes what is in them out of the store a few thousand keys at a
+time, while it has nothing else to write, and goes on with that
+when the node starts again if it was stopped before the end.
+
+So what a node holds grows with the headers (236 bytes each, and
+what finds them: every node keeps every header), with what takes
+back the last blocks, for as many as it can take back, and with
+nothing else of the chain.
+
+Run as three processes over fourteen blocks, with a payment, one of
+them begun from a proof at the seventh block. All three killed
+outright and started again: each was at the thirteenth block as it
+started, with the state as it was kept at that height, and took the
+fourteenth. In the tests a node that has mined, and one that has
+followed it, are each seen to have no output, no hash of the tree
+and no block in mind once the store has them.
+
+What it costs, and is not yet seen to: an output or a hash that is
+read is read through the store's own tree each time, with nothing
+kept of what was read before, and by whoever has the chain while it
+has it. A block of many outputs is that many times some forty
+reads.
+
+**A block that does not hold, and the blocks before it.** Going
+over to a chain was all or nothing: if a block on the way did not
+hold, those before it were taken back with it, though they held,
+and were left unapplied. Now that block is forgotten and the way is
+tried again without it, so the chain comes as far as the blocks
+that hold.
+
+### Names
+
+Built in three parts: the rules as they are outside a proof; the
+operations' items in the proof, with the tree of names as a thread
+of its own ("Names, in the proof", below); and names in the node
+("Names, in the node", after that).
+
+**A name** ([`name`](../src/name.rs)) is one to thirty-two
+characters, each a small letter, a digit or `_`. The chain knows it
+by its hash, of its thirty-two bytes with nothing after the last
+character. **What it is registered as** is a record: the hash of the
+key that may change it (its owner), a value, and thirty-two bytes
+that are the owner's to fill.
+
+**The names that are registered** ([`names`](../src/names.rs)) are a
+tree of 128 levels, with the hash of a name's record at the place
+that the first 128 bits of the name's hash say. Its root, with the
+root of the outputs', is the state that a header names.
+
+**The operations** are the prototype's four, and its rules:
+
+| | what it has | what it does | held to |
+|---|---|---|---|
+| commit | the hash of a name's hash, a salt and the owner to be; twenty bytes | makes an output of no amount, at the next position | one a block |
+| reveal | the record, the salt, where the commitment's output lies | takes that output out, and puts the record where the name's place has none | the output is of that name, salt and owner; made 1 to 288 blocks before; five a block |
+| update | the record to be, the owner's key, its signature of that record | puts the record in the other's place | the name is registered; the key is its owner's; the record names another owner |
+| sweep | where a commitment's output lies | takes it out | made more than 288 blocks before |
+
+A transaction has its operations after its outputs
+([`payment`](../src/payment.rs)), and its id takes each in: so the
+keys of its inputs sign them, and what the inputs leave pays for
+them. Each is a step of the logic ([`logic`](../src/logic.rs)), from
+registers to registers, as an input and an output are. The registers
+have three things more for them: the hash of all that is asked of
+the tree of names, which whoever keeps that tree makes too; and how
+many commits and reveals the block has had. A block is applied to
+the outputs and the names together
+([`Outputs::apply_with`](../src/outputs.rs)), all of it or none.
+
+What differs from the prototype, and why. **[proposed]**: each is
+one place in the code, and is cheap to have otherwise now.
+
+- **An operation is done where it lies in the block**, in its own
+  transaction, after that transaction's outputs. The prototype does
+  them all after every transaction of the block, because its block
+  lists what is spent, made and done, and not transactions: here a
+  body is its transactions, and the logic is one thread through all
+  their items.
+- **A sweep is an operation that a transaction has**, anyone's: the
+  miner's own, in practice. The prototype's block has a list of
+  sweeps beside its transactions.
+- **A block has one commit and five reveals at the most, as the
+  prototype has, and updates and sweeps as many as its bytes hold.**
+  The first two are how fast names are given out, a block at a time,
+  and are rules of the chain. The prototype's eight updates and
+  sixteen sweeps are how many its proof of the names has rows for:
+  there is no such count here, and a block is limited by its bytes
+  alone (section 2).
+- **A name's leaf is the hash of its record**, which is of the
+  name's hash: the prototype hashes the name's hash and the record's
+  again, for the leaf.
+- **A name's update must change its owner**: decided in section 7,
+  and so here.
+- **Where a reveal's commitment lies is not signed**, nor its salt:
+  as the prototype has it. The commitment is of the name, the salt
+  and the owner, and any output of that commitment does.
+
+What a name under a name is (`alice@mailhub`, in the prototype) is
+nothing of the chain's, and is not here.
+
+**Names, in the proof.** Each operation is a table of its own, an
+item of the logic's thread, as a head, an input and an output are
+([`items`](../src/items.rs)):
+
+| | constraints | hashes | besides |
+|---|---|---|---|
+| commit | 62 | 5 | a thing done to the outputs' tree |
+| reveal | 337 | 12 | a thing done to each tree |
+| update | 108 | 11 | a way up the set of what is signed; a thing done to the names' tree; a signature |
+| sweep | 43 | 4 | a thing done to the outputs' tree |
+| a thing done to the names' tree | 15 | 2 | a change of 128 levels: 256 compressions |
+
+- **A commit** is an output's row with no amount, and the count of
+  the block's commits one more, which is no more than a block may
+  have.
+- **A reveal** is where a name is seen to be one: of its thirty-two
+  bytes, each is a small letter, a digit, `_` or nothing, with
+  nothing after what is nothing, and the first not nothing. The
+  prover says which each byte is, by four masks to a word, and the
+  row holds each kind to its bytes, four at once: which is most of
+  the row's constraints. The name's hash, the record's, and the commitment
+  from the name, the salt and the owner are made in the row; the
+  commitment's output is taken out as an input's is, with the height
+  that it was made at held to the window.
+- **An update** hashes the record that was and the record to be,
+  from one name's hash, and finds the two owners not to be one: the
+  prover says a word that they differ in, and gives what the
+  difference there is short of a whole word, so that the two are
+  carried out of the top, as nothing and anything are not. The
+  owner's signature is looked up as an input's is: the entry of the
+  owner's key and of what the record is to become, by a way up the
+  set. So an update is a signature in its leaf, and costs what one
+  does.
+- **What is done to the tree of names is a thread of its own**, as
+  what is done to the outputs' is: a row takes what is kept of the
+  tree (how many things done, the root, the hash of them), asks the
+  changes' table for the change of a leaf at a place of 128 bits,
+  and leaves the root after. The logic takes the same place and
+  leaves into a hash of its own as it asks, and where a block ends
+  the two hashes are held to be one. This is the way of section 7
+  ("Types meet through running hashes"), kept for the names, so that
+  the logic's rows say nothing of the tree's root.
+
+**How far a chain has come** has the root of the names now, and
+**how far a block has come** what is kept of their tree: so the
+root's row and a part's row each begin that thread and end it, as
+they do the outputs'. In a leaf with no table that does anything to
+the names, what such a row sends it receives itself, and the tree is
+as it was.
+
+**Which leaf has the tables.** A part has them, the five, beside
+every table of a payment's: so any run of a block's items is a
+part's. A leaf that is rooted has not: its step has 484,000 of a
+node's 524,288 rows of the machine in use, and five tables more are
+some 35,000. So a block with an operation is two leaves at the
+least, its items up to the first operation and the rest; and since
+an operation is seldom more than a few hashes, there is a small part
+for it (size 2 of the table above). The steps of the three sizes of
+part use 431,000, 449,000 and 456,000 rows.
+
+Measured at the level of the chain, on the twelve threads: a chain
+of three blocks, each of one transaction that takes what the block
+is given and has one operation.
+
+| block | the first leaf, and its node | the part, and its step | in all |
+|---|---|---|---|
+| 1, a commit | 7.3 s, 14.5 s | 1.9 s, 15.1 s | 39.6 s |
+| 2, the reveal | 7.2 s, 15.7 s | 1.9 s, 15.0 s | 40.8 s |
+| 3, an update | 7.3 s, 15.7 s | 11.5 s, 15.5 s | 51.3 s |
+
+Each proof some 390 KB, as any block's. The update's part is the
+one with room for signatures, which is as large as a leaf of
+fifteen inputs: a smaller size with room for one or two would be
+the small part's cost again. **[measure]**, with the other sizes.
+
+What this leaves open:
+
+- **A block with an operation costs a step more**, sixteen seconds
+  on this machine, whatever else is in it. With the names' tables in
+  a rooted leaf it would not: there are some 5,000 rows of a node to
+  spare for that, which is too few to build on. A node of twice the
+  rows would have them, at twice the time of every step.
+- **Where a transaction with an operation lies in a block** is the
+  miner's to choose: it puts them last ("Names, in the node",
+  below).
+- **Policies will want tables too**, and the same room.
+
+Every program's name is other than it was, and a network of an
+earlier build is void.
+
+**Names, in the node.** A block's transactions have their
+operations, and a node applies them, keeps the names, proves them
+and tells of them.
+
+- **A body's bytes** ([`body`](../src/body.rs)) have a transaction's
+  operations after its outputs, each by its kind: a commit is 53
+  bytes, a reveal 169, a sweep 9, and an update a record and a
+  signature, some 2,500.
+- **The chain keeps the names** ([`chain`](../src/chain.rs)) as it
+  keeps the outputs: over its store, with only what a block has done
+  since in mind ([`names`](../src/names.rs)). A block is applied to
+  both together; what takes it back has what the names had at each
+  place that it put a record at, with the outputs that it spent,
+  among which a reveal's commitment and a sweep's are. So a name
+  that a block registered is none again when the chain goes over to
+  a branch without that block, and its commitment is there to be
+  revealed on that branch.
+- **In the store**, the names and the hashes of their tree are two
+  tables more beside the outputs' two, written with them a change at
+  a time and numbered with them. A name is 128 bytes, and its way up
+  the tree some 5 KiB: at a name a block, a quarter of a gigabyte a
+  year at the most. (A tree of 128 levels with few leaves is mostly
+  ways that have one leaf under them, which could be made when they
+  are wanted and not kept: not done.) A fifth table has which
+  outputs are commitments to names, each by its position with the
+  height that it was made at: nothing that the outputs have not,
+  kept so that those past their time are found without every output
+  being read.
+- **The prover is given the names** with the outputs, and so is
+  whoever asks how many leaves a block would be.
+- **The pool** ([`pool`](../src/pool.rs)) takes a transaction with
+  operations if it would hold in the next block, with the names as
+  they are: and not one that reveals or updates a name that a
+  transaction of the pool does, nor one that takes out an output
+  that one does. For a block it passes over what would be a second
+  commit or a sixth reveal, and takes what comes after: those wait
+  for a later block, and keep nothing else waiting.
+- **The tool** makes them (`tabpay pay --commit`, `--reveal`,
+  `--update`, `--sweep`): the salt of a commitment is made from the
+  seed and the name, so that the tool keeps nothing between a commit
+  and its reveal. **The node tells** of each operation of a block
+  that its chain comes to, a commit with where its output lies,
+  which whoever reveals the name is to say. (The tool is gone since:
+  the wallet takes names, and finds where its commitment lies by
+  itself.)
+
+Run as three processes, with the prover. A commit, given to the node
+that does not mine: mined in a block of 52.6 s (a leaf with an input,
+and the small part), and told of by both with its position. The
+reveal of it, two blocks on: 53.8 s, and the name registered. The
+name handed to another key: 66.4 s. The node that does not mine
+killed outright and started: at the tip, with the state as it was
+kept.
+
+**The names come in pieces**, to a node that begins from a proof, as
+the outputs do: but their tree is cut otherwise. The outputs fill
+their tree from one end, so a piece is a run of positions. A name
+lies where its hash says, anywhere among 2^128 places, and whoever
+registers names can choose where, by trying names. So the names'
+tree is not cut at one level: it is cut where the names are.
+
+1. With the roots of the outputs come the **parts** of the names'
+   tree: each the highest part of the tree that has no more than
+   256 names under it, and at least one, by its level and its place,
+   with its hash (49 bytes a part). They are in the order of their
+   places, none under another. From those alone the node makes the
+   root of the names' tree, and holds it, with the outputs' root and
+   the next position, to what the block's header states.
+2. A **piece** is the names under one part, in the order of their
+   places (128 bytes a name, 32 KiB at the most). The node hashes
+   that part of the tree from them, holds it to the part's hash, and
+   puts the names and the hashes in the store, beside the outputs
+   that are coming.
+3. The chain begins over what was kept of both.
+
+Where many names are made to lie together, the parts there are
+lower, and there are more of them: a piece is never more than its
+256 names, whatever anyone registers. A node that gives the names
+finds the parts by going through the places of all the names once,
+and keeps them for the blocks that it was last asked about (two):
+the pieces it reads from the store, each as one run of places. A
+piece is fewer names than a piece of the outputs is outputs, since
+each name has some hundred and twenty hashes of its own, which are
+written with it.
+
+Parts that are not parts of the tree, in order, each wholly after
+the one before and none empty, are no roots; a piece with a name
+that is not under its part, or out of order, or with none, is no
+piece. Either is the peer's failure, as with the outputs.
+
+Run as three processes, with the prover: a name committed to and
+revealed (46.6 s and 45.5 s), and four blocks on a third node
+started, to begin from a proof two blocks back. It asked for the
+roots, the one piece of the outputs and the one piece of the names,
+began from the proof of the eighth block, and applied the two after.
+The name was then handed to another key by a transaction given to
+that node, which took it, having the name and its owner: and told of
+it when it was mined. Killed outright and started, it was at the tip
+with the state as it was kept.
+
+**What a miner does about names**, by its own choice and no rule:
+
+- **Transactions with operations last.** The first leaf of a
+  block's proof has no room for an operation, so what comes after
+  the first operation is in parts. Of what it takes from the pool
+  for a block, the miner puts those with operations after those
+  without, if the proof is of no more leaves for it: so the first
+  leaf has what it can hold.
+- **Commitments past their time are swept**, in the miner's own
+  transaction, up to sixteen in a block: where that costs the proof
+  nothing. It asks whoever proves which leaves the block would be
+  of, with the sweeps and without, and sweeps as many as leave them
+  the same. A block that has an operation on names has a part with
+  room for sixteen sweeps; a block that is one leaf would be two,
+  twice the time, and sweeps nothing. So sweeps go with the blocks
+  that have names in them, which are the ones that commitments come
+  from. Anyone else may sweep too, in a transaction of their own.
+
+The sweeps are not seen in a run with the prover: a commitment is
+past its time after 288 blocks, two hours of proving here. They are
+in the tests: a chain of 290 blocks whose proofs are stamps, and the
+chain's own sizes asked which leaves a block with a commit is of,
+with sixteen sweeps and without (the same two).
+
+What is not built:
+
+- **Nothing looks a name up** for whoever wants to pay it: there is
+  no wallet yet.
+- **A miner that would sweep at a cost** (a setting, or when very
+  many are waiting) is not there: with no names being taken, old
+  commitments stay until someone sweeps them.
+- **The parts are made from every name's place**, each time a node
+  is first asked about a block: 16 bytes a name held meanwhile. A
+  count kept at each part of the tree would give them without that.
+
+### Policies
+
+To be built in three parts, as the names were: the rules as they are
+outside a proof (built); the items in the proof (built: "Policies,
+in the proof", below); and policies in the node, of which the pool
+and the miner are built ("Policies, in the node"), and nothing that
+makes such a transaction is.
+
+**A policy** ([`policy`](../src/policy.rs)) is a tree of sixteen
+leaves at the most, each a list of one to four conditions that are
+all to hold. Its root stands where the hash of a key does in an
+output's commitment, so an output under a policy is on the chain as
+any other. Whoever spends it shows one leaf, where it lies, and the
+four hashes beside its way up: the other leaves, which are the other
+ways that it could have been spent, are not seen.
+
+| condition | holds when |
+|---|---|
+| keys sign | so many of its keys (thirty-two at the most) signed the transaction's id: that many, and no more |
+| a lock | what is shown hashes to it |
+| a height | the block's height is at least that |
+| an age | the output was made at least so many blocks before |
+| a state | the state that the spend says is above that |
+| outputs | the transaction's covered outputs have that hash |
+| a channel's keys | so many of its keys signed the channel, the covered outputs and the state: each with the one-time key of the state's number |
+
+They are the prototype's seven. A threshold of keys is one
+condition; a payment that is claimed with a secret or taken back
+after a time is two leaves. **No more than fifteen keys sign for a
+leaf**, over all its conditions: an input is proven in one part of a
+block's proof, with every signature that it shows, and fifteen
+signatures are what a part has room for. A condition may still have
+thirty-two keys, of which few sign.
+
+**A transaction** has its inputs under policies after its other
+inputs, and its id takes each in as it does any input, by the
+commitment of what it spends and its position. What is shown (the
+leaf, the signatures, what opens a lock, the state) is not of the
+id, as a signature is not: the leaf is held to the id by the
+policy's root, which the commitment is of. The id's head says how
+many inputs are under policies, and how many of the outputs, from
+the first, are **covered**: the outputs that a covenant names and a
+channel's keys sign.
+
+**A channel's keys sign no transaction.** They sign the channel, a
+state's number, and the outputs that the state pays out to. So the
+signature holds for any output of that channel that it is used on,
+and a later state takes the place of an earlier one wherever that
+lies on the chain: the output says, by a condition beside, that only
+a state above its own may spend it. That each signature is by the
+one-time key of the state's own number is a rule, as it is in the
+prototype: a key then signs no two states with one of its keys, and
+either party can see that the other's did not.
+
+**The rules, as the logic has them** ([`logic`](../src/logic.rs)):
+
+- A head counts the inputs under policies among the inputs, and they
+  come after the others. Each is a step of its own: the output that
+  it spends was made in an earlier block, is paid to the root that
+  the leaf comes to, and the leaf's conditions hold. That the keys
+  signed is not looked at there, as with an input: a proof looks
+  each signature up among what is known to be signed.
+- **The covered outputs are held to one hash, which the head says.**
+  A condition is met before the outputs that it is of have come, as
+  inputs come first: so the head says the hash, the conditions go by
+  what it said, and each covered output is held to it as it comes.
+  The hash takes the outputs in from the last to the first: of an
+  output, and of the hash of those after it, which is nothing after
+  the last. So whoever goes through them holds one hash, of those
+  still to come, where a hash that takes them in from the first
+  would want two: what was said, and what they have come to. That
+  one hash is eight words more in the registers (85 where they were
+  77), and in every row that has them.
+- An output that is not covered comes only when every covered one
+  has.
+
+**Each hash is of one block**: a condition is its kind and its two
+numbers, in the key that it is hashed under, and one hash (of its
+keys taken in one after another, or a lock, or the covered outputs);
+a leaf is its conditions taken in one after another; a channel's
+keys are taken in after the channel, so that one hash is of both.
+
+**A body's bytes** have them ([`body`](../src/body.rs)): a
+transaction says how many of its inputs are under policies and how
+many of its outputs are covered, and each such input has its leaf's
+conditions and what is shown for each. A chain that is held to no
+proofs, as the tests' are, takes a block with such an input by these
+rules, keeps it, and has the output again when the block is taken
+back: what a transaction takes out of the tree is said in one place
+now, for the chain and the pool alike.
+
+**Policies, in the proof.** Three tables more in a part
+([`items`](../src/items.rs)), and three rows that are other than
+they were.
+
+- **The head** says the hash of the covered outputs, which is
+  nothing if none is covered; no more inputs under policies than
+  inputs. **An input** by a key comes while more inputs are to come
+  than those under policies. **An output** is covered if any covered
+  one is to come, which is not the prover's to choose: the hash in
+  the registers is then the hash of its item and of the hash of
+  those after it, which the prover gives, and which is what the
+  registers have next. After the last, that is nothing. Every output
+  asks for that hash, covered or not, so that the row asks for the
+  same things always: one compression more an output.
+- **An input under a policy** is a row of the logic's thread, as an
+  input is, without the signature: its commitment is of the policy's
+  root, which is where the way up from the leaf comes to (four
+  levels, asked of the table of ways). The leaf is what its
+  conditions come to, and that is a thread of its own.
+- **The conditions' thread.** The input's row sends what the
+  conditions are held to: the transaction's id, the hash of its
+  covered outputs and how many there are, the set of what is signed,
+  the block's height, the height that the output was made at, and
+  the state that the spend says. With that, nothing: no condition
+  yet, no leaf, no key signing. Each **condition** is a row that
+  receives it, takes its own hash into the leaf, counts itself and
+  the keys that sign for it, and sends it on. The input's row
+  receives the last: the leaf, one condition to four, and no more
+  than fifteen keys. So the conditions that are held are those of
+  the leaf, each once, and nothing else is.
+- **A condition is one row, of any kind.** The prover marks which of
+  the seven it is, and the row hashes it as that kind, with its two
+  numbers and its hash: so the mark is what the policy's maker
+  hashed. Each kind's rule is held where its mark is set, against
+  what the thread says: a height, an age and a state by a gap that
+  the prover gives; a lock by the hash of what he shows; the outputs
+  by the hash of the covered ones, of which there are some. What a
+  kind has no use for is nothing, so that a leaf that this accepts
+  is one that the rules outside a proof accept, and no other.
+- **Keys are a row each**, of a third thread, which a condition that
+  keys sign begins and ends: from nothing (or from the channel) to
+  the condition's hash, with so many keys to come and so many to
+  sign, and none of either at the end. A key's row takes its hash
+  into what the keys before it came to. If it signs, by a mark of
+  the prover's, the entry that says so is looked up in the set of
+  what is signed, as an input's is: what was signed is the
+  transaction's id, or for a channel, the hash that the condition's
+  row makes of the channel, the covered outputs and the state, with
+  the one-time key of the state's number. **The thread says what
+  hash it is to come to**, all the way: without that, two conditions
+  of as many keys could have each other's count of signers.
+- **A condition that no key signs** begins that thread and ends it
+  with the same words, which is as if it said nothing: so a row asks
+  for the same things whatever its kind.
+
+**An input under a policy is one item** of a block, with its
+conditions and their keys: a run of a block does not end inside it,
+so each of the two threads begins and ends in one part, and how far
+a block has come has nothing of them. That is why the keys that sign
+for a leaf are no more than a part has signatures for.
+
+A leaf that is rooted has none of the three tables, as it has none
+of the names': its step has no room for them (below). So a block
+with an input under a policy is two leaves at the least. The parts
+have them: the two small ones for two such inputs, with eight
+conditions that no key signs for, and the part with room for
+signatures for eight, with thirty-two conditions and 128 keys.
+
+| row | words | constraints | asks for |
+|---|---|---|---|
+| an input under a policy | 216 of 256 | 70 | five hashes, the way up its policy |
+| a condition | 168 of 256 | 148 | four hashes |
+| a key | 109 of 128 | 44 | three hashes, and the way up from its entry if it signs |
+| a head | 132 of 256 (was 120 of 128) | 45 | one hash |
+| an output | 245 of 256 | 110 | seven hashes (was six) |
+
+A step for a leaf that is rooted is 463,458 and 485,134 rows of a
+node's 524,288, and for a part 449,777, 466,936 and 477,137: some
+18,000 to 21,000 more for the three tables. Every program's name is
+other than it was.
+
+Measured at the level of the chain, on the twelve threads: a block
+that makes three outputs under policies, 22.0 s, as any block of one
+leaf; a block with two inputs under policies (two keys of three, and
+a lock with a covenant) and the miner's own transaction, 48.9 s, two
+leaves; and a channel's output spent by its next state, 51.3 s.
+
+**What changed in the proof with the rules alone** was the
+registers' width: the root's row is 520 words where it was 504,
+which is a table of twice the width, of one row.
+
+Where this departs from the prototype **[proposed]**:
+
+- the covered outputs are hashed from the last, for the one hash in
+  the registers;
+- a covenant names their hash and not how many there are, which the
+  hash says;
+- a number of a condition is less than 2^31, as a height is here
+  (2^30 there);
+- what is shown for keys that sign is said for each key in the
+  condition's order, signing or not: so there is no order of signers
+  to hold anyone to.
+
+- fifteen keys sign for a leaf at the most, where the prototype has
+  thirty-two for each condition: so that an input is in one part.
+  Keys that sign could lie across two parts, if how far a block has
+  come had their thread: sixteen words more to hash at every part's
+  end, and a run that may end inside an input. Not done.
+
+**Policies, in the node.** A pool takes a transaction with inputs
+under policies ([`pool`](../src/pool.rs)) as it takes any: if it
+would hold in the next block. So one whose time has not come (a
+height, an age) is not taken, and is to be given again when it has;
+and not two that spend one output. What an input under a policy
+shows is not of the id, so two sayings of one transaction have one
+id, and the pool has the first: and where there is one way to say a
+thing it takes that way only, which is a state of nothing where no
+condition reads the state. For a block, such an input counts for as
+many as the keys that sign for it. The miner puts transactions with
+such inputs after those without, with those that have operations on
+names: the first leaf of a proof has no room for either. The node
+tells of each such input of a block that its chain comes to.
+
+Run as two processes, with the prover. An output paid to a policy's
+root, as to any key: a block of one leaf, 30.5 s. A transaction that
+spends it by the leaf whose height has not come, given to the node
+that does not mine: not taken. The same output spent by the leaf of
+its two keys: taken, sent to the miner, mined in a block of 49.9 s,
+and told of by both. (The transactions were made by a program
+written for the run: nothing in the node makes one yet.)
+
+What is open:
+
+- **Nothing makes such a transaction**, or a policy: that is for the
+  node's prompt, and its wallet.
+- **A transaction that is not taken for its time** is not kept for
+  when its time comes: whoever made it gives it again.
+- **A condition's row asks for four hashes whatever its kind**, of
+  which most kinds have a use for two.
+- **A state's number is not signed** unless a channel's keys sign
+  it: with a state condition and no channel's keys beside it, the
+  spender says what he likes. The prototype has it so, and a leaf
+  that means anything by a state has the keys.
+- **What is shown can be said in more than one way** with one id
+  (a state where no condition reads it): a pool is to take the one.
+
+### The prompt
+
+A node that is started at a terminal has a prompt
+([`console`](../src/console.rs)): a line is a command, and the node
+says what it has of it. It is for whoever runs a node to see what
+the node has done, and it is where the wallet's commands are to be.
+A node that is not at a terminal (its input or its output is a file,
+or nothing) has none, and neither has one that is told not to
+(`--no-prompt`): which a node that is put in the background from a
+terminal is to be told, since a program that reads from a terminal
+that it does not have is stopped by the system.
+
+| command | says |
+|---|---|
+| `status` | the chain's height and last block, and how long ago it was made; whether the chain was begun from a proof; the next position; how many peers are known and heard from; how many transactions wait; whether the node mines, and to which key |
+| `peers` | each peer that the node hears from, with its node's id and when it was last heard; and how many more are known of |
+| `pool` | each transaction that is in no block yet: what it spends and makes, how many of its inputs are under policies, its operations on names, and what it leaves |
+| `block [HEIGHT]` | a block of the chain, the last unless a height is said: its id, when it was made, the block before it, how large its proof is, and each transaction as the pool tells of one |
+| `output POSITION` | the output there, if it is unspent: its amount, the block that made it, its commitment, its bytes |
+| `name NAME` | what a name is registered as: its owner and its value |
+| `mine [on\|off]` | whether the node mines: or has it mine, or stop |
+| `address` | what the wallet is paid to now: the hash of its current key |
+| `balance` | what the wallet has to spend, in how many outputs: and what it has sent that is in no block yet |
+| `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block |
+| `send AMOUNT TO [FEE]` | pays so many coins to the hash of a key, or to what a name stands for (`@name`), leaving a fee for whoever mines it |
+| `send-file AMOUNT [FEE] FILE` | begins a payment by file: writes a slate, for the wallet that is to be paid |
+| `receive FILE [OUT]` | answers a slate, with a key of this wallet's to be paid: written to `OUT`, or to the file's name with `.answer` after it |
+| `finalize FILE` | makes the payment that an answered slate is of, and gives it to the node |
+| `names` | each name that the wallet has to do with: its own, with what it stands for; one that it has committed to, with where the commitment lies and until which block it may be revealed; one that is another's now |
+| `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: sixty-four digits, or `-` (or nothing) for a key of the wallet's |
+| `name-reveal NAME [FEE]` | takes a name that the wallet committed to, once a block has the commitment |
+| `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE`, under another key of the wallet's |
+| `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, the hash of a key: another wallet's `address`. The name then stands for that key |
+| `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time |
+| `policy-key` | a key of the wallet's to put in a policy: its hash. It is held for that |
+| `policy-lock [SECRET]` | a lock to put in a policy, and the secret that opens it: one that is said, or a new one |
+| `policy FILE` | the policy that the file writes: its root, which is what is paid; each leaf, with how many of its keys are the wallet's; and the outputs of the chain that are under it |
+| `policy-spend FILE POSITION LEAF [to KEY:AMOUNT]... [fee FEE] [open SECRET] [state N] [out OUT]` | spends the output at a position under the policy, by one leaf: signed with the wallet's keys, and given to the node, or written for the other signers |
+| `policy-sign FILE` | signs a transaction that another wallet wrote, with the wallet's keys: and gives it to the node, if no more are to sign |
+| `scan` | reads every output and every name of the chain, and finds the wallet's again |
+| `help`, `quit` | the commands; and stops the node |
+
+The commands are one function, from a line to what is said
+(`Console::run`), which reads the node as it is and prints nothing:
+the loop about it reads lines and writes answers, to whatever it is
+given. So the tests try each command on a chain of their own, and
+the loop on what they type for it.
+
+**`quit` stops the node, and nothing is lost by it.** The miner is
+told to stop; the thread that writes to the store writes what waits
+and then ends, as it does when nothing sends to it any more; and the
+node ends with no error. A node that starts from that store has the
+state as it was kept at the last block. (A node that is killed
+loses nothing either, as before: it applies again what was not yet
+written.)
+
+Run at a terminal, with the prover: each command asked of a node
+that had mined two blocks, and `quit`, after which the process had
+ended with no error.
+
+What is not there:
+
+- **A line is read whole**, as the terminal gives it: nothing typed
+  before is recalled, and no word is finished. Both want the keys as
+  they are struck, which is the system's own calls: to be in
+  [`platform`](../src/platform.rs), with the others.
+- **What the node tells of** while a line is typed goes to its log
+  and not to the terminal, but for what it says as it starts.
+- **A transaction comes to a node by its own prompt**, and by its
+  peers: by nothing else. The directory that a node took
+  transactions from, and the tool that made them by hand, are gone:
+  what they were for, the wallet does.
+
+### The wallet
+
+A node has a wallet ([`wallet`](../src/wallet.rs)), unless it is
+told to have none (`--no-wallet`): a file beside its store, made
+when the node first starts. What the node mines pays the wallet,
+unless it is told another key (`--mine-to`).
+
+**One seed, and every key from it.** The seed is thirty-two bytes
+from the system. A key is made from the seed and a number, and has
+sixteen one-time keys, as every key here has. Nothing else of the
+wallet is secret, and nothing else is needed to make its keys
+again.
+
+**A key is paid to once**, where the wallet has the choosing. A key
+signs sixteen times and no more: one that every reward of a miner
+was paid to would have spent sixteen times and then held what could
+never be spent. So the wallet has a *current* key, the first that
+nothing was ever paid to: it is the address that the wallet gives,
+what its miner is paid to, and what takes the change of what it
+sends; and when something is paid to it, the next key is current. A
+key that is paid more than once all the same (an address given to
+two payers, or a reward and change in one block) has all that it
+holds spent together, by one signature.
+
+**A one-time key is kept as used before it signs.** The wallet's
+file has it as used, and what it spends as sent, before the
+signature is made: a node that is stopped just then has wasted a
+one-time key, and has not used one twice.
+
+**The wallet follows the chain.** When the chain has another last
+block, the wallet goes through each block since the one that it had
+come to: an output paid to the hash of one of its keys is its own,
+at the position that the block gave it (the chain keeps where each
+block's outputs began, for as far back as it can go); and what a
+block takes out of the tree, at a position that the wallet has, is
+spent. It remembers the last 1,024 blocks that it went through: so
+when the chain goes over to another branch, the blocks that are no
+longer of the chain are taken back, with what they paid the wallet
+and what they spent of it. Where the blocks are not had (the chain
+began again from a proof, past where the wallet had come to), it
+reads every output of the chain, and takes each that is paid to one
+of its keys: an output says what it is paid to only by its
+commitment, so each output is tried against each key.
+
+**Paying.** The wallet spends all that is unspent of as many of its
+keys as it must, those that hold the most first, each by one
+signature; pays what is asked; and pays the rest to its current
+key. The transaction is given to the node as one that is put in its
+directory is: taken into the pool if it would hold, and told of to
+the peers. What it spends is kept as sent, and is not spent again
+while the transaction waits: if the pool has it no longer and no
+block spent it, it is the wallet's again.
+
+**Paying by a slate.** Two wallets may agree a payment by passing a
+file between them ([`slate`](../src/slate.rs)), with no address
+given beforehand. Whoever pays begins it (`send-file`): the slate
+says the amount and what is to be left, and the wallet remembers
+that it began it. Whoever is paid answers (`receive`): the slate
+then has the hash of that wallet's current key, which the wallet
+holds from then on as paid to, so that each payment is to a key of
+its own. Whoever pays finishes it (`finalize`): the wallet pays that
+key, if the slate is one that it began and has not finished, of the
+amount and the fee that it began it with. So an answer pays once,
+and cannot be made to pay more than was meant.
+
+Nothing is set aside between the first step and the last: what is
+spent is chosen when the payment is finished, so a slate that is
+never answered holds nothing. A slate is text, to be kept in a file
+or copied (a line that begins it, its bytes as digits, a line that
+ends it, with four bytes of their hash at the end): it says nothing
+of what the paying wallet has, and holds nothing secret, but whoever
+can change an answer on its way can have another key paid. How it is
+carried is for the two who agree it.
+
+This is the prototype's three commands, and not its slate: there the
+slate has the whole of the transaction, with what it spends set
+aside from the first step, and the two wallets may reach each other
+through the network. Here it is a file, and what it says is the
+least that the two need of each other.
+
+Run as two processes at terminals, with the prover: `send-file
+250.5 0.5` at the node that mines, `receive` at the other, and
+`finalize` at the first: in both pools, and in the next block, after
+which the other wallet had 250.5. `finalize` of the same answer
+again: refused.
+
+**Names.** The wallet takes a name by the two transactions that a
+name is taken by, each of which spends something of the wallet's and
+pays it back but for what it leaves, since an operation is paid for
+by the transaction that has it. `name-commit` holds a key of the
+wallet's to own the name, which is never what the wallet is paid to,
+and commits: the salt is of the seed, the name and that key's
+number, so that the file has all that the reveal wants. When a block
+has the commitment the wallet knows where it lies (it is an output,
+of no amount), and `name-reveal` registers the name. `name-update`
+puts the name under another key of the wallet's, with another value,
+and `name-give` under a key that another wallet said, which is how a
+name passes from one wallet to another: the key that owned the name
+signs, with a one-time key that is kept as used first, as for any
+signature. The wallet that is given a name sees the block put it
+under a key of its own, has to do with the name from then on, and is
+not paid to that key again.
+
+Unless another is said, a name stands for the hash of a second key
+that the wallet holds for it: so `send AMOUNT @NAME` at another node
+pays the wallet. That key signs sixteen times and no more, as any
+does: a name that is paid often is given another value now and then
+(`name-update NAME`).
+
+Whose a name is, the wallet does not keep: it keeps the names that it
+has to do with, and asks the chain. So a block that is taken back
+takes nothing of that with it, but where a commitment lies.
+
+Run as two processes at terminals, with the prover. At the node that
+mines: `name-commit alice`, in the pool beside a payment and in one
+block with it, the commitment at position 6; `name-reveal alice 0.5`
+in a block two on, and `names` said that the name was the wallet's,
+under its key 2, and stood for its key 3. At the other node:
+`name alice`, and `send 5 @alice`, which the first wallet had in an
+output of that key a block later. `name-update alice` at the first
+(under its key 9, standing for its key 10), then `name-give alice`
+to an address of the other node's: whose `names` then had it, whose
+`address` was another, and whose own `name-update alice` the pool
+took. Stopped and started again, the other node's wallet had the
+name still.
+
+**Policies.** A policy is shared by those who may spend under it,
+and the chain has its root alone: so it is written down, in a file
+that each of them keeps ([`terms`](../src/terms.rs)). A line is a
+leaf, and a leaf is its conditions, each a word and what it is of:
+
+| written | condition |
+|---|---|
+| `signed N KEY...` | `N` of these keys sign the transaction |
+| `lock HASH` | the secret is shown that this is the lock of |
+| `after HEIGHT` | the block's height is at least this |
+| `older BLOCKS` | the output was made so many blocks before |
+| `state NUMBER` | the state that the spend says is above this |
+| `outputs KEY:AMOUNT...` | the transaction's first outputs are these |
+| `rebind N CHANNEL KEY...` | `N` of these keys sign the channel, the outputs and the state |
+
+The wallet keeps no policy and no output under one. Its part is its
+keys: `policy-key` gives the hash of one that is held for a policy,
+as a name's is, and `policy-lock` a lock with its secret. An output
+is put under a policy by paying its root, which `policy FILE` says:
+`send AMOUNT ROOT`, as any payment. The same command finds the
+outputs under it, by trying each output of the chain against the
+root, since an output says what it is paid to by its commitment
+alone.
+
+`policy-spend` makes the transaction: the input, with the leaf that
+is shown and the hashes beside it; the outputs that the leaf's
+covenant names, if it has one, which the policy is then held to;
+the outputs that are said (`to`), which a channel's keys sign; and
+what is over, to the wallet. It says first if the leaf cannot hold
+yet whoever signs (a height not come to, a secret that does not
+open the lock, a state not above the leaf's), before a one-time key
+is used on it. Then the wallet signs with each key of its own that
+the leaf lists, while more signers are wanted. If none are wanted
+after that, the node has the transaction. If some are, it is written
+to a file as text, as it is in a block with the signatures that it
+has: and `policy-sign` at another wallet signs with that wallet's
+keys, and gives it to its node or writes it back for the next.
+
+A key that signs a transaction uses a one-time key that has not
+signed. One that signs a channel's state uses the one-time key of
+that state's number, which is the rule: so a key of the wallet's, of
+sixteen one-time keys, signs the states below sixteen and each once.
+A channel of more states wants keys of more, which the wallet does
+not make.
+
+Run as two processes at terminals, with the prover. A policy of two
+leaves, written with a key of each wallet's (`policy-key`) and a
+lock (`policy-lock`): both keys, or the second with the secret. Its
+root paid twice from the node that mines, 300 and 200, both in one
+block: `policy` at the other node listed them, at positions 3 and 5.
+There, `policy-spend` of the first by the secret, leaving a coin:
+taken by both pools, mined in a block of 85.4 s (beside another
+prover on the machine), and that wallet had 299. At the first node,
+`policy-spend` of the second by both keys, paying 50 to an address
+of the other's: signed with one key and written to a file;
+`policy-sign` at the other node said what it paid, signed, and gave
+it to its node, and a block later that wallet had 349 and the first
+had the 149.5 that was over. Neither data directory has a directory
+for transactions any more.
+
+**The file** is written whole each time the wallet changes, to
+another name and then given its own, with the hash of all of it at
+its end: it is what it was or what it is to be, and a file that is
+not whole is no wallet, and the node does not start on it. The
+wallet and the chain are two things that threads share: a thread
+that has both takes the wallet first.
+
+Run as two processes at terminals, with the prover. A node that
+mines, started with no key to mine to: after two blocks its wallet
+had 3,000 coins in two outputs, each paid to another key. `address`
+at the other node, and `send 250.5` to that address with half a coin
+left: taken by both pools, mined in a block of 32.1 s, and the other
+node's wallet had 250.5 in one output, as the first had what was
+over in another. A hundred sent back from that node, which does not
+mine, to an address of the first: mined two blocks on, and both
+wallets had it. Both stopped at their prompts; the first started
+again, and its wallet had what it had.
+
+What is not there:
+
+- **The seed is in the file as it is**: no words to write it down
+  as, and no password over it. Whoever has the file can spend.
+- **A wallet made again from its seed alone** would not know which
+  one-time keys had signed, nor which keys were paid to and spent:
+  it is not offered. (The prototype's answer is to sign, for what
+  is found by reading the chain, with the half of a key's one-time
+  keys that a wallet never uses otherwise.)
+- **What was sent is the wallet's again when the pool has it no
+  longer**, as after the node is started again, since a pool is not
+  kept: and may then be spent by another transaction while the
+  first still waits in another node's pool. One of the two is in a
+  block, and the other is let go.
+- **A fee is what is said**, and nothing if nothing is: there is no
+  rule yet of what a transaction is to leave.
+- **Reading every output** tries each against every key: a wallet
+  of many keys, as a miner's is, is long about it on a long chain.
+- **A commitment that the wallet lets go** (it commits again to a
+  name whose commitment is in no block yet) may be mined all the
+  same: it is then nothing of the wallet's, and is swept in its
+  time.
+- **A name's owner signs once for it**, and the wallet does not
+  keep a one-time key back for that: a key that was given a name
+  as an address, and is then paid to sixteen times and spent each
+  time, could not hand the name on. `name-update` puts a name under
+  a key that is held for it alone.
+- **Whoever signs a transaction from a file** is told what it
+  spends and pays, and signs: there is no asking first.
+- **A policy's outputs are found by reading every output**, each
+  time: the wallet does not follow them, and they are not in what
+  it says it has.
+- **A channel's keys are the wallet's own**, of sixteen one-time
+  keys: fifteen states. And a key that signs transactions and
+  states both may use for the one a one-time key that the other
+  wants later.
 
 ## 13. The order to build in
 
@@ -2362,8 +3597,8 @@ the checks, apart from the quick ones: as the prototype does.
 12. **The circuits of a block**: signatures; work; the walks of the
     state and the names; the control table; policies.
 13. **The root, the step and the beginning.**
-14. **The setup**, kept by the hash of what it is made from (done:
-    section 12a, "The setup").
+14. **The setup**, built into the node from a file that a tool
+    makes (done: section 12a, "The setup is built in").
 15. **The reference prover**: a block's proof from a job, in parts
     that are timed.
 

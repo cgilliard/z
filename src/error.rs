@@ -46,6 +46,8 @@ pub enum Code {
 	StoreKeyLen,
 	/// A value that is too long for the store.
 	StoreValueLen,
+	/// A file that is not a wallet's, or is one that is not whole.
+	WalletCorrupt,
 }
 
 impl fmt::Display for Code {
@@ -64,6 +66,7 @@ impl fmt::Display for Code {
 			Code::StoreLocked => write!(f, "in use"),
 			Code::StoreKeyLen => write!(f, "the key is too long"),
 			Code::StoreValueLen => write!(f, "the value is too long"),
+			Code::WalletCorrupt => write!(f, "not a wallet, or not whole"),
 		}
 	}
 }
@@ -203,6 +206,7 @@ mod test {
 		assert_eq!(told(Code::StoreLocked), "in use");
 		assert_eq!(told(Code::StoreKeyLen), "the key is too long");
 		assert_eq!(told(Code::StoreValueLen), "the value is too long");
+		assert_eq!(told(Code::WalletCorrupt), "not a wallet, or not whole");
 		assert_eq!(
 			told(Code::Io(io::ErrorKind::UnexpectedEof)),
 			"unexpected end of file"

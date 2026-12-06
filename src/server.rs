@@ -1,17 +1,20 @@
 use crate::body;
-use crate::chain::{self, Chain, Network, Proofs};
-use crate::chained::{Prover, Setup};
+use crate::chain::{self, Chain, Network, Proofs, Stored};
+use crate::chained::{Prover, Setup, Unproven};
 use crate::config::NodeConfig;
+use crate::console::{self, Console, Ended};
 use crate::display;
 use crate::error::{Code, Error};
-use crate::hash::{Digest, Domain, hash_in};
+use crate::hash::Digest;
 use crate::header::Header;
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Cookie, Id, Message};
+use crate::name::Op;
+use crate::names::Names;
 use crate::outputs::Outputs;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::peers::{self, Limits, Outcome, Peer, Peers};
-use crate::pool::{self, Pool};
+use crate::pool::{self, Pool, Unwanted};
 use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
@@ -20,11 +23,11 @@ use crate::sync::{self, Keep, Sync};
 use crate::table::{self, Table};
 use crate::target::{Schedule, Target};
 use crate::time::{self, Moment};
+use crate::wallet::Wallet;
 use crate::work::{self, Params};
 use std::collections::BTreeMap;
-use std::env;
-use std::fs::{self, File};
-use std::io::{self, ErrorKind, IsTerminal, Write};
+use std::fs::File;
+use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
 use std::net::{SocketAddr, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -43,10 +46,6 @@ const SPACER: &str = "----------------------------------------------------------
 
 /// The name of the file of the store, in the directory of the data.
 const STORE_FILE: &str = "store";
-/// The file, beside the store, that the names of the chain's programs
-/// are kept in: and what it is called while it is being written.
-const SETUP_FILE: &str = "setup";
-const SETUP_BESIDE: &str = "new";
 
 /// What the first header of the node's network holds for its miner's
 /// bytes: there is one network yet, which is for trying the node out.
@@ -83,18 +82,17 @@ const TABLE_LOOKS: u64 = 64;
 const TABLE_TOLD: Duration = Duration::from_secs(10);
 const MINE_FOR: Duration = Duration::from_secs(30);
 
-/// How many inputs the blocks that this node mines have at the most,
-/// so that the proof of one is soon made, and how many bytes of a
-/// block's body are left for the transaction that pays the miner. This
-/// is the miner's own choice, and no rule of what a block may be.
-const INPUTS_AT_ONCE: usize = 32;
+/// How many commitments to names, past their time, a miner sweeps in
+/// a block at the most.
+const SWEEPS: usize = 16;
+/// How many inputs a leaf of a block's proof has room for, and how
+/// many bytes of a block's body are left for the transaction that pays
+/// the miner. A miner takes no more of the pool for a block than as
+/// many inputs as the leaves that it is to have could hold, before it
+/// asks whoever proves how much of that those leaves do hold: and
+/// where that is not known, as with no proofs, takes that.
+const INPUTS_A_LEAF: usize = 15;
 const REWARD_ROOM: usize = 1024;
-
-/// The directory, in that of the data, that transactions are put in to
-/// be taken by the node, and what the name of a file of them ends
-/// with ([`body::encode`]).
-pub const SUBMIT_DIR: &str = "submit";
-pub const SUBMIT_ENDING: &str = "tx";
 
 /// The chain, and what the node does about the chain's messages: which
 /// the threads of the node share, one at a time.
@@ -108,135 +106,89 @@ pub(crate) struct Chained {
 }
 
 /// The chain as the threads share it.
-type Shared = Arc<Mutex<Chained>>;
+pub(crate) type Shared = Arc<Mutex<Chained>>;
+
+/// The wallet as the threads share it. A thread that has both this
+/// and the chain takes this first.
+pub(crate) type Purse = Arc<Mutex<Wallet>>;
+
+/// The wallet, with no other thread at it meanwhile.
+pub(crate) fn purse(wallet: &Purse) -> MutexGuard<'_, Wallet> {
+	wallet.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What gives a transaction to the node, as one that is put in its
+/// directory is given: taken into the pool if it would hold, and told
+/// of to the peers.
+pub(crate) type Submit =
+	Arc<dyn Fn(Transaction) -> Result<Digest, Unwanted> + Send + std::marker::Sync>;
+
+/// The file, in the directory of the data, that the wallet is kept
+/// in.
+pub const WALLET_FILE: &str = "wallet";
 
 /// Who makes and checks the proofs of the chain ([`Prover`]), made
 /// when it is first wanted, which is as the node starts
-/// ([`Proofs::ready`]): the names of its programs take some seconds to
-/// make, which a node that is started does not wait for. They are
-/// made once, and kept in a file beside the store ([`SETUP_FILE`]).
+/// ([`Proofs::ready`]). The names of its programs are built into the
+/// node ([`Setup::built_in`]), for the work that the chain goes by: so
+/// nothing of them is made, and nothing kept beside the store. A
+/// chain of other work, as a test's is, has them made: which a node
+/// that is started does not wait for.
 struct Later {
 	work: Params,
-	/// The file that the names are kept in: none, if they are not
-	/// kept.
-	kept: Option<PathBuf>,
-	/// Where it is told of what was read, or made.
+	/// Where it is told of how the prover was made.
 	log: Mutex<Option<MainLog>>,
 	made: OnceLock<Prover>,
+	/// Whether it was told already that the names that are built in
+	/// are not this build's: and that a block's proof is of a program
+	/// that this node has no name for.
+	misnamed: AtomicBool,
+	unknown: AtomicBool,
 }
 
 impl Later {
-	fn new(work: Params, kept: Option<PathBuf>, log: Option<MainLog>) -> Self {
+	fn new(work: Params, log: Option<MainLog>) -> Self {
 		Self {
 			work,
-			kept,
 			log: Mutex::new(log),
 			made: OnceLock::new(),
+			misnamed: AtomicBool::new(false),
+			unknown: AtomicBool::new(false),
+		}
+	}
+
+	fn log(&self, told: &str) {
+		let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(log) = log.as_mut() {
+			log.log(told);
 		}
 	}
 
 	fn prover(&self) -> &Prover {
 		self.made.get_or_init(|| {
+			// The names of the chain's programs are built in, for the
+			// work that the chain goes by: a prover is made from them
+			// at once. For a chain of other work they are made, which
+			// is long for work of any size.
 			let began = Instant::now();
-			let of = setup_of(&self.work);
-			let make = || Prover::new(&self.work).names();
-			let (names, how) = names_kept(self.kept.as_deref(), of, make);
-			let prover = Prover::kept(&self.work, &names);
-			let prover = prover.unwrap_or_else(|| Prover::new(&self.work));
-			let mut told = match &how {
-				Kept::Read => String::from("Setup read: the names of the chain's programs"),
-				_ => format!(
-					"Setup made in {:.1} s: the names of the chain's programs",
-					began.elapsed().as_secs_f64()
-				),
-			};
-			let path = || {
-				self.kept
-					.as_deref()
-					.map_or(String::new(), |path| path.display().to_string())
-			};
-			match &how {
-				Kept::Read | Kept::Written => told += &format!(", kept in '{}'", path()),
-				Kept::NotWritten(err) => told += &format!(", not kept in '{}': {}", path(), err),
-				Kept::Nowhere => told += ", not kept",
+			let built = Setup::built_in().filter(|setup| setup.work == self.work);
+			let built = built.and_then(|setup| Prover::kept(&self.work, &setup.names));
+			match built {
+				Some(prover) => {
+					self.log("Setup built in: the names of the chain's programs");
+					prover
+				}
+				None => {
+					let prover = Prover::new(&self.work);
+					self.log(&format!(
+						"Setup made in {:.1} s: the names of the chain's programs, which are built \
+						in for other work than this chain's",
+						began.elapsed().as_secs_f64()
+					));
+					prover
+				}
 			}
-			let mut log = self.log.lock().unwrap_or_else(PoisonError::into_inner);
-			if let Some(log) = log.as_mut() {
-				log.log(&told);
-			}
-			prover
 		})
-	}
-}
-
-/// What became of the names of the chain's programs, as a node was
-/// made ready ([`names_kept`]).
-#[derive(Debug, PartialEq, Eq)]
-enum Kept {
-	/// They were read from the file.
-	Read,
-	/// They were made, and written to the file.
-	Written,
-	/// They were made, and could not be written: why.
-	NotWritten(String),
-	/// They were made, and there is nowhere to keep them, or nothing
-	/// to keep them under.
-	Nowhere,
-}
-
-/// What the names of the programs of a chain whose work is of the kind
-/// `work` are kept under: the hash of this program itself, as it is
-/// run, with what the work goes by. The names are made from the
-/// circuits and from the code that compiles them, which are all in
-/// the program: so names that another build kept are not used by this
-/// one, whatever it was that changed, and those that this build kept
-/// are its own. There is none if the program cannot be read: the
-/// names are then made each time.
-fn setup_of(work: &Params) -> Option<Digest> {
-	let program = fs::read(env::current_exe().ok()?).ok()?;
-	Some(setup_under(&program, work))
-}
-
-/// The same, of the program whose bytes are `program`.
-fn setup_under(program: &[u8], work: &Params) -> Digest {
-	let work = [
-		work.steps,
-		work.reads,
-		work.log_items,
-		work.log_most,
-		work.epoch,
-		work.log_cache,
-	];
-	let work: Vec<u8> = work.iter().flat_map(|word| word.to_le_bytes()).collect();
-	let program = hash_in(Domain::Setup, &[program]);
-	hash_in(Domain::Setup, &[&program, &work])
-}
-
-/// The names of a chain's programs: those that the file `path` has, if
-/// they were kept under `of`; and otherwise those that `make` makes,
-/// which are then written there, under `of`. The file is written
-/// beside itself and then put in its place, so that it is never there
-/// in part. What became of them is given with them.
-fn names_kept(
-	path: Option<&Path>,
-	of: Option<Digest>,
-	make: impl FnOnce() -> Vec<[Digest; 3]>,
-) -> (Vec<[Digest; 3]>, Kept) {
-	let (Some(path), Some(of)) = (path, of) else {
-		return (make(), Kept::Nowhere);
-	};
-	let read = fs::read(path)
-		.ok()
-		.and_then(|bytes| Setup::from_bytes(&bytes));
-	if let Some(setup) = read.filter(|setup| setup.of == of) {
-		return (setup.names, Kept::Read);
-	}
-	let setup = Setup { of, names: make() };
-	let beside = path.with_extension(SETUP_BESIDE);
-	let written = fs::write(&beside, setup.to_bytes()).and_then(|()| fs::rename(&beside, path));
-	match written {
-		Ok(()) => (setup.names, Kept::Written),
-		Err(err) => (setup.names, Kept::NotWritten(err.to_string())),
 	}
 }
 
@@ -244,11 +196,45 @@ impl Proofs for Later {
 	fn make(
 		&self,
 		outputs: &Outputs,
+		names: &Names,
 		before: &Header,
 		body: &[Transaction],
 		was: Option<&[u8]>,
 	) -> Option<Vec<u8>> {
-		self.prover().make(outputs, before, body, was)
+		let proven = self.prover().proven(outputs, names, before, body, was);
+		// Names that were made for other circuits than this build's:
+		// nothing is proven until they are made again. Told of once.
+		if proven == Err(Unproven::Named) && !self.misnamed.swap(true, Ordering::Relaxed) {
+			self.log(
+				"The names of the chain's programs that are built in are not this build's: no \
+				block can be proven. They are to be made again (scripts/setup.sh), and the node \
+				built again",
+			);
+		}
+		proven.ok()
+	}
+
+	fn room(
+		&self,
+		outputs: &Outputs,
+		names: &Names,
+		before: &Header,
+		pooled: &[Transaction],
+		last: Option<&Transaction>,
+		most: usize,
+	) -> Option<usize> {
+		self.prover()
+			.room(outputs, names, before, pooled, last, most)
+	}
+
+	fn plan(
+		&self,
+		outputs: &Outputs,
+		names: &Names,
+		before: &Header,
+		body: &[Transaction],
+	) -> Option<Vec<usize>> {
+		self.prover().plan(outputs, names, before, body)
 	}
 
 	fn check(
@@ -259,7 +245,20 @@ impl Proofs for Later {
 		body: &[Transaction],
 		proof: &[u8],
 	) -> bool {
-		self.prover().check(outputs, before, header, body, proof)
+		let prover = self.prover();
+		let held = prover.check(outputs, before, header, body, proof);
+		// A proof of a program that this node has no name for: told
+		// of once, since if every block's is so, the node takes none
+		// and is to be seen to.
+		let unknown = !held && !proof.is_empty() && !prover.knows(proof);
+		if unknown && !self.unknown.swap(true, Ordering::Relaxed) {
+			self.log(
+				"A block's proof is of a program that this node has no name for: the block is \
+				not taken. If no block is taken, either the names that are built in are not \
+				this build's (scripts/setup.sh), or the peers run another build",
+			);
+		}
+		held
 	}
 
 	fn ready(&self) {
@@ -269,7 +268,7 @@ impl Proofs for Later {
 
 /// The chain, with no other thread at it meanwhile. What a thread died
 /// with the lock of is as it was left.
-fn chained(shared: &Shared) -> MutexGuard<'_, Chained> {
+pub(crate) fn chained(shared: &Shared) -> MutexGuard<'_, Chained> {
 	shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -288,8 +287,17 @@ pub struct Server {
 	/// proofs of its blocks, likewise.
 	network: Option<Network>,
 	proofs: Option<Arc<dyn Proofs>>,
-	/// The chain, once the server runs.
+	/// The chain, once the server runs: with the peers, and where
+	/// what is to be put in the store is sent.
 	chain: OnceLock<Shared>,
+	peers: OnceLock<Arc<Peers>>,
+	updates: OnceLock<Updates>,
+	/// Whether the node was told to stop, at its prompt.
+	quit: Arc<AtomicBool>,
+	/// The wallet, once the server runs: none, for a node that has
+	/// none. And what gives a transaction to the node.
+	wallet: OnceLock<Option<Purse>>,
+	submit: OnceLock<Submit>,
 }
 
 /// The main log, as the server writes to it. What the node tells of
@@ -397,6 +405,8 @@ struct Opened {
 	peers: Peers,
 	/// The chain, as the store has it.
 	chain: Chain,
+	/// The wallet, as its file has it: none, for a node that has none.
+	wallet: Option<Wallet>,
 }
 
 /// What a server that runs gives back: where what a thread stopped with
@@ -489,11 +499,22 @@ struct Waiting {
 	/// How many were not taken, there being no room, since that was last
 	/// told of.
 	dropped: u64,
-	/// How many there are that send.
+	/// How many there are that send: and whether no more is to be
+	/// sent though there are some, the node being told to stop.
 	senders: usize,
+	closed: bool,
 	/// What is to be kept of the chain, in the order that it came: of
 	/// which nothing is left out, and nothing waits for its time.
 	kept: Vec<Keep>,
+	/// The store as it was last written, if it has been since this was
+	/// last asked: with the number of the last change to the state
+	/// that it has. Whoever has the chain sets it over this, and lets
+	/// go of what it had in mind that the store now has.
+	stored: Option<(Arc<Stored>, u64)>,
+	/// The store as it was last written: with how many pieces of
+	/// outputs that are coming have been put in it, since the node
+	/// began.
+	pieces: Option<(Arc<Stored>, u64)>,
 }
 
 impl Pending {
@@ -548,6 +569,27 @@ impl Updates {
 		self.0.waiting().kept.push(keep);
 		self.0.wake.notify_one();
 	}
+
+	/// The store as it was last written, if it has been since this was
+	/// last asked: with the number of the last change to the state
+	/// that it has.
+	fn stored(&self) -> Option<(Arc<Stored>, u64)> {
+		self.0.waiting().stored.take()
+	}
+
+	/// The store as it was last written, if it has been: with how many
+	/// pieces of outputs that are coming have been put in it.
+	fn pieces(&self) -> Option<(Arc<Stored>, u64)> {
+		self.0.waiting().pieces.clone()
+	}
+
+	/// Has the thread that writes put in the store what waits now, and
+	/// then stop, as it does when nothing sends any more: for a node
+	/// that is told to stop. What is sent after may not be written.
+	fn close(&self) {
+		self.0.waiting().closed = true;
+		self.0.wake.notify_one();
+	}
 }
 
 impl Clone for Updates {
@@ -578,12 +620,13 @@ impl Queue {
 			let chain = !waiting.kept.is_empty();
 			let any = !waiting.by_addr.is_empty() || waiting.dropped > 0 || chain;
 			let left = from.saturating_duration_since(Instant::now());
-			if any && (left.is_zero() || waiting.senders == 0 || chain) {
+			let ended = waiting.senders == 0 || waiting.closed;
+			if any && (left.is_zero() || ended || chain) {
 				let taken = std::mem::take(&mut waiting.by_addr);
 				let dropped = std::mem::take(&mut waiting.dropped);
 				return Some((taken.into_values().collect(), dropped));
 			}
-			if waiting.senders == 0 {
+			if ended {
 				return None;
 			}
 			// With something to write, until it is time; with nothing,
@@ -601,9 +644,30 @@ impl Queue {
 		}
 	}
 
+	/// Whether [`Queue::take`] would give something now, or nothing for
+	/// good, with `from` for its time: so that whoever would take it
+	/// has something else to do only while this is not so.
+	fn waits(&self, from: Instant) -> bool {
+		let waiting = self.0.waiting();
+		let chain = !waiting.kept.is_empty();
+		let any = !waiting.by_addr.is_empty() || waiting.dropped > 0;
+		let ended = waiting.senders == 0 || waiting.closed;
+		chain || ended || (any && Instant::now() >= from)
+	}
+
 	/// What waits to be kept of the chain, in the order that it came.
 	fn kept(&self) -> Vec<Keep> {
 		std::mem::take(&mut self.0.waiting().kept)
+	}
+
+	/// Tells whoever has the chain of the store as it is now written:
+	/// with the number of the last change to the state that it has,
+	/// and how many pieces of outputs that are coming have been put
+	/// in it.
+	fn wrote(&self, stored: Arc<Stored>, seq: u64, pieces: u64) {
+		let mut waiting = self.0.waiting();
+		waiting.stored = Some((Arc::clone(&stored), seq));
+		waiting.pieces = Some((stored, pieces));
 	}
 
 	/// What waits now, in the order of the addresses, without waiting
@@ -623,6 +687,168 @@ fn worked(work: &Params, target: &Target, header: &Header) -> bool {
 	sure.mix == header.mix && target.met(&sure.result)
 }
 
+/// The transactions of a block of this miner's after the last of
+/// `chain`, when `body` is what the pool gives for it, in its order:
+/// and what the block pays the miner, whose key has the hash `to`,
+/// with where that output lies.
+///
+/// As many of `body` as leave the proof of no more than `leaves`
+/// leaves, if whoever proves can say. Those of them that have
+/// operations on names or inputs under policies come last, which the
+/// first leaf of a proof has no room for. Then the miner's own transaction, which makes what a
+/// block is given and what the others leave: and sweeps commitments to
+/// names that are past their time, where that costs the proof nothing.
+fn filled(
+	chain: &Chain,
+	mut body: Vec<Transaction>,
+	to: [u8; 32],
+	leaves: usize,
+) -> (Vec<Transaction>, (u64, u64)) {
+	let before = chain.header(&chain.best()).copied();
+	let reward = |body: &[Transaction], sweeps: &[u64]| {
+		let given = chain::subsidy(chain.height() + 1) + pool::fees(body);
+		let paid = Output {
+			key: to,
+			amount: given,
+			memo: [0; MEMO],
+		};
+		let sweep = |position: &u64| Op::Sweep {
+			position: *position,
+		};
+		let reward = Transaction {
+			inputs: Vec::new(),
+			outputs: vec![paid],
+			operations: sweeps.iter().map(sweep).collect(),
+			..Transaction::default()
+		};
+		(given, Some(reward).filter(|_| given > 0))
+	};
+	// Of those, as many as leave the proof of no more leaves than it
+	// is to have: if whoever proves can say.
+	let mut sweeps = Vec::new();
+	if let Some((proofs, before)) = chain.proofs().zip(before.as_ref()) {
+		let last = reward(&body, &[]).1;
+		let state = (chain.outputs(), chain.names());
+		let held = proofs.room(state.0, state.1, before, &body, last.as_ref(), leaves);
+		body.truncate(held.unwrap_or(body.len()));
+		let plan = |body: &[Transaction], sweeps: &[u64]| {
+			let last = reward(body, sweeps).1;
+			let all: Vec<Transaction> = body.iter().cloned().chain(last).collect();
+			proofs.plan(state.0, state.1, before, &all)
+		};
+		// Those that have operations on names last, and those that
+		// have inputs under policies: if the proof is of no more
+		// leaves for it.
+		let plain = |transaction: &&Transaction| {
+			transaction.operations.is_empty() && transaction.policies.is_empty()
+		};
+		let named = |transaction: &&Transaction| !plain(transaction);
+		let ordered: Vec<Transaction> = (body.iter().filter(plain))
+			.chain(body.iter().filter(named))
+			.cloned()
+			.collect();
+		let count = |plan: Option<Vec<usize>>| plan.map(|plan| plan.len());
+		let (as_chosen, as_ordered) = (count(plan(&body, &[])), count(plan(&ordered, &[])));
+		if as_chosen
+			.zip(as_ordered)
+			.is_some_and(|(chosen, ordered)| ordered <= chosen)
+		{
+			body = ordered;
+		}
+		// And the commitments to names that are past their time are
+		// swept, in the miner's own transaction: as many as leave the
+		// proof of the same leaves, so that they cost it nothing.
+		// None that a transaction of the block takes out.
+		let taken = |position: &u64| {
+			let takes = |operation: &Op| match operation {
+				Op::Sweep { position: at } | Op::Reveal { position: at, .. } => at == position,
+				_ => false,
+			};
+			let operations = body.iter().flat_map(|transaction| &transaction.operations);
+			operations.into_iter().any(takes)
+		};
+		let mut found = chain.outputs().expired(chain.height() + 1, SWEEPS);
+		found.retain(|position| !taken(position));
+		let without = plan(&body, &[]);
+		while !found.is_empty() && (without.is_none() || plan(&body, &found) != without) {
+			found.truncate(found.len() / 2);
+		}
+		sweeps = found;
+	}
+	let (given, reward) = reward(&body, &sweeps);
+	// Where its output lies: after every output that the others make,
+	// and every commitment to a name, which is an output too.
+	let commit = |operation: &&Op| matches!(operation, Op::Commit { .. });
+	let made = |transaction: &Transaction| {
+		let commits = transaction.operations.iter().filter(commit).count();
+		transaction.outputs.len() + commits
+	};
+	let made: usize = body.iter().map(made).sum();
+	let pays = (given, chain.outputs().next() + made as u64);
+	body.extend(reward);
+	(body, pays)
+}
+
+/// What is told of the inputs under policies and of the operations
+/// on names of the chain's last block: a line for each. A commit is told of with where its output lies,
+/// which whoever reveals the name is to say.
+fn names_lines(chain: &Chain) -> Vec<String> {
+	let body = chain.body(&chain.best()).unwrap_or_default();
+	// Where the block's first output lies: it made an output for each
+	// of its transactions' outputs, and for each commit.
+	let commits = |transaction: &Transaction| {
+		let commit = |operation: &&Op| matches!(operation, Op::Commit { .. });
+		transaction.operations.iter().filter(commit).count()
+	};
+	let made = |transaction: &Transaction| transaction.outputs.len() + commits(transaction);
+	let all: usize = body.iter().map(made).sum();
+	let mut position = chain.outputs().next().saturating_sub(all as u64);
+	let short = |hash: &[u8; 32]| display::hex(&hash[..8]);
+	let mut told = Vec::new();
+	for transaction in &body {
+		// An input under a policy: which output, by which of the
+		// policy's leaves, and how many keys signed for it.
+		for spend in &transaction.policies {
+			let conditions = spend.conditions.len();
+			told.push(format!(
+				"Output at position {} spent under a policy: by its leaf {}, of {} condition{}, {} signing",
+				display::commas(spend.position),
+				spend.index,
+				conditions,
+				if conditions == 1 { "" } else { "s" },
+				spend.signers()
+			));
+		}
+		position += transaction.outputs.len() as u64;
+		for operation in &transaction.operations {
+			told.push(match operation {
+				Op::Commit { commit, .. } => {
+					position += 1;
+					let at = display::commas(position - 1);
+					format!("Name committed to, at position {}: {}", at, short(commit))
+				}
+				Op::Reveal { record, .. } => format!(
+					"Name '{}' registered: owner {}, value {}",
+					record.name,
+					short(&record.owner),
+					short(&record.value)
+				),
+				Op::Update { record, .. } => format!(
+					"Name '{}' handed on: owner {}, value {}",
+					record.name,
+					short(&record.owner),
+					short(&record.value)
+				),
+				Op::Sweep { position } => format!(
+					"Commitment to a name swept, at position {}",
+					display::commas(*position)
+				),
+			});
+		}
+	}
+	told
+}
+
 /// What is told of the chain that the store has, as the node starts.
 fn chain_line(loaded: &chain::Loaded) -> String {
 	let count = |count: usize| display::commas(count as u64);
@@ -635,6 +861,17 @@ fn chain_line(loaded: &chain::Loaded) -> String {
 	if loaded.chain.begun() > 0 {
 		let base = display::commas(u64::from(loaded.chain.begun()));
 		told += &format!(", begun from the proof of block {}", base);
+	}
+	// Whether the state was read as it was kept, and how many blocks
+	// were applied to come to where the chain is.
+	if let Some(state) = loaded.state {
+		let applied = loaded.chain.height().saturating_sub(state);
+		let at = display::commas(u64::from(state));
+		told += &format!(", the state as it was kept at height {}", at);
+		if applied > 0 {
+			let applied = display::commas(u64::from(applied));
+			told += &format!(" and {} blocks applied", applied);
+		}
 	}
 	if loaded.strays > 0 || !loaded.bad.is_empty() {
 		let (strays, bad) = (count(loaded.strays), count(loaded.bad.len()));
@@ -666,6 +903,11 @@ impl Server {
 			network: None,
 			proofs: None,
 			chain: OnceLock::new(),
+			peers: OnceLock::new(),
+			updates: OnceLock::new(),
+			quit: Arc::new(AtomicBool::new(false)),
+			wallet: OnceLock::new(),
+			submit: OnceLock::new(),
 		}
 	}
 
@@ -686,8 +928,7 @@ impl Server {
 	/// chain is held to, unless the configuration says that blocks have
 	/// none.
 	fn proofs(&self, log: Option<MainLog>) -> Option<Arc<dyn Proofs>> {
-		let kept = Some(self.data_path.join(SETUP_FILE));
-		let made = || Arc::new(Later::new(self.network().work, kept, log)) as Arc<dyn Proofs>;
+		let made = || Arc::new(Later::new(self.network().work, log)) as Arc<dyn Proofs>;
 		let by_config = || (!self.config.no_proofs).then(made);
 		self.proofs.clone().or_else(by_config)
 	}
@@ -710,7 +951,71 @@ impl Server {
 			Ok(running) => running,
 			Err(err) => return Err(self.failed("Cannot start the threads of the server", err)),
 		};
-		Err(self.stopped(running.0.recv()))
+		// The prompt, where there is someone to type at it and to
+		// read what it says: a thread of its own, which is not waited
+		// for.
+		let at_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
+		if !self.config.no_prompt && at_terminal {
+			let prompted = self.prompt(|| io::stdin().lock(), io::stdout());
+			if let Err(err) = prompted {
+				return Err(self.failed("Cannot start the prompt", err));
+			}
+		}
+		let ended = running.0.recv();
+		// Told to stop: the thread that writes has put in the store
+		// what waited, and stopped, and the node stops with no error.
+		if self.quit.load(Ordering::Relaxed) && matches!(ended, Ok(Ok(()))) {
+			if let Some(log) = &mut self.main_log {
+				log.log_all("Told to stop at the prompt: the node has stopped.");
+			}
+			return Ok(());
+		}
+		Err(self.stopped(ended))
+	}
+
+	/// The node as its prompt has it, once the server runs.
+	pub fn console(&self) -> Option<Console> {
+		Some(Console {
+			chain: Arc::clone(self.chain.get()?),
+			peers: Arc::clone(self.peers.get()?),
+			mine_to: self.config.mine_to,
+			wallet: self.wallet.get()?.clone(),
+			submit: self.submit.get().cloned(),
+			now: time::now,
+		})
+	}
+
+	/// Starts the prompt, on a thread of its own: it reads from what
+	/// `input` gives, and writes to `output` ([`console::prompt`]).
+	/// When it is told to stop the node, what waits to be put in the
+	/// store is, and the node then stops ([`Server::start`]). When
+	/// there is no more for it to read, it ends, and the node runs on.
+	fn prompt<R: BufRead>(
+		&self,
+		input: impl FnOnce() -> R + Send + 'static,
+		mut output: impl Write + Send + 'static,
+	) -> Result<(), Error> {
+		let (Some(console), Some(updates)) = (self.console(), self.updates.get()) else {
+			return Err(Code::Fault.into());
+		};
+		let (updates, quit) = (updates.clone(), Arc::clone(&self.quit));
+		let prompt = thread::Builder::new().name(String::from("prompt"));
+		prompt.spawn(move || {
+			let _ = output.write_all(console::GREETING.as_bytes());
+			match console::prompt(&console, input(), &mut output) {
+				Ended::Quit => {
+					// No more blocks of its own: and what the store
+					// is to have, it has before the node stops.
+					chained(&console.chain).mining = false;
+					quit.store(true, Ordering::Relaxed);
+					updates.close();
+				}
+				Ended::Closed => {
+					let _ = output.write_all(console::CLOSED.as_bytes());
+				}
+			}
+		})?;
+		Ok(())
 	}
 
 	/// Tells in the main log, if it is open, and on the standard error
@@ -843,12 +1148,32 @@ impl Server {
 				.map_err(|err| main_log.failed(&of_store("Cannot write to"), err))?;
 		}
 		main_log.log_all(&chain_line(&loaded));
+		// The wallet: read from its file, or made, with a seed of its
+		// own, if there is none.
+		let wallet = match self.config.no_wallet {
+			true => None,
+			false => {
+				let path = self.data_path.join(WALLET_FILE);
+				let new = !path.exists();
+				let what = format!("Cannot open the wallet '{}'", path.display());
+				let wallet = Wallet::open(&path).map_err(|err| main_log.failed(&what, err))?;
+				if new {
+					let made = format!(
+						"Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
+						path.display()
+					);
+					main_log.log_all(&made);
+				}
+				Some(wallet)
+			}
+		};
 		self.main_log = Some(main_log);
 		Ok(Opened {
 			listener,
 			store,
 			peers,
 			chain: loaded.chain,
+			wallet,
 		})
 	}
 
@@ -868,7 +1193,27 @@ impl Server {
 			store,
 			peers,
 			chain,
+			wallet,
 		} = opened;
+		// The wallet comes to where the chain is, before anything
+		// else is done.
+		let wallet = match wallet {
+			Some(mut wallet) => {
+				let kept = match wallet.follow(&chain, &|_| false) {
+					true => wallet.save(),
+					false => Ok(()),
+				};
+				kept.map_err(|err| {
+					main.share().map_or_else(
+						|shared| shared,
+						|mut log| log.failed("Cannot write the wallet", err),
+					)
+				})?;
+				Some(Arc::new(Mutex::new(wallet)))
+			}
+			None => None,
+		};
+		let _ = self.wallet.set(wallet.clone());
 		let (listener, peers) = (Arc::new(listener), Arc::new(peers));
 		// A node that is far behind the chain begins from its proof,
 		// some blocks under the best header.
@@ -891,6 +1236,7 @@ impl Server {
 		}));
 		// The first to run is the one that is kept.
 		let _ = self.chain.set(Arc::clone(&chain));
+		let _ = self.peers.set(Arc::clone(&peers));
 		let (stopped, results) = mpsc::channel();
 		// No more wait to be written than the store is to have of peers,
 		// and as many again for those it is to have no longer.
@@ -900,6 +1246,16 @@ impl Server {
 				.saturating_mul(2)
 				.max(MIN_PENDING),
 		);
+		// What became of the state as the chain was read, if blocks
+		// were applied to come to where it is: which is kept as what a
+		// node does after is.
+		for change in chained(&chain).chain.changes() {
+			updates.keep(Keep::State(change));
+		}
+		let _ = self.updates.set(updates.clone());
+		// And what the store has of outputs that were coming when the
+		// node last ran is kept no longer: it asks for them again.
+		updates.keep(Keep::Unstage);
 		// The store is the one thread's alone: the others send it what
 		// is to be written, and do not wait for the disk.
 		let log = || main.share();
@@ -964,6 +1320,7 @@ impl Server {
 				main_log: log()?,
 				debug: self.config.debug,
 				chain: Some(Arc::clone(&chain)),
+				wallet: wallet.clone(),
 			})
 		};
 		for thread in 0..self.config.threads {
@@ -979,24 +1336,24 @@ impl Server {
 			keeper.keep_time();
 			Ok(())
 		})?;
-		// One takes the transactions that are put in a directory of
-		// the node's for it: which is how one is given to the node by
-		// whoever made it.
-		let submitted = self.data_path.join(SUBMIT_DIR);
-		let taker = link(String::from("submit"), self.config.threads + 2)?;
-		start("submit", &stopped, log()?, move || {
-			taker.take_submitted(&submitted);
-			Ok(())
-		})?;
 		// And one mines, unless the node is not to: what it mines pays
 		// the key that the configuration says, or with none, what
 		// nobody has the key of, which is the node's own id.
+		// What the prompt gives a transaction to the node by: which
+		// is how one that the wallet made comes to the node.
+		let taker = Mutex::new(link(String::from("prompt"), self.config.threads + 2)?);
+		let submit: Submit = Arc::new(move |transaction| {
+			let mut taker = taker.lock().unwrap_or_else(PoisonError::into_inner);
+			taker.submit(transaction)
+		});
+		let _ = self.submit.set(submit);
 		if !self.config.no_mine {
-			let to = self.config.mine_to.unwrap_or(*peers.id());
+			let to = self.config.mine_to;
 			let table = self.config.pow_table_path(&self.data_path);
+			let leaves = self.config.max_block_leaves;
 			let miner = link(String::from("miner"), self.config.threads + 1)?;
 			start("miner", &stopped, log()?, move || {
-				miner.mine(to, &table);
+				miner.mine(to, &table, leaves);
 				Ok(())
 			})?;
 		}
@@ -1084,6 +1441,12 @@ impl Server {
 			("sync_point", display::commas(c.sync_point as u64)),
 			("sync_behind", display::commas(c.sync_behind as u64)),
 			("max_undo_blocks", display::commas(c.max_undo_blocks as u64)),
+			(
+				"max_block_leaves",
+				display::commas(c.max_block_leaves as u64),
+			),
+			("no_prompt", c.no_prompt.to_string()),
+			("no_wallet", c.no_wallet.to_string()),
 		]
 	}
 
@@ -1168,6 +1531,10 @@ fn painted(warning: &str, colour: bool) -> String {
 	}
 }
 
+/// How many keys of what is of no state are taken out of the store
+/// at once.
+const SWEEP: usize = 1 << 12;
+
 /// What the thread that writes does: puts in `store` what the other
 /// threads send it, for as long as there are threads to send. All that
 /// is waiting when it looks is written in one transaction, and it does
@@ -1182,7 +1549,24 @@ fn write(
 	mut tell: impl FnMut(String),
 ) -> Result<(), Error> {
 	let mut from = Instant::now();
-	while let Some((waiting, dropped)) = updates.take(from) {
+	// The number of the last change to the state that the store has,
+	// of those that this chain has made since it was read.
+	let mut seq = 0;
+	// And how many pieces of outputs that are coming it was given.
+	let mut pieces = 0;
+	// Whether the store may have what is of no state, to be taken out
+	// of it: as it may when the node begins, having been stopped
+	// before that was done.
+	let mut sweeping = true;
+	loop {
+		// That is done some at a time, while there is nothing else to
+		// write: there may be a whole state of it.
+		while sweeping && !updates.waits(from) {
+			sweeping = chain::sweep(&mut store, SWEEP)?;
+		}
+		let Some((waiting, dropped)) = updates.take(from) else {
+			break;
+		};
 		if dropped > 0 {
 			tell(store_full_line(dropped));
 		}
@@ -1195,15 +1579,34 @@ fn write(
 			}
 		}
 		// And what is to be kept of the chain, with it.
-		for keep in updates.kept() {
+		let kept = updates.kept();
+		let any = !kept.is_empty();
+		for keep in kept {
 			match keep {
 				Keep::Header(header) => chain::save_header(&mut txn, &header)?,
 				Keep::Body(id, bytes) => chain::save_encoded(&mut txn, &id, &bytes)?,
 				Keep::Forget(id) => chain::forget_body(&mut txn, &id)?,
-				Keep::Base(id, outputs) => chain::save_base(&mut txn, &id, &outputs)?,
+				Keep::State(change) => {
+					chain::save_state(&mut txn, &change)?;
+					seq = change.seq;
+					sweeping |= change.anew;
+				}
+				Keep::Piece(piece) => {
+					chain::save_piece(&mut txn, &piece)?;
+					pieces += 1;
+				}
+				Keep::Unstage => {
+					chain::unstage(&mut txn)?;
+					sweeping = true;
+				}
 			}
 		}
 		txn.commit()?;
+		// Whoever has the chain is told that the store has it: what it
+		// had in mind of that, it reads from here now.
+		if any {
+			updates.wrote(Stored::of(&store), seq, pieces);
+		}
 		from = Instant::now() + every;
 	}
 	Ok(())
@@ -1251,6 +1654,8 @@ struct Listener {
 	/// The chain: none, where a thread is made that has nothing to do
 	/// with it.
 	chain: Option<Shared>,
+	/// The wallet: none, for a node that has none.
+	wallet: Option<Purse>,
 }
 
 impl Listener {
@@ -1315,13 +1720,21 @@ impl Listener {
 				return;
 			};
 			let reachable = self.peers.reachable();
-			let outcome = {
+			let (outcome, begun) = {
 				let mut guard = chained(&shared);
 				let Chained {
 					chain, sync, pool, ..
 				} = &mut *guard;
-				sync.handle(chain, pool, &reachable, from, message, now)
+				self.rebase(chain);
+				self.staged(sync);
+				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
+				// What is to be kept is asked for before another
+				// thread has the chain: so that it is kept in the
+				// order that the chain came to it.
+				let begun = self.keep(&mut outcome);
+				(outcome, begun)
 			};
+			self.tell_begun(begun);
 			// A transaction that came of it, and is in the pool, is
 			// told of.
 			for id in &outcome.pooled {
@@ -1341,6 +1754,55 @@ impl Listener {
 	/// of one, and if the chain that is kept to is another than it
 	/// was, the peers are told of it. `reachable` are the peers that
 	/// can be told.
+	/// Sets the chain over the store as it was last written, if it has
+	/// been written since this was last done: what the chain had in
+	/// mind that the store now has is let go, and read from there. It
+	/// is done by whoever has the chain, before it does anything with
+	/// it.
+	fn rebase(&self, chain: &mut Chain) {
+		if let Some((stored, seq)) = self.updates.stored() {
+			chain.rebase((stored.clone(), stored.clone()), stored, seq);
+		}
+	}
+
+	/// Says in the main log that the chain was begun from the proof of
+	/// the block of the header `begun`, if it was.
+	fn tell_begun(&mut self, begun: Option<Digest>) {
+		if let Some(id) = begun {
+			let told = format!(
+				"Chain begun from the proof of block {}",
+				display::hex(&id[..8])
+			);
+			self.main_log.log(&told);
+		}
+	}
+
+	/// Tells `sync` of what the store has of the outputs that are
+	/// coming to it, if any are: so that the chain begins from them
+	/// when all are there.
+	fn staged(&self, sync: &mut Sync) {
+		let pieces = Some(()).filter(|()| sync.stages());
+		if let Some((stored, pieces)) = pieces.and_then(|()| self.updates.pieces()) {
+			let staged = stored.staged();
+			sync.staged((staged.clone(), staged), pieces);
+		}
+	}
+
+	/// Asks for what `outcome` says is to be kept of the chain to be
+	/// put in the store, and leaves it with none of that. It is done
+	/// by whoever has the chain, while it has it. The block that the
+	/// chain was begun from by a proof is given, if it was.
+	fn keep(&mut self, outcome: &mut sync::Outcome) -> Option<Digest> {
+		let mut begun = None;
+		for keep in outcome.keep.drain(..) {
+			if let Keep::State(change) = &keep {
+				begun = begun.or(Some(change.to).filter(|_| change.anew));
+			}
+			self.updates.keep(keep);
+		}
+		begun
+	}
+
 	fn follow(
 		&mut self,
 		mut request: Option<&mut Request>,
@@ -1348,16 +1810,6 @@ impl Listener {
 		reachable: &[(SocketAddr, Cookie)],
 		now: u64,
 	) {
-		for keep in outcome.keep {
-			if let Keep::Base(id, _) = &keep {
-				let told = format!(
-					"Chain begun from the proof of block {}",
-					display::hex(&id[..8])
-				);
-				self.main_log.log(&told);
-			}
-			self.updates.keep(keep);
-		}
 		for (to, message) in &outcome.send {
 			let sent = self.send(*to, message);
 			if let (Some(bytes), Some(request)) = (sent, request.as_deref_mut()) {
@@ -1375,18 +1827,19 @@ impl Listener {
 		let Some(shared) = self.chain.clone() else {
 			return;
 		};
-		let (send, height, id) = {
+		let (send, height, id, named) = {
 			let mut guard = chained(&shared);
 			let Chained {
 				chain, sync, pool, ..
 			} = &mut *guard;
 			// The pool is gone through again: what the chain's blocks
 			// spend is spent.
-			pool.settle(chain.outputs(), chain.height() + 1);
+			pool.settle((chain.outputs(), chain.names()), chain.height() + 1);
 			(
 				sync.announce(chain, reachable, now),
 				chain.height(),
 				chain.best(),
+				names_lines(chain),
 			)
 		};
 		for (to, message) in &send {
@@ -1399,86 +1852,91 @@ impl Listener {
 			display::hex(&id[..8])
 		);
 		self.main_log.log(&told);
+		for told in named {
+			self.main_log.log(&told);
+		}
+		self.wallet_follows();
 	}
 
-	/// What the thread that takes transactions does, for ever: every
-	/// second, each file of `dir` whose name ends as a transaction's
-	/// does is read, taken out of the directory, and what it holds is
-	/// taken into the pool if it would hold in the next block. What
-	/// came of each is told of in the main log.
-	fn take_submitted(mut self, dir: &Path) {
-		let Some(shared) = self.chain.clone() else {
+	/// The wallet comes to where the chain is: and is kept, if
+	/// anything of it is other than it was. It is taken before the
+	/// chain is, as wherever both are.
+	fn wallet_follows(&mut self) {
+		let (Some(wallet), Some(shared)) = (self.wallet.clone(), self.chain.clone()) else {
 			return;
 		};
-		// That it cannot be made is seen when it cannot be read.
-		let _ = std::fs::create_dir_all(dir);
-		loop {
-			thread::sleep(Duration::from_secs(1));
-			let Ok(entries) = std::fs::read_dir(dir) else {
-				continue;
-			};
-			for path in entries.flatten().map(|entry| entry.path()) {
-				let named = path
-					.extension()
-					.is_some_and(|ending| ending == SUBMIT_ENDING);
-				let small = path
-					.metadata()
-					.is_ok_and(|file| file.len() <= body::MOST as u64);
-				if !named {
-					continue;
-				}
-				let bytes = Some(())
-					.filter(|()| small)
-					.and_then(|()| std::fs::read(&path).ok());
-				let _ = std::fs::remove_file(&path);
-				let name = path
-					.file_name()
-					.unwrap_or_default()
-					.to_string_lossy()
-					.into_owned();
-				let Some(transactions) = bytes.and_then(|bytes| body::decode(&bytes)) else {
-					self.main_log
-						.log(&format!("Submitted file '{}' holds no transactions", name));
-					continue;
-				};
-				for transaction in transactions {
-					let id = display::hex(&transaction.id()[..8]);
-					let (spends, makes, leaves) = (
-						transaction.inputs.len(),
-						transaction.outputs.len(),
-						transaction.fee(),
-					);
-					// One that is taken is told of to the peers.
-					let reachable = self.peers.reachable();
-					let (taken, send) = {
-						let mut guard = chained(&shared);
-						let Chained {
-							chain, sync, pool, ..
-						} = &mut *guard;
-						let taken = pool.take(transaction, chain.outputs(), chain.height() + 1);
-						let send = match &taken {
-							Ok(id) => sync.have(&[*id], &reachable, None),
-							Err(_) => Vec::new(),
-						};
-						(taken, send)
-					};
-					for (to, message) in &send {
-						self.send(*to, message);
-					}
-					let told = match taken {
-						Ok(_) => format!(
-							"Transaction {} taken: spends {}, makes {}, leaves {}",
-							id,
-							spends,
-							makes,
-							display::commas(leaves)
-						),
-						Err(unwanted) => format!("Transaction {} not taken: {:?}", id, unwanted),
-					};
-					self.main_log.log(&told);
-				}
-			}
+		let mut wallet = purse(&wallet);
+		let changed = {
+			let guard = chained(&shared);
+			wallet.follow(&guard.chain, &|id| guard.pool.get(id).is_some())
+		};
+		let kept = match changed {
+			true => wallet.save(),
+			false => Ok(()),
+		};
+		if let Err(err) = kept {
+			self.main_log
+				.log(&format!("Cannot write the wallet: {}", err));
 		}
+	}
+
+	/// Takes `transaction` into the pool, if it would hold in the
+	/// next block: one that is taken is told of to the peers. What
+	/// came of it is told of in the main log.
+	fn submit(&mut self, transaction: Transaction) -> Result<Digest, Unwanted> {
+		let Some(shared) = self.chain.clone() else {
+			return Err(Unwanted::Full);
+		};
+		let id = display::hex(&transaction.id()[..8]);
+		let (spends, makes, leaves) = (
+			transaction.inputs.len() + transaction.policies.len(),
+			transaction.outputs.len(),
+			transaction.fee(),
+		);
+		let named = transaction.operations.len();
+		// How many of what it spends are under policies: said with
+		// them, if any are.
+		let spends = match transaction.policies.len() {
+			0 => spends.to_string(),
+			under => format!("{} ({} under policies)", spends, under),
+		};
+		let reachable = self.peers.reachable();
+		let (taken, send) = {
+			let mut guard = chained(&shared);
+			let Chained {
+				chain, sync, pool, ..
+			} = &mut *guard;
+			let state = (chain.outputs(), chain.names());
+			let taken = pool.take(transaction, state, chain.height() + 1);
+			let send = match &taken {
+				Ok(id) => sync.have(&[*id], &reachable, None),
+				Err(_) => Vec::new(),
+			};
+			(taken, send)
+		};
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+		let told = match &taken {
+			Ok(_) if named > 0 => format!(
+				"Transaction {} taken: spends {}, makes {}, {} on names, leaves {}",
+				id,
+				spends,
+				makes,
+				named,
+				display::commas(leaves)
+			),
+			Ok(_) => format!(
+				"Transaction {} taken: spends {}, makes {}, leaves {}",
+				id,
+				spends,
+				makes,
+				display::commas(leaves)
+			),
+			Err(unwanted) => format!("Transaction {} not taken: {:?}", id, unwanted),
+		};
+		self.main_log.log(&told);
+		taken
 	}
 
 	/// The miner's table of the work, as the file `kept` has it: as
@@ -1603,7 +2061,14 @@ impl Listener {
 	/// found first waits for it. One proof is made at a time: when the
 	/// chain moves on, the proof that is being made is waited for all
 	/// the same, and then thrown away.
-	fn mine(mut self, to: [u8; 32], kept: &Path) {
+	///
+	/// A block's proof is made of leaves, one after another, and a
+	/// block that is full would be of very many. So the miner takes
+	/// no more of the pool for a block than leaves a proof of
+	/// `leaves` leaves at the most, with the transaction that pays it
+	/// ([`Proofs::room`]): which is its own choice of how long a proof
+	/// is to take, and no rule of what a block may be.
+	fn mine(mut self, to: Option<[u8; 32]>, kept: &Path, leaves: usize) {
 		let Some(shared) = self.chain.clone() else {
 			return;
 		};
@@ -1632,38 +2097,34 @@ impl Listener {
 				anew = false;
 				continue;
 			}
+			// What the block pays: the key that the node was told, or
+			// the wallet's current one, or with neither, what nobody
+			// has the key of, which is the node's own id.
+			let to = match (&to, &self.wallet) {
+				(Some(to), _) => *to,
+				(None, Some(wallet)) => purse(wallet).address(),
+				(None, None) => *self.peers.id(),
+			};
 			let made = {
-				let guard = chained(&shared);
+				let mut guard = chained(&shared);
+				self.rebase(&mut guard.chain);
 				let chain = &guard.chain;
 				// The transactions of the pool, as far as a block of
 				// this miner's has room: and one that pays out what a
 				// block is given, with what those leave.
-				let mut body = guard.pool.chosen(INPUTS_AT_ONCE, body::MOST - REWARD_ROOM);
-				let given = chain::subsidy(chain.height() + 1) + pool::fees(&body);
-				let reward = Transaction {
-					inputs: Vec::new(),
-					outputs: vec![Output {
-						key: to,
-						amount: given,
-						memo: [0; MEMO],
-					}],
-				};
-				let made: usize = body
-					.iter()
-					.map(|transaction| transaction.outputs.len())
-					.sum();
-				let pays = (given, chain.outputs().next() + made as u64);
-				body.extend(Some(reward).filter(|_| given > 0));
+				let inputs = INPUTS_A_LEAF.saturating_mul(leaves);
+				let body = guard.pool.chosen(inputs, body::MOST - REWARD_ROOM);
+				let (body, pays) = filled(chain, body, to, leaves);
+				let before = chain.header(&chain.best()).copied();
 				let block = chain.build(body, time::now() / 1000, [0; 32]).ok();
 				let target = chain.target_after(&chain.best());
 				// What the proof is made from, if there is to be one:
 				// the outputs as they are, the header before, and the
 				// proof that the block before has.
-				let before = chain.header(&chain.best()).copied();
-				let was = chain.proof(&chain.best()).map(<[u8]>::to_vec);
+				let was = chain.proof(&chain.best());
 				let proofs = chain
 					.proofs()
-					.map(|proofs| (proofs, chain.outputs().clone(), was));
+					.map(|proofs| (proofs, chain.outputs().clone(), chain.names().clone(), was));
 				let work = chain.network().work;
 				block
 					.zip(target)
@@ -1676,16 +2137,16 @@ impl Listener {
 				// and another is made.
 				let mut guard = chained(&shared);
 				let Chained { chain, pool, .. } = &mut *guard;
-				pool.settle(chain.outputs(), chain.height() + 1);
+				pool.settle((chain.outputs(), chain.names()), chain.height() + 1);
 				drop(guard);
 				thread::sleep(Duration::from_secs(1));
 				continue;
 			};
-			let proving = proofs.map(|(proofs, outputs, was)| {
+			let proving = proofs.map(|(proofs, outputs, names, was)| {
 				let body = block.body.clone();
 				thread::spawn(move || {
 					let began = Instant::now();
-					let proof = proofs.make(&outputs, &before, &body, was.as_deref());
+					let proof = proofs.make(&outputs, &names, &before, &body, was.as_deref());
 					(proof, began.elapsed())
 				})
 			});
@@ -1745,18 +2206,28 @@ impl Listener {
 			let taken = {
 				let chain = &mut chained(&shared).chain;
 				let header = chain.take_header(&block.header, now / 1000);
-				header.and_then(|id| {
+				let taken = header.and_then(|id| {
 					Ok((
 						id,
 						chain.take_block(&id, block.body.clone(), proof.clone())?,
 					))
-				})
+				});
+				// The block is to be kept, and then what it did to the
+				// state: asked for while the chain is had, so that
+				// they are kept in the order that the chain came to
+				// them.
+				if let Ok((id, _)) = &taken {
+					self.updates.keep(Keep::Header(block.header));
+					self.updates
+						.keep(Keep::Body(*id, body::pack(&block.body, &proof)));
+				}
+				for change in chain.changes() {
+					self.updates.keep(Keep::State(change));
+				}
+				taken
 			};
 			match taken {
 				Ok((id, moved)) => {
-					self.updates.keep(Keep::Header(block.header));
-					self.updates
-						.keep(Keep::Body(id, body::pack(&block.body, &proof)));
 					let height = display::commas(u64::from(block.header.height));
 					let mut told = format!("Mined block {}: {}", height, display::hex(&id[..8]));
 					let count = block.body.len().saturating_sub(1);
@@ -1898,13 +2369,18 @@ impl Listener {
 		// blocks that are wanted are asked for.
 		if let Some(shared) = self.chain.clone() {
 			let reachable = self.peers.reachable();
-			let outcome = {
+			let (outcome, begun) = {
 				let mut guard = chained(&shared);
 				let Chained {
 					chain, sync, pool, ..
 				} = &mut *guard;
-				sync.tick(chain, pool, &reachable, now)
+				self.rebase(chain);
+				self.staged(sync);
+				let mut outcome = sync.tick(chain, pool, &reachable, now);
+				let begun = self.keep(&mut outcome);
+				(outcome, begun)
 			};
+			self.tell_begun(begun);
 			self.follow(None, outcome, &reachable, now);
 		}
 		// What else is to be done every so often goes here.
@@ -1924,20 +2400,23 @@ impl Listener {
 mod test {
 	use crate::body;
 	use crate::chain::test::Stamped;
-	use crate::chain::{self, Chain, Network};
-	use crate::chained::Setup;
+	use crate::chain::{self, COIN, Chain, Network, Proofs};
 	use crate::config::NodeConfig;
+	use crate::console;
 	use crate::display;
 	use crate::error::{Code, Error};
+	use crate::hash::Digest;
 	use crate::logger::Config;
 	use crate::message::Message;
+	use crate::name::{Name, Op, Record};
 	use crate::payment::{Input, MEMO, Output, Transaction, commitment};
 	use crate::peers::{self, Outcome, Peer, Peers};
-	use crate::pool::Pool;
+	use crate::policy::{Condition, Policy, Shown, Spend};
+	use crate::pool::{Pool, Unwanted};
 	use crate::request::{self, Request};
 	use crate::server::{
-		Chained, Kept, Listener, MainLog, Server, Update, came, chained, coloured, names_kept,
-		painted, setup_under, start, store_full_line, updates, worked, write,
+		Chained, Listener, MainLog, Server, Update, came, chained, coloured, filled, painted,
+		purse, start, store_full_line, updates, worked, write,
 	};
 	use crate::signature::{PLAIN, Secret};
 	use crate::stats::Stats;
@@ -1946,9 +2425,10 @@ mod test {
 	use crate::table::{self, Table};
 	use crate::target::{Schedule, Target};
 	use crate::time;
+	use crate::wallet::Wallet;
 	use crate::work::Params;
 	use std::fs;
-	use std::io::{ErrorKind, Write};
+	use std::io::{self, ErrorKind, Write};
 	use std::net::{SocketAddr, UdpSocket};
 	use std::path::{Path, PathBuf};
 	use std::sync::atomic::Ordering;
@@ -1985,6 +2465,9 @@ mod test {
 		config.max_peers_per_host = 8;
 		// What is to be put in the store is, without waiting.
 		config.peer_store_interval = 0;
+		// The nodes of the tests have no wallet, but those that say
+		// so: a key takes a while to make.
+		config.no_wallet = true;
 		// The nodes of the tests do not mine, but those that say so,
 		// and their blocks have no proofs, but where a test gives
 		// them some.
@@ -2064,13 +2547,22 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 38);
-		// The chain that the store has is told of last: none yet.
+		assert_eq!(lines.len(), 42);
+		// The chain that the store has is told of: none yet. And the
+		// wallet, which is made, there being none: with where it is
+		// kept, and what that file is to whoever has it.
 		assert!(
-			lines[37].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
+			lines[40].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
 			"{}",
 			s
 		);
+		let wallet = data.join(crate::server::WALLET_FILE);
+		let made = format!(
+			"] Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
+			wallet.display()
+		);
+		assert!(lines[41].ends_with(&made), "{}", s);
+		assert!(wallet.is_file() && opened.wallet.is_some());
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
 		assert_eq!(
@@ -2089,7 +2581,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[36], "-".repeat(100));
+		assert_eq!(lines[39], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -2326,6 +2818,7 @@ mod test {
 			main_log: server.main_log.take().unwrap(),
 			chain: None,
 			debug: false,
+			wallet: None,
 		};
 		let hello = Message::Hello {
 			id: [9; 32],
@@ -2503,6 +2996,7 @@ mod test {
 			main_log: server.main_log.take().unwrap(),
 			chain: None,
 			debug: false,
+			wallet: None,
 		};
 		(listener, queue)
 	}
@@ -2779,8 +3273,19 @@ mod test {
 			"{}",
 			s
 		);
-		assert_eq!(lines[36], both[0]);
-		assert_eq!(lines[37], both[1]);
+		assert!(lines[36].ends_with("] max_block_leaves:      4"), "{}", s);
+		assert!(
+			lines[37].ends_with("] no_prompt:             false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[38].ends_with("] no_wallet:             true"),
+			"{}",
+			s
+		);
+		assert_eq!(lines[39], both[0]);
+		assert_eq!(lines[40], both[1]);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -2796,7 +3301,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[38], "-".repeat(100));
+		assert_eq!(lines[41], "-".repeat(100));
 		assert!(!s.contains("] debug:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -3076,6 +3581,7 @@ mod test {
 			main_log: server.main_log.take().unwrap(),
 			chain: None,
 			debug: false,
+			wallet: None,
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let mut datagram = [0u8; 100];
@@ -3120,6 +3626,7 @@ mod test {
 			main_log: server.main_log.take().unwrap(),
 			chain: None,
 			debug: false,
+			wallet: None,
 		};
 		let mut datagram = [0u8; 100];
 		let mut received = |peer: &UdpSocket| {
@@ -3537,6 +4044,22 @@ mod test {
 
 	/// The height of the chain of `server`, and the id of its block at
 	/// the height `height`.
+	/// Gives `transaction` to the node of `server`, as its prompt
+	/// does.
+	///
+	/// The tests give one while the node does not mine, and then have
+	/// it mine, to see the next block have the transaction. A miner
+	/// that was told to stop looks whether it is to mine between one
+	/// run of tries and the next: told to mine again before it has
+	/// looked, it would go on with the block that it had, which was
+	/// built before this. So it is given a moment to have looked.
+	fn give(server: &Server, transaction: &Transaction) -> Result<Digest, Unwanted> {
+		thread::sleep(Duration::from_millis(200));
+		let console = server.console().expect("a node that runs");
+		let submit = console.submit.expect("a node that takes transactions");
+		submit(transaction.clone())
+	}
+
 	fn height(server: &Server) -> u32 {
 		chained(&server.chain().unwrap()).chain.height()
 	}
@@ -3595,6 +4118,48 @@ mod test {
 		assert!(read.len() == 64 && read.sound(64, 0));
 		assert!(!dir.join("follower").join("pow.table").exists());
 		assert!(!log("follower").to_lowercase().contains("work table"));
+		// Once the store has all of it, neither node has any of it in
+		// mind: no output, no hash of the tree, no block. They are
+		// read from the store when they are wanted.
+		let last = height(&miner);
+		for server in [&miner, &follower] {
+			let shared = server.chain().unwrap();
+			assert!(wait_long(|| chained(&shared).chain.in_mind() == (0, 0)));
+			let guard = chained(&shared);
+			let first = guard.chain.at(1).unwrap();
+			assert!(guard.chain.has(&first) && guard.chain.block(&first).is_some());
+			assert_eq!(guard.chain.body(&first).map(|body| body.len()), Some(1));
+			assert!(guard.chain.outputs().record(0).is_some());
+			assert_eq!(guard.chain.outputs().next(), u64::from(last));
+		}
+		// What each block did to the state was kept after the block,
+		// by the miner and by the follower: a node that starts with
+		// either's store is at its last block with no block applied
+		// again. Here the blocks are taken out of a copy of the store
+		// first, so that there are none to apply.
+		let outputs = |server: &Server| {
+			let shared = server.chain().unwrap();
+			let guard = chained(&shared);
+			(guard.chain.outputs().root(), guard.chain.outputs().next())
+		};
+		for name in ["miner", "follower"] {
+			let copy = dir.join(format!("{}.copy", name));
+			let read = || {
+				fs::copy(dir.join(name).join(crate::server::STORE_FILE), &copy).ok()?;
+				let mut store = Store::open(&copy).ok()?;
+				let mut txn = store.begin();
+				for at in 1..=last {
+					chain::forget_body(&mut txn, &block_at(&miner, at)?).ok()?;
+				}
+				txn.commit().ok()?;
+				let loaded = chain::load(&store, network, None, chain::UNDO).ok()?;
+				let state = &loaded.chain;
+				let had = (state.outputs().root(), state.outputs().next());
+				Some((loaded.bodies, state.height(), state.best(), had))
+			};
+			let ours = (0, last, block_at(&miner, last).unwrap(), outputs(&miner));
+			assert!(wait_long(|| read() == Some(ours)), "{}: {:?}", name, read());
+		}
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -3777,10 +4342,7 @@ mod test {
 		};
 		assert_eq!(with(1), Some(None));
 		let first = block_at(&miner, 1).unwrap();
-		let first = chained(&miner.chain().unwrap())
-			.chain
-			.proof(&first)
-			.map(<[u8]>::to_vec);
+		let first = chained(&miner.chain().unwrap()).chain.proof(&first);
 		assert!(first.is_some());
 		assert_eq!(with(2), Some(first));
 		// The miner tells of the proof with the block.
@@ -3852,14 +4414,10 @@ mod test {
 				signature: secret.sign(0, &id),
 			}],
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
 		};
-		let submit = dir.join("follower").join(super::SUBMIT_DIR);
-		assert!(wait_long(|| submit.is_dir()));
-		fs::write(
-			submit.join("a.tx"),
-			body::encode(std::slice::from_ref(&spend)),
-		)
-		.unwrap();
+		assert_eq!(give(&follower, &spend), Ok(id));
 		// It comes to the miner's pool.
 		assert!(wait_long(|| chained(&mining).pool.get(&id).is_some()));
 		let told = fs::read_to_string(dir.join("miner").join("main.log")).unwrap();
@@ -3908,7 +4466,7 @@ mod test {
 		// What the first block paid the miner: spent, with a little
 		// left for whoever mines it.
 		let given = chain::subsidy(1);
-		let record = chained(&shared).chain.outputs().record(0).copied().unwrap();
+		let record = chained(&shared).chain.outputs().record(0).unwrap();
 		assert_eq!((record.amount, record.made), (given, 1));
 		let outputs = vec![Output {
 			key: [3; 32],
@@ -3924,24 +4482,13 @@ mod test {
 				signature: secret.sign(0, &id),
 			}],
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
 		};
-		let submit = dir.join(super::SUBMIT_DIR);
-		assert!(wait_long(|| submit.is_dir()));
-		// With it, a file that is no transaction, one that the node is
-		// not to read, and the same transaction again.
-		fs::write(
-			submit.join("a.tx"),
-			body::encode(std::slice::from_ref(&spend)),
-		)
-		.unwrap();
-		fs::write(submit.join("b.tx"), b"what").unwrap();
-		fs::write(submit.join("c.txt"), b"left alone").unwrap();
-		assert!(wait_long(|| chained(&shared).pool.len() == 1));
-		fs::write(
-			submit.join("d.tx"),
-			body::encode(std::slice::from_ref(&spend)),
-		)
-		.unwrap();
+		// Given to the node: and the same transaction again.
+		assert_eq!(give(&server, &spend), Ok(id));
+		assert_eq!(chained(&shared).pool.len(), 1);
+		assert_eq!(give(&server, &spend), Err(Unwanted::Known));
 		let log = || fs::read_to_string(dir.join("main.log")).unwrap();
 		assert!(wait_long(|| log().contains("not taken: Known")));
 		let told = log();
@@ -3950,12 +4497,6 @@ mod test {
 			display::hex(&id[..8])
 		);
 		assert!(told.contains(&taken), "{}", told);
-		assert!(
-			told.contains("] Submitted file 'b.tx' holds no transactions"),
-			"{}",
-			told
-		);
-		assert!(submit.join("c.txt").exists() && !submit.join("a.tx").exists());
 		// The next block has it, and pays the miner what a block is
 		// given and the five besides.
 		let before = height(&server);
@@ -3983,71 +4524,633 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	/// What a prompt writes, kept for a test to read.
+	#[derive(Clone, Default)]
+	struct Written(Arc<Mutex<Vec<u8>>>);
+
+	impl Write for Written {
+		fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+			self.0.lock().unwrap().extend(bytes);
+			Ok(bytes.len())
+		}
+
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl Written {
+		fn text(&self) -> String {
+			String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+		}
+	}
+
 	#[test]
-	fn server_setup_kept() {
-		// The names of the chain's programs are made once, and kept
-		// in a file under what they were made from: and read from it
-		// after, with none of them made.
-		let dir = fresh("server_setup_kept");
-		fs::create_dir_all(&dir).unwrap();
-		let path = dir.join("setup");
-		let names = vec![[[1; 32], [2; 32], [3; 32]], [[4; 32], [5; 32], [6; 32]]];
-		let made = std::cell::Cell::new(0);
-		let make = || {
-			made.set(made.get() + 1);
-			names.clone()
-		};
-		let kept = |path: Option<&Path>, of: Option<[u8; 32]>| {
-			let (read, how) = names_kept(path, of, make);
-			assert_eq!(read, names);
-			(how, made.get())
-		};
-		assert_eq!(kept(Some(&path), Some([7; 32])), (Kept::Written, 1));
-		assert_eq!(kept(Some(&path), Some([7; 32])), (Kept::Read, 1));
-		assert_eq!(kept(Some(&path), Some([7; 32])), (Kept::Read, 1));
-		let setup = Setup::from_bytes(&fs::read(&path).unwrap()).unwrap();
-		assert_eq!((setup.of, &setup.names), ([7; 32], &names));
-		// Names that were kept under anything else are not used: they
-		// are made again, and the file is of those.
-		assert_eq!(kept(Some(&path), Some([8; 32])), (Kept::Written, 2));
-		assert_eq!(kept(Some(&path), Some([8; 32])), (Kept::Read, 2));
-		assert_eq!(kept(Some(&path), Some([7; 32])), (Kept::Written, 3));
-		// Nor is a file that is not whole, or is not one.
-		let mut bytes = fs::read(&path).unwrap();
-		bytes[40] ^= 1;
-		fs::write(&path, &bytes).unwrap();
-		assert_eq!(kept(Some(&path), Some([7; 32])), (Kept::Written, 4));
-		fs::write(&path, b"no setup").unwrap();
-		assert_eq!(kept(Some(&path), Some([7; 32])), (Kept::Written, 5));
-		assert_eq!(kept(Some(&path), Some([7; 32])), (Kept::Read, 5));
-		// With nowhere to keep them, or nothing to keep them under,
-		// they are made each time: and the file is as it was.
-		let was = fs::read(&path).unwrap();
-		assert_eq!(kept(None, Some([7; 32])), (Kept::Nowhere, 6));
-		assert_eq!(kept(Some(&path), None), (Kept::Nowhere, 7));
-		assert_eq!(fs::read(&path).unwrap(), was);
-		// Where they cannot be written, they are made all the same.
-		let nowhere = dir.join("none").join("setup");
-		let (how, count) = kept(Some(&nowhere), Some([7; 32]));
+	fn server_prompt() {
+		// The node's prompt: what is typed is done, and said. Told to
+		// stop, the node puts in its store what waits to be put
+		// there, and stops with no error: a node that starts from that
+		// store is where this one was.
+		let dir = fresh("server_prompt");
+		let network = network(time::now() / 1000);
+		let mut config = local();
+		config.no_mine = false;
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let (stopped, _peers) = server.run(opened).unwrap();
+		assert!(wait_long(|| height(&server) >= 3));
+		// A prompt whose reader has gone away ends, and the node runs
+		// on.
+		let written = Written::default();
+		server
+			.prompt(|| io::Cursor::new("mine\n"), written.clone())
+			.unwrap();
+		let closed = [
+			console::GREETING,
+			console::PROMPT,
+			"The node mines.\n",
+			console::PROMPT,
+			console::CLOSED,
+		];
 		assert!(
-			matches!(how, Kept::NotWritten(_)) && count == 8,
-			"{:?}",
-			how
+			wait_long(|| written.text() == closed.concat()),
+			"{}",
+			written.text()
 		);
-		// Nothing is left of the writing but the file.
-		let left: Vec<_> = fs::read_dir(&dir).unwrap().collect();
-		assert_eq!(left.len(), 1);
-		// What they are kept under goes by the program, and by the
-		// work.
-		let work = network(0).work;
-		let other = Params {
-			steps: work.steps + 1,
-			..work
+		assert!(!server.quit.load(Ordering::Relaxed));
+		assert!(stopped.try_recv().is_err());
+		// One that is told to stop.
+		let written = Written::default();
+		let typed = "mine off\nstatus\nquit\nmine on\n";
+		server
+			.prompt(move || io::Cursor::new(typed), written.clone())
+			.unwrap();
+		let ended = stopped.recv_timeout(Duration::from_secs(30));
+		assert!(
+			matches!(ended, Ok(Ok(()))),
+			"{:?}",
+			ended.map(|ended| ended.is_ok())
+		);
+		assert!(server.quit.load(Ordering::Relaxed));
+		let told = written.text();
+		assert!(told.starts_with(console::GREETING), "{}", told);
+		assert!(told.contains("The node does not mine.\n"), "{}", told);
+		assert!(told.contains("Chain:   height "), "{}", told);
+		assert!(told.contains("Mining:  off\n") && !told.contains("The node mines."));
+		assert!(!chained(&server.chain().unwrap()).mining);
+		// What the chain was, the store has: the thread that writes
+		// wrote what waited, before it stopped.
+		let at = height(&server);
+		let best = block_at(&server, at);
+		let copy = dir.join("copy");
+		fs::copy(dir.join(crate::server::STORE_FILE), &copy).unwrap();
+		let store = Store::open(&copy).unwrap();
+		let loaded = chain::load(&store, network, None, chain::UNDO).unwrap();
+		assert_eq!(
+			(loaded.chain.height(), Some(loaded.chain.best())),
+			(at, best)
+		);
+		assert_eq!(loaded.state, Some(at));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_wallet() {
+		// A node with a wallet: what it mines pays the wallet, each
+		// block another of its keys; the wallet follows the chain,
+		// and pays from what it has; and it is kept in its file.
+		let dir = fresh("server_wallet");
+		let network = network(time::now() / 1000);
+		let mut config = local();
+		(config.no_mine, config.no_wallet) = (false, false);
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let _running = server.run(opened).unwrap();
+		let shared = server.chain().unwrap();
+		let console = server.console().unwrap();
+		let wallet = console.wallet.clone().unwrap();
+		let said = |line: &str| match console.run(line) {
+			console::Reply::Said(said) => said,
+			other => panic!("{:?}", other),
 		};
-		let under = setup_under(b"a program", &work);
-		assert_eq!(under, setup_under(b"a program", &work));
-		assert_ne!(under, setup_under(b"another", &work));
-		assert_ne!(under, setup_under(b"a program", &other));
+		assert!(wait_long(|| height(&server) >= 3));
+		assert_eq!(said("mine off"), "The node does not mine.\n");
+		// The wallet has come to where the chain is.
+		let followed = || purse(&wallet).at().map(|at| at.0) == Some(height(&server));
+		assert!(wait_long(followed));
+		let mined = height(&server);
+		let all: u64 = (1..=mined).map(chain::subsidy).sum();
+		let balance = purse(&wallet).balance();
+		assert_eq!((balance.unspent, balance.outputs), (all, mined as usize));
+		// Each block paid another key: and each output is where the
+		// wallet says, paid to that key.
+		let owned: Vec<(u64, crate::wallet::Owned)> = (purse(&wallet).outputs())
+			.map(|(position, owned)| (position, *owned))
+			.collect();
+		for (at, (position, owned)) in owned.iter().enumerate() {
+			assert_eq!(
+				(*position, owned.key, owned.made),
+				(at as u64, at as u32, at as u32 + 1)
+			);
+			assert!(chained(&shared).chain.outputs().record(*position).is_some());
+		}
+		assert!(said("status").contains("Mining:  off\n"));
+		assert!(said("status").contains(&format!("in {} outputs\n", mined)));
+		// A payment, with something left for whoever mines it: which
+		// is this node, so that it comes back.
+		let to = "ab".repeat(32);
+		let told = said(&format!("send 2.5 {} 0.5", to));
+		assert!(
+			told.starts_with("Sent 2.5 to abababababababab\n"),
+			"{}",
+			told
+		);
+		assert_eq!(chained(&shared).pool.len(), 1);
+		assert_eq!(said("mine on"), "The node mines.\n");
+		assert!(wait_long(|| chained(&shared).pool.is_empty()));
+		assert_eq!(said("mine off"), "The node does not mine.\n");
+		assert!(wait_long(followed));
+		let now = height(&server);
+		let all: u64 = (1..=now).map(chain::subsidy).sum();
+		assert_eq!(purse(&wallet).balance().unspent, all - 5 * COIN / 2);
+		assert_eq!(purse(&wallet).balance().sent, 0);
+		let paid = commitment(&[0xab; 32], 5 * COIN / 2);
+		let records = chained(&shared).chain.outputs().records();
+		assert!(records.iter().any(|(_, record)| record.commitment == paid));
+		// The file has it: a wallet read from it is this one. And
+		// the log tells of the wallet being made, and of what it
+		// sent.
+		let path = dir.join(super::WALLET_FILE);
+		let kept = || {
+			let read = Wallet::open(&path).ok()?;
+			Some((read.balance(), read.at()))
+		};
+		// (One thing of the wallet at a time: it is not to be taken
+		// twice at once.)
+		let balance = purse(&wallet).balance();
+		let ours = (balance, purse(&wallet).at());
+		assert!(wait_long(|| kept() == Some(ours)), "{:?}", kept());
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(log.contains("] Wallet made, kept in '"), "{}", log);
+		assert!(
+			log.contains("taken: spends 1, makes 2, leaves 5,000,000,000"),
+			"{}",
+			log
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_chain_policies() {
+		// An output under a policy through a node: a transaction that
+		// pays to the policy's root is mined, and then one that spends
+		// what it made by showing a leaf of the policy. The node takes
+		// each, mines it with its own after it, and tells of it.
+		let dir = fresh("server_chain_policies");
+		let network = network(time::now() / 1000);
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let mut config = local();
+		config.no_mine = false;
+		config.mine_to = Some(key.hash());
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network);
+		server.proofs = Some(Stamped::new(true));
+		let opened = server.open().unwrap();
+		let _running = server.run(opened).unwrap();
+		let shared = server.chain().unwrap();
+		assert!(wait_long(|| height(&server) >= 2));
+		chained(&shared).mining = false;
+		let mined = |transaction: &Transaction| {
+			assert_eq!(give(&server, transaction), Ok(transaction.id()));
+			assert_eq!(chained(&shared).pool.len(), 1);
+			let before = height(&server);
+			chained(&shared).mining = true;
+			assert!(wait_long(|| height(&server) > before));
+			chained(&shared).mining = false;
+			assert!(wait_long(|| chained(&shared).pool.is_empty()));
+		};
+		// The policy: the key signs, and the output is a block old.
+		let policy = Policy(vec![vec![
+			Condition::Signed {
+				by: 1,
+				keys: vec![key.hash()],
+			},
+			Condition::Older(1),
+		]]);
+		let given = chain::subsidy(1);
+		let under = Output {
+			key: policy.root(),
+			amount: given - 5,
+			memo: [4; MEMO],
+		};
+		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &[under]);
+		let pays = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position: 0,
+				signature: secret.sign(0, &id),
+			}],
+			outputs: vec![under],
+			..Transaction::default()
+		};
+		mined(&pays);
+		// Where the output lies: it is paid to the policy's root, as
+		// any output is paid to a key.
+		let paid_to = commitment(&policy.root(), given - 5);
+		let records = chained(&shared).chain.outputs().records();
+		let found = records
+			.iter()
+			.find(|(_, record)| record.commitment == paid_to);
+		let position = found.map(|(position, _)| *position).unwrap();
+		let mut spends = Transaction {
+			outputs: vec![Output {
+				key: [3; 32],
+				amount: given - 10,
+				memo: [5; MEMO],
+			}],
+			policies: vec![Spend::of(&policy, 0, given - 5, position).unwrap()],
+			..Transaction::default()
+		};
+		let signer = Some((key, secret.sign(1, &spends.id())));
+		spends.policies[0].shown = vec![Shown::Signers(vec![signer]), Shown::Nothing];
+		mined(&spends);
+		let guard = chained(&shared);
+		assert!(guard.chain.outputs().record(position).is_none());
+		let made = commitment(&[3; 32], given - 10);
+		let records = guard.chain.outputs().records();
+		assert!(records.iter().any(|(_, record)| record.commitment == made));
+		// The block has it, before the miner's own.
+		let last = guard.chain.best();
+		let body = guard.chain.body(&last).unwrap();
+		assert_eq!((body.len(), &body[0]), (2, &spends));
+		drop(guard);
+		let log = || fs::read_to_string(dir.join("main.log")).unwrap();
+		let taken = format!(
+			"] Transaction {} taken: spends 1 (1 under policies), makes 1, leaves 5",
+			display::hex(&spends.id()[..8])
+		);
+		let spent = format!(
+			"] Output at position {} spent under a policy: by its leaf 0, of 2 conditions, 1 signing",
+			position
+		);
+		let told = || log().contains(&taken) && log().contains(&spent);
+		assert!(wait_long(told), "{}", log());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_chain_leaves() {
+		// A miner puts no more of its pool in a block than leaves the
+		// block's proof of as many leaves as the node is told, at the
+		// most: which whoever makes the proofs is asked. What is left
+		// is in the block after.
+		let dir = fresh("server_chain_leaves");
+		let network = network(time::now() / 1000);
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let mut config = local();
+		config.no_mine = false;
+		config.mine_to = Some(key.hash());
+		config.max_block_leaves = 3;
+		let proofs = Stamped::new(true);
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network);
+		server.proofs = Some(proofs.clone());
+		let opened = server.open().unwrap();
+		let _running = server.run(opened).unwrap();
+		let shared = server.chain().unwrap();
+		assert!(wait_long(|| height(&server) >= 3));
+		chained(&shared).mining = false;
+		// With nothing in the pool, nothing is asked that tells
+		// anything: and whoever proves had said nothing so far.
+		assert!(
+			proofs
+				.asked
+				.lock()
+				.unwrap()
+				.iter()
+				.all(|asked| asked.0 == 0)
+		);
+		// Two transactions, each of which spends what a block paid the
+		// miner: and whoever proves says that a block is to have one.
+		let spend = |position: u64| {
+			let given = chain::subsidy(position as u32 + 1);
+			let outputs = vec![Output {
+				key: [3; 32],
+				amount: given - 5,
+				memo: [position as u8; MEMO],
+			}];
+			let id = Transaction::id_of(&[(commitment(&key.hash(), given), position)], &outputs);
+			Transaction {
+				inputs: vec![Input {
+					key,
+					amount: given,
+					position,
+					signature: secret.sign(position as u32, &id),
+				}],
+				outputs,
+				operations: Vec::new(),
+				..Transaction::default()
+			}
+		};
+		let spends = [spend(0), spend(1)];
+		for (at, spend) in spends.iter().enumerate() {
+			assert_eq!(give(&server, spend), Ok(spend.id()));
+			assert_eq!(chained(&shared).pool.len(), at + 1);
+		}
+		proofs.room.store(1, Ordering::Relaxed);
+		proofs.asked.lock().unwrap().clear();
+		let before = height(&server);
+		chained(&shared).mining = true;
+		assert!(wait_long(|| height(&server) >= before + 2));
+		chained(&shared).mining = false;
+		// It was asked of both, with the transaction that pays the
+		// miner after them, for the leaves that the node was told.
+		let asked = proofs.asked.lock().unwrap().clone();
+		assert_eq!(asked[0], (2, true, 3), "{:?}", asked);
+		// The first block after has the one, and the next the other:
+		// each with the transaction that pays out what it leaves.
+		let guard = chained(&shared);
+		for (at, spend) in spends.iter().enumerate() {
+			let block = guard.chain.at(before + 1 + at as u32).unwrap();
+			let body = guard.chain.body(&block).unwrap();
+			assert_eq!((body.len(), &body[0]), (2, spend), "block {}", at);
+			let given = chain::subsidy(before + 1 + at as u32) + 5;
+			assert_eq!(body[1].outputs[0].amount, given);
+		}
+		drop(guard);
+		assert!(wait_long(|| chained(&shared).pool.is_empty()));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_filled() {
+		// What a block of this miner's has: the pool's transactions,
+		// those with operations on names last, and its own, which
+		// sweeps the commitments to names that are past their time
+		// where the proof is of the same leaves for it.
+		let began = time::now() / 1000 - 600 * 400;
+		let stamped = Stamped::new(true);
+		let mut chain = Chain::new(network(began)).proven_by(stamped.clone());
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let to = key.hash();
+		let grow = |chain: &mut Chain, body: Vec<Transaction>| {
+			let time = began + 600 * u64::from(chain.height() + 1);
+			let mut block = chain.build(body, time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain
+				.take_header(&block.header, time::now() / 1000)
+				.unwrap();
+			let before = *chain.header(&block.header.before).unwrap();
+			let (outputs, names) = (chain.outputs(), chain.names());
+			let proof = stamped.make(outputs, names, &before, &block.body, None);
+			assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
+			chain.changes();
+		};
+		let commit = |salt: u8| Op::Commit {
+			commit: [salt; 32],
+			memo: [0; MEMO],
+		};
+		// Two commitments, in the first two blocks: each after the
+		// output of its block, so at the positions 1 and 3.
+		for height in 1..=2 {
+			let paid = Output {
+				key: to,
+				amount: chain::subsidy(height),
+				memo: [0; MEMO],
+			};
+			let made = Transaction {
+				inputs: Vec::new(),
+				outputs: vec![paid],
+				operations: vec![commit(height as u8)],
+				..Transaction::default()
+			};
+			grow(&mut chain, vec![made]);
+		}
+		// A transaction that spends what the block of the height
+		// `spent` paid, which is at `position`, makes nothing, and
+		// has `operations`.
+		let spending = |spent: u32, position: u64, operations: Vec<Op>| {
+			let amount = chain::subsidy(spent);
+			let named = [(commitment(&to, amount), position)];
+			let id = Transaction::id_with(&named, &[], &operations);
+			Transaction {
+				inputs: vec![Input {
+					key,
+					amount,
+					position,
+					signature: secret.sign(spent, &id),
+				}],
+				outputs: Vec::new(),
+				operations,
+				..Transaction::default()
+			}
+		};
+		let swept = |body: &[Transaction]| -> Vec<u64> {
+			let sweep = |operation: &Op| match operation {
+				Op::Sweep { position } => Some(*position),
+				_ => None,
+			};
+			let last = body.last().unwrap();
+			assert!(last.inputs.is_empty() && last.outputs[0].key == to);
+			last.operations.iter().filter_map(sweep).collect()
+		};
+		// Until neither is past its time, nothing is swept: though a
+		// block has an operation on names.
+		while chain.height() < 288 {
+			let (body, _) = filled(&chain, Vec::new(), to, 4);
+			assert_eq!((body.len(), swept(&body)), (1, Vec::new()));
+			grow(&mut chain, body);
+		}
+		let named = spending(3, 4, vec![commit(3)]);
+		let (body, _) = filled(&chain, vec![named.clone()], to, 4);
+		assert_eq!((body.len(), swept(&body)), (2, Vec::new()));
+		let (body, _) = filled(&chain, Vec::new(), to, 4);
+		grow(&mut chain, body);
+		// The block of the height 290 may sweep the first. A block
+		// that is one leaf without it does not: it would be two.
+		assert_eq!(chain.height(), 289);
+		let next = chain.outputs().next();
+		let (body, pays) = filled(&chain, Vec::new(), to, 4);
+		assert_eq!((body.len(), swept(&body)), (1, Vec::new()));
+		assert_eq!(pays, (chain::subsidy(290), next));
+		// A block that has an operation on names is two leaves, and
+		// is the same two with the sweep: so it has it. What the
+		// miner is paid lies after the commitment that the block
+		// makes.
+		let (body, pays) = filled(&chain, vec![named.clone()], to, 4);
+		assert_eq!((body[0].clone(), swept(&body)), (named, vec![1]));
+		assert_eq!(pays, (chain::subsidy(290) + chain::subsidy(3), next + 1));
+		grow(&mut chain, body);
+		assert!(chain.outputs().record(1).is_none());
+		assert_eq!(
+			chain.outputs().record(pays.1).map(|paid| paid.amount),
+			Some(pays.0)
+		);
+		// Of the pool's transactions, those with operations on names
+		// are last: and the one that is swept now is the second.
+		let (first, second) = (spending(4, 5, vec![commit(4)]), spending(5, 6, Vec::new()));
+		let pooled = vec![first.clone(), second.clone()];
+		let (body, _) = filled(&chain, pooled, to, 4);
+		assert_eq!(body[..2], [second.clone(), first]);
+		assert_eq!(swept(&body), [3]);
+		assert!(chain.build(body, time::now() / 1000, [0; 32]).is_ok());
+		// One that a transaction of the pool sweeps is not swept by
+		// the miner too.
+		let sweeper = spending(4, 5, vec![Op::Sweep { position: 3 }]);
+		let (body, _) = filled(&chain, vec![second, sweeper.clone()], to, 4);
+		assert_eq!((body[1].clone(), swept(&body)), (sweeper, Vec::new()));
+		assert!(chain.build(body, time::now() / 1000, [0; 32]).is_ok());
+		// No more of the pool's than whoever proves says there is
+		// room for.
+		stamped.room.store(1, Ordering::Relaxed);
+		let pooled = vec![spending(5, 6, Vec::new()), spending(6, 7, Vec::new())];
+		let (body, _) = filled(&chain, pooled.clone(), to, 4);
+		assert_eq!((body.len(), &body[0]), (2, &pooled[0]));
+	}
+
+	#[test]
+	fn server_chain_named() {
+		// A name through a node: a transaction that commits to it is
+		// taken and mined, and then one that reveals it. The node
+		// tells of each, keeps the names in its store, and has none
+		// of them in mind once they are kept.
+		let dir = fresh("server_chain_named");
+		let network = network(time::now() / 1000);
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let mut config = local();
+		config.no_mine = false;
+		config.mine_to = Some(key.hash());
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let _running = server.run(opened).unwrap();
+		let shared = server.chain().unwrap();
+		assert!(wait_long(|| height(&server) >= 2));
+		chained(&shared).mining = false;
+		let alice = Record {
+			name: Name::new("alice").unwrap(),
+			owner: key.hash(),
+			value: [3; 32],
+			memo: [4; 32],
+		};
+		let salt = [8; 32];
+		// A transaction that spends what the block of the height
+		// `spent` paid the miner, makes nothing, and has `operation`.
+		let naming = |spent: u32, operation: Op| {
+			let given = chain::subsidy(spent);
+			let position = u64::from(spent) - 1;
+			let spent = [(commitment(&key.hash(), given), position)];
+			let operations = vec![operation];
+			let id = Transaction::id_with(&spent, &[], &operations);
+			Transaction {
+				inputs: vec![Input {
+					key,
+					amount: given,
+					position,
+					signature: secret.sign(position as u32, &id),
+				}],
+				outputs: Vec::new(),
+				operations,
+				..Transaction::default()
+			}
+		};
+		let mined = |transaction: &Transaction| {
+			assert_eq!(give(&server, transaction), Ok(transaction.id()));
+			assert_eq!(chained(&shared).pool.len(), 1);
+			let before = height(&server);
+			chained(&shared).mining = true;
+			assert!(wait_long(|| height(&server) > before));
+			chained(&shared).mining = false;
+			assert!(wait_long(|| chained(&shared).pool.is_empty()));
+			before + 1
+		};
+		// The commit: an output of no amount, where the node says.
+		let commit = Op::Commit {
+			commit: alice.commit(&salt),
+			memo: [6; MEMO],
+		};
+		mined(&naming(1, commit));
+		let log = || fs::read_to_string(dir.join("main.log")).unwrap();
+		// It tells of it after its chain is there: so the lines are
+		// waited for.
+		let line = "] Name committed to, at position ";
+		let both = || log().contains(line) && log().contains(" transactions, pays ");
+		assert!(wait_long(both), "{}", log());
+		let told = log();
+		let at = told.find(line).unwrap_or_else(|| panic!("{}", told)) + line.len();
+		let position: u64 = told[at..].split(':').next().unwrap().parse().unwrap();
+		let made = chained(&shared).chain.outputs().record(position).unwrap();
+		assert_eq!((made.commitment, made.amount), (alice.commit(&salt), 0));
+		// The miner's own output is after it: as the miner tells.
+		let line = told
+			.lines()
+			.find(|line| line.contains(" transactions, pays "));
+		let after = format!(" at position {}", position + 1);
+		assert!(line.is_some_and(|line| line.ends_with(&after)), "{}", told);
+		let paid = chained(&shared)
+			.chain
+			.outputs()
+			.record(position + 1)
+			.unwrap();
+		assert_eq!(paid.commitment, commitment(&key.hash(), paid.amount));
+		assert!(
+			told.contains("taken: spends 1, makes 0, 1 on names, leaves "),
+			"{}",
+			told
+		);
+		assert!(chained(&shared).chain.names().record(&alice.name).is_none());
+		// The reveal: the name is registered, and the commitment's
+		// output is there no more.
+		let reveal = Op::Reveal {
+			record: alice,
+			salt,
+			position,
+		};
+		let at = mined(&naming(2, reveal));
+		let guard = chained(&shared);
+		assert_eq!(guard.chain.names().record(&alice.name), Some(alice));
+		assert!(guard.chain.outputs().record(position).is_none());
+		let id = guard.chain.at(at).unwrap();
+		let header = *guard.chain.header(&id).unwrap();
+		let (outputs, names) = (guard.chain.outputs().root(), guard.chain.names().root());
+		assert_eq!(header.state, chain::state_of(&outputs, &names));
+		drop(guard);
+		let line = format!(
+			"] Name 'alice' registered: owner {}, value 0303030303030303",
+			display::hex(&key.hash()[..8])
+		);
+		assert!(wait_long(|| log().contains(&line)), "{}", log());
+		// Once the store has them, none of it is in mind: and a node
+		// that starts from that store has the name. (A copy of the
+		// store is read, as this node has its own open.)
+		let in_mind = || chained(&shared).chain.in_mind();
+		assert!(wait_long(|| in_mind() == (0, 0)), "{:?}", in_mind());
+		assert_eq!(
+			chained(&shared).chain.names().record(&alice.name),
+			Some(alice)
+		);
+		let copy = dir.join("copy");
+		let read = || {
+			fs::copy(dir.join(crate::server::STORE_FILE), &copy).ok()?;
+			let store = Store::open(&copy).ok()?;
+			let loaded = chain::load(&store, network, None, chain::UNDO).ok()?;
+			Some((
+				loaded.chain.height(),
+				loaded.chain.names().record(&alice.name),
+			))
+		};
+		assert!(
+			wait_long(|| read() == Some((at, Some(alice)))),
+			"{:?}",
+			read()
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -4129,10 +5232,22 @@ mod test {
 				loaded.chain.height(),
 				loaded.chain.base(),
 				loaded.chain.best(),
+				loaded.chain.outputs().root(),
 			))
 		};
-		let ours = (last, from - 2, block_at(&miner, last).unwrap());
+		let ours = (
+			last,
+			from - 2,
+			block_at(&miner, last).unwrap(),
+			root(&miner),
+		);
 		assert!(wait_long(|| read() == Some(ours)), "{:?}", read());
+		// The outputs that it began from came piece by piece and were
+		// kept as they came: none of them is in mind, nor anything
+		// else that the store has.
+		let in_mind = || chained(&follower.chain().unwrap()).chain.in_mind();
+		assert!(wait_long(|| in_mind() == (0, 0)), "{:?}", in_mind());
+		assert_eq!(root(&follower), root(&miner));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -4146,12 +5261,158 @@ mod test {
 				amount: chain::subsidy(chain.height() + 1),
 				memo: [0; MEMO],
 			}],
+			operations: Vec::new(),
+			..Transaction::default()
 		};
 		let mut block = chain.build(vec![reward], time, [0; 32]).unwrap();
 		assert!(chain.mine(&mut block.header, 0, 1 << 20));
 		let id = chain.take_header(&block.header, time).unwrap();
 		assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
 		block
+	}
+
+	#[test]
+	fn server_chain_begun_named() {
+		// A node that begins from the chain's proof is given the
+		// names with the outputs, and keeps them as they come: it has
+		// the names that were registered before the block that it
+		// begins from, none of them in mind, and a node that starts
+		// from its store has them.
+		let dir = fresh("server_chain_begun_named");
+		let network = network(time::now() / 1000);
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let node = |name: &str, seeds: &[SocketAddr], mine: bool| {
+			let dir = dir.join(name);
+			fs::create_dir_all(&dir).unwrap();
+			let mut config = local();
+			(config.peers, config.no_mine) = (seeds.to_vec(), !mine);
+			(config.sync_point, config.sync_behind) = (2, 4);
+			config.mine_to = Some(key.hash());
+			let mut server = Server::new(config, dir.clone(), dir);
+			server.network = Some(network);
+			server.proofs = Some(Stamped::new(true));
+			let opened = server.open().unwrap();
+			let addr = opened.listener.local_addr().unwrap();
+			let (stopped, peers) = server.run(opened).unwrap();
+			(server, Running { stopped, peers }, addr)
+		};
+		let (miner, _mining, addr) = node("miner", &[], true);
+		let shared = miner.chain().unwrap();
+		assert!(wait_long(|| height(&miner) >= 2));
+		chained(&shared).mining = false;
+		let alice = Record {
+			name: Name::new("alice").unwrap(),
+			owner: key.hash(),
+			value: [3; 32],
+			memo: [4; 32],
+		};
+		// A transaction that spends what the block of the height
+		// `spent` paid the miner, and has `operation`: given to the
+		// miner, and mined.
+		let mined = |spent: u32, operation: Op| {
+			let position = u64::from(spent) - 1;
+			let named = [(commitment(&key.hash(), chain::subsidy(spent)), position)];
+			let operations = vec![operation];
+			let id = Transaction::id_with(&named, &[], &operations);
+			let transaction = Transaction {
+				inputs: vec![Input {
+					key,
+					amount: chain::subsidy(spent),
+					position,
+					signature: secret.sign(position as u32, &id),
+				}],
+				outputs: Vec::new(),
+				operations,
+				..Transaction::default()
+			};
+			assert_eq!(give(&miner, &transaction), Ok(id));
+			assert_eq!(chained(&shared).pool.len(), 1);
+			let before = height(&miner);
+			chained(&shared).mining = true;
+			assert!(wait_long(|| height(&miner) > before));
+			chained(&shared).mining = false;
+			assert!(wait_long(|| chained(&shared).pool.is_empty()));
+		};
+		let commit = Op::Commit {
+			commit: alice.commit(&[8; 32]),
+			memo: [6; MEMO],
+		};
+		mined(1, commit);
+		// Where the commitment's output lies: the one output of no
+		// amount.
+		let records = chained(&shared).chain.outputs().records();
+		let commitment = records.iter().find(|(_, record)| record.amount == 0);
+		let position = commitment.map(|(position, _)| *position).unwrap();
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [8; 32],
+			position,
+		};
+		mined(2, reveal);
+		let registered = height(&miner);
+		assert_eq!(
+			chained(&shared).chain.names().record(&alice.name),
+			Some(alice)
+		);
+		// On, until the block that a node would begin from is after
+		// the one that registered the name.
+		chained(&shared).mining = true;
+		assert!(wait_long(|| height(&miner) >= registered + 4));
+		chained(&shared).mining = false;
+		let from = height(&miner);
+		let (follower, _following, _) = node("follower", &[addr], false);
+		let base = |server: &Server| chained(&server.chain().unwrap()).chain.base();
+		assert!(wait_long(|| height(&follower) == from));
+		assert_eq!((base(&follower), base(&miner)), (from - 2, 0));
+		assert!(from - 2 > registered);
+		let named = |server: &Server| {
+			let shared = server.chain().unwrap();
+			let guard = chained(&shared);
+			let names = guard.chain.names();
+			(
+				names.root(),
+				names.record(&alice.name),
+				names.range(0, u128::MAX),
+			)
+		};
+		assert_eq!(named(&follower), named(&miner));
+		assert_eq!(named(&follower).1, Some(alice));
+		// It applied no block that has anything of the name.
+		let has = |at: u32| {
+			let id = block_at(&follower, at).unwrap();
+			chained(&follower.chain().unwrap())
+				.chain
+				.body(&id)
+				.is_some()
+		};
+		assert!(has(from - 2) && !has(registered) && !has(registered - 1));
+		// None of the names is in mind: they are in its store, as a
+		// node that starts with that store finds them. (A copy of the
+		// store is read, as this node has its own open.)
+		let in_mind = || chained(&follower.chain().unwrap()).chain.in_mind();
+		assert!(wait_long(|| in_mind() == (0, 0)), "{:?}", in_mind());
+		assert_eq!(named(&follower), named(&miner));
+		let copy = dir.join("copy");
+		let read = || {
+			fs::copy(dir.join("follower").join(crate::server::STORE_FILE), &copy).ok()?;
+			let store = Store::open(&copy).ok()?;
+			let loaded =
+				chain::load(&store, network, Some(Stamped::new(true)), chain::UNDO).ok()?;
+			let names = loaded.chain.names();
+			Some((
+				loaded.chain.height(),
+				loaded.chain.base(),
+				names.root(),
+				names.record(&alice.name),
+			))
+		};
+		let ours = (from, from - 2, named(&miner).0, Some(alice));
+		assert!(wait_long(|| read() == Some(ours)), "{:?}", read());
+		// And it goes on with the miner.
+		chained(&shared).mining = true;
+		assert!(wait_long(|| height(&follower) >= from + 2));
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
@@ -4197,9 +5458,12 @@ mod test {
 				amount: chain::subsidy(2),
 				memo: [0; MEMO],
 			}],
+			operations: Vec::new(),
+			..Transaction::default()
 		};
 		chain::save_body(&mut txn, &blocks[1].header.id(), &[other]).unwrap();
 		txn.commit().unwrap();
+		drop(loaded);
 		drop(store);
 
 		let mut config = local();
@@ -4216,6 +5480,7 @@ mod test {
 		let loaded = chain::load(&opened.store, network, None, chain::UNDO).unwrap();
 		assert!(loaded.bad.is_empty());
 		// A node of another network has none of it.
+		drop(loaded);
 		drop(opened);
 		let mut elsewhere = Server::new(local(), dir.clone(), dir.clone());
 		let opened = elsewhere.open().unwrap();
@@ -4259,6 +5524,7 @@ mod test {
 			main_log: server.main_log.take().unwrap(),
 			chain: Some(Arc::clone(&shared)),
 			debug: false,
+			wallet: None,
 		};
 		// What stands for a node: a socket of this machine.
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();

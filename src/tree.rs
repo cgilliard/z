@@ -18,11 +18,24 @@
 //! how the root is made anew when one leaf is changed, with no other
 //! part of the tree to hand.
 //!
-//! This is the tree as it is in memory, for whoever proves and for the
-//! tests. How a node keeps one is another matter.
+//! # In mind, and under
+//!
+//! A tree may be all in mind: every hash that is not of an empty part
+//! is kept here. That is the tree of whoever proves, and of the tests.
+//!
+//! Or it may be **over** another, which is not in mind: the tree as a
+//! store has it ([`Nodes`]). Then only the hashes that are other than
+//! what is under are kept here, each with when it was put, and a part
+//! that is not here is read from under. A part that has become empty
+//! is kept as such, since what is under may have it otherwise. When
+//! what is under has caught up with what was put up to some time, the
+//! tree is set over that, and lets go of what it kept up to then
+//! ([`Tree::rebase`]).
 
 use crate::hash::{Digest, Domain, hash_in};
 use std::collections::BTreeMap;
+use std::fmt;
+use std::sync::Arc;
 
 /// A leaf that is not there.
 pub const EMPTY: Digest = [0; 32];
@@ -50,15 +63,48 @@ pub fn climb(domain: Domain, leaf: &Digest, place: u128, beside: &[Digest]) -> D
 }
 
 /// A tree, kept as the hashes of its parts that are not empty.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Tree {
 	height: usize,
 	domain: Domain,
-	/// The hash of each part that is not empty: by its level, a leaf's
-	/// being nothing, and by its place among the parts of that level.
-	parts: BTreeMap<(usize, u128), Digest>,
+	/// The hash of each part that is in mind, with when it was put: by
+	/// its level, a leaf's being nothing, and by its place among the
+	/// parts of that level.
+	parts: BTreeMap<(usize, u128), (Digest, u64)>,
 	/// The hash of an empty part of each height.
 	empty: Vec<Digest>,
+	/// What the tree is over, if it is not all in mind.
+	under: Option<Arc<dyn Nodes>>,
+	/// Whether a part that is empty is kept in mind as one: as it is
+	/// to be where what is under has it otherwise, or may come to.
+	marks: bool,
+	/// When what is put now is put: a number that whoever has the tree
+	/// gives it.
+	stamp: u64,
+}
+
+/// The hashes of a tree that is not in mind: as a store has them.
+pub trait Nodes: Send + Sync {
+	/// The hash of the part at `place` of the level `level`: none, for
+	/// one that is empty.
+	fn node(&self, level: usize, place: u128) -> Option<Digest>;
+}
+
+impl fmt::Debug for Tree {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let over = if self.under.is_some() {
+			"over another"
+		} else {
+			"all in mind"
+		};
+		write!(
+			f,
+			"a tree of {} levels, {}, {} hashes in mind",
+			self.height,
+			over,
+			self.parts.len()
+		)
+	}
 }
 
 impl Tree {
@@ -75,7 +121,61 @@ impl Tree {
 			domain,
 			parts: BTreeMap::new(),
 			empty,
+			under: None,
+			marks: false,
+			stamp: 0,
 		}
+	}
+
+	/// A tree of `height` levels in `domain` that is over `under`, and
+	/// as it is until something is put.
+	pub fn over(height: usize, domain: Domain, under: Arc<dyn Nodes>) -> Self {
+		let mut tree = Self::new(height, domain);
+		(tree.under, tree.marks) = (Some(under), true);
+		tree
+	}
+
+	/// Has a part that becomes empty be kept in mind as one, from now:
+	/// for a tree that is to be set over another later.
+	pub fn mark(&mut self) {
+		self.marks = true;
+	}
+
+	/// Has what is put from now be put at the time `stamp`.
+	pub fn stamp(&mut self, stamp: u64) {
+		self.stamp = stamp;
+	}
+
+	/// Has all that is in mind be as if put at the time `stamp`.
+	pub fn restamp(&mut self, stamp: u64) {
+		self.stamp = stamp;
+		self.parts.values_mut().for_each(|part| part.1 = stamp);
+	}
+
+	/// Sets the tree over `under`, which has all that was put in this
+	/// one up to the time `upto`: what was put up to then is let go,
+	/// and is read from under.
+	pub fn rebase(&mut self, under: Arc<dyn Nodes>, upto: u64) {
+		(self.under, self.marks) = (Some(under), true);
+		self.parts.retain(|_, part| part.1 > upto);
+	}
+
+	/// How many hashes are in mind, empty parts that are kept as such
+	/// among them.
+	pub fn in_mind(&self) -> usize {
+		self.parts.len()
+	}
+
+	/// Every part that is in mind, with its level and its place: its
+	/// hash, or nothing for one that is empty.
+	pub fn minded(&self) -> impl Iterator<Item = ((usize, u128), Option<Digest>)> + '_ {
+		let full = |((level, place), (hash, _)): (&(usize, u128), &(Digest, u64))| {
+			(
+				(*level, *place),
+				Some(*hash).filter(|hash| *hash != self.empty[*level]),
+			)
+		};
+		self.parts.iter().map(full)
 	}
 
 	/// How many levels the tree has.
@@ -90,8 +190,14 @@ impl Tree {
 
 	/// The hash of the part at `place` of the level `level`.
 	fn part(&self, level: usize, place: u128) -> Digest {
-		let kept = self.parts.get(&(level, place));
-		kept.copied().unwrap_or(self.empty[level])
+		if let Some((hash, _)) = self.parts.get(&(level, place)) {
+			return *hash;
+		}
+		let under = self
+			.under
+			.as_ref()
+			.and_then(|under| under.node(level, place));
+		under.unwrap_or(self.empty[level])
 	}
 
 	/// Whether the tree has the place `place`.
@@ -129,10 +235,11 @@ impl Tree {
 			} else {
 				place >> level
 			};
-			// What is empty is not kept.
-			match below == self.empty[level] {
+			// What is empty is not kept: unless it is to be known as
+			// empty, where what is under may have it otherwise.
+			match below == self.empty[level] && !self.marks {
 				true => self.parts.remove(&(level, at)),
-				false => self.parts.insert((level, at), below),
+				false => self.parts.insert((level, at), (below, self.stamp)),
 			};
 			if level < self.height {
 				let other = self.part(level, at ^ 1);
@@ -144,16 +251,50 @@ impl Tree {
 		}
 	}
 
-	/// How many hashes are kept: nothing, for a tree with no leaf.
+	/// How many hashes are kept in mind of parts that are not empty:
+	/// nothing, for a tree with no leaf that is all in mind.
 	pub fn kept(&self) -> usize {
-		self.parts.len()
+		self.parts().count()
+	}
+
+	/// The hash of the part at the level `level` and the place `at`
+	/// among the parts of that level: none, for one that is empty.
+	pub fn kept_at(&self, level: usize, at: u128) -> Option<Digest> {
+		Some(self.part(level, at)).filter(|hash| *hash != self.empty[level])
+	}
+
+	/// Every hash that is in mind of a part that is not empty, with
+	/// its level and its place: all of the tree's, if it is all in
+	/// mind.
+	pub fn parts(&self) -> impl Iterator<Item = ((usize, u128), Digest)> + '_ {
+		self.minded().filter_map(|(at, hash)| Some((at, hash?)))
+	}
+
+	/// A tree of `height` levels in `domain` whose hashes are `parts`,
+	/// as another tree kept them ([`Tree::parts`]): none is made
+	/// again, and that they are a tree's is for whoever kept them to
+	/// know.
+	pub fn of_parts(
+		height: usize,
+		domain: Domain,
+		parts: impl IntoIterator<Item = ((usize, u128), Digest)>,
+	) -> Self {
+		let mut tree = Self::new(height, domain);
+		tree.parts = parts
+			.into_iter()
+			.map(|(at, hash)| (at, (hash, 0)))
+			.collect();
+		tree
 	}
 }
 
 #[cfg(test)]
 mod test {
+	use crate::hash::Digest;
 	use crate::hash::Domain;
-	use crate::tree::{EMPTY, Tree, climb, node};
+	use crate::tree::{EMPTY, Nodes, Tree, climb, node};
+	use std::collections::BTreeMap;
+	use std::sync::Arc;
 
 	#[test]
 	fn tree_empty() {
@@ -267,5 +408,120 @@ mod test {
 	#[should_panic(expected = "more levels than a place has bits")]
 	fn tree_too_high() {
 		Tree::new(129, Domain::Outputs);
+	}
+
+	#[test]
+	fn tree_parts() {
+		// A tree is kept as the hashes of its parts that are not
+		// empty, and is the same tree made of them again.
+		let mut tree = Tree::new(41, Domain::Outputs);
+		assert_eq!(tree.parts().count(), 0);
+		for place in [0u128, 5, 6, 1 << 30] {
+			tree.put(place, [place as u8 + 1; 32]);
+		}
+		tree.put(5, EMPTY);
+		assert_eq!(tree.parts().count(), tree.kept());
+		assert_eq!(tree.kept_at(0, 6), Some([7; 32]));
+		assert_eq!(tree.kept_at(41, 0), Some(tree.root()));
+		assert_eq!((tree.kept_at(0, 5), tree.kept_at(3, 9)), (None, None));
+		let again = Tree::of_parts(41, Domain::Outputs, tree.parts());
+		assert_eq!((again.root(), again.kept()), (tree.root(), tree.kept()));
+		for place in [0u128, 5, 6, 7, 1 << 30] {
+			assert_eq!(again.leaf(place), tree.leaf(place));
+			assert_eq!(again.beside(place), tree.beside(place));
+		}
+		// And goes on as the other does.
+		let mut both = [tree, again];
+		for tree in &mut both {
+			tree.put(9, [9; 32]);
+			tree.put(0, EMPTY);
+		}
+		assert_eq!(both[0].root(), both[1].root());
+		assert!(both[0].parts().eq(both[1].parts()));
+	}
+
+	/// A tree's hashes, as something that is not in mind has them.
+	struct Under(BTreeMap<(usize, u128), Digest>);
+
+	impl Nodes for Under {
+		fn node(&self, level: usize, place: u128) -> Option<Digest> {
+			self.0.get(&(level, place)).copied()
+		}
+	}
+
+	#[test]
+	fn tree_over() {
+		// A tree over another is the same tree as one that is all in
+		// mind: with only what was put since in mind, and what became
+		// empty kept as empty.
+		let mut whole = Tree::new(41, Domain::Outputs);
+		for place in [0u128, 5, 6, 1 << 30] {
+			whole.put(place, [place as u8 + 1; 32]);
+		}
+		let under = || Arc::new(Under(whole.parts().collect()));
+		let mut over = Tree::over(41, Domain::Outputs, under());
+		assert_eq!((over.root(), over.in_mind()), (whole.root(), 0));
+		let same = |over: &Tree, whole: &Tree| {
+			assert_eq!(over.root(), whole.root());
+			for place in [0u128, 1, 5, 6, 7, 9, 1 << 30] {
+				assert_eq!(over.leaf(place), whole.leaf(place));
+				assert_eq!(over.beside(place), whole.beside(place));
+			}
+			for (level, at) in [(0, 5u128), (1, 2), (3, 0), (41, 0), (30, 1), (7, 9)] {
+				assert_eq!(over.kept_at(level, at), whole.kept_at(level, at));
+			}
+		};
+		same(&over, &whole);
+		// A leaf put, and a leaf taken out: which what is under still
+		// has.
+		let mut later = whole.clone();
+		for tree in [&mut over, &mut later] {
+			tree.stamp(1);
+			tree.put(9, [9; 32]);
+			tree.stamp(2);
+			tree.put(5, EMPTY);
+		}
+		same(&over, &later);
+		// Two ways up, of 42 hashes each, that are one from the fifth
+		// level.
+		assert_eq!(over.in_mind(), 2 * 42 - 38);
+		assert_eq!(over.kept_at(0, 5), None);
+		assert!(
+			over.minded()
+				.any(|(at, hash)| at == (0, 5) && hash.is_none())
+		);
+		assert!(over.parts().all(|(at, _)| at != (0, 5)));
+		// Set over what has all that was put up to the first time:
+		// what was put then is let go, and the rest is still in mind.
+		let first = {
+			let mut first = whole.clone();
+			first.put(9, [9; 32]);
+			Arc::new(Under(first.parts().collect()))
+		};
+		let mut rebased = over.clone();
+		rebased.rebase(first, 1);
+		same(&rebased, &later);
+		assert_eq!(rebased.in_mind(), 42);
+		// And over what has all of it: nothing is in mind.
+		rebased.rebase(Arc::new(Under(later.parts().collect())), 2);
+		same(&rebased, &later);
+		assert_eq!(rebased.in_mind(), 0);
+		// A tree that is all in mind, and marks what is empty, is set
+		// over another the same way: what was taken out of it since
+		// is not taken from under.
+		let mut marked = Tree::new(41, Domain::Outputs);
+		marked.mark();
+		marked.put(3, [3; 32]);
+		marked.put(4, [4; 32]);
+		marked.restamp(5);
+		let kept = Arc::new(Under(marked.parts().collect()));
+		marked.stamp(6);
+		marked.put(3, EMPTY);
+		marked.rebase(kept, 5);
+		assert_eq!((marked.leaf(3), marked.leaf(4)), (EMPTY, [4; 32]));
+		assert_eq!(marked.in_mind(), 42);
+		let mut plain = Tree::new(41, Domain::Outputs);
+		plain.put(4, [4; 32]);
+		assert_eq!(marked.root(), plain.root());
 	}
 }

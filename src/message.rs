@@ -33,10 +33,12 @@
 //!                    90  index    2
 //!                    92  bytes, 1,024 or what is left
 //!
-//!   HAVE (12)
-//!   6  echo    16
-//!  22  count    1
-//!  23  ids     32 each
+//!   HAVE (12)         GET_STATE (13)
+//!   6  echo    16     6  echo    16
+//!  22  count    1    22  block   32
+//!  23  ids     32    54  piece    4
+//!      each          58  from     2
+//!                    60  count    1
 //! ```
 //!
 //! An address is the sixteen bytes of an IPv6 address, which an IPv4 one
@@ -96,6 +98,13 @@
 //! is asked for as a block's transactions are, with GET_PARTS, by its
 //! id, and comes in parts: as the body of a block that has it alone
 //! ([`crate::body::encode`]).
+//!
+//! GET_STATE asks for a piece of the outputs as they were after the
+//! block of the header `block` ([`crate::sync`] has what the pieces
+//! are): the piece of the number `piece`, or with `ROOTS` for that,
+//! the roots that every piece is held to. A piece comes as anything
+//! does that is more than a datagram: in PARTs, from the part `from`
+//! on, as many as `count`, under the id that the piece is known by.
 
 use crate::hash::Digest;
 use crate::header::{self, Header};
@@ -122,6 +131,9 @@ pub const MAX_ASKED_PARTS: u8 = 16;
 /// as there are numbers for its parts. What a thing of each kind may
 /// be is for whoever asked for it to hold it to.
 pub const MOST_LENGTH: u32 = 1 << 26;
+/// What a GET_STATE asks for in the stead of a piece's number, when it
+/// is the roots of the pieces that it asks for.
+pub const ROOTS: u32 = u32::MAX;
 /// The most ids in one HAVE message.
 pub const MAX_HAVE: usize = 32;
 
@@ -164,6 +176,7 @@ const HEADERS: u8 = 9;
 const GET_PARTS: u8 = 10;
 const PART: u8 = 11;
 const HAVE: u8 = 12;
+const GET_STATE: u8 = 13;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -224,6 +237,13 @@ pub enum Message {
 	Have {
 		echo: Cookie,
 		ids: Vec<Digest>,
+	},
+	GetState {
+		echo: Cookie,
+		block: Digest,
+		piece: u32,
+		from: u16,
+		count: u8,
 	},
 }
 
@@ -296,6 +316,7 @@ impl Message {
 			Message::GetParts { .. } => "GET_PARTS",
 			Message::Part { .. } => "PART",
 			Message::Have { .. } => "HAVE",
+			Message::GetState { .. } => "GET_STATE",
 		}
 	}
 
@@ -307,7 +328,8 @@ impl Message {
 			| Message::Headers { echo, .. }
 			| Message::GetParts { echo, .. }
 			| Message::Part { echo, .. }
-			| Message::Have { echo, .. } => Some(echo),
+			| Message::Have { echo, .. }
+			| Message::GetState { echo, .. } => Some(echo),
 			_ => None,
 		}
 	}
@@ -422,6 +444,20 @@ impl Message {
 				for id in ids {
 					bytes.extend_from_slice(id);
 				}
+			}
+			Message::GetState {
+				echo,
+				block,
+				piece,
+				from,
+				count,
+			} => {
+				bytes.push(GET_STATE);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(block);
+				bytes.extend_from_slice(&piece.to_be_bytes());
+				bytes.extend_from_slice(&from.to_be_bytes());
+				bytes.push(*count);
 			}
 		}
 		bytes
@@ -576,6 +612,21 @@ impl Message {
 					bytes: body[before..].to_vec(),
 				})
 			}
+			GET_STATE => {
+				sized(COOKIE_LEN + ID_LEN + 7)?;
+				let at = COOKIE_LEN + ID_LEN;
+				let count = body[at + 6];
+				if count == 0 || count > MAX_ASKED_PARTS {
+					return Err(Invalid::Length);
+				}
+				Ok(Message::GetState {
+					echo: cookie(0),
+					block: id(COOKIE_LEN),
+					piece: u32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
+					from: u16::from_be_bytes([body[at + 4], body[at + 5]]),
+					count,
+				})
+			}
 			HAVE => {
 				let count = *body.get(COOKIE_LEN).ok_or(Invalid::Length)? as usize;
 				if count == 0 || count > MAX_HAVE {
@@ -683,6 +734,13 @@ mod test {
 				echo: [29; 16],
 				ids: vec![[30; 32], [31; 32]],
 			},
+			Message::GetState {
+				echo: [32; 16],
+				block: [33; 32],
+				piece: 0x0102_0304,
+				from: 0x0506,
+				count: 16,
+			},
 		]
 	}
 
@@ -747,6 +805,23 @@ mod test {
 		assert_eq!((have.len(), have[5], have[22]), (23 + 64, 12, 2));
 		assert_eq!((&have[23..55], &have[55..]), (&[30; 32][..], &[31; 32][..]));
 		assert_eq!(messages[14].name(), "HAVE");
+		// GET_STATE: the block, which piece, and which of its parts.
+		let state = messages[15].encode();
+		assert_eq!(
+			(state.len(), state[5], messages[15].name()),
+			(61, 13, "GET_STATE")
+		);
+		assert_eq!(
+			(&state[6..22], &state[22..54]),
+			(&[32; 16][..], &[33; 32][..])
+		);
+		assert_eq!(state[54..], [1, 2, 3, 4, 5, 6, 16]);
+		let mut none = state.clone();
+		none[60] = 0;
+		assert_eq!(Message::decode(&none), Err(Invalid::Length));
+		none[60] = 17;
+		assert_eq!(Message::decode(&none), Err(Invalid::Length));
+		assert_eq!(Message::decode(&state[..60]), Err(Invalid::Length));
 		let full = Message::Have {
 			echo: [0; 16],
 			ids: vec![[1; 32]; 40],
@@ -938,7 +1013,7 @@ mod test {
 		assert_eq!(Message::decode(b"hello there"), Err(Invalid::Magic));
 		assert_eq!(Message::decode(b"TABM\x02\x01"), Err(Invalid::Version(2)));
 		assert_eq!(Message::decode(b"TABM\x01\x00"), Err(Invalid::Kind(0)));
-		assert_eq!(Message::decode(b"TABM\x01\x0d"), Err(Invalid::Kind(13)));
+		assert_eq!(Message::decode(b"TABM\x01\x0e"), Err(Invalid::Kind(14)));
 
 		// Each kind, a byte short and a byte long.
 		for message in all() {

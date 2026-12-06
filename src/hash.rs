@@ -129,6 +129,44 @@ pub enum Domain {
 	/// The cache that the items of the work are made from: what its
 	/// entries are hashed under is the hash of the text in this domain.
 	WorkCache = 39,
+	/// How far a block has come, part way through it: what a proof of
+	/// some of a block ends with, and the proof of the next of it
+	/// begins from.
+	Within = 40,
+	/// A name, as the chain knows it: the hash of its characters.
+	Name = 41,
+	/// What a name is registered as: which is its leaf in the tree of
+	/// names.
+	Record = 42,
+	/// The commitment to registering a name: of the name, a salt, and
+	/// the owner that it is to have.
+	NameCommit = 43,
+	/// What the key that owns a name signs, for the name's record to
+	/// become another.
+	NameUpdate = 44,
+	/// A transaction's id, with an operation on names taken in:
+	/// numbered by its kind, and by a position.
+	Operation = 45,
+	/// All that is done to the tree of names, with one thing more
+	/// taken in.
+	Named = 46,
+	/// A node of the tree of a policy's leaves.
+	Policy = 47,
+	/// A leaf of a policy, with one condition more taken in.
+	PolicyLeaf = 48,
+	/// A condition of a policy: numbered by its kind, and by the
+	/// numbers that it has.
+	Condition = 49,
+	/// The keys of a condition, with one more taken in.
+	Keys = 50,
+	/// What a lock of a policy is: the hash of what opens it.
+	Lock = 51,
+	/// The outputs that a transaction's policies are held to: one of
+	/// them, and the hash of those after it.
+	Covered = 52,
+	/// What the keys of a channel sign: the channel and the outputs,
+	/// numbered by the state.
+	Rebind = 53,
 }
 
 impl Domain {

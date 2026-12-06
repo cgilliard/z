@@ -77,6 +77,21 @@ pub const BEGINS: u32 = 1 << 13;
 /// mix.
 pub const STEPPED: u32 = 1 << 14;
 
+/// What is kept of the tree of names, from one thing done to it to
+/// the next ([`crate::names::Kept`]): a thread, as the logic's
+/// registers are.
+pub const NAMES: u32 = 1 << 15;
+
+/// What the conditions of a policy's leaf are held to, and what they
+/// have come to, from one condition to the next ([`crate::items`]): a
+/// thread, which an input under a policy begins and ends.
+pub const POLICY: u32 = 1 << 16;
+
+/// The keys of a condition, from one key to the next: how many are
+/// still to come and still to sign, and what they have come to. A
+/// thread, which a condition begins and ends.
+pub const KEYS: u32 = 1 << 17;
+
 /// The list that says one compression. `head` is three words as one
 /// element: the kind, how many bytes of the block are hashed, and
 /// BLAKE3's flags. Then the chaining value, the block, and the first

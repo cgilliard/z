@@ -49,6 +49,7 @@ use crate::hash::{Digest, Domain};
 use crate::header::Header;
 use crate::items::SIGNED;
 use crate::logic::{Refused, Registers};
+use crate::names::Names;
 use crate::outputs::{Kept, Outputs};
 use crate::payment::Transaction;
 use crate::payments::{self, Filled, public};
@@ -206,6 +207,7 @@ fn stated(
 	let ends = payments::Ends {
 		logic: [first, applied.logic],
 		kept: [kept, applied.kept],
+		named: [applied.named; 2],
 	};
 	payments::held(&said, &ends).ok()?;
 	let work = block::Said {
@@ -586,6 +588,7 @@ impl Proofs for Proving {
 	fn make(
 		&self,
 		outputs: &Outputs,
+		_: &Names,
 		before: &Header,
 		body: &[Transaction],
 		_: Option<&[u8]>,
@@ -690,6 +693,8 @@ mod test {
 		Transaction {
 			inputs: Vec::new(),
 			outputs: vec![paid(subsidy(height), height as u8)],
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -712,6 +717,8 @@ mod test {
 		Transaction {
 			inputs: spent.iter().enumerate().map(input).collect(),
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -973,7 +980,10 @@ mod test {
 		// And a block that is refused has none made.
 		let mut more = reward(3);
 		more.outputs[0].amount += 1;
-		assert_eq!(proving.make(chain.outputs(), &last, &[more], None), None);
+		assert_eq!(
+			proving.make(chain.outputs(), chain.names(), &last, &[more], None),
+			None
+		);
 	}
 
 	/// Proves the block of `transactions` after the last of a chain of

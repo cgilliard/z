@@ -27,9 +27,14 @@
 
 use crate::hash::{Digest, Domain, hash_in};
 use crate::logic::{CAPACITY, PUT, Refused, Registers, TAKEN, to_tree};
+use crate::name::{Op, REVEAL_UNTIL};
+use crate::names::{self, Names};
 use crate::payment::{self, MEMO, Transaction};
-use crate::tree::{self, EMPTY, Tree};
-use std::collections::BTreeMap;
+use crate::policy;
+use crate::tree::{self, EMPTY, Nodes, Tree};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::Arc;
 
 /// How many bytes an output is, where all of them are written.
 const RECORD: usize = 72;
@@ -49,8 +54,34 @@ pub struct Record {
 }
 
 impl Record {
+	/// How many bytes a record is, as it is kept.
+	pub const BYTES: usize = 64;
+
 	pub fn leaf(&self) -> Digest {
 		payment::leaf(&self.commitment, &self.memo, self.amount, self.made)
+	}
+
+	/// The record as it is kept: what it is paid to, its bytes, its
+	/// amount and the height that it was made at, numbers the lowest
+	/// byte first.
+	pub fn to_bytes(&self) -> [u8; Self::BYTES] {
+		let mut bytes = [0; Self::BYTES];
+		bytes[..32].copy_from_slice(&self.commitment);
+		bytes[32..52].copy_from_slice(&self.memo);
+		bytes[52..60].copy_from_slice(&self.amount.to_le_bytes());
+		bytes[60..].copy_from_slice(&self.made.to_le_bytes());
+		bytes
+	}
+
+	/// The record that `bytes` are: none, if they are not so many.
+	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let bytes: &[u8; Self::BYTES] = bytes.try_into().ok()?;
+		Some(Self {
+			commitment: bytes[..32].try_into().ok()?,
+			memo: bytes[32..52].try_into().ok()?,
+			amount: u64::from_le_bytes(bytes[52..60].try_into().ok()?),
+			made: u32::from_le_bytes(bytes[60..].try_into().ok()?),
+		})
 	}
 }
 
@@ -130,12 +161,72 @@ impl Kept {
 }
 
 /// The outputs that are not spent.
-#[derive(Clone, Debug)]
+///
+/// They may be all in mind, as whoever proves has them, and the tests.
+/// Or they may be **over** outputs that are not in mind, as a store
+/// has them ([`Under`]): then only the outputs that are other than
+/// what is under are kept here, each with when it was put, and one
+/// that is not here is read from under, as the hashes of the tree are
+/// ([`Tree`]). An output that was spent is kept as spent, since what
+/// is under may have it still. When what is under has caught up, the
+/// outputs are set over that, and let go of what they kept
+/// ([`Outputs::rebase`]). So a copy is of what is in mind and no
+/// more: which is little, where the rest is under.
+#[derive(Clone)]
 pub struct Outputs {
 	tree: Tree,
 	/// The position that the next output takes.
 	next: u64,
-	records: BTreeMap<u64, Record>,
+	/// Each output that is in mind, or that it is spent, with when it
+	/// was put.
+	records: BTreeMap<u64, (Option<Record>, u64)>,
+	/// What the outputs are over, if they are not all in mind.
+	under: Option<Arc<dyn Under>>,
+	/// Whether an output that is spent is kept in mind as spent.
+	marks: bool,
+	stamp: u64,
+}
+
+/// Outputs that are not in mind: as a store has them.
+pub trait Under: Send + Sync {
+	/// The output at `position`, if one is there and not spent.
+	fn record(&self, position: u64) -> Option<Record>;
+	/// The hash of the part of the tree at `place` of the level
+	/// `level`: none, for one that is empty.
+	fn node(&self, level: usize, place: u64) -> Option<Digest>;
+	/// Gives `visit` every output whose position is `from` or after
+	/// and before `until`, with its position, in the order of the
+	/// positions.
+	fn records(&self, from: u64, until: u64, visit: &mut dyn FnMut(u64, Record));
+	/// Gives `visit` every hash of the tree that is not of an empty
+	/// part, with its level and its place.
+	fn nodes(&self, visit: &mut dyn FnMut((usize, u64), Digest));
+	/// Gives `visit` each output of no amount, which is a commitment
+	/// to a name, with its position and the height that it was made
+	/// at: in the order of the positions, for as long as it says to
+	/// go on.
+	fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool);
+}
+
+/// The tree of outputs that are under, for the tree that is over it.
+struct Beneath(Arc<dyn Under>);
+
+impl Nodes for Beneath {
+	fn node(&self, level: usize, place: u128) -> Option<Digest> {
+		self.0.node(level, u64::try_from(place).ok()?)
+	}
+}
+
+impl fmt::Debug for Outputs {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		write!(
+			f,
+			"outputs to the position {}, {:?}, {} in mind",
+			self.next,
+			self.tree,
+			self.records.len()
+		)
+	}
 }
 
 impl Default for Outputs {
@@ -150,6 +241,8 @@ impl Default for Outputs {
 pub struct Applied {
 	pub logic: Registers,
 	pub kept: Kept,
+	/// What was kept of the tree of names at the end.
+	pub named: names::Kept,
 }
 
 impl Outputs {
@@ -159,6 +252,74 @@ impl Outputs {
 			tree: Tree::new(HEIGHT, Domain::Outputs),
 			next: 0,
 			records: BTreeMap::new(),
+			under: None,
+			marks: false,
+			stamp: 0,
+		}
+	}
+
+	/// The outputs that `under` has, whose next position is `next`:
+	/// with none of them in mind.
+	pub fn over(next: u64, under: Arc<dyn Under>) -> Self {
+		let beneath = Arc::new(Beneath(Arc::clone(&under)));
+		Self {
+			tree: Tree::over(HEIGHT, Domain::Outputs, beneath),
+			next,
+			records: BTreeMap::new(),
+			under: Some(under),
+			marks: true,
+			stamp: 0,
+		}
+	}
+
+	/// Has an output that is spent be kept in mind as spent, from now,
+	/// and a part of the tree that becomes empty as empty: for outputs
+	/// that are to be set over others later.
+	pub fn marked(mut self) -> Self {
+		self.marks = true;
+		self.tree.mark();
+		self
+	}
+
+	/// Has what is put from now be put at the time `stamp`: a number
+	/// that whoever has the outputs gives them.
+	pub fn stamp(&mut self, stamp: u64) {
+		self.stamp = stamp;
+		self.tree.stamp(stamp);
+	}
+
+	/// Has all that is in mind be as if put at the time `stamp`.
+	pub fn restamp(&mut self, stamp: u64) {
+		self.stamp = stamp;
+		self.tree.restamp(stamp);
+		self.records
+			.values_mut()
+			.for_each(|record| record.1 = stamp);
+	}
+
+	/// Sets the outputs over `under`, which has all that was put in
+	/// these up to the time `upto`: what was put up to then is let go,
+	/// and is read from under.
+	pub fn rebase(&mut self, under: Arc<dyn Under>, upto: u64) {
+		self.tree
+			.rebase(Arc::new(Beneath(Arc::clone(&under))), upto);
+		(self.under, self.marks) = (Some(under), true);
+		self.records.retain(|_, record| record.1 > upto);
+	}
+
+	/// How many outputs and hashes of the tree are in mind: those that
+	/// are kept as spent, or as empty, among them.
+	pub fn in_mind(&self) -> usize {
+		self.records.len() + self.tree.in_mind()
+	}
+
+	/// Puts `record` at `position`, or has nothing be there.
+	fn set(&mut self, position: u64, record: Option<Record>) {
+		match record.is_none() && !self.marks {
+			true => {
+				self.records.remove(&position);
+			}
+			false => drop(self.records.insert(position, (record, self.stamp))),
 		}
 	}
 
@@ -178,8 +339,121 @@ impl Outputs {
 	}
 
 	/// The output at `position`, if one is there and not spent.
-	pub fn record(&self, position: u64) -> Option<&Record> {
-		self.records.get(&position)
+	pub fn record(&self, position: u64) -> Option<Record> {
+		match self.records.get(&position) {
+			Some((record, _)) => *record,
+			None => self.under.as_ref()?.record(position),
+		}
+	}
+
+	/// Every output, with its position: in the order of their
+	/// positions. All of them are read, from what is under too.
+	pub fn records(&self) -> Vec<(u64, Record)> {
+		self.range(0, u64::MAX)
+	}
+
+	/// Each output whose position is `from` or after and before
+	/// `until`, with its position: in the order of their positions.
+	/// No more is read from what is under than those.
+	pub fn range(&self, from: u64, until: u64) -> Vec<(u64, Record)> {
+		let mut all = BTreeMap::new();
+		if let Some(under) = &self.under {
+			under.records(from, until, &mut |position, record| {
+				all.insert(position, record);
+			});
+		}
+		for (position, (record, _)) in self.records.range(from..until) {
+			match record {
+				Some(record) => {
+					all.insert(*position, *record);
+				}
+				None => {
+					all.remove(position);
+				}
+			}
+		}
+		all.into_iter().collect()
+	}
+
+	/// The commitments to names that a block of the height `height`
+	/// may sweep, being past the time that they could be revealed in:
+	/// by their positions, the lowest first, and no more than `most`.
+	pub fn expired(&self, height: u32, most: usize) -> Vec<u64> {
+		let past = |made: u32| {
+			let since = height.checked_sub(made);
+			since.is_some_and(|since| since > REVEAL_UNTIL)
+		};
+		// As it is now: one that is under may be taken out since.
+		let there = |position: u64| {
+			let record = self.record(position);
+			record.is_some_and(|record| record.amount == 0 && past(record.made))
+		};
+		let mut found = BTreeSet::new();
+		// The heights go as the positions do: after one that is not
+		// past its time, none is.
+		if let Some(under) = &self.under {
+			under.commitments(&mut |position, made| {
+				if past(made) && there(position) {
+					found.insert(position);
+				}
+				past(made) && found.len() < most
+			});
+		}
+		for (position, (record, _)) in &self.records {
+			if record.is_some_and(|record| record.amount == 0 && past(record.made)) {
+				found.insert(*position);
+			}
+		}
+		found.into_iter().take(most).collect()
+	}
+
+	/// The hash of the tree's part at the level `level` and the place
+	/// `at`: none, for one that is empty.
+	pub fn node(&self, level: usize, at: u64) -> Option<Digest> {
+		self.tree.kept_at(level, u128::from(at))
+	}
+
+	/// Every hash of the tree that is not of an empty part, with its
+	/// level and its place. All of them are read, from what is under
+	/// too.
+	pub fn nodes(&self) -> Vec<((usize, u64), Digest)> {
+		let mut all = BTreeMap::new();
+		if let Some(under) = &self.under {
+			under.nodes(&mut |at, hash| {
+				all.insert(at, hash);
+			});
+		}
+		for ((level, place), hash) in self.tree.minded() {
+			let at = (level, place as u64);
+			match hash {
+				Some(hash) => {
+					all.insert(at, hash);
+				}
+				None => {
+					all.remove(&at);
+				}
+			}
+		}
+		all.into_iter().collect()
+	}
+
+	/// The outputs as they were kept: the next position, each output
+	/// with its position ([`Outputs::records`]), and the tree's hashes
+	/// ([`Outputs::nodes`]). Nothing is hashed again: that the hashes
+	/// are those of the outputs is for whoever kept them to know, and
+	/// the root is there to be held to what a header says.
+	pub fn kept(
+		next: u64,
+		records: impl IntoIterator<Item = (u64, Record)>,
+		nodes: impl IntoIterator<Item = ((usize, u64), Digest)>,
+	) -> Self {
+		let wide = |((level, at), hash): ((usize, u64), Digest)| ((level, u128::from(at)), hash);
+		let mut outputs = Self::new();
+		outputs.tree = Tree::of_parts(HEIGHT, Domain::Outputs, nodes.into_iter().map(wide));
+		outputs.next = next;
+		let record = |(position, record): (u64, Record)| (position, (Some(record), 0));
+		outputs.records = records.into_iter().map(record).collect();
+		outputs
 	}
 
 	/// The outputs as bytes, for a node that begins from them and
@@ -189,10 +463,11 @@ impl Outputs {
 	/// the height that it was made at (4). Numbers are the lowest byte
 	/// first.
 	pub fn to_bytes(&self) -> Vec<u8> {
-		let mut bytes = Vec::with_capacity(16 + RECORD * self.records.len());
+		let records = self.records();
+		let mut bytes = Vec::with_capacity(16 + RECORD * records.len());
 		bytes.extend(self.next.to_le_bytes());
-		bytes.extend((self.records.len() as u64).to_le_bytes());
-		for (position, record) in &self.records {
+		bytes.extend((records.len() as u64).to_le_bytes());
+		for (position, record) in &records {
 			bytes.extend(position.to_le_bytes());
 			bytes.extend(record.commitment);
 			bytes.extend(record.memo);
@@ -229,7 +504,7 @@ impl Outputs {
 				made: u32::from_le_bytes(record[68..72].try_into().ok()?),
 			};
 			outputs.tree.put(u128::from(position), record.leaf());
-			outputs.records.insert(position, record);
+			outputs.set(position, Some(record));
 		}
 		Some(outputs)
 	}
@@ -241,12 +516,12 @@ impl Outputs {
 	pub fn undo(&mut self, taken: &[(u64, Record)], next: u64) {
 		for position in next..self.next {
 			self.tree.put(u128::from(position), EMPTY);
-			self.records.remove(&position);
+			self.set(position, None);
 		}
 		self.next = next;
 		for (position, record) in taken {
 			self.tree.put(u128::from(*position), record.leaf());
-			self.records.insert(*position, *record);
+			self.set(*position, Some(*record));
 		}
 	}
 
@@ -269,6 +544,29 @@ impl Outputs {
 		signed: Digest,
 		transactions: &[Transaction],
 	) -> Result<Applied, Refused> {
+		// A block of payments: one that has an operation on names is
+		// for whoever has the names to apply.
+		let named = |transaction: &Transaction| !transaction.operations.is_empty();
+		if transactions.iter().any(named) {
+			return Err(Refused::Unnamed);
+		}
+		self.apply_with(&mut Names::new(), height, given, signed, transactions)
+	}
+
+	/// The same, of a block that may have operations on names
+	/// ([`crate::name`]), which are done to `names`: each where it
+	/// lies in the block. A block that is refused leaves the names as
+	/// they were too.
+	pub fn apply_with(
+		&mut self,
+		names: &mut Names,
+		height: u32,
+		given: u64,
+		signed: Digest,
+		transactions: &[Transaction],
+	) -> Result<Applied, Refused> {
+		let mut registry = names.clone();
+		let mut named = names::Kept::begin(registry.root());
 		let mut after = self.clone();
 		let mut logic = Registers::begin(height, self.next, given, signed)?;
 		let mut kept = Kept::begin(self.root());
@@ -276,18 +574,19 @@ impl Outputs {
 			if !transaction.signed() {
 				return Err(Refused::Unsigned);
 			}
+			let policies = transaction.policies.len();
 			let counts = [
-				transaction.inputs.len() as u32,
-				0,
+				(transaction.inputs.len() + policies) as u32,
+				policies as u32,
 				transaction.outputs.len() as u32,
-				0,
-				0,
+				transaction.operations.len() as u32,
+				transaction.covered,
 			];
-			logic = logic.head(counts, transaction.id())?;
+			logic = logic.head(counts, transaction.id(), &transaction.cover())?;
 			for input in &transaction.inputs {
 				// The output that it names: one that is there, and is
 				// of that key and that amount.
-				let found = after.records.get(&input.position).copied();
+				let found = after.record(input.position);
 				let record = found.filter(|record| record.commitment == input.commitment());
 				let record = record.ok_or(Refused::NotThere)?;
 				let key = input.key.hash();
@@ -300,12 +599,33 @@ impl Outputs {
 				)?;
 				kept = kept.step(TAKEN, input.position, &leaf, &after.beside(input.position))?;
 				after.tree.put(u128::from(input.position), EMPTY);
-				after.records.remove(&input.position);
+				after.set(input.position, None);
 				logic = next;
 			}
-			for output in &transaction.outputs {
+			for spend in &transaction.policies {
+				// The output that it names: one that is there, and is
+				// paid to the policy whose leaf it shows.
+				let position = spend.position;
+				let found = after.record(position);
+				let record = found.filter(|record| record.commitment == spend.commitment());
+				let record = record.ok_or(Refused::NotThere)?;
+				let (next, leaf) = logic.spend(spend, &record.memo, record.made)?;
+				kept = kept.step(TAKEN, position, &leaf, &after.beside(position))?;
+				after.tree.put(u128::from(position), EMPTY);
+				after.set(position, None);
+				logic = next;
+			}
+			for (at, output) in transaction.outputs.iter().enumerate() {
 				let position = logic.next;
-				let (next, leaf) = logic.output(output)?;
+				// One that is covered is held to the hash that the
+				// head said, with the hash of those after it.
+				let (next, leaf) = match logic.covered {
+					0 => logic.output(output)?,
+					covered => {
+						let rest = &transaction.outputs[at + 1..at + covered as usize];
+						logic.held(output, &policy::cover(rest))?
+					}
+				};
 				kept = kept.step(PUT, position, &leaf, &after.beside(position))?;
 				after.tree.put(u128::from(position), leaf);
 				let record = Record {
@@ -314,9 +634,79 @@ impl Outputs {
 					amount: output.amount,
 					made: height,
 				};
-				after.records.insert(position, record);
+				after.set(position, Some(record));
 				after.next = position + 1;
 				logic = next;
+			}
+			for operation in &transaction.operations {
+				// What takes an output out, or puts one in: as an
+				// input does, and an output.
+				let taken = |after: &mut Self, kept: Kept, position: u64, leaf: &Digest| {
+					let kept = kept.step(TAKEN, position, leaf, &after.beside(position))?;
+					after.tree.put(u128::from(position), EMPTY);
+					after.set(position, None);
+					Ok::<Kept, Refused>(kept)
+				};
+				match operation {
+					Op::Commit { commit, memo } => {
+						let position = logic.next;
+						let (next, leaf) = logic.commit(commit, memo)?;
+						kept = kept.step(PUT, position, &leaf, &after.beside(position))?;
+						after.tree.put(u128::from(position), leaf);
+						let record = Record {
+							commitment: *commit,
+							memo: *memo,
+							amount: 0,
+							made: height,
+						};
+						after.set(position, Some(record));
+						after.next = position + 1;
+						logic = next;
+					}
+					Op::Reveal {
+						record,
+						salt,
+						position,
+					} => {
+						// The commitment's output: one of no amount,
+						// of this name, salt and owner.
+						let commit = record.commit(salt);
+						let found = after.record(*position);
+						let of = |found: &Record| found.commitment == commit && found.amount == 0;
+						let found = found.filter(of).ok_or(Refused::NoCommitment)?;
+						registry.revealed(record)?;
+						let (next, leaf) =
+							logic.reveal(record, salt, &found.memo, found.made, *position)?;
+						kept = taken(&mut after, kept, *position, &leaf)?;
+						let place = record.name.place();
+						let beside = registry.beside(place);
+						named = named.step(place, &EMPTY, &record.hash(), &beside)?;
+						registry.put(*record);
+						logic = next;
+					}
+					Op::Update { record, key, .. } => {
+						let old = registry.updated(record)?;
+						if key.hash() != old.owner {
+							return Err(Refused::NotOwner);
+						}
+						logic = logic.update(record, &old)?;
+						let place = record.name.place();
+						let beside = registry.beside(place);
+						named = named.step(place, &old.hash(), &record.hash(), &beside)?;
+						registry.put(*record);
+					}
+					Op::Sweep { position } => {
+						// An output of no amount is a commitment's,
+						// and no other's.
+						let found = after.record(*position);
+						let found = found.filter(|found| found.amount == 0);
+						let found = found.ok_or(Refused::NotThere)?;
+						let (next, leaf) =
+							logic.sweep(&found.commitment, &found.memo, found.made, *position)?;
+						kept = taken(&mut after, kept, *position, &leaf)?;
+						logic = next;
+					}
+				}
 			}
 		}
 		if !logic.whole() {
@@ -326,19 +716,28 @@ impl Outputs {
 			return Err(Refused::Amounts);
 		}
 		debug_assert!(kept.root == after.root() && kept.tree == logic.tree);
+		debug_assert!(named.root == registry.root() && named.done == logic.names);
 		*self = after;
-		Ok(Applied { logic, kept })
+		*names = registry;
+		Ok(Applied { logic, kept, named })
 	}
 }
 
 #[cfg(test)]
 mod test {
+	use crate::hash::Digest;
 	use crate::hash::{Domain, hash_in};
 	use crate::logic::{PUT, Refused, TAKEN, to_tree};
+	use crate::name::{self, Name, Op};
+	use crate::names::Names;
+	use crate::outputs::Under;
 	use crate::outputs::{HEIGHT, Kept, Outputs, Record, WORDS};
 	use crate::payment::{Input, Output, Transaction, commitment};
+	use crate::policy::{self, Condition, Policy, Shown, Spend};
 	use crate::signature::Secret;
 	use crate::tree::{EMPTY, Tree};
+	use std::collections::BTreeMap;
+	use std::sync::Arc;
 	use std::sync::OnceLock;
 
 	/// A key for the tests, made once.
@@ -375,6 +774,8 @@ mod test {
 		Transaction {
 			inputs: spent.iter().enumerate().map(input).collect(),
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -463,7 +864,7 @@ mod test {
 			amount: 600,
 			made: 1,
 		};
-		assert_eq!(outputs.record(0), Some(&record));
+		assert_eq!(outputs.record(0), Some(record));
 		assert_eq!(outputs.root(), {
 			let mut tree = Tree::new(HEIGHT, Domain::Outputs);
 			tree.put(0, record.leaf());
@@ -638,5 +1039,645 @@ mod test {
 		// Another output is other outputs, of another root.
 		assert_ne!(with(16 + 30, 0xff), Some(outputs.root()));
 		assert!(with(16 + 30, 0xff).is_some());
+	}
+
+	#[test]
+	fn outputs_of_parts() {
+		// The outputs are kept as their records and the tree's
+		// hashes, and are the same outputs made of them again, with
+		// nothing hashed.
+		let mut outputs = Outputs::new();
+		let made = spending(&[], (1..=5).map(|amount| paid(100 * amount)).collect(), 0);
+		outputs.apply(1, 1500, [0; 32], &[made]).unwrap();
+		let spent = spending(&[(1, 200), (3, 400)], vec![paid(600)], 0);
+		outputs.apply(2, 0, [0; 32], &[spent]).unwrap();
+		assert_eq!(outputs.records().len(), 4);
+		assert_eq!(outputs.node(HEIGHT, 0), Some(outputs.root()));
+		assert_eq!(
+			outputs.node(0, 0),
+			outputs.record(0).map(|record| record.leaf())
+		);
+		assert_eq!((outputs.node(0, 1), outputs.node(0, 9)), (None, None));
+		let again = Outputs::kept(outputs.next(), outputs.records(), outputs.nodes());
+		assert_eq!((again.root(), again.next()), (outputs.root(), 6));
+		for position in 0..7 {
+			assert_eq!(again.record(position), outputs.record(position));
+			assert_eq!(again.beside(position), outputs.beside(position));
+		}
+		// And they go on as the others do.
+		let onward = spending(&[(0, 100)], vec![paid(100)], 1);
+		let (mut one, mut other) = (outputs.clone(), again);
+		one.apply(3, 0, [0; 32], std::slice::from_ref(&onward))
+			.unwrap();
+		other.apply(3, 0, [0; 32], &[onward]).unwrap();
+		assert_eq!(one.root(), other.root());
+		assert_eq!(one.nodes(), other.nodes());
+		// A record is 64 bytes, and is read as it was written.
+		let record = outputs.record(5).unwrap();
+		let bytes = record.to_bytes();
+		assert_eq!(Record::from_bytes(&bytes), Some(record));
+		assert_eq!(bytes[52..60], 600u64.to_le_bytes());
+		assert_eq!(bytes[60..], 2u32.to_le_bytes());
+		assert_eq!(Record::from_bytes(&bytes[..63]), None);
+	}
+
+	/// Outputs as something that is not in mind has them.
+	struct Beneath {
+		records: BTreeMap<u64, Record>,
+		nodes: BTreeMap<(usize, u64), Digest>,
+	}
+
+	impl Beneath {
+		fn of(outputs: &Outputs) -> Arc<Self> {
+			Arc::new(Self {
+				records: outputs.records().into_iter().collect(),
+				nodes: outputs.nodes().into_iter().collect(),
+			})
+		}
+	}
+
+	impl Under for Beneath {
+		fn record(&self, position: u64) -> Option<Record> {
+			self.records.get(&position).copied()
+		}
+
+		fn node(&self, level: usize, place: u64) -> Option<Digest> {
+			self.nodes.get(&(level, place)).copied()
+		}
+
+		fn records(&self, from: u64, until: u64, visit: &mut dyn FnMut(u64, Record)) {
+			self.records
+				.range(from..until)
+				.for_each(|(position, record)| visit(*position, *record));
+		}
+
+		fn nodes(&self, visit: &mut dyn FnMut((usize, u64), Digest)) {
+			self.nodes.iter().for_each(|(at, hash)| visit(*at, *hash));
+		}
+
+		fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool) {
+			let commitments = self.records.iter().filter(|(_, record)| record.amount == 0);
+			for (position, record) in commitments {
+				if !visit(*position, record.made) {
+					break;
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn outputs_over() {
+		// Outputs over others that are not in mind are the same
+		// outputs as those that are all in mind: with only what a
+		// block did since in mind, and what it spent kept as spent.
+		let mut whole = Outputs::new();
+		let made = spending(&[], (1..=5).map(|amount| paid(100 * amount)).collect(), 0);
+		whole.apply(1, 1500, [0; 32], &[made]).unwrap();
+		let mut over = Outputs::over(whole.next(), Beneath::of(&whole));
+		let same = |over: &Outputs, whole: &Outputs| {
+			assert_eq!((over.root(), over.next()), (whole.root(), whole.next()));
+			for position in 0..whole.next() + 2 {
+				assert_eq!(over.record(position), whole.record(position));
+				assert_eq!(over.beside(position), whole.beside(position));
+			}
+			assert_eq!(over.records(), whole.records());
+			// And some of them: a run of positions, wherever it is.
+			for (from, until) in [(0, 3), (2, 6), (5, 100), (4, 4)] {
+				assert_eq!(over.range(from, until), whole.range(from, until));
+				let within = |(position, _): &(u64, Record)| (from..until).contains(position);
+				assert!(over.range(from, until).iter().all(within));
+			}
+			assert_eq!(over.nodes(), whole.nodes());
+			assert_eq!(over.to_bytes(), whole.to_bytes());
+		};
+		same(&over, &whole);
+		assert_eq!(over.in_mind(), 0);
+		// A block that spends and makes, at the first time: and one
+		// more, at the second.
+		let spent = spending(&[(1, 200), (3, 400)], vec![paid(600)], 0);
+		let onward = spending(&[(0, 100)], vec![paid(100)], 1);
+		let mut firsts = Vec::new();
+		for outputs in [&mut over, &mut whole] {
+			outputs.stamp(1);
+			outputs
+				.apply(2, 0, [0; 32], std::slice::from_ref(&spent))
+				.unwrap();
+			firsts.push(outputs.clone());
+			outputs.stamp(2);
+			outputs
+				.apply(3, 0, [0; 32], std::slice::from_ref(&onward))
+				.unwrap();
+		}
+		same(&over, &whole);
+		same(&firsts[0], &firsts[1]);
+		// What is in mind is what the two blocks did, and no more: of
+		// which what was spent is kept as spent.
+		assert!(over.in_mind() > 0 && over.in_mind() < 5 + 5 * 42);
+		assert_eq!((over.record(1), over.record(0)), (None, None));
+		// A copy is of what is in mind, and is the same outputs.
+		same(&over.clone(), &whole);
+		// A block that is refused leaves them as they were.
+		let again = spending(&[(1, 200)], vec![paid(200)], 2);
+		assert!(over.apply(4, 0, [0; 32], &[again]).is_err());
+		same(&over, &whole);
+		// Taken back: the outputs are as they were after the first
+		// block, with what was spent there again.
+		let mut back = over.clone();
+		let taken = [(0, whole_record(&firsts[1], 0))];
+		back.undo(&taken, firsts[1].next());
+		same(&back, &firsts[1]);
+		// Set over what has the first block's doing: that is let go,
+		// and the second's is still in mind.
+		let mind = over.in_mind();
+		over.rebase(Beneath::of(&firsts[1]), 1);
+		same(&over, &whole);
+		assert!(over.in_mind() < mind && over.in_mind() > 0);
+		// And over what has all of it: nothing is in mind.
+		over.rebase(Beneath::of(&whole), 2);
+		same(&over, &whole);
+		assert_eq!(over.in_mind(), 0);
+		// Outputs that are all in mind, and mark what is spent, are
+		// set over others the same way: as those are that a node
+		// begins from, before they are kept.
+		let mut begun = Outputs::from_bytes(&firsts[1].to_bytes()).unwrap().marked();
+		begun.restamp(7);
+		let kept = Beneath::of(&begun);
+		begun.stamp(8);
+		begun.apply(3, 0, [0; 32], &[onward]).unwrap();
+		same(&begun, &whole);
+		begun.rebase(kept, 7);
+		same(&begun, &whole);
+		assert!(begun.in_mind() > 0 && begun.in_mind() < 3 * 42);
+	}
+
+	fn whole_record(outputs: &Outputs, position: u64) -> Record {
+		outputs.record(position).unwrap()
+	}
+
+	/// A transaction that makes one output of `given`, and has the
+	/// operations `operations` on names.
+	fn naming(given: u64, operations: Vec<Op>) -> Transaction {
+		Transaction {
+			inputs: Vec::new(),
+			outputs: vec![paid(given)],
+			operations,
+			..Transaction::default()
+		}
+	}
+
+	#[test]
+	fn outputs_policies() {
+		// Outputs under policies, and the blocks that spend them: keys
+		// of which some sign, a payment that is claimed with a secret
+		// or taken back after a time, a covenant, and a channel.
+		let secrets = [1u8, 2, 3].map(|seed| Secret::new(&[seed; 32], 2));
+		let hashes: Vec<Digest> = secrets.iter().map(|key| key.public().hash()).collect();
+		let signer = |at: usize, leaf: u32, of: &Digest| {
+			Some((secrets[at].public(), secrets[at].sign(leaf, of)))
+		};
+		let one = |at: usize| Condition::Signed {
+			by: 1,
+			keys: vec![hashes[at]],
+		};
+		let (opens, channel) = ([9; 32], [7; 32]);
+		let multi = Policy(vec![
+			vec![Condition::Signed {
+				by: 2,
+				keys: hashes.clone(),
+			}],
+			vec![Condition::After(5), one(0)],
+		]);
+		let swap = Policy(vec![
+			vec![Condition::Lock(policy::lock(&opens)), one(1)],
+			vec![Condition::Older(3), one(0)],
+		]);
+		let to = paid(900);
+		let covenant = Policy(vec![vec![Condition::Outputs(policy::cover(&[to]))]]);
+		let update = Policy(vec![vec![
+			Condition::Rebind {
+				by: 2,
+				keys: hashes[..2].to_vec(),
+				channel,
+			},
+			Condition::State(0),
+		]]);
+		// The first block makes one of each, and two of the channel's:
+		// each as any output is, paid to the root of its policy.
+		let under = |policy: &Policy| Output {
+			key: policy.root(),
+			amount: 1000,
+			memo: [1; 20],
+		};
+		let made = Transaction {
+			outputs: vec![
+				under(&multi),
+				under(&swap),
+				under(&covenant),
+				under(&update),
+				under(&update),
+			],
+			..Transaction::default()
+		};
+		let mut outputs = Outputs::new();
+		outputs.apply(1, 5000, [0; 32], &[made]).unwrap();
+		assert_eq!(
+			outputs.record(0).map(|record| record.commitment),
+			Some(commitment(&multi.root(), 1000))
+		);
+		// A block of the height `height`, of the one transaction: the
+		// outputs after it, if it holds.
+		let tried = |height: u32, transaction: &Transaction| {
+			let mut after = outputs.clone();
+			let block = std::slice::from_ref(transaction);
+			let applied = after.apply(height, 0, [0; 32], block);
+			applied.map(|applied| {
+				assert!(applied.logic.whole());
+				assert_eq!(applied.logic.tree, applied.kept.tree);
+				after
+			})
+		};
+		// A transaction that spends by `spend` and makes `made`, of
+		// which the first `covered` are covered: with what `shown`
+		// gives for its id and the hash of its covered outputs.
+		type Showing<'a> = &'a dyn Fn(&Digest, &Digest) -> Vec<Shown>;
+		let spending = |spend: Spend, made: Vec<Output>, covered: u32, shown: Showing| {
+			let mut transaction = Transaction {
+				outputs: made,
+				policies: vec![spend],
+				covered,
+				..Transaction::default()
+			};
+			let (id, cover) = (transaction.id(), transaction.cover());
+			transaction.policies[0].shown = shown(&id, &cover);
+			transaction
+		};
+		let spend = |policy: &Policy, index: u32, position: u64| {
+			Spend::of(policy, index, 1000, position).unwrap()
+		};
+		let refused = |height: u32, transaction: &Transaction| tried(height, transaction).err();
+
+		// Two keys of three: the output is spent, and what the
+		// transaction makes is there.
+		let two = |id: &Digest, _: &Digest| {
+			vec![Shown::Signers(vec![
+				signer(0, 0, id),
+				None,
+				signer(2, 0, id),
+			])]
+		};
+		let good = spending(spend(&multi, 0, 0), vec![paid(1000)], 0, &two);
+		let after = tried(2, &good).unwrap();
+		assert_eq!(after.record(0), None);
+		assert_eq!(after.record(5).map(|record| record.amount), Some(1000));
+		// One key is too few: and a signature of something else is
+		// none.
+		let few =
+			|id: &Digest, _: &Digest| vec![Shown::Signers(vec![signer(0, 0, id), None, None])];
+		let short = spending(spend(&multi, 0, 0), vec![paid(1000)], 0, &few);
+		assert_eq!(refused(2, &short), Some(Refused::Signers));
+		let forged = |_: &Digest, _: &Digest| {
+			vec![Shown::Signers(vec![
+				signer(0, 0, &[5; 32]),
+				None,
+				signer(2, 0, &[5; 32]),
+			])]
+		};
+		let unsigned = spending(spend(&multi, 0, 0), vec![paid(1000)], 0, &forged);
+		assert_eq!(refused(2, &unsigned), Some(Refused::Unsigned));
+		// The other way: one key, from the fifth block on.
+		let alone =
+			|id: &Digest, _: &Digest| vec![Shown::Nothing, Shown::Signers(vec![signer(0, 1, id)])];
+		let later = spending(spend(&multi, 1, 0), vec![paid(1000)], 0, &alone);
+		assert_eq!(refused(4, &later), Some(Refused::Locked));
+		assert!(tried(5, &later).is_ok());
+		// An output that is not under that policy, as it is named:
+		// another amount, or another output.
+		let mut other = spend(&multi, 0, 0);
+		other.amount = 999;
+		let other = spending(other, vec![paid(999)], 0, &two);
+		assert_eq!(refused(2, &other), Some(Refused::NotThere));
+		let other = spending(spend(&multi, 0, 1), vec![paid(1000)], 0, &two);
+		assert_eq!(refused(2, &other), Some(Refused::NotThere));
+
+		// A payment that is claimed by showing what opens its lock:
+		// or taken back by its payer, once it is three blocks old.
+		let claim = |opens: Digest| {
+			move |id: &Digest, _: &Digest| {
+				let secret = Secret::new(&[2; 32], 2);
+				let signed = Some((secret.public(), secret.sign(0, id)));
+				vec![Shown::Opened(opens), Shown::Signers(vec![signed])]
+			}
+		};
+		let claimed = spending(spend(&swap, 0, 1), vec![paid(1000)], 0, &claim(opens));
+		assert!(tried(2, &claimed).is_ok());
+		let closed = spending(spend(&swap, 0, 1), vec![paid(1000)], 0, &claim([8; 32]));
+		assert_eq!(refused(2, &closed), Some(Refused::Closed));
+		let back = spending(spend(&swap, 1, 1), vec![paid(1000)], 0, &alone);
+		assert_eq!(refused(3, &back), Some(Refused::Locked));
+		assert!(tried(4, &back).is_ok());
+
+		// A covenant: the output is spent into the outputs that it
+		// names, first of the transaction's, and into no others.
+		let nothing = |_: &Digest, _: &Digest| vec![Shown::Nothing];
+		let held = spending(spend(&covenant, 0, 2), vec![to, paid(100)], 1, &nothing);
+		assert!(tried(2, &held).is_ok());
+		let marked = Output {
+			memo: [3; 20],
+			..to
+		};
+		for (made, covered) in [
+			(vec![to, paid(100)], 2),
+			(vec![to, paid(100)], 0),
+			(vec![paid(100), to], 1),
+			(vec![marked, paid(100)], 1),
+		] {
+			let other = spending(spend(&covenant, 0, 2), made, covered, &nothing);
+			assert_eq!(refused(2, &other), Some(Refused::Covenant));
+		}
+
+		// A channel: its two keys sign the state of the number one,
+		// which pays out to an output that only a later state spends.
+		// They sign no transaction: what they signed spends either
+		// output of the channel.
+		let next = Policy(vec![vec![
+			Condition::Rebind {
+				by: 2,
+				keys: hashes[..2].to_vec(),
+				channel,
+			},
+			Condition::State(1),
+		]]);
+		let state = |state: u32| {
+			move |_: &Digest, cover: &Digest| {
+				let message = policy::rebind(&[7; 32], cover, state);
+				let signed = |seed: u8| {
+					let secret = Secret::new(&[seed; 32], 2);
+					Some((secret.public(), secret.sign(state, &message)))
+				};
+				vec![Shown::Signers(vec![signed(1), signed(2)]), Shown::Nothing]
+			}
+		};
+		let of_state = |number: u32, position: u64| Spend {
+			state: number,
+			..spend(&update, 0, position)
+		};
+		let first = spending(of_state(1, 3), vec![under(&next)], 1, &state(1));
+		assert!(tried(2, &first).is_ok());
+		let mut second = spending(of_state(1, 4), vec![under(&next)], 1, &nothing);
+		second.policies[0].shown = first.policies[0].shown.clone();
+		assert_ne!(second.id(), first.id());
+		assert!(tried(2, &second).is_ok());
+		// Not into other outputs than they signed: nor as a state
+		// that is not above the output's, though they signed that.
+		let mut elsewhere = spending(of_state(1, 3), vec![paid(1000)], 1, &nothing);
+		elsewhere.policies[0].shown = first.policies[0].shown.clone();
+		assert_eq!(refused(2, &elsewhere), Some(Refused::Unsigned));
+		let stale = spending(of_state(0, 3), vec![under(&next)], 1, &state(0));
+		assert_eq!(refused(2, &stale), Some(Refused::State));
+		// Nor into outputs that are not covered: a channel's keys
+		// sign outputs.
+		let bare = spending(of_state(1, 3), vec![under(&next)], 0, &state(1));
+		assert_eq!(refused(2, &bare), Some(Refused::Covenant));
+		// And the output that the state made is spent by the next
+		// state, and not by that one again.
+		let after = tried(2, &first).unwrap();
+		let again = Spend {
+			state: 1,
+			..Spend::of(&next, 0, 1000, 5).unwrap()
+		};
+		let again = spending(again, vec![under(&next)], 1, &state(1));
+		let mut block = after.clone();
+		let applied = block.apply(3, 0, [0; 32], std::slice::from_ref(&again));
+		assert_eq!(applied.err(), Some(Refused::State));
+		let newer = Spend {
+			state: 2,
+			..Spend::of(&next, 0, 1000, 5).unwrap()
+		};
+		let newer = spending(newer, vec![paid(1000)], 1, &state(2));
+		assert!(after.clone().apply(3, 0, [0; 32], &[newer]).is_ok());
+	}
+
+	#[test]
+	fn outputs_expired() {
+		// The commitments to names that are past the time that they
+		// could be revealed in are found, to be swept: whether the
+		// outputs are in mind or under.
+		let commit = |salt: u8| Op::Commit {
+			commit: [salt; 32],
+			memo: [salt; 20],
+		};
+		let (mut outputs, mut names) = (Outputs::new(), Names::new());
+		// Three commitments, made at the heights 1, 2 and 5: each the
+		// second output of its block.
+		for (height, salt) in [(1, 1), (2, 2), (5, 3)] {
+			let block = [naming(1000, vec![commit(salt)])];
+			outputs
+				.apply_with(&mut names, height, 1000, [0; 32], &block)
+				.unwrap();
+		}
+		let under = Outputs::over(outputs.next(), Beneath::of(&outputs));
+		for outputs in [&outputs, &under] {
+			// The last block that may reveal one is 288 after it: the
+			// block after that may sweep it.
+			assert_eq!(outputs.expired(289, 16), [0u64; 0]);
+			assert_eq!(outputs.expired(290, 16), [1]);
+			assert_eq!(outputs.expired(291, 16), [1, 3]);
+			assert_eq!(outputs.expired(293, 16), [1, 3]);
+			assert_eq!(outputs.expired(294, 16), [1, 3, 5]);
+			assert_eq!(outputs.expired(294, 2), [1, 3]);
+			assert_eq!(outputs.expired(294, 0), [0u64; 0]);
+			assert_eq!(outputs.expired(0, 16), [0u64; 0]);
+		}
+		// One that a block sweeps is found no more, though what is
+		// under has it still: and a block that sweeps one before its
+		// time is refused.
+		let sweep = |position: u64| vec![Op::Sweep { position }];
+		let mut over = under.clone();
+		let early = [naming(7, sweep(5))];
+		let refused = over
+			.clone()
+			.apply_with(&mut names.clone(), 291, 7, [0; 32], &early);
+		assert_eq!(refused.err(), Some(Refused::Window));
+		let block = [naming(7, sweep(1))];
+		over.apply_with(&mut names, 291, 7, [0; 32], &block)
+			.unwrap();
+		assert_eq!(over.expired(294, 16), [3, 5]);
+		assert_eq!(over.expired(294, 1), [3]);
+		assert_eq!(under.expired(294, 16), [1, 3, 5]);
+		// One that is made since, and is in mind only, is found when
+		// its time is past.
+		let block = [naming(7, vec![commit(4)])];
+		over.apply_with(&mut names, 292, 7, [0; 32], &block)
+			.unwrap();
+		let made = over.next() - 1;
+		assert_eq!(over.expired(292 + 288, 16), [3, 5]);
+		assert_eq!(over.expired(292 + 289, 16), [3, 5, made]);
+		// An output that has an amount is no commitment, however long
+		// ago it was made.
+		assert!(over.record(0).is_some_and(|record| record.amount > 0));
+	}
+
+	#[test]
+	fn outputs_named() {
+		// A name, taken: committed to in one block, revealed in
+		// another, and handed to another owner by its key.
+		let owner = key().public();
+		let alice = name::Record {
+			name: Name::new("alice").unwrap(),
+			owner: owner.hash(),
+			value: [3; 32],
+			memo: [4; 32],
+		};
+		let (salt, memo) = ([8; 32], [6; 20]);
+		let commit = alice.commit(&salt);
+		let (mut outputs, mut names) = (Outputs::new(), Names::new());
+		let block = [naming(1000, vec![Op::Commit { commit, memo }])];
+		// A block with an operation is for whoever has the names.
+		assert_eq!(
+			outputs.clone().apply(1, 1000, [0; 32], &block).err(),
+			Some(Refused::Unnamed)
+		);
+		let applied = outputs
+			.apply_with(&mut names, 1, 1000, [0; 32], &block)
+			.unwrap();
+		// The commitment is an output of no amount, after the
+		// transaction's own: and nothing is done to the names.
+		assert_eq!(outputs.next(), 2);
+		let made = Record {
+			commitment: commit,
+			memo,
+			amount: 0,
+			made: 1,
+		};
+		assert_eq!(outputs.record(1), Some(made));
+		assert_eq!((applied.logic.commits, applied.named.number), (1, 0));
+		assert!(names.in_mind() == 0 && applied.named.root == names.root());
+		// A block has one commit: and a name is not revealed in the
+		// block of its commitment.
+		let twice = vec![Op::Commit { commit, memo }, Op::Commit { commit, memo }];
+		let refused = |outputs: &Outputs, names: &Names, height: u32, operations: Vec<Op>| {
+			let (mut outputs, mut names) = (outputs.clone(), names.clone());
+			let (was, named) = (outputs.root(), names.root());
+			let block = [naming(7, operations)];
+			let refused = outputs.apply_with(&mut names, height, 7, [0; 32], &block);
+			// And a block that is refused leaves all as it was.
+			let same = (outputs.root(), names.root()) == (was, named);
+			assert!(same || refused.is_ok());
+			refused.err()
+		};
+		assert_eq!(refused(&outputs, &names, 2, twice), Some(Refused::Commits));
+		let reveal = |position: u64, salt: [u8; 32]| Op::Reveal {
+			record: alice,
+			salt,
+			position,
+		};
+		let both = vec![Op::Commit { commit, memo }, reveal(3, salt)];
+		assert_eq!(refused(&outputs, &names, 2, both), Some(Refused::Window));
+
+		// The reveal: the commitment's output is taken out, and the
+		// name is registered. Not with another salt, nor from an
+		// output that is not that commitment's, nor too late.
+		let none = Some(Refused::NoCommitment);
+		assert_eq!(refused(&outputs, &names, 2, vec![reveal(1, [9; 32])]), none);
+		assert_eq!(refused(&outputs, &names, 2, vec![reveal(0, salt)]), none);
+		assert_eq!(refused(&outputs, &names, 2, vec![reveal(5, salt)]), none);
+		let late = refused(&outputs, &names, 290, vec![reveal(1, salt)]);
+		assert_eq!(late, Some(Refused::Window));
+		let block = [naming(7, vec![reveal(1, salt)])];
+		let applied = outputs
+			.apply_with(&mut names, 2, 7, [0; 32], &block)
+			.unwrap();
+		assert_eq!(outputs.record(1), None);
+		assert_eq!(names.record(&alice.name), Some(alice));
+		assert_eq!((applied.logic.reveals, applied.named.number), (1, 1));
+		assert_eq!(applied.named.root, names.root());
+		assert_eq!(applied.logic.names, applied.named.done);
+		assert_eq!(applied.logic.tree, applied.kept.tree);
+		// The name is taken: another commitment to it is revealed to
+		// nothing.
+		let other = name::Record {
+			owner: [9; 32],
+			..alice
+		};
+		let again = Op::Commit {
+			commit: other.commit(&salt),
+			memo,
+		};
+		let block = [naming(7, vec![again])];
+		outputs
+			.apply_with(&mut names, 3, 7, [0; 32], &block)
+			.unwrap();
+		let position = outputs.next() - 1;
+		let taken = Op::Reveal {
+			record: other,
+			salt,
+			position,
+		};
+		assert_eq!(
+			refused(&outputs, &names, 4, vec![taken]),
+			Some(Refused::Taken)
+		);
+
+		// The update: by the key that owns the name, to another owner.
+		let next = Secret::new(&[7; 32], 2);
+		let later = name::Record {
+			owner: next.public().hash(),
+			value: [5; 32],
+			..alice
+		};
+		let update = |record: name::Record, by: &Secret, of: &name::Record| Op::Update {
+			record,
+			key: by.public(),
+			signature: by.sign(1, &of.to_sign()),
+		};
+		let tried = |op: Op| refused(&outputs, &names, 4, vec![op]);
+		assert_eq!(tried(update(later, &next, &later)), Some(Refused::NotOwner));
+		assert_eq!(tried(update(later, key(), &alice)), Some(Refused::Unsigned));
+		assert_eq!(
+			tried(update(alice, key(), &alice)),
+			Some(Refused::SameOwner)
+		);
+		let bob = name::Record {
+			name: Name::new("bob").unwrap(),
+			..later
+		};
+		assert_eq!(
+			tried(update(bob, key(), &bob)),
+			Some(Refused::NotRegistered)
+		);
+		let block = [naming(7, vec![update(later, key(), &later)])];
+		let applied = outputs
+			.apply_with(&mut names, 4, 7, [0; 32], &block)
+			.unwrap();
+		assert_eq!(names.record(&alice.name), Some(later));
+		assert_eq!((names.minded().0.len(), applied.named.number), (1, 1));
+		assert_eq!(applied.named.root, names.root());
+		// The key that owned it owns it no longer: the next does.
+		let back = update(alice, key(), &alice);
+		let tried = |op: Op| refused(&outputs, &names, 5, vec![op]);
+		assert_eq!(tried(back), Some(Refused::NotOwner));
+		assert_eq!(tried(update(alice, &next, &alice)), None);
+
+		// The sweep: of the commitment that was not revealed, when it
+		// is past its time and not before. And of no output that is
+		// paid to anyone.
+		let sweep = |position: u64| vec![Op::Sweep { position }];
+		let early = refused(&outputs, &names, 3 + 288, sweep(position));
+		assert_eq!(early, Some(Refused::Window));
+		assert_eq!(
+			refused(&outputs, &names, 292, sweep(0)),
+			Some(Refused::NotThere)
+		);
+		assert_eq!(
+			refused(&outputs, &names, 292, sweep(1)),
+			Some(Refused::NotThere)
+		);
+		let block = [naming(7, sweep(position))];
+		let before = outputs.next();
+		outputs
+			.apply_with(&mut names, 3 + 289, 7, [0; 32], &block)
+			.unwrap();
+		assert_eq!(outputs.record(position), None);
+		assert_eq!(outputs.next(), before + 1);
 	}
 }

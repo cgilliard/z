@@ -61,6 +61,9 @@ pub const DEFAULT_SYNC_POINT: usize = 144;
 pub const DEFAULT_SYNC_BEHIND: usize = 1008;
 /// How many blocks can be taken back: a week of them.
 pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
+/// How many leaves the proof of a block that is mined here is made of,
+/// at the most, unless the node is told otherwise.
+pub const DEFAULT_MAX_BLOCK_LEAVES: usize = 4;
 pub const MAX_WORK_ZEROS: usize = 64;
 /// The most that a count may be set to: of peers, or of requests that
 /// wait. More would be more than a machine has the memory for.
@@ -187,7 +190,8 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-live-peers"
 		| "--max-peers-per-host"
 		| "--max-peers-per-network"
-		| "--max-undo-blocks" => "a whole number from 1 to 1,048,576",
+		| "--max-undo-blocks"
+		| "--max-block-leaves" => "a whole number from 1 to 1,048,576",
 		"--max-outbound-peers"
 		| "--max-stored-peers"
 		| "--max-unconfirmed-peers"
@@ -313,6 +317,19 @@ pub struct NodeConfig {
 	/// so many, and the outputs as they were after each of those are
 	/// given to a node that begins from one.
 	pub max_undo_blocks: usize,
+	/// How many leaves the proof of a block that this node mines is
+	/// made of, at the most: so many runs of the block's items, each
+	/// proven and taken into the chain's proof one after another
+	/// ([`crate::leaf`]). It is the miner's own choice of how much to
+	/// put in a block, and so of how long its proof takes: no rule of
+	/// what a block may be.
+	pub max_block_leaves: usize,
+	/// Whether the node has no prompt, though it is started at a
+	/// terminal: it has none anyway where it is not.
+	pub no_prompt: bool,
+	/// Whether the node has no wallet: it makes no key, keeps no seed,
+	/// and what it mines pays what `mine_to` says, or nobody.
+	pub no_wallet: bool,
 	/// Whether each datagram that is received or sent is logged, with the
 	/// thread that takes it, in the main log and on the standard error.
 	pub debug: bool,
@@ -354,6 +371,9 @@ impl Default for NodeConfig {
 			sync_point: DEFAULT_SYNC_POINT,
 			sync_behind: DEFAULT_SYNC_BEHIND,
 			max_undo_blocks: DEFAULT_MAX_UNDO_BLOCKS,
+			max_block_leaves: DEFAULT_MAX_BLOCK_LEAVES,
+			no_prompt: false,
+			no_wallet: false,
 			debug: false,
 		}
 	}
@@ -596,12 +616,17 @@ impl NodeConfig {
 					config.work_zeros = count(a, "--work-zeros", 0, MAX_WORK_ZEROS)? as u32
 				}
 				Some("--no-proofs") => config.no_proofs = true,
+				Some("--no-prompt") => config.no_prompt = true,
+				Some("--no-wallet") => config.no_wallet = true,
 				Some("--sync-point") => config.sync_point = count(a, "--sync-point", 0, MAX_COUNT)?,
 				Some("--sync-behind") => {
 					config.sync_behind = count(a, "--sync-behind", 0, MAX_COUNT)?
 				}
 				Some("--max-undo-blocks") => {
 					config.max_undo_blocks = count(a, "--max-undo-blocks", 1, MAX_COUNT)?
+				}
+				Some("--max-block-leaves") => {
+					config.max_block_leaves = count(a, "--max-block-leaves", 1, MAX_COUNT)?
 				}
 				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Usage::Help),
@@ -758,6 +783,7 @@ pub fn help() -> String {
 	let point = display::commas(DEFAULT_SYNC_POINT as u64);
 	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
+	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
 	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
@@ -808,7 +834,7 @@ Debugging options:
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
-  --mine-to <hex>                 Hash of the key that mined blocks pay [default: nobody's]
+  --mine-to <hex>                 Hash of the key that mined blocks pay [default: the wallet's]
   --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]
   --began <s>                     Second since 1970 the network began [default: {began}]
   --work-zeros <n>                Zero bits in the network's first target [default: {zeros}]
@@ -816,6 +842,9 @@ General node configuration options:
   --sync-point <n>                Blocks under the best header to sync at; 0: never [default: {point}]
   --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
   --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
+  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
+  --no-prompt                     Run the node with no prompt, though it is started at a terminal
+  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key
   --help, -h                      Print this message and exit
   --version, -V                   Print the version and exit
 "
@@ -1465,8 +1494,20 @@ mod test {
 			lines[47],
 			"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
 		);
-		assert!(lines[48].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 50);
+		assert_eq!(
+			lines[48],
+			"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
+		);
+		assert_eq!(
+			lines[49],
+			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
+		);
+		assert_eq!(
+			lines[50],
+			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
+		);
+		assert!(lines[51].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 53);
 		assert_eq!(
 			lines[25],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1498,7 +1539,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 36);
+		assert_eq!(flags.len(), 39);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1698,6 +1739,36 @@ mod test {
 		assert_eq!(parse(&["--peer-max-age", "0"]).unwrap().peer_max_age, 0);
 		let r = parse(&["--peer-max-age", "soon"]);
 		assert!(matches!(r, Err(Usage::InvalidValue("--peer-max-age", v)) if v == "soon"));
+	}
+
+	#[test]
+	fn config_prompt() {
+		// A node has a prompt, unless told not to: and a wallet.
+		assert!(!parse(&[]).unwrap().no_prompt);
+		assert!(parse(&["--no-prompt"]).unwrap().no_prompt);
+		assert!(!parse(&[]).unwrap().no_wallet);
+		assert!(parse(&["--no-wallet"]).unwrap().no_wallet);
+	}
+
+	#[test]
+	fn config_block_leaves() {
+		// How many leaves the proof of a block mined here has at the
+		// most: four unless told, and one at the least.
+		assert_eq!(parse(&[]).unwrap().max_block_leaves, 4);
+		let c = parse(&["--max-block-leaves", "1"]).unwrap();
+		assert_eq!(c.max_block_leaves, 1);
+		let c = parse(&["--max-block-leaves", "64"]).unwrap();
+		assert_eq!(c.max_block_leaves, 64);
+		let told = parse(&["--max-block-leaves", "0"]).unwrap_err().to_string();
+		assert_eq!(
+			told,
+			"invalid value '0' for --max-block-leaves: it takes a whole number from 1 to 1,048,576"
+		);
+		assert!(parse(&["--max-block-leaves", "few"]).is_err());
+		assert!(matches!(
+			parse(&["--max-block-leaves"]),
+			Err(Usage::MissingValue("--max-block-leaves"))
+		));
 	}
 
 	#[test]

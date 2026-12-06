@@ -9,10 +9,18 @@
 //! ([`crate::reach::Reach::beginning`]) and how far this one has come
 //! with that block: which is what the block's header states.
 //!
+//! A block that is more than one leaf holds is several leaves, each
+//! of a run of its items, and the chain's proof takes them in one
+//! after another, a step for each: part way through, it states how
+//! far the block has come, which is what no header states, and when
+//! the last is in, how far the chain has come with the block.
+//!
 //! # The programs
 //!
 //! A wrap and a step each go by the size of the leaf that they check,
-//! so there are two programs for each size, and their names are the
+//! so there are two programs for each size that a block begins with,
+//! and a step for each size of the parts that follow (a chain begins
+//! with no part, so there is no wrap of one). Their names are the
 //! set that every node of a chain's proof is held to. Whoever takes a
 //! chain's proof has the set, finds the proof to be of a program in
 //! it, and to state that set. The names are made from shapes alone,
@@ -22,14 +30,20 @@
 //! # The setup
 //!
 //! That is all a setup is: the names, which are three hashes for each
-//! size of leaf. They can be kept ([`Setup`]) and a prover made from
-//! them at once ([`Prover::kept`]). They are right only for the
-//! circuits and the code that they were made from, so whoever keeps
-//! them says what that was, and uses none that were kept under
-//! anything else. A prover that is made from names that are not its
-//! programs' proves nothing that anyone takes, and takes no proof that
-//! anyone makes: it finds that out with the first proof that it makes
-//! ([`Unproven::Named`]).
+//! size of leaf. They are the same for every node of the chain, and
+//! to make them is some twenty seconds and a gigabyte: so they are
+//! built into the node ([`Setup::built_in`]), from a file of text
+//! that is made by a tool when the circuits are other than they were
+//! (`scripts/setup.sh`), and a prover is made from them at once
+//! ([`Prover::kept`]).
+//!
+//! They are right only for the circuits and the code that they were
+//! made from, and for the work that the chain goes by. A prover that
+//! is made from names that are not its programs' proves nothing that
+//! anyone takes, and takes no proof that anyone makes: it finds that
+//! out with the first proof that it makes ([`Unproven::Named`]). So
+//! names that were not made again after a circuit changed stop a
+//! node, and do not have it go another way than the others.
 //!
 //! # Taking a chain by its proof
 //!
@@ -45,8 +59,9 @@ use crate::chain::{Proofs, subsidy};
 use crate::commit::Params as Commitment;
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::Header;
-use crate::leaf::{self, Circuits, SIZES, Size};
+use crate::leaf::{self, Circuits, SIZES, Size, Unfit};
 use crate::logic::Refused;
+use crate::names::Names;
 use crate::node::{Child, Nodes, Said, Set};
 use crate::outputs::Outputs;
 use crate::payment::Transaction;
@@ -86,50 +101,121 @@ impl Chained {
 	}
 }
 
-/// The names of a chain's programs, as they are kept: so that they
-/// are not made again each time that a node starts.
+/// The names of a chain's programs, as they are built into the node:
+/// so that they are not made each time that a node starts.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Setup {
-	/// What the names were made from, as whoever keeps them says it:
-	/// names that are kept under anything else are not these.
-	pub of: Digest,
+	/// The work that the chain goes by, which the names are of: for
+	/// a chain of other work, they are not its programs' names.
+	pub work: Params,
 	/// For each size of leaf: the root of its programs, the name of
-	/// the wrap that checks a leaf of it, and of the step.
+	/// the wrap that checks a leaf of it, and of the step. A size of
+	/// part has no programs and no wrap, and nothing for their names.
 	pub names: Vec<[Digest; 3]>,
 }
 
+/// The setup that is built in, as text: the file is made by the tool
+/// `tabsetup` (`scripts/setup.sh`), and is not written by hand.
+const BUILT_IN: &str = include_str!("../resources/setup.txt");
+
+/// What the file of a setup begins with: each line is passed over
+/// when the file is read.
+const HEADING: &str = "\
+# The names of the chain's programs, as they are built into the node.
+# After the work that they are of, a line for each size of leaf: the
+# root of its programs, the name of the wrap that checks a leaf of
+# it, and the name of the step. A size of part has no programs and no
+# wrap, and nothing for their names. The last line is the hash of all
+# of it.
+#
+# This file is made, and not written: by scripts/setup.sh, which is
+# to be run whenever a circuit is other than it was, with the node
+# built again after it. See 'The setup is built in', in docs/proof.md.
+";
+
 impl Setup {
-	/// The setup as it is kept: what it is of, how many sizes there
-	/// are (in four bytes, the lowest first), the three names of each,
-	/// and the hash of all that.
-	pub fn to_bytes(&self) -> Vec<u8> {
-		let mut bytes = self.of.to_vec();
-		bytes.extend((self.names.len() as u32).to_le_bytes());
-		bytes.extend(self.names.iter().flatten().flatten());
-		let hash = hash_in(Domain::Setup, &[&bytes]);
-		bytes.extend(hash);
-		bytes
+	/// The numbers of the work, in the order that they are written.
+	fn work_words(&self) -> [u32; 6] {
+		let work = &self.work;
+		[
+			work.steps,
+			work.reads,
+			work.log_items,
+			work.log_most,
+			work.epoch,
+			work.log_cache,
+		]
 	}
 
-	/// The setup that `bytes` are: none, if they are not one as it is
+	/// The hash of all that the setup says: of the numbers of the
+	/// work, each in four bytes, the lowest first, and the names.
+	fn hash(&self) -> Digest {
+		let words = self.work_words();
+		let mut bytes: Vec<u8> = words.iter().flat_map(|word| word.to_le_bytes()).collect();
+		bytes.extend(self.names.iter().flatten().flatten());
+		hash_in(Domain::Setup, &[&bytes])
+	}
+
+	/// The setup as text: lines that say what it is, which begin with
+	/// `#`; the work, as its six numbers; a line for each size, of its
+	/// three names as digits of base sixteen; and the hash of all of
+	/// that.
+	pub fn to_text(&self) -> String {
+		let hex = |bytes: &Digest| -> String {
+			bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
+		};
+		let words: Vec<String> = self.work_words().iter().map(u32::to_string).collect();
+		let mut text = format!("{}work {}\n", HEADING, words.join(" "));
+		for names in &self.names {
+			text += &format!("{}\n", names.each_ref().map(hex).join(" "));
+		}
+		text + &format!("check {}\n", hex(&self.hash()))
+	}
+
+	/// The setup that `text` is: none, if it is not one as it is
 	/// written, whole.
-	pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
-		let (kept, hash) = bytes.split_at_checked(bytes.len().checked_sub(32)?)?;
-		if hash_in(Domain::Setup, &[kept])[..] != *hash {
+	pub fn from_text(text: &str) -> Option<Self> {
+		let digest = |text: &str| -> Option<Digest> {
+			if text.len() != 64 || !text.is_ascii() {
+				return None;
+			}
+			let byte = |at: usize| u8::from_str_radix(&text[2 * at..2 * at + 2], 16).ok();
+			let bytes: Option<Vec<u8>> = (0..32).map(byte).collect();
+			bytes?.try_into().ok()
+		};
+		let said = |line: &&str| !line.is_empty() && !line.starts_with('#');
+		let lines: Vec<&str> = text.lines().map(str::trim).filter(said).collect();
+		let (work, lines) = lines.split_first()?;
+		let (check, lines) = lines.split_last()?;
+		let words: Option<Vec<u32>> = (work.strip_prefix("work ")?.split(' '))
+			.map(|word| word.parse().ok())
+			.collect();
+		let [steps, reads, log_items, log_most, epoch, log_cache] = words?[..] else {
 			return None;
-		}
-		let (of, rest) = kept.split_at_checked(32)?;
-		let (count, names) = rest.split_at_checked(4)?;
-		let count = u32::from_le_bytes(count.try_into().ok()?) as usize;
-		if names.len() != count.checked_mul(96)? {
-			return None;
-		}
-		let name = |bytes: &[u8]| -> Digest { bytes.try_into().expect("thirty-two bytes") };
-		let three = |names: &[u8]| [name(&names[..32]), name(&names[32..64]), name(&names[64..])];
-		Some(Self {
-			of: of.try_into().ok()?,
-			names: names.chunks_exact(96).map(three).collect(),
-		})
+		};
+		let three = |line: &&str| -> Option<[Digest; 3]> {
+			let names: Option<Vec<Digest>> = line.split(' ').map(digest).collect();
+			names?.try_into().ok()
+		};
+		let names: Option<Vec<[Digest; 3]>> = lines.iter().map(three).collect();
+		let setup = Self {
+			work: Params {
+				steps,
+				reads,
+				log_items,
+				log_most,
+				epoch,
+				log_cache,
+			},
+			names: names?,
+		};
+		(digest(check.strip_prefix("check ")?)? == setup.hash()).then_some(setup)
+	}
+
+	/// The setup that is built into the node: none, if the file that
+	/// it was built from is not one.
+	pub fn built_in() -> Option<Self> {
+		Self::from_text(BUILT_IN)
 	}
 }
 
@@ -138,7 +224,8 @@ impl Setup {
 pub enum Unproven {
 	/// The block is refused, by this rule.
 	Refused(Refused),
-	/// The block is more than a leaf of any size holds.
+	/// There is no size of leaf for the block: an item of it is more
+	/// than a leaf of any size holds.
 	TooLarge,
 	/// There is no proof of the chain before the block, and it is not
 	/// the first: or there is one, and it is.
@@ -148,16 +235,26 @@ pub enum Unproven {
 	NotChained,
 	/// The proof that was made is of a program that the prover has
 	/// not the name of: so its names are not its programs', and were
-	/// kept by something else ([`Prover::kept`]).
+	/// made for other circuits than these ([`Prover::kept`]).
 	Named,
 }
 
+impl From<Unfit> for Unproven {
+	fn from(unfit: Unfit) -> Self {
+		match unfit {
+			Unfit::Refused(refused) => Unproven::Refused(refused),
+			Unfit::TooLarge => Unproven::TooLarge,
+		}
+	}
+}
+
 /// What a size of leaf is known by: the root of its programs, and the
-/// names of the wrap and of the step that check a leaf of it.
+/// names of the wrap and of the step that check a leaf of it. A size
+/// of part has no programs, and no wrap.
 struct Sized {
 	size: Size,
-	programs: Digest,
-	wrap: Digest,
+	programs: Option<Digest>,
+	wrap: Option<Digest>,
 	step: Digest,
 }
 
@@ -167,6 +264,8 @@ pub struct Prover {
 	pub nodes: Nodes,
 	template: Commitment,
 	sizes: Vec<Sized>,
+	/// The sizes alone, in the same order.
+	shapes: Vec<Size>,
 	pub set: Set,
 }
 
@@ -190,8 +289,8 @@ impl Prover {
 		let template = Commitment::proven(0, 2, LEVEL);
 		let sized = |(size, names): (&Size, &[Digest; 3])| Sized {
 			size: *size,
-			programs: names[0],
-			wrap: names[1],
+			programs: size.rooted.then_some(names[0]),
+			wrap: size.rooted.then_some(names[1]),
 			step: names[2],
 		};
 		let sizes = SIZES.iter().zip(names).map(sized).collect();
@@ -199,9 +298,10 @@ impl Prover {
 		Some(Self::of(Circuits::new(work), template, nodes, sizes))
 	}
 
-	/// The names of its programs, to be kept ([`Setup`]).
+	/// The names of its programs, as a setup has them ([`Setup`]).
 	pub fn names(&self) -> Vec<[Digest; 3]> {
-		let names = |sized: &Sized| [sized.programs, sized.wrap, sized.step];
+		let name = |name: Option<Digest>| name.unwrap_or([0; 32]);
+		let names = |sized: &Sized| [name(sized.programs), name(sized.wrap), sized.step];
 		self.sizes.iter().map(names).collect()
 	}
 
@@ -214,12 +314,15 @@ impl Prover {
 			let programs = circuits.programs(&template, size);
 			let stated = circuits.stated(size, &nothing);
 			let kind = Circuits::kind(&template, &stated, programs);
-			let wrap = nodes.wrap(&kind, None).expect("the tables of a wrap");
+			let wrap = size.rooted.then(|| {
+				let wrap = nodes.wrap(&kind, None).expect("the tables of a wrap");
+				nodes.name(&wrap)
+			});
 			let step = nodes.step(&kind, None).expect("the tables of a step");
 			Sized {
 				size: *size,
 				programs,
-				wrap: nodes.name(&wrap),
+				wrap,
 				step: nodes.name(&step),
 			}
 		};
@@ -231,25 +334,26 @@ impl Prover {
 	fn of(circuits: Circuits, template: Commitment, nodes: Nodes, sizes: Vec<Sized>) -> Self {
 		let names: Vec<Digest> = sizes
 			.iter()
-			.flat_map(|sized| [sized.wrap, sized.step])
+			.flat_map(|sized| sized.wrap.into_iter().chain([sized.step]))
 			.collect();
 		Self {
 			set: Set::new(SET, &names),
 			circuits,
 			nodes,
 			template,
+			shapes: sizes.iter().map(|sized| sized.size).collect(),
 			sizes,
 		}
 	}
 
 	/// The chain's proof with the block of `transactions` in, which is
-	/// after the header `before`, when the outputs before it are
-	/// `outputs`, and `was` is the chain's proof with the block of
-	/// `before` in: none, if that header is the beginning. How long
-	/// each part took is put in `timed`.
+	/// after the header `before`, when the outputs and the names
+	/// before it are `state`, and `was` is the chain's proof with the
+	/// block of `before` in: none, if that header is the beginning.
+	/// How long each part took is put in `timed`.
 	pub fn extend(
 		&self,
-		outputs: &Outputs,
+		state: (&Outputs, &Names),
 		before: &Header,
 		transactions: &[Transaction],
 		was: Option<&Chained>,
@@ -258,61 +362,71 @@ impl Prover {
 		if was.is_some() == (before.height == 0) {
 			return Err(Unproven::NoChain);
 		}
-		// The block's own proof, at the least size that it fits.
+		// The block's leaves: one, at the least size that it fits, or
+		// one for each run of its items.
 		let began = std::time::Instant::now();
-		let mut fitted = None;
-		for sized in &self.sizes {
-			let leaf = leaf::gather(&self.circuits, &sized.size, outputs, before, transactions);
-			if let Some(leaf) = leaf.map_err(Unproven::Refused)? {
-				fitted = Some((sized, leaf));
+		let leaves = leaf::leaves(&self.circuits, &self.shapes, state, before, transactions);
+		let mut leaves = leaves.map_err(Unproven::from)?;
+		timed.push(("the block's runs", began.elapsed()));
+		// The chain's proof takes each in: and so comes to where the
+		// leaf ends.
+		let mut chained: Option<Chained> = None;
+		let mut end = before.statement;
+		loop {
+			let began = std::time::Instant::now();
+			let Some((at, leaf)) = leaves.following().map_err(Unproven::from)? else {
 				break;
+			};
+			let sized = &self.sizes[at];
+			timed.push(("the block's rows", began.elapsed()));
+			let began = std::time::Instant::now();
+			let proof = leaf::prove(
+				&self.circuits,
+				&self.template,
+				&sized.size,
+				&leaf,
+				&mut Vec::new(),
+			);
+			let said = leaf.said;
+			drop(leaf);
+			timed.push(("the block's proof", began.elapsed()));
+			// And the node that takes it in: a wrap, for the first leaf
+			// of the first block, or a step from the chain's proof as
+			// it was.
+			let began = std::time::Instant::now();
+			let stated = public(&said);
+			let stated = self.circuits.stated(&sized.size, &stated);
+			let kind = Circuits::kind(&self.template, &stated, sized.programs);
+			let (made, named) = match chained.as_ref().or(was) {
+				None => {
+					let shown = Some((&proof, &self.set.root()));
+					(self.nodes.wrap(&kind, shown), sized.wrap)
+				}
+				Some(was) => {
+					let child = Child {
+						proof: &was.proof,
+						name: was.name,
+						begin: Reach::beginning().hash(),
+						end,
+					};
+					let shown = Some((&self.set, child, &proof));
+					(self.nodes.step(&kind, shown), Some(sized.step))
+				}
+			};
+			let made = made.ok_or(Unproven::NotChained)?;
+			timed.push(("the node's rows", began.elapsed()));
+			let began = std::time::Instant::now();
+			let (proof, name) = self.nodes.prove(&made);
+			timed.push(("the node's proof", began.elapsed()));
+			// The name is made with the proof, from the program itself:
+			// and is the one that this prover has for it, unless its
+			// names were kept by something else.
+			if Some(name) != named {
+				return Err(Unproven::Named);
 			}
+			(chained, end) = (Some(Chained { proof, name }), said[1]);
 		}
-		let (sized, leaf) = fitted.ok_or(Unproven::TooLarge)?;
-		timed.push(("the block's rows", began.elapsed()));
-		let began = std::time::Instant::now();
-		let proof = leaf::prove(
-			&self.circuits,
-			&self.template,
-			&sized.size,
-			&leaf,
-			&mut Vec::new(),
-		);
-		timed.push(("the block's proof", began.elapsed()));
-		// And the node that takes it in: a wrap, for the first block,
-		// or a step from the chain's proof as it was.
-		let began = std::time::Instant::now();
-		let said = public(&leaf.said);
-		let stated = self.circuits.stated(&sized.size, &said);
-		let kind = Circuits::kind(&self.template, &stated, sized.programs);
-		let made = match was {
-			None => self.nodes.wrap(&kind, Some((&proof, &self.set.root()))),
-			Some(was) => {
-				let child = Child {
-					proof: &was.proof,
-					name: was.name,
-					begin: Reach::beginning().hash(),
-					end: before.statement,
-				};
-				self.nodes.step(&kind, Some((&self.set, child, &proof)))
-			}
-		};
-		let made = made.ok_or(Unproven::NotChained)?;
-		timed.push(("the node's rows", began.elapsed()));
-		let began = std::time::Instant::now();
-		let (proof, name) = self.nodes.prove(&made);
-		timed.push(("the node's proof", began.elapsed()));
-		// The name is made with the proof, from the program itself:
-		// and is the one that this prover has for it, unless its
-		// names were kept by something else.
-		let named = match was {
-			None => sized.wrap,
-			Some(_) => sized.step,
-		};
-		if name != named {
-			return Err(Unproven::Named);
-		}
-		Ok(Chained { proof, name })
+		chained.ok_or(Unproven::NoChain)
 	}
 
 	/// Whether `chained` is the proof of a chain whose last header
@@ -329,6 +443,15 @@ impl Prover {
 		known && self.nodes.verify(&chained.name, &said, &chained.proof)
 	}
 
+	/// Whether `proof`, as it is sent and kept, is of a program that
+	/// this prover has the name of. One that is not is not taken,
+	/// whatever else it is: and where no proof that comes is, the
+	/// names are not those of the programs that the others run.
+	pub fn knows(&self, proof: &[u8]) -> bool {
+		let chained = Chained::from_bytes(proof);
+		chained.is_some_and(|chained| self.set.way(&chained.name).is_some())
+	}
+
 	/// What a block of the height `height` is given: which is no
 	/// matter of the proof's making, and is here for whoever makes a
 	/// block to prove.
@@ -342,20 +465,38 @@ impl Prover {
 /// block's own header states. Nothing of the block itself is looked at
 /// to check it: that the header states how far the chain has come
 /// with the block is for whoever applies the block to see.
+impl Prover {
+	/// The chain's proof with the block of `body` in, as it is sent
+	/// and kept, when the proof before it is `was` as it is sent and
+	/// kept: or why there is none ([`Prover::extend`]).
+	pub fn proven(
+		&self,
+		outputs: &Outputs,
+		names: &Names,
+		before: &Header,
+		body: &[Transaction],
+		was: Option<&[u8]>,
+	) -> Result<Vec<u8>, Unproven> {
+		let was = match was {
+			Some(bytes) => Some(Chained::from_bytes(bytes).ok_or(Unproven::NotChained)?),
+			None => None,
+		};
+		let state = (outputs, names);
+		let chained = self.extend(state, before, body, was.as_ref(), &mut Vec::new());
+		chained.map(|chained| chained.to_bytes())
+	}
+}
+
 impl Proofs for Prover {
 	fn make(
 		&self,
 		outputs: &Outputs,
+		names: &Names,
 		before: &Header,
 		body: &[Transaction],
 		was: Option<&[u8]>,
 	) -> Option<Vec<u8>> {
-		let was = match was {
-			Some(bytes) => Some(Chained::from_bytes(bytes)?),
-			None => None,
-		};
-		let chained = self.extend(outputs, before, body, was.as_ref(), &mut Vec::new());
-		chained.ok().map(|chained| chained.to_bytes())
+		self.proven(outputs, names, before, body, was).ok()
 	}
 
 	fn check(
@@ -368,6 +509,30 @@ impl Proofs for Prover {
 	) -> bool {
 		Chained::from_bytes(proof).is_some_and(|chained| self.verify(&chained, &header.statement))
 	}
+
+	fn room(
+		&self,
+		outputs: &Outputs,
+		names: &Names,
+		before: &Header,
+		pooled: &[Transaction],
+		last: Option<&Transaction>,
+		most: usize,
+	) -> Option<usize> {
+		let chain = (outputs, names, before);
+		leaf::room(&self.circuits, &self.shapes, chain, pooled, last, most).ok()
+	}
+
+	fn plan(
+		&self,
+		outputs: &Outputs,
+		names: &Names,
+		before: &Header,
+		body: &[Transaction],
+	) -> Option<Vec<usize>> {
+		let chain = (outputs, names, before);
+		leaf::planned(&self.circuits, &self.shapes, chain, body).ok()
+	}
 }
 
 #[cfg(test)]
@@ -375,9 +540,13 @@ mod test {
 	use crate::chain::{Chain, Network, Proofs, subsidy};
 	use crate::chained::{Chained, Prover, Setup, Unproven};
 	use crate::header::Header;
+	use crate::leaf::SIZES;
 	use crate::logic::Refused;
+	use crate::name::{Name, Op, Record};
+	use crate::names::Names;
 	use crate::node::Set;
 	use crate::payment::{Input, Output, Transaction, commitment};
+	use crate::policy::{self, Condition, Policy, Shown, Spend};
 	use crate::reach::Reach;
 	use crate::signature::Secret;
 	use crate::target::{Schedule, Target};
@@ -402,6 +571,8 @@ mod test {
 		Transaction {
 			inputs: Vec::new(),
 			outputs: vec![paid(subsidy(height), height as u8)],
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -426,6 +597,8 @@ mod test {
 		Transaction {
 			inputs: spent.iter().map(input).collect(),
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -443,52 +616,104 @@ mod test {
 
 	#[test]
 	fn chained_setup() {
-		// The names of the programs are kept and read as they were:
-		// and what is not a setup as it is written, whole, is none.
-		let names = vec![[[1; 32], [2; 32], [3; 32]], [[4; 32], [5; 32], [6; 32]]];
+		// The names of the programs are written and read as they
+		// were: and what is not a setup as it is written, whole, is
+		// none.
+		let names = vec![
+			[[1; 32], [2; 32], [3; 32]],
+			[[4; 32], [5; 32], [6; 32]],
+			[[0; 32], [0; 32], [8; 32]],
+			[[0; 32], [0; 32], [9; 32]],
+			[[0; 32], [0; 32], [10; 32]],
+		];
 		let setup = Setup {
-			of: [7; 32],
+			work: work(),
 			names: names.clone(),
 		};
-		let bytes = setup.to_bytes();
-		assert_eq!(bytes.len(), 32 + 4 + 2 * 96 + 32);
-		assert_eq!(
-			(&bytes[..32], &bytes[32..36]),
-			(&[7; 32][..], &[2, 0, 0, 0][..])
+		let text = setup.to_text();
+		assert_eq!(Setup::from_text(&text), Some(setup.clone()));
+		let said: Vec<&str> = text.lines().filter(|line| !line.starts_with('#')).collect();
+		assert_eq!((said.len(), said[0]), (7, "work 2 2 6 8 10 6"));
+		let first = format!(
+			"{} {} {}",
+			"01".repeat(32),
+			"02".repeat(32),
+			"03".repeat(32)
 		);
-		assert_eq!(Setup::from_bytes(&bytes), Some(setup));
-		assert_eq!(Setup::from_bytes(&bytes[..bytes.len() - 1]), None);
-		assert_eq!(Setup::from_bytes(&[&bytes[..], &[0]].concat()), None);
-		assert_eq!(Setup::from_bytes(&[]), None);
-		assert_eq!(Setup::from_bytes(&[0; 68]), None);
-		for at in [0, 33, 40, bytes.len() - 1] {
-			let mut other = bytes.clone();
-			other[at] ^= 1;
-			assert_eq!(Setup::from_bytes(&other), None, "byte {}", at);
+		assert_eq!(said[1], first);
+		assert!(said[6].starts_with("check ") && said[6].len() == 6 + 64);
+		assert!(text.starts_with("# The names of the chain's programs"));
+		// With the ends of lines that another system gives them.
+		assert_eq!(
+			Setup::from_text(&text.replace('\n', "\r\n")),
+			Some(setup.clone())
+		);
+		// Any of it other than it was: the work, a name, the hash.
+		for (was, is) in [("work 2", "work 3"), ("0101", "0102"), ("0a0a", "0a0b")] {
+			assert_eq!(
+				Setup::from_text(&text.replacen(was, is, 1)),
+				None,
+				"{}",
+				was
+			);
 		}
+		let check = said[6];
+		let other = check.replacen(
+			&check[6..8],
+			if &check[6..8] == "00" { "01" } else { "00" },
+			1,
+		);
+		assert_eq!(Setup::from_text(&text.replace(check, &other)), None);
+		// A line less, a name less, and nothing.
+		let less = text.replace(&format!("{}\n", first), "");
+		assert_eq!(Setup::from_text(&less), None);
+		assert_eq!(Setup::from_text(&text.replace(&"03".repeat(32), "")), None);
+		assert_eq!(Setup::from_text(&text.replace("work ", "")), None);
+		assert_eq!(Setup::from_text(""), None);
+		assert_eq!(Setup::from_text("# nothing\n"), None);
 		let none = Setup {
-			of: [7; 32],
+			work: work(),
 			names: Vec::new(),
 		};
-		assert_eq!(Setup::from_bytes(&none.to_bytes()), Some(none));
+		assert_eq!(Setup::from_text(&none.to_text()), Some(none));
+		// What is built in is one: of the work that the chain goes
+		// by, with names for each of the chain's sizes, as they are
+		// written. (That they are the names of this build's programs
+		// is seen by making them, which is long: `chained_built_in`.)
+		let built = Setup::built_in().expect("a setup that is built in");
+		assert_eq!((built.work, built.names.len()), (Params::MAIN, SIZES.len()));
+		assert_eq!(built.to_text(), super::BUILT_IN);
+		for (size, names) in SIZES.iter().zip(&built.names) {
+			let none = [names[0], names[1]].map(|name| name == [0; 32]);
+			assert_eq!(none, [!size.rooted; 2]);
+			assert_ne!(names[2], [0; 32]);
+		}
+		assert!(Prover::kept(&Params::MAIN, &built.names).is_some());
 		// A prover from names that were kept has those names, with
-		// none of them made: and its set is of the wraps and steps.
+		// none of them made: and its set is of the wraps and steps. A
+		// size of part has a step, and no wrap.
 		let prover = Prover::kept(&work(), &names).unwrap();
 		assert_eq!(prover.names(), names);
-		let named = [[2; 32], [3; 32], [5; 32], [6; 32]];
+		let named = [
+			[2; 32], [3; 32], [5; 32], [6; 32], [8; 32], [9; 32], [10; 32],
+		];
 		assert_eq!(prover.set.root(), Set::new(5, &named).root());
 		assert!(prover.set.way(&[5; 32]).is_some() && prover.set.way(&[4; 32]).is_none());
+		assert!(prover.set.way(&[9; 32]).is_some() && prover.set.way(&[0; 32]).is_none());
 		// Names that are not for the chain's sizes are for no prover.
 		assert!(Prover::kept(&work(), &names[..1]).is_none());
-		assert!(Prover::kept(&work(), &[names[0], names[1], names[0]]).is_none());
+		assert!(Prover::kept(&work(), &names[..2]).is_none());
+		let more = [&names[..], &names[..1]].concat();
+		assert!(Prover::kept(&work(), &more).is_none());
 	}
 
 	#[test]
-	#[ignore = "slow: a chain's proof over three blocks, at the level of the chain"]
+	#[ignore = "slow: a chain's proof over four blocks, at the level of the chain"]
 	fn chained_blocks() {
-		// A chain of three blocks, the third of which spends: its
-		// proof with each block in, made from the proof before, and
-		// checked against what the block's header states.
+		// A chain of four blocks, the third of which spends, and the
+		// fourth of which is more than one leaf holds: its proof with
+		// each block in, made from the proof before, and checked
+		// against what the block's header states.
 		let network = Network {
 			began: 1_000_000,
 			named: [0xaa; 32],
@@ -500,10 +725,18 @@ mod test {
 		println!("the programs' names made in {:.2?}", began.elapsed());
 		let mut chain = Chain::new(network);
 		let mut proofs: Vec<(Chained, Header)> = Vec::new();
+		// The fourth takes what it is given in forty outputs, of one
+		// transaction: thirty-two of which are a leaf's, with the
+		// transaction's head, and the rest a part's.
+		let mut many = reward(4);
+		let each = many.outputs[0].amount / 40;
+		many.outputs = (0..40).map(|memo| paid(each, memo)).collect();
+		many.outputs[0].amount += subsidy(4) - 40 * each;
 		let blocks = [
 			vec![reward(1)],
 			vec![reward(2)],
 			vec![spending(&[0, 1]), reward(3)],
+			vec![many],
 		];
 		for (at, transactions) in blocks.iter().enumerate() {
 			let height = at as u32 + 1;
@@ -514,7 +747,13 @@ mod test {
 			let began = Instant::now();
 			let mut timed = Vec::new();
 			let chained = prover
-				.extend(chain.outputs(), &before, transactions, was, &mut timed)
+				.extend(
+					(chain.outputs(), &Names::new()),
+					&before,
+					transactions,
+					was,
+					&mut timed,
+				)
 				.unwrap();
 			println!(
 				"block {height}: the chain's proof made in {:.2?}, an opening of {} bytes",
@@ -555,9 +794,17 @@ mod test {
 			proofs.push((chained, block.header));
 		}
 		// Each is of a program of the set: the first a wrap, and the
-		// others steps, the third of a larger leaf.
+		// others steps, the third of a larger leaf, and the fourth of
+		// a part, which was the last that its proof took in.
 		let names: Vec<_> = proofs.iter().map(|(chained, _)| chained.name).collect();
 		assert!(names[0] != names[1] && names[1] != names[2] && names[0] != names[2]);
+		let known = prover.names();
+		assert_eq!((names[0], names[1]), (known[0][1], known[0][2]));
+		assert_eq!((names[2], names[3]), (known[1][2], known[2][2]));
+		assert_eq!(
+			(known[2][0], known[2][1], known[3][1]),
+			([0; 32], [0; 32], [0; 32])
+		);
 		// What cannot be proven: a first block with a proof before it,
 		// a later one with none, a block that is refused, and a chain's
 		// proof that is not of the chain before the block.
@@ -582,42 +829,351 @@ mod test {
 		wrong[0].swap(1, 2);
 		let wrong = Prover::kept(&network.work, &wrong).unwrap();
 		let outputs = crate::outputs::Outputs::new();
-		let named = wrong.extend(&outputs, &first, &[reward(1)], None, &mut timed);
+		let named = wrong.extend(
+			(&outputs, &Names::new()),
+			&first,
+			&[reward(1)],
+			None,
+			&mut timed,
+		);
 		assert_eq!(named.err(), Some(Unproven::Named));
 		assert!(!wrong.verify(&proofs[0].0, &proofs[0].1.statement));
-		let none = prover.extend(chain.outputs(), &last, &[reward(4)], None, &mut timed);
+		// And one that has other names altogether, as a build of
+		// other circuits has, knows that a proof is of a program
+		// that it has no name for.
+		let mut other = prover.names();
+		other.iter_mut().flatten().for_each(|name| name[0] ^= 1);
+		let other = Prover::kept(&network.work, &other).unwrap();
+		let sent = proofs[0].0.to_bytes();
+		assert!(kept.knows(&sent) && !other.knows(&sent));
+		assert!(!other.verify(&proofs[0].0, &proofs[0].1.statement));
+		assert!(!kept.knows(b"no proof"));
+		let none = prover.extend(
+			(chain.outputs(), &Names::new()),
+			&last,
+			&[reward(5)],
+			None,
+			&mut timed,
+		);
 		assert_eq!(none.err(), Some(Unproven::NoChain));
 		let early = prover.extend(
-			&crate::outputs::Outputs::new(),
+			(&crate::outputs::Outputs::new(), &Names::new()),
 			&first,
 			&[reward(1)],
 			Some(&proofs[0].0),
 			&mut timed,
 		);
 		assert_eq!(early.err(), Some(Unproven::NoChain));
-		let mut more = reward(4);
+		let mut more = reward(5);
 		more.outputs[0].amount += 1;
 		let refused = prover.extend(
-			chain.outputs(),
+			(chain.outputs(), &Names::new()),
 			&last,
 			&[more],
-			Some(&proofs[2].0),
+			Some(&proofs[3].0),
 			&mut timed,
 		);
 		assert_eq!(refused.err(), Some(Unproven::Refused(Refused::Amounts)));
 		// With the proof of the chain two blocks back, in the place of
 		// the one before: what is made, if anything is, is not taken.
 		let stale = prover.extend(
-			chain.outputs(),
+			(chain.outputs(), &Names::new()),
 			&last,
-			&[reward(4)],
-			Some(&proofs[1].0),
+			&[reward(5)],
+			Some(&proofs[2].0),
 			&mut timed,
 		);
 		let block = chain
-			.build(vec![reward(4)], network.began + 2400, [0; 32])
+			.build(vec![reward(5)], network.began + 3000, [0; 32])
 			.unwrap();
 		assert!(stale.is_err() || !prover.verify(&stale.unwrap(), &block.header.statement));
 		assert_eq!(Prover::given(1), subsidy(1));
+	}
+
+	#[test]
+	#[ignore = "slow: a chain's proof over three blocks with operations on names, at the level of the chain"]
+	fn chained_named() {
+		// A chain of three blocks, in which a name is committed to,
+		// revealed, and handed to another owner: its proof with each
+		// block in, which is of two leaves, the second a part with
+		// the operation.
+		let work = Params::MAIN;
+		let prover = Prover::new(&work);
+		let network = Network {
+			began: 1_000_000,
+			named: [0xaa; 32],
+			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
+			work,
+		};
+		let chain = Chain::new(network);
+		let mut before = *chain.header(&chain.best()).unwrap();
+		let owner = key().public();
+		let alice = Record {
+			name: Name::new("alice").unwrap(),
+			owner: owner.hash(),
+			value: [3; 32],
+			memo: [4; 32],
+		};
+		let later = Record {
+			owner: [9; 32],
+			..alice
+		};
+		let (salt, memo) = ([8; 32], [6; 20]);
+		let blocks = [
+			vec![Op::Commit {
+				commit: alice.commit(&salt),
+				memo,
+			}],
+			vec![Op::Reveal {
+				record: alice,
+				salt,
+				position: 1,
+			}],
+			vec![Op::Update {
+				record: later,
+				key: owner,
+				signature: key().sign(0, &later.to_sign()),
+			}],
+		];
+		let (mut outputs, mut names) = (crate::outputs::Outputs::new(), Names::new());
+		let mut was: Option<Chained> = None;
+		let known = prover.names();
+		for (at, operations) in blocks.into_iter().enumerate() {
+			let height = at as u32 + 1;
+			let mut transaction = reward(height);
+			transaction.operations = operations;
+			let block = [transaction];
+			let began = Instant::now();
+			let mut timed = Vec::new();
+			let state = (&outputs, &names);
+			let chained = prover
+				.extend(state, &before, &block, was.as_ref(), &mut timed)
+				.unwrap();
+			println!(
+				"block {height}: the chain's proof made in {:.2?}, an opening of {} bytes",
+				began.elapsed(),
+				chained.proof.opening.size()
+			);
+			for (part, took) in &timed {
+				println!("  {part}: {took:.2?}");
+			}
+			// How far the chain has come with it: which a header
+			// states, and the proof is of.
+			let came = crate::chain::reached(&before, &outputs, &names.root());
+			outputs
+				.apply_with(&mut names, height, subsidy(height), [0; 32], &block)
+				.unwrap();
+			let reach = came.after(before.id(), outputs.next(), outputs.root(), names.root());
+			assert!(prover.verify(&chained, &reach.hash()));
+			assert!(!prover.verify(&chained, &came.hash()));
+			let other = Reach {
+				names: Names::new().root(),
+				..reach
+			};
+			assert!(at == 0 || !prover.verify(&chained, &other.hash()));
+			// The last leaf that it took in was a part: the small one,
+			// or for the update, which is signed, the one with room
+			// for a signature.
+			let part = if at == 2 { known[4][2] } else { known[2][2] };
+			assert_eq!(chained.name, part);
+			// The header of that block: which states that, and was
+			// worked.
+			let mut header = Header {
+				before: before.id(),
+				height,
+				time: network.began + 600 * u64::from(height),
+				body: [2; 32],
+				state: [3; 32],
+				statement: reach.hash(),
+				aux: [0; 32],
+				mix: [0; 32],
+				nonce: [height as u8; 32],
+			};
+			header.mix = crate::work::work(&work, height, &header.work(), &header.nonce).mix;
+			(before, was) = (header, Some(chained));
+		}
+		assert_eq!(names.record(&alice.name), Some(later));
+		assert_eq!((names.minded().0.len(), outputs.record(1)), (1, None));
+	}
+
+	#[test]
+	#[ignore = "slow: a chain's proof over three blocks with inputs under policies, at the level of the chain"]
+	fn chained_policies() {
+		// A chain of three blocks: outputs made under three policies;
+		// two of them spent, by two keys of three, and by what opens
+		// a lock into the outputs that a covenant names; and a
+		// channel's output spent by its next state. Its proof with
+		// each block in: of the last two, two leaves, the second a
+		// part with the inputs under policies.
+		let work = Params::MAIN;
+		let prover = Prover::new(&work);
+		let network = Network {
+			began: 1_000_000,
+			named: [0xaa; 32],
+			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
+			work,
+		};
+		let chain = Chain::new(network);
+		let mut before = *chain.header(&chain.best()).unwrap();
+		let other = Secret::new(&[7; 32], 2);
+		let keys = vec![key().public().hash(), [5; 32], other.public().hash()];
+		let (opens, channel) = ([9; 32], [8; 32]);
+		let multi = Policy(vec![
+			vec![Condition::After(1000)],
+			vec![Condition::Signed { by: 2, keys }, Condition::Older(1)],
+		]);
+		let to = paid(700, 8);
+		let swap = Policy(vec![vec![
+			Condition::Lock(policy::lock(&opens)),
+			Condition::Outputs(policy::cover(&[to])),
+		]]);
+		let pair = vec![key().public().hash(), other.public().hash()];
+		let state = |above: u32| {
+			Policy(vec![vec![
+				Condition::Rebind {
+					by: 2,
+					keys: pair.clone(),
+					channel,
+				},
+				Condition::State(above),
+			]])
+		};
+		let under = |policy: &Policy, amount: u64| Output {
+			key: policy.root(),
+			amount,
+			memo: [1; 20],
+		};
+		// A transaction that spends by `spends` and makes `made`, of
+		// which the first `covered` are covered: with what `shown`
+		// gives each input, for the id and the hash of what is
+		// covered.
+		type Showing<'a> = &'a dyn Fn(usize, &[u8; 32], &[u8; 32]) -> Vec<Shown>;
+		let spending = |spends: Vec<Spend>, made: Vec<Output>, covered: u32, shown: Showing| {
+			let mut transaction = Transaction {
+				outputs: made,
+				policies: spends,
+				covered,
+				..Transaction::default()
+			};
+			let (id, cover) = (transaction.id(), transaction.cover());
+			for (at, spend) in transaction.policies.iter_mut().enumerate() {
+				spend.shown = shown(at, &id, &cover);
+			}
+			assert!(transaction.signed());
+			transaction
+		};
+		let rest = subsidy(1) - 3000;
+		let first = Transaction {
+			outputs: vec![
+				under(&multi, 1000),
+				under(&swap, 2000),
+				under(&state(0), rest),
+			],
+			..Transaction::default()
+		};
+		let shown = |at: usize, id: &[u8; 32], _: &[u8; 32]| match at {
+			0 => {
+				let signers = vec![
+					Some((key().public(), key().sign(0, id))),
+					None,
+					Some((other.public(), other.sign(0, id))),
+				];
+				vec![Shown::Signers(signers), Shown::Nothing]
+			}
+			_ => vec![Shown::Opened(opens), Shown::Nothing],
+		};
+		let spends = vec![
+			Spend::of(&multi, 1, 1000, 0).unwrap(),
+			Spend::of(&swap, 0, 2000, 1).unwrap(),
+		];
+		let second = spending(spends, vec![to, paid(2300, 9)], 1, &shown);
+		let rebound = |_: usize, _: &[u8; 32], cover: &[u8; 32]| {
+			let message = policy::rebind(&channel, cover, 1);
+			let signers = vec![
+				Some((key().public(), key().sign(1, &message))),
+				Some((other.public(), other.sign(1, &message))),
+			];
+			vec![Shown::Signers(signers), Shown::Nothing]
+		};
+		let update = Spend {
+			state: 1,
+			..Spend::of(&state(0), 0, rest, 2).unwrap()
+		};
+		let third = spending(vec![update], vec![under(&state(1), rest)], 1, &rebound);
+		let blocks = [vec![first], vec![second, reward(2)], vec![third, reward(3)]];
+		let (mut outputs, names) = (crate::outputs::Outputs::new(), Names::new());
+		let mut was: Option<Chained> = None;
+		let known = prover.names();
+		for (at, block) in blocks.iter().enumerate() {
+			let height = at as u32 + 1;
+			let began = Instant::now();
+			let mut timed = Vec::new();
+			let state = (&outputs, &names);
+			let chained = prover
+				.extend(state, &before, block, was.as_ref(), &mut timed)
+				.unwrap();
+			println!(
+				"block {height}: the chain's proof made in {:.2?}, an opening of {} bytes",
+				began.elapsed(),
+				chained.proof.opening.size()
+			);
+			for (part, took) in &timed {
+				println!("  {part}: {took:.2?}");
+			}
+			let came = crate::chain::reached(&before, &outputs, &names.root());
+			outputs
+				.apply(height, subsidy(height), [0; 32], block)
+				.unwrap();
+			let reach = came.after(before.id(), outputs.next(), outputs.root(), names.root());
+			assert!(prover.verify(&chained, &reach.hash()));
+			assert!(!prover.verify(&chained, &came.hash()));
+			// The last leaf that it took in: of the first block, the
+			// one that is rooted, which is wrapped; and of the
+			// others, the part that has room for signatures.
+			let last = if at == 0 { known[0][1] } else { known[4][2] };
+			assert_eq!(chained.name, last);
+			let mut header = Header {
+				before: before.id(),
+				height,
+				time: network.began + 600 * u64::from(height),
+				body: [2; 32],
+				state: [3; 32],
+				statement: reach.hash(),
+				aux: [0; 32],
+				mix: [0; 32],
+				nonce: [height as u8; 32],
+			};
+			header.mix = crate::work::work(&work, height, &header.work(), &header.nonce).mix;
+			(before, was) = (header, Some(chained));
+		}
+		// What was under the three policies is spent: and the
+		// channel's next state is there.
+		assert!((0..3).all(|position| outputs.record(position).is_none()));
+		let next = outputs
+			.records()
+			.into_iter()
+			.find(|(_, record)| record.amount == rest);
+		let paid_to = crate::payment::commitment(&state(1).root(), rest);
+		assert_eq!(next.map(|(_, record)| record.commitment), Some(paid_to));
+	}
+
+	#[test]
+	#[ignore = "slow: makes the names of the chain's programs"]
+	fn chained_built_in() {
+		// The names that are built in are those of this build's
+		// programs: made again here, as the tool makes them. If a
+		// circuit is other than it was they are not, and are to be
+		// made again: scripts/setup.sh.
+		let built = Setup::built_in().expect("a setup that is built in");
+		let made = Setup {
+			work: Params::MAIN,
+			names: Prover::new(&Params::MAIN).names(),
+		};
+		assert!(
+			built == made,
+			"the names that are built in are not this build's: run scripts/setup.sh, which makes \
+			resources/setup.txt as:\n{}",
+			made.to_text()
+		);
 	}
 }

@@ -15,7 +15,8 @@ tabminer = { path = ".." }
 name = "tabreplay"
 path = "replay.rs"
 
-# Makes keys and transactions for a node, for trying it out.
+# Makes the names of the chain's programs, which are built into the
+# node: scripts/setup.sh runs it.
 [[bin]]
-name = "tabpay"
-path = "pay.rs"
+name = "tabsetup"
+path = "setup.rs"

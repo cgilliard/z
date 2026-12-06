@@ -62,10 +62,10 @@
 //! ([`crate::chained`]): so the node takes one block, some way under
 //! the best header (the **sync point**: a day of blocks, unless it is
 //! told another number), and the outputs as they were after it. With
-//! both, the chain begins from there ([`Chain::begin_at`]): the proof
-//! is checked against what the header states, the outputs are held to
-//! the same, and no block before is applied. The blocks after it are
-//! then asked for and applied as any are.
+//! both, the chain begins from there ([`Chain::begin_over`]): the
+//! proof is checked against what the header states, the outputs are
+//! held to the same, and no block before is applied. The blocks after
+//! it are then asked for and applied as any are.
 //!
 //! It begins under the best header, and not at it, so that what it
 //! begins from is not a block that may yet be taken back: it applies
@@ -81,21 +81,63 @@
 //! any other way. It then begins from a block above where they
 //! parted.
 //!
-//! A node gives the outputs after any block of its chain that it can
-//! still go back to: those as they are, with the blocks after that
-//! one taken back.
+//! # The outputs, in pieces
+//!
+//! The outputs after a block are not given whole. The tree that they
+//! are the leaves of ([`crate::outputs`]) is cut where it is ten
+//! levels high: a **piece** is the outputs of 1,024 positions that
+//! lie together, and is known by the hash of its part of the tree.
+//! First the node asks for the **roots**: the next position, and
+//! those hashes, one for each piece up to that position. From them
+//! alone it makes the root of the whole tree, and holds that and the
+//! next position to what the block's header states: so the roots are
+//! known to be that chain's before any output has come. Then it asks
+//! for the pieces, several at once. Each is held to its own root when
+//! it comes, by itself: one that is not what its root says is asked
+//! for again, of another peer, and nothing else is lost by it.
+//!
+//! What comes is kept as it comes, a piece at a time, and is not in
+//! mind ([`Keep::Piece`]): whoever keeps it tells this of how much it
+//! has kept ([`Sync::staged`]). When all of it is kept and the block
+//! is had, the chain begins from there, over what was kept.
+//!
+//! A node gives the roots and the pieces of the outputs after any
+//! block of its chain that it can still go back to: those as they
+//! are, with the blocks after that one taken back. Each is made when
+//! it is asked for, of the part of the outputs that it is of and no
+//! more.
+//!
+//! # The names, in pieces
+//!
+//! The names that are registered come with the outputs, and the
+//! chain begins over both. Their tree ([`crate::names`]) is not
+//! filled from one end, as the outputs' is: a name lies where its
+//! hash says, and whoever registers names can have many lie
+//! together. So it is not cut at one level. The roots have, after the
+//! outputs' roots, the **parts** of the names' tree that the names
+//! are given by: each the highest part that has few enough names
+//! under it ([`NAMES_A_PIECE`]), by its level and its place, with its
+//! hash ([`cut`]). From those the node makes the root of the names'
+//! tree, which the block's header states with the outputs' root. A
+//! piece of the names ([`NAMED`]) is the names under one of the
+//! parts, and is held to that part's hash.
 
 use crate::body;
-use crate::chain::{Chain, Invalid};
+use crate::chain::{Chain, Change, Invalid, Piece};
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::Header;
 use crate::message::{
-	Cookie, MAX_ASKED_HEADERS, MAX_ASKED_PARTS, MAX_HAVE, MAX_HEADERS, Message, part_len, parts,
+	Cookie, MAX_ASKED_HEADERS, MAX_ASKED_PARTS, MAX_HAVE, MAX_HEADERS, MOST_LENGTH, Message, ROOTS,
+	part_len, parts,
 };
-use crate::outputs::Outputs;
+use crate::name;
+use crate::names::{self, Names};
+use crate::outputs::{self, Outputs, Record, Under};
 use crate::pool::Pool;
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::tree;
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
+use std::sync::{Arc, OnceLock};
 
 /// How long what was asked for is waited for before it is asked for
 /// again, in milliseconds.
@@ -123,15 +165,376 @@ const SEEN_MOST: usize = 4096;
 /// The most bytes that a transaction is, as it is asked for.
 pub const LOOSE_MOST: u32 = 1 << 18;
 
+/// How long headers are waited for, after some that were not known
+/// came of the same peer, before blocks are asked for without them: in
+/// milliseconds.
+pub const COMING: u64 = 3 * ASK_AGAIN;
 /// How many times beginning from a proof may come to nothing, before
 /// a node leaves it for a while ([`SPURN_FOR`]).
 pub const QUICK_TRIES: u32 = 8;
-/// Of how many blocks the outputs after each are kept as they were
-/// first asked for, to be given part by part.
-pub const STATES_SERVED: usize = 4;
+/// How many pieces of the outputs are kept as they were made, to be
+/// given part by part: and of how many blocks the outputs after each
+/// are kept in view, to make pieces of.
+pub const STATES_SERVED: usize = 32;
+pub const VIEWS: usize = 2;
+/// How many levels of the outputs' tree a piece of the outputs is:
+/// so that it is the outputs of 1,024 positions.
+pub const PIECE: usize = 10;
+/// How many pieces are asked for at once.
+pub const PIECES: usize = 8;
+/// The most bytes that a piece is: how many outputs it has, and for
+/// each, where it is in the piece, and the output.
+pub const PIECE_MOST: u32 = 2 + (1 << PIECE) * (2 + Record::BYTES as u32);
+/// How many times a piece may fail to come, or be other than its
+/// root says, before the whole of it is left.
+pub const PIECE_TRIES: u32 = 16;
+/// How many names a piece of the names has at the most: and the most
+/// bytes that such a piece is, which says how many names it has, and
+/// each of them. Fewer than a piece of the outputs has outputs, as
+/// each name has some hundred and twenty hashes of its own in the
+/// tree, which are kept with it.
+pub const NAMES_A_PIECE: usize = 1 << 8;
+pub const NAMED_MOST: u32 = 2 + (NAMES_A_PIECE * name::Record::BYTES) as u32;
+/// What the number of a piece has set, if the piece is of the names:
+/// the rest of the number is then which of the parts of the names'
+/// tree, as the roots give them, the piece is the names of.
+pub const NAMED: u32 = 1 << 31;
+/// Of how many blocks the parts that the names after each are given
+/// by are kept, once made.
+pub const CUTS: usize = 2;
 
-/// What the outputs after the block of the header `block` are asked
-/// for by.
+/// What the piece `piece` of the outputs after the block of the
+/// header `block` is known by, as it comes in parts.
+pub fn piece_id(block: &Digest, piece: u32) -> Digest {
+	hash_in(Domain::StateOf, &[block, &piece.to_le_bytes()])
+}
+
+/// Hashes of the outputs' tree, each with its level and its place.
+type Nodes = Vec<((u8, u64), Digest)>;
+
+/// The hash of an empty part of the outputs' tree, of each height.
+fn empties() -> &'static [Digest] {
+	static MADE: OnceLock<Vec<Digest>> = OnceLock::new();
+	MADE.get_or_init(|| {
+		let mut empty = vec![tree::EMPTY];
+		for level in 0..outputs::HEIGHT {
+			empty.push(tree::node(Domain::Outputs, &empty[level], &empty[level]));
+		}
+		empty
+	})
+}
+
+/// A part of the names' tree, by its level and its place among the
+/// parts of that level: and such parts with their hashes.
+pub type Part = (u8, u128);
+pub type Parts = Vec<(Part, Digest)>;
+
+/// How many bytes a part of the names' tree is with its hash, as the
+/// roots have it: its level, its place, and the hash.
+const PART: usize = 1 + 16 + 32;
+
+/// The hash of an empty part of the names' tree, of each height.
+fn nothing() -> &'static [Digest] {
+	static MADE: OnceLock<Vec<Digest>> = OnceLock::new();
+	MADE.get_or_init(|| {
+		let mut empty = vec![tree::EMPTY];
+		for level in 0..name::HEIGHT {
+			empty.push(tree::node(Domain::Names, &empty[level], &empty[level]));
+		}
+		empty
+	})
+}
+
+/// The first place and the last that are under `part`.
+pub fn span((level, place): Part) -> (u128, u128) {
+	match usize::from(level) {
+		name::HEIGHT.. => (0, u128::MAX),
+		level => (place << level, (place << level) | ((1 << level) - 1)),
+	}
+}
+
+/// The parts of the names' tree that names at `places` are given by,
+/// when those are in order: each the highest part that has no more
+/// than [`NAMES_A_PIECE`] names under it, and at least one. From the
+/// first place to the last, and every name is under one of them.
+pub fn cut(places: &[u128]) -> Vec<Part> {
+	cut_by(places, NAMES_A_PIECE)
+}
+
+/// The same, with no more than `most` names under a part: which is
+/// at least one.
+fn cut_by(places: &[u128], most: usize) -> Vec<Part> {
+	fn parted(places: &[u128], most: usize, (level, place): (usize, u128), parts: &mut Vec<Part>) {
+		if places.is_empty() {
+			return;
+		}
+		if places.len() <= most || level == 0 {
+			return parts.push((level as u8, place));
+		}
+		// Its two halves, at the level below.
+		let half = places.partition_point(|at| (at >> (level - 1)) & 1 == 0);
+		parted(&places[..half], most, (level - 1, place << 1), parts);
+		parted(&places[half..], most, (level - 1, (place << 1) | 1), parts);
+	}
+	let mut parts = Vec::new();
+	parted(places, most, (name::HEIGHT, 0), &mut parts);
+	parts
+}
+
+/// The roots as they are sent: the next position, the lowest byte
+/// first; the root of each piece of the outputs up to it; and each
+/// part of the names' tree that the names are given by, in the order
+/// of their places, with its level, its place and its hash.
+pub fn roots_bytes(next: u64, roots: &[Digest], names: &[(Part, Digest)]) -> Vec<u8> {
+	let mut bytes = next.to_le_bytes().to_vec();
+	roots.iter().for_each(|root| bytes.extend(root));
+	for ((level, place), hash) in names {
+		bytes.push(*level);
+		bytes.extend(place.to_le_bytes());
+		bytes.extend(hash);
+	}
+	bytes
+}
+
+/// The next position, the roots, and the parts of the names' tree,
+/// that `bytes` are: none, if they are not a next position, a root
+/// for each piece of the outputs up to it, and parts of the names'
+/// tree, none of them empty, each wholly after the one before.
+pub fn roots_from(bytes: &[u8]) -> Option<(u64, Vec<Digest>, Parts)> {
+	let (next, rest) = bytes.split_at_checked(8)?;
+	let next = u64::from_le_bytes(next.try_into().ok()?);
+	if next > 1 << outputs::HEIGHT {
+		return None;
+	}
+	let pieces = usize::try_from(next.div_ceil(1 << PIECE)).ok()?;
+	let (roots, names) = rest.split_at_checked(32 * pieces)?;
+	if names.len() % PART != 0 || names.len() / PART >= NAMED as usize {
+		return None;
+	}
+	let hash = |hash: &[u8]| -> Digest { hash.try_into().expect("thirty-two bytes") };
+	let mut parts: Parts = Vec::with_capacity(names.len() / PART);
+	let mut after = None;
+	for part in names.chunks_exact(PART) {
+		let (level, place) = (part[0], u128::from_le_bytes(part[1..17].try_into().ok()?));
+		let within = match usize::from(level) {
+			0 => true,
+			name::HEIGHT => place == 0,
+			level => level < name::HEIGHT && place >> (name::HEIGHT - level) == 0,
+		};
+		let (first, last) = span((level, place));
+		let hash = hash(&part[17..]);
+		if !within || after.is_some_and(|after| first <= after) {
+			return None;
+		}
+		if hash == nothing()[usize::from(level)] {
+			return None;
+		}
+		after = Some(last);
+		parts.push(((level, place), hash));
+	}
+	Some((next, roots.chunks_exact(32).map(hash).collect(), parts))
+}
+
+/// The piece `piece` as it is sent, when `records` are its outputs
+/// with their positions: how many there are, and for each, where it
+/// is in the piece and the output ([`Record::to_bytes`]). Numbers are
+/// two bytes, the lowest first.
+pub fn piece_bytes(piece: u32, records: &[(u64, Record)]) -> Vec<u8> {
+	let first = u64::from(piece) << PIECE;
+	let mut bytes = (records.len() as u16).to_le_bytes().to_vec();
+	for (position, record) in records {
+		bytes.extend(((position - first) as u16).to_le_bytes());
+		bytes.extend(record.to_bytes());
+	}
+	bytes
+}
+
+/// The outputs of the piece `piece` that `bytes` are, with their
+/// positions: none, if they are not a piece as it is sent, each
+/// output after the one before and within the piece.
+pub fn piece_from(piece: u32, bytes: &[u8]) -> Option<Vec<(u64, Record)>> {
+	let (count, records) = bytes.split_at_checked(2)?;
+	let (count, each) = (
+		u16::from_le_bytes(count.try_into().ok()?),
+		2 + Record::BYTES,
+	);
+	if records.len() != usize::from(count) * each {
+		return None;
+	}
+	let first = u64::from(piece) << PIECE;
+	let mut last = None;
+	let mut made = Vec::with_capacity(usize::from(count));
+	for record in records.chunks_exact(each) {
+		let within = u16::from_le_bytes(record[..2].try_into().ok()?);
+		if within >> PIECE != 0 || last.is_some_and(|last| within <= last) {
+			return None;
+		}
+		last = Some(within);
+		made.push((first + u64::from(within), Record::from_bytes(&record[2..])?));
+	}
+	Some(made)
+}
+
+/// The hashes of a part of the outputs' tree, a level at a time: from
+/// those at the level `from`, each with its place among the parts of
+/// that level, up to the one at the level `to`. Each that is not of an
+/// empty part is given, with its level and its place: but those at
+/// the level `from`, which whoever gave them has. And the one at the
+/// top, whatever it is.
+fn climbed(from: usize, to: usize, lowest: BTreeMap<u64, Digest>) -> (Digest, Nodes) {
+	let empty = empties();
+	let (mut level, mut nodes) = (lowest, Vec::new());
+	for height in from..to {
+		let mut above = BTreeMap::new();
+		let places: Vec<u64> = level.keys().map(|place| place >> 1).collect();
+		for place in places {
+			let child = |which: u64| level.get(&(2 * place + which)).unwrap_or(&empty[height]);
+			let hash = tree::node(Domain::Outputs, child(0), child(1));
+			if hash != empty[height + 1] && above.insert(place, hash).is_none() {
+				nodes.push(((height as u8 + 1, place), hash));
+			}
+		}
+		level = above;
+	}
+	let top = level.values().next().copied().unwrap_or(empty[to]);
+	(top, nodes)
+}
+
+/// The root of the piece `piece` whose outputs are `records`, with
+/// their positions: and each hash of its part of the tree that is not
+/// of an empty part, from the leaves to under the root, with its level
+/// and its place.
+pub fn piece_nodes(piece: u32, records: &[(u64, Record)]) -> (Digest, Nodes) {
+	let leaves: BTreeMap<u64, Digest> = records
+		.iter()
+		.map(|(position, record)| (*position, record.leaf()))
+		.collect();
+	let mut nodes: Nodes = leaves
+		.iter()
+		.map(|(place, hash)| ((0, *place), *hash))
+		.collect();
+	let (root, above) = climbed(0, PIECE, leaves);
+	// The root itself is with the roots, and not with the piece.
+	let within = above
+		.into_iter()
+		.filter(|((level, place), _)| (usize::from(*level), *place) != (PIECE, u64::from(piece)));
+	nodes.extend(within);
+	(root, nodes)
+}
+
+/// The root of the whole tree, when `roots` are the roots of its
+/// pieces from the first: and each hash from those roots up that is
+/// not of an empty part, with its level and its place.
+pub fn top_nodes(roots: &[Digest]) -> (Digest, Nodes) {
+	let full = |(place, root): (usize, &Digest)| {
+		(*root != empties()[PIECE]).then_some((place as u64, *root))
+	};
+	let lowest: BTreeMap<u64, Digest> = roots.iter().enumerate().filter_map(full).collect();
+	let mut nodes: Nodes = lowest
+		.iter()
+		.map(|(place, hash)| ((PIECE as u8, *place), *hash))
+		.collect();
+	let (root, above) = climbed(PIECE, outputs::HEIGHT, lowest);
+	nodes.extend(above);
+	(root, nodes)
+}
+
+/// The names of a piece as they are sent, when `records` are in the
+/// order of their places: how many there are, in two bytes, the
+/// lowest first, and each of them ([`name::Record::to_bytes`]).
+pub fn named_bytes(records: &[(u128, name::Record)]) -> Vec<u8> {
+	let mut bytes = (records.len() as u16).to_le_bytes().to_vec();
+	for (_, record) in records {
+		bytes.extend(record.to_bytes());
+	}
+	bytes
+}
+
+/// The names under `part` that `bytes` are, with their places: none,
+/// if they are not such a piece as it is sent, with at least one
+/// name, each under that part and after the one before.
+pub fn named_from(part: Part, bytes: &[u8]) -> Option<Vec<(u128, name::Record)>> {
+	let (count, records) = bytes.split_at_checked(2)?;
+	let count = usize::from(u16::from_le_bytes(count.try_into().ok()?));
+	if count == 0 || count > NAMES_A_PIECE || records.len() != count * name::Record::BYTES {
+		return None;
+	}
+	let (first, last) = span(part);
+	let mut made: Vec<(u128, name::Record)> = Vec::with_capacity(count);
+	for record in records.chunks_exact(name::Record::BYTES) {
+		let record = name::Record::from_bytes(record)?;
+		let place = record.name.place();
+		let after = made.last().is_none_or(|(before, _)| place > *before);
+		if place < first || place > last || !after {
+			return None;
+		}
+		made.push((place, record));
+	}
+	Some(made)
+}
+
+/// The hashes of a part of the names' tree, a level at a time: from
+/// `lowest`, which are parts at whatever levels, none of them under
+/// another, up to the part at the level `to` that they are all under.
+/// The hash of that part, and each that was made on the way, with its
+/// level and its place.
+fn risen(lowest: &[(Part, Digest)], to: usize) -> (Digest, Parts) {
+	let empty = nothing();
+	let mut levels: BTreeMap<usize, BTreeMap<u128, Digest>> = BTreeMap::new();
+	for ((level, place), hash) in lowest {
+		let level = levels.entry(usize::from(*level)).or_default();
+		level.insert(*place, *hash);
+	}
+	let mut made = Vec::new();
+	for (height, none) in empty.iter().enumerate().take(to) {
+		let Some(level) = levels.remove(&height) else {
+			continue;
+		};
+		let above = levels.entry(height + 1).or_default();
+		for place in level.keys().map(|place| place >> 1) {
+			if above.contains_key(&place) {
+				continue;
+			}
+			let child = |which: u128| level.get(&((place << 1) | which)).unwrap_or(none);
+			let hash = tree::node(Domain::Names, child(0), child(1));
+			above.insert(place, hash);
+			made.push(((height as u8 + 1, place), hash));
+		}
+	}
+	let top = levels.get(&to).and_then(|level| level.values().next());
+	(top.copied().unwrap_or(empty[to]), made)
+}
+
+/// The root of the part `part` of the names' tree, when `records` are
+/// the names under it, with their places: and each hash of that part
+/// of the tree that is not of an empty part, from the leaves to under
+/// its root, with its level and its place.
+pub fn named_nodes(part: Part, records: &[(u128, name::Record)]) -> (Digest, Parts) {
+	let leaf = |(place, record): &(u128, name::Record)| ((0, *place), record.hash());
+	let leaves: Parts = records.iter().map(leaf).collect();
+	let (root, above) = risen(&leaves, usize::from(part.0));
+	// The root itself is with the roots, and not with the piece: as
+	// the one leaf of a part that is a leaf is.
+	let mut nodes = match part.0 {
+		0 => Vec::new(),
+		_ => leaves,
+	};
+	nodes.extend(above.into_iter().filter(|(at, _)| at.0 != part.0));
+	(root, nodes)
+}
+
+/// The root of the whole tree of names, when `parts` are the parts
+/// that the names are given by: and each hash from those parts up,
+/// with its level and its place.
+pub fn named_top(parts: &[(Part, Digest)]) -> (Digest, Parts) {
+	let (root, above) = risen(parts, name::HEIGHT);
+	let mut nodes = parts.to_vec();
+	nodes.extend(above);
+	(root, nodes)
+}
+
+/// What the roots of the outputs after the block of the header
+/// `block` are known by, as they come in parts.
 pub fn state_id(block: &Digest) -> Digest {
 	hash_in(Domain::StateOf, &[block])
 }
@@ -146,10 +549,17 @@ pub enum Keep {
 	Body(Digest, Vec<u8>),
 	/// A header whose transactions are to be kept no longer.
 	Forget(Digest),
-	/// The block that the chain began from, with no block before it
-	/// applied: its header's id, and the outputs after it, as they
-	/// came.
-	Base(Digest, Vec<u8>),
+	/// What became of the state when the chain went from one block to
+	/// another: to be written after all that was told of before it,
+	/// and so after the block that it came to.
+	State(Change),
+	/// A piece of the outputs that a node is to begin from, as it
+	/// came: to be kept with those that came before it, apart from
+	/// the state that the node has, until the chain begins from them.
+	Piece(Piece),
+	/// What was kept of outputs that were coming is to be kept no
+	/// longer: others are to come.
+	Unstage,
 }
 
 /// What is to be done about a message, or now that time has gone by.
@@ -237,25 +647,55 @@ pub struct Sync {
 	/// Until when the node begins from no proof, that having come to
 	/// nothing too many times.
 	quick_off: u64,
-	/// The outputs that are being asked for, by what they are asked
-	/// for by.
+	/// The roots and the pieces of the outputs that are being asked
+	/// for, by what each is known by as it comes: and which piece each
+	/// is, the roots being [`ROOTS`]. And the pieces among them.
 	states: HashMap<Digest, Fetch>,
-	/// The outputs after some blocks of this node's chain, as they
-	/// were asked for of late: each by what it is asked for by, with
-	/// its hash.
+	pieces: HashMap<Digest, u32>,
+	asking: BTreeSet<u32>,
+	/// What whoever keeps the pieces has kept of them, to be read as
+	/// outputs are: and how many pieces it has kept in all, of as many
+	/// as this has given it to keep.
+	staged: Option<(Coming, u64)>,
+	emitted: u64,
+	/// Whether what was kept of them is to be kept no longer.
+	unstage: bool,
+	/// The roots and the pieces of the outputs after some blocks of
+	/// this node's chain, as they were asked for of late: each by
+	/// what it is known by, with its hash. And the outputs after those
+	/// blocks, in view.
 	state_served: VecDeque<(Digest, Digest, Vec<u8>)>,
-	/// What the outputs after each block that the chain can go back
-	/// to are asked for by, and the block: as they were when the
-	/// chain's last block was the one that is with them.
-	state_ids: Option<(Digest, HashMap<Digest, Digest>)>,
+	views: VecDeque<(Digest, (Outputs, Names))>,
+	/// The parts of the names' tree that the names after some of
+	/// those blocks are given by: which are made from all the names,
+	/// and so are kept though the chain goes on.
+	cuts: VecDeque<(Digest, Arc<Vec<Part>>)>,
+	/// The chain's last block when those were made: outputs are in
+	/// view for as long as it is that, and are made again after.
+	viewed: Digest,
 }
 
+/// What a state that is coming is read from, as it is kept: its
+/// outputs, and its names.
+pub type Coming = (Arc<dyn Under>, Arc<dyn names::Under>);
+
 /// A block that a node is to begin from, the peer that told of it,
-/// and the outputs after it, when they have come.
+/// and how far the outputs and the names after it have come.
 struct Quick {
 	target: Digest,
 	peer: SocketAddr,
-	outputs: Option<Vec<u8>>,
+	/// The next position, the roots of the pieces of the outputs, and
+	/// the parts of the names' tree, when they have come and are what
+	/// the block's header states.
+	state: Option<(u64, Vec<Digest>, Parts)>,
+	/// Which pieces have come, and how many have not: and the first
+	/// that has not. The pieces of the outputs, and after them those
+	/// of the names.
+	done: Vec<bool>,
+	left: usize,
+	first: usize,
+	/// How many times a piece did not come, or was not its root's.
+	failed: u32,
 }
 
 /// What came of a part that was put with the others of what is being
@@ -326,6 +766,36 @@ fn ask(
 		count: MAX_ASKED_PARTS,
 	};
 	outcome.send.push((fetch.peer, message));
+}
+
+/// Sends `to.0`, with the echo `to.1`, the parts of `bytes` from the
+/// part `first` on, as many as `count`, and as there are: as parts of
+/// what is known by `of.0` and has the hash `of.1`.
+fn parts_of(
+	outcome: &mut Outcome,
+	to: (SocketAddr, Cookie),
+	of: (Digest, Digest),
+	bytes: &[u8],
+	first: u16,
+	count: u8,
+) {
+	let length = bytes.len() as u32;
+	for index in first..first.saturating_add(u16::from(count)) {
+		let part = part_len(length, index);
+		if part == 0 {
+			break;
+		}
+		let at = usize::from(index) * crate::message::PART_LEN;
+		let message = Message::Part {
+			echo: to.1,
+			id: of.0,
+			hash: of.1,
+			length,
+			index,
+			bytes: bytes[at..at + part].to_vec(),
+		};
+		outcome.send.push((to.0, message));
+	}
 }
 
 /// The echo of a message to `to`: the last cookie that it gave this
@@ -509,7 +979,7 @@ impl Sync {
 	) -> bool {
 		if self.point == 0 || chain.proofs().is_none() {
 			self.quick_to = None;
-			self.states.clear();
+			self.unasked();
 			return false;
 		}
 		let spurned = self.spurned(now);
@@ -519,7 +989,7 @@ impl Sync {
 		let begins = |quick: &Quick| chain.begins_at(&quick.target);
 		if self.quick_to.as_ref().is_some_and(|quick| !begins(quick)) {
 			self.quick_to = None;
-			self.states.clear();
+			self.unasked();
 		}
 		let gone = |quick: &Quick| spurned.contains(&quick.target);
 		if self.quick_to.as_ref().is_some_and(gone) {
@@ -530,12 +1000,13 @@ impl Sync {
 		}
 		// A node with nothing does not ask for the first blocks while
 		// headers are still coming: it may be far behind. They are
-		// coming while some that were not known have just come. A
-		// peer that only says that it has more, or sends again what
-		// is known, keeps nothing waiting.
+		// coming while some that were not known have come of late:
+		// which is long enough for those that did not come to be asked
+		// for again, and come. A peer that only says that it has more,
+		// or sends again what is known, keeps nothing waiting.
 		let came = |seek: &Seek| {
 			seek.came
-				.is_some_and(|came| now.saturating_sub(came) < ASK_AGAIN)
+				.is_some_and(|came| now.saturating_sub(came) < COMING)
 		};
 		let coming = self.seeks.values().any(came);
 		if self.quick_to.is_none() && chain.fresh() && self.behind > 0 && coming {
@@ -579,12 +1050,16 @@ impl Sync {
 			self.quick_to = Some(Quick {
 				target,
 				peer,
-				outputs: None,
+				state: None,
+				done: Vec::new(),
+				left: 0,
+				first: 0,
+				failed: 0,
 			});
 		}
-		let quick = self.quick_to.as_ref().expect("what was just made");
-		let (target, peer, had) = (quick.target, quick.peer, quick.outputs.is_some());
-		let fetch = || Fetch {
+		let quick = self.quick_to.as_mut().expect("what was just made");
+		let (target, peer) = (quick.target, quick.peer);
+		let fetch = |peer: SocketAddr| Fetch {
 			peer,
 			whole: None,
 			parts: Vec::new(),
@@ -592,41 +1067,162 @@ impl Sync {
 			asked: now,
 			tries: 0,
 		};
-		if chain.body(&target).is_none() && !self.fetches.contains_key(&target) {
-			self.fetches.insert(target, fetch());
+		if !chain.has(&target) && !self.fetches.contains_key(&target) {
+			self.fetches.insert(target, fetch(peer));
 			self.ask_parts(peers, &target, now, outcome);
 		}
-		let state = state_id(&target);
-		if !had && !self.states.contains_key(&state) {
-			self.states.insert(state, fetch());
-			ask(&mut self.states, peers, &state, now, outcome);
+		// The roots first: and then the pieces that have not come and
+		// are not being asked for, the lowest first, as many at once as
+		// there is room for. Each of the peer that told of the block:
+		// or of others in turn, once one of them has failed.
+		let quick = self.quick_to.as_mut().expect("what was just made");
+		let mut wanted = Vec::new();
+		match &quick.state {
+			None => wanted.push((state_id(&target), ROOTS)),
+			Some(_) => {
+				while quick.done.get(quick.first) == Some(&true) {
+					quick.first += 1;
+				}
+				let room = PIECES.saturating_sub(self.asking.len());
+				let pieces = (quick.first..quick.done.len()).filter(|piece| !quick.done[*piece]);
+				// As it is asked for: a piece of the names by which
+				// of them it is.
+				let outputs = quick.state.as_ref().map_or(0, |state| state.1.len());
+				let number = |piece: usize| match piece.checked_sub(outputs) {
+					Some(names) => NAMED | names as u32,
+					None => piece as u32,
+				};
+				let pieces = pieces
+					.map(number)
+					.filter(|piece| !self.asking.contains(piece));
+				wanted.extend(
+					pieces
+						.take(room)
+						.map(|piece| (piece_id(&target, piece), piece)),
+				);
+			}
+		}
+		let failed = quick.failed as usize;
+		for (id, piece) in wanted {
+			if self.states.contains_key(&id) {
+				continue;
+			}
+			let of = match (failed, peers.len()) {
+				(0, _) | (_, 0) => peer,
+				(turn, others) => peers[(turn + piece as usize) % others].0,
+			};
+			self.states.insert(id, fetch(of));
+			self.pieces.insert(id, piece);
+			if piece != ROOTS {
+				self.asking.insert(piece);
+			}
+			self.ask_state(peers, &id, now, outcome);
 		}
 		true
 	}
 
-	/// The block of the chain that the outputs after are asked for by
-	/// `id`, if it is one that the chain can still go back to. What
-	/// each is asked for by is made once for each last block that the
-	/// chain has, when it is first wanted.
-	fn state_of(&mut self, chain: &Chain, id: &Digest) -> Option<Digest> {
-		let best = chain.best();
-		if self.state_ids.as_ref().is_none_or(|ids| ids.0 != best) {
-			let blocks = (chain.base()..=chain.height()).filter_map(|height| chain.at(height));
-			let ids = blocks.map(|block| (state_id(&block), block)).collect();
-			self.state_ids = Some((best, ids));
-		}
-		let (_, ids) = self.state_ids.as_ref().expect("what was just made");
-		ids.get(id).copied()
+	/// Asks for the parts that have not come of the roots, or of the
+	/// piece, that is known by `id`: of the peer that it is being
+	/// asked of, which is a peer still.
+	fn ask_state(
+		&mut self,
+		peers: &[(SocketAddr, Cookie)],
+		id: &Digest,
+		now: u64,
+		outcome: &mut Outcome,
+	) {
+		let (Some(quick), Some(piece)) = (&self.quick_to, self.pieces.get(id).copied()) else {
+			return;
+		};
+		let Some(fetch) = self.states.get_mut(id) else {
+			return;
+		};
+		let Some(echo) = echo(peers, &fetch.peer) else {
+			self.states.remove(id);
+			self.pieces.remove(id);
+			self.asking.remove(&piece);
+			return;
+		};
+		let from = fetch.parts.iter().position(Option::is_none).unwrap_or(0);
+		(fetch.until, fetch.asked) = (from + usize::from(MAX_ASKED_PARTS), now);
+		let message = Message::GetState {
+			echo,
+			block: quick.target,
+			piece,
+			from: from as u16,
+			count: MAX_ASKED_PARTS,
+		};
+		outcome.send.push((fetch.peer, message));
 	}
 
-	/// Takes the part `index` of the outputs that are asked for by
-	/// `whole.0`, whose bytes are said to have the hash `whole.1` and to
-	/// be `whole.2` in all: which are kept, when all have come and are
-	/// the bytes of that hash, until the block that they are after is
-	/// had.
+	/// Lets go of what is being asked for of the outputs.
+	fn unasked(&mut self) {
+		self.states.clear();
+		self.pieces.clear();
+		self.asking.clear();
+	}
+
+	/// Tells this of what whoever keeps the pieces has kept of them:
+	/// `under`, which is read as outputs and names are, and how many
+	/// pieces in all it has kept since the node began. When that is as
+	/// many as this has given it, and all have come, the chain begins
+	/// from them.
+	pub fn staged(&mut self, under: Coming, written: u64) {
+		self.staged = Some((under, written));
+	}
+
+	/// The roots, or the piece `piece`, of the outputs and the names
+	/// after the block of the header `block`, as they are sent: if
+	/// that block is of this node's chain and it can still go back to
+	/// it, and there is such a piece.
+	fn state_piece(&mut self, chain: &Chain, block: &Digest, piece: u32) -> Option<Vec<u8>> {
+		if self.viewed != chain.best() {
+			self.views.clear();
+			self.viewed = chain.best();
+		}
+		if !self.views.iter().any(|(of, _)| of == block) {
+			let view = chain.view_at(block)?;
+			self.views.truncate(VIEWS - 1);
+			self.views.push_front((*block, view));
+		}
+		let (_, (view, names)) = self.views.iter().find(|(of, _)| of == block)?;
+		let pieces = view.next().div_ceil(1 << PIECE);
+		if piece != ROOTS && piece & NAMED == 0 {
+			let first = u64::from(piece) << PIECE;
+			let records = view.range(first, first + (1 << PIECE));
+			return (u64::from(piece) < pieces).then(|| piece_bytes(piece, &records));
+		}
+		// The parts that the names are given by: made once, by going
+		// through the places of all of them, and kept.
+		if !self.cuts.iter().any(|(of, _)| of == block) {
+			let mut places = Vec::new();
+			names.each(0, u128::MAX, &mut |place, _| places.push(place));
+			self.cuts.truncate(CUTS - 1);
+			self.cuts.push_front((*block, Arc::new(cut(&places))));
+		}
+		let (_, parts) = self.cuts.iter().find(|(of, _)| of == block)?;
+		if piece == ROOTS {
+			let root = |piece: u64| view.node(PIECE, piece).unwrap_or(empties()[PIECE]);
+			let roots: Vec<Digest> = (0..pieces).map(root).collect();
+			let hashed = |part: &Part| Some((*part, names.node(usize::from(part.0), part.1)?));
+			let parts: Option<Parts> = parts.iter().map(hashed).collect();
+			return Some(roots_bytes(view.next(), &roots, &parts?));
+		}
+		let (first, last) = span(*parts.get((piece & !NAMED) as usize)?);
+		Some(named_bytes(&names.range(first, last)))
+	}
+
+	/// Takes the part `index` of the roots, or of the piece, that is
+	/// known by `whole.0`, whose bytes are said to have the hash
+	/// `whole.1` and to be `whole.2` in all. When all of it has come:
+	/// the roots are held to what the block's header states, and a
+	/// piece to its root. What holds is to be kept; a piece that does
+	/// not is asked for again, of another; and roots that do not are
+	/// not that chain's, so that the whole is left.
 	#[allow(clippy::too_many_arguments)]
 	fn state_part(
 		&mut self,
+		chain: &Chain,
 		peers: &[(SocketAddr, Cookie)],
 		from: SocketAddr,
 		whole: (Digest, Digest, u32),
@@ -636,55 +1232,154 @@ impl Sync {
 		outcome: &mut Outcome,
 	) {
 		let (id, hash, length) = whole;
+		let Some(piece) = self.pieces.get(&id).copied() else {
+			return;
+		};
 		let Some(fetch) = self.states.get_mut(&id).filter(|fetch| fetch.peer == from) else {
 			return;
 		};
-		match place(fetch, (hash, length), index, bytes, now, u32::MAX) {
-			Came::Nothing | Came::More(false) => {}
-			Came::More(true) => ask(&mut self.states, peers, &id, now, outcome),
-			Came::All => {
-				let fetch = self.states.remove(&id).expect("a fetch that was found");
-				let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
-				let held = hash_in(Domain::Parts, &[&bytes]) == hash;
-				match self
-					.quick_to
-					.as_mut()
-					.filter(|quick| state_id(&quick.target) == id)
-				{
-					Some(quick) if held => quick.outputs = Some(bytes),
-					_ => self.quick_failed(now),
-				}
+		let most = match piece {
+			ROOTS => MOST_LENGTH,
+			piece if piece & NAMED != 0 => NAMED_MOST,
+			_ => PIECE_MOST,
+		};
+		match place(fetch, (hash, length), index, bytes, now, most) {
+			Came::Nothing | Came::More(false) => return,
+			Came::More(true) => return self.ask_state(peers, &id, now, outcome),
+			Came::All => {}
+		}
+		let fetch = self.states.remove(&id).expect("a fetch that was found");
+		self.pieces.remove(&id);
+		self.asking.remove(&piece);
+		let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+		let held = hash_in(Domain::Parts, &[&bytes]) == hash;
+		let Some(quick) = self.quick_to.as_mut() else {
+			return;
+		};
+		if piece == ROOTS {
+			let roots = Some(&bytes)
+				.filter(|_| held)
+				.and_then(|bytes| roots_from(bytes));
+			let stated = |(next, roots, parts): &(u64, Vec<Digest>, Parts)| {
+				let (outputs, names) = (top_nodes(roots).0, named_top(parts).0);
+				chain.states(&quick.target, *next, &outputs, &names)
+			};
+			let Some((next, roots, parts)) = roots.filter(stated) else {
+				return self.quick_failed(now);
+			};
+			// What was kept of any that came before is let go: and
+			// the tops of the two trees are the first of what is kept.
+			quick.done = roots.iter().map(|root| *root == empties()[PIECE]).collect();
+			quick.done.resize(roots.len() + parts.len(), false);
+			quick.left = quick.done.iter().filter(|done| !**done).count();
+			quick.first = 0;
+			let top = Piece {
+				nodes: top_nodes(&roots).1,
+				naming: named_top(&parts).1,
+				..Piece::default()
+			};
+			quick.state = Some((next, roots, parts));
+			outcome.keep.push(Keep::Unstage);
+			outcome.keep.push(Keep::Piece(top));
+			self.emitted += 1;
+			return;
+		}
+		let Some((_, roots, parts)) = &quick.state else {
+			return;
+		};
+		// A piece of the names: held to the hash of its part of their
+		// tree.
+		let made = match piece & NAMED {
+			0 => {
+				let records = Some(&bytes)
+					.filter(|_| held)
+					.and_then(|bytes| piece_from(piece, bytes));
+				let made = records.map(|records| (piece_nodes(piece, &records), records));
+				let root = roots.get(piece as usize);
+				let made = made.filter(|((made, _), _)| Some(made) == root);
+				made.map(|((_, nodes), records)| {
+					let made = Piece {
+						records,
+						nodes,
+						..Piece::default()
+					};
+					(piece as usize, made)
+				})
 			}
+			_ => {
+				let at = (piece & !NAMED) as usize;
+				let made = parts.get(at).filter(|_| held).and_then(|(part, hash)| {
+					let named = named_from(*part, &bytes)?;
+					let (root, naming) = named_nodes(*part, &named);
+					(root == *hash).then_some((named, naming))
+				});
+				made.map(|(named, naming)| {
+					let piece = Piece {
+						named,
+						naming,
+						..Piece::default()
+					};
+					(roots.len() + at, piece)
+				})
+			}
+		};
+		match made {
+			Some((at, piece)) if quick.done.get(at) == Some(&false) => {
+				quick.done[at] = true;
+				quick.left -= 1;
+				outcome.keep.push(Keep::Piece(piece));
+				self.emitted += 1;
+			}
+			Some(_) => {}
+			None => self.piece_failed(now),
+		}
+	}
+
+	/// Notes that a piece did not come, or was not what its root says:
+	/// it is asked for again, of another peer. After enough of that
+	/// the whole is left.
+	fn piece_failed(&mut self, now: u64) {
+		let failed = self.quick_to.as_mut().map(|quick| {
+			quick.failed += 1;
+			quick.failed
+		});
+		if failed.is_some_and(|failed| failed > PIECE_TRIES) {
+			self.quick_failed(now);
 		}
 	}
 
 	/// Begins the chain from the block that the node is to begin
-	/// from, if that block and the outputs after it have both come.
-	/// If they are not the chain's, by the block's proof, the block
-	/// has failed, and the node looks for another to begin from.
+	/// from, if that block has come, and all the outputs after it,
+	/// and all of them are kept: over what was kept. If they are not
+	/// the chain's, by the block's proof, the block has failed, and
+	/// the node looks for another to begin from.
 	fn begin(&mut self, chain: &mut Chain, now: u64, outcome: &mut Outcome) {
-		let ready = |quick: &&Quick| quick.outputs.is_some() && chain.body(&quick.target).is_some();
-		if self.quick_to.as_ref().filter(ready).is_none() {
+		let Some(quick) = &self.quick_to else {
+			return;
+		};
+		let (Some((next, ..)), Some((staged, written))) = (&quick.state, &self.staged) else {
+			return;
+		};
+		if quick.left > 0 || *written < self.emitted || !chain.has(&quick.target) {
 			return;
 		}
+		let outputs = Outputs::over(*next, Arc::clone(&staged.0));
+		let names = Names::over(Arc::clone(&staged.1));
 		let quick = self.quick_to.take().expect("one that is ready");
-		let bytes = quick.outputs.expect("outputs that have come");
-		let begun =
-			Outputs::from_bytes(&bytes).map(|outputs| chain.begin_at(&quick.target, outputs));
-		match begun {
-			Some(Ok(())) => {
-				outcome.keep.push(Keep::Base(quick.target, bytes));
+		self.unasked();
+		self.staged = None;
+		match chain.begin_over(&quick.target, (outputs, names)) {
+			Ok(()) => {
 				outcome.moved = true;
 				self.quick_tries = 0;
 			}
 			// A block whose proof is none has failed, as any block
-			// does. Outputs that are not those after it are not the
-			// block's fault, but the peer's that gave them.
-			Some(Err(Invalid::Proof)) => {
+			// does.
+			Err(Invalid::Proof) => {
 				self.fail(&quick.target, now);
 				self.quick_failed(now);
 			}
-			_ => self.quick_failed(now),
+			Err(_) => self.quick_failed(now),
 		}
 	}
 
@@ -695,7 +1390,8 @@ impl Sync {
 	/// every block.
 	fn quick_failed(&mut self, now: u64) {
 		self.quick_to = None;
-		self.states.clear();
+		self.unstage = true;
+		self.unasked();
 		self.quick_tries += 1;
 		if self.quick_tries >= QUICK_TRIES {
 			(self.quick_tries, self.quick_off) = (0, now + SPURN_FOR);
@@ -771,6 +1467,42 @@ impl Sync {
 		message: Message,
 		now: u64,
 	) -> Outcome {
+		let mut outcome = self.handled(chain, pool, peers, from, message, now);
+		self.kept(chain, &mut outcome);
+		outcome
+	}
+
+	/// Has `outcome` say what is to be kept besides what it says: what
+	/// became of the state, if the chain went from one block to
+	/// another, after the blocks themselves. And that what was kept of
+	/// outputs that were coming is to be kept no longer, if they come
+	/// no more.
+	fn kept(&mut self, chain: &mut Chain, outcome: &mut Outcome) {
+		let changes = chain.changes().into_iter().map(Keep::State);
+		outcome.keep.extend(changes);
+		if std::mem::take(&mut self.unstage) {
+			outcome.keep.push(Keep::Unstage);
+		}
+	}
+
+	/// Whether outputs are coming that the node is to begin from: so
+	/// that whoever keeps them is to tell of what it has kept
+	/// ([`Sync::staged`]).
+	pub fn stages(&self) -> bool {
+		self.quick_to.is_some()
+	}
+
+	/// What is to be done about `message`, but for the keeping of the
+	/// state.
+	fn handled(
+		&mut self,
+		chain: &mut Chain,
+		pool: &mut Pool,
+		peers: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		message: Message,
+		now: u64,
+	) -> Outcome {
 		let mut outcome = Outcome::default();
 		match message {
 			Message::Tip { header, .. } => {
@@ -836,58 +1568,49 @@ impl Sync {
 				let Some(echo) = echo(peers, &from) else {
 					return outcome;
 				};
-				let kept = |kept: &(Digest, Digest, Vec<u8>)| kept.0 == id;
-				let state = self.state_served.iter().position(kept);
-				let block = self.served.as_ref().is_some_and(kept);
-				if state.is_none() && !block {
+				if self.served.as_ref().is_none_or(|served| served.0 != id) {
 					// A block: or a transaction of the pool, as the body
 					// of a block that has it alone.
 					let loose = || {
 						pool.get(&id)
 							.map(|transaction| body::encode(std::slice::from_ref(transaction)))
 					};
-					match chain.block(&id).or_else(loose) {
-						Some(bytes) => {
-							self.served = Some((id, hash_in(Domain::Parts, &[&bytes]), bytes));
-						}
-						// Or the outputs after a block of its chain that
-						// it can still go back to. They are kept as they
-						// are first asked for: one who asks for them
-						// part by part has all of them, though the chain
-						// goes on meanwhile and that block is one that
-						// it goes back to no longer.
-						None => {
-							let of = self.state_of(chain, &id);
-							let Some(bytes) = of.and_then(|block| chain.snapshot_at(&block)) else {
-								return outcome;
-							};
-							let hash = hash_in(Domain::Parts, &[&bytes]);
-							self.state_served.truncate(STATES_SERVED - 1);
-							self.state_served.push_front((id, hash, bytes));
-						}
-					}
-				}
-				let kept = |kept: &&(Digest, Digest, Vec<u8>)| kept.0 == id;
-				let served = self.state_served.iter().find(kept);
-				let served = served.or(self.served.as_ref().filter(kept));
-				let (_, hash, bytes) = served.expect("what was just made");
-				let length = bytes.len() as u32;
-				for index in first..first.saturating_add(u16::from(count)) {
-					let part = part_len(length, index);
-					if part == 0 {
-						break;
-					}
-					let at = usize::from(index) * crate::message::PART_LEN;
-					let message = Message::Part {
-						echo,
-						id,
-						hash: *hash,
-						length,
-						index,
-						bytes: bytes[at..at + part].to_vec(),
+					let Some(bytes) = chain.block(&id).or_else(loose) else {
+						return outcome;
 					};
-					outcome.send.push((from, message));
+					self.served = Some((id, hash_in(Domain::Parts, &[&bytes]), bytes));
 				}
+				let (_, hash, bytes) = self.served.as_ref().expect("what was just made");
+				parts_of(&mut outcome, (from, echo), (id, *hash), bytes, first, count);
+			}
+			Message::GetState {
+				block,
+				piece,
+				from: first,
+				count,
+				..
+			} => {
+				let Some(echo) = echo(peers, &from) else {
+					return outcome;
+				};
+				// The roots, or a piece, of the outputs after a block
+				// of this chain: made as it is asked for, and kept as
+				// it was made while its parts are asked for.
+				let id = match piece {
+					ROOTS => state_id(&block),
+					piece => piece_id(&block, piece),
+				};
+				if !self.state_served.iter().any(|served| served.0 == id) {
+					let Some(bytes) = self.state_piece(chain, &block, piece) else {
+						return outcome;
+					};
+					let hash = hash_in(Domain::Parts, &[&bytes]);
+					self.state_served.truncate(STATES_SERVED - 1);
+					self.state_served.push_front((id, hash, bytes));
+				}
+				let served = self.state_served.iter().find(|served| served.0 == id);
+				let (_, hash, bytes) = served.expect("what was just made");
+				parts_of(&mut outcome, (from, echo), (id, *hash), bytes, first, count);
 			}
 			Message::Part {
 				id,
@@ -898,6 +1621,7 @@ impl Sync {
 				..
 			} if self.states.contains_key(&id) => {
 				self.state_part(
+					chain,
 					peers,
 					from,
 					(id, hash, length),
@@ -1051,14 +1775,17 @@ impl Sync {
 		let fetch = self.fetches.remove(&id).expect("a fetch that was found");
 		let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
 		let held = hash_in(Domain::Parts, &[&bytes]) == hash;
+		let was = chain.best();
 		let taken = held.then(|| chain.take_packed(&id, &bytes));
-		outcome.moved = taken == Some(Ok(true));
+		// The chain may be at another block though a block on the way
+		// did not hold: as far as the blocks before that one.
+		outcome.moved = chain.best() != was;
 		// What the chain has of it is to be kept: though another block,
 		// which waited, did not hold when this one came. What the
 		// chain forgot, it tells of: and what was no block at all, or
 		// not the bytes that it was said to be, has failed.
 		let none = matches!(taken, None | Some(Err(Invalid::Malformed)));
-		match chain.body(&id).is_some() {
+		match chain.has(&id) {
 			true => {
 				outcome.keep.push(Keep::Body(id, bytes));
 				self.source.remove(&id);
@@ -1104,8 +1831,10 @@ impl Sync {
 				let all = held.then(|| body::decode(&bytes)).flatten();
 				let one = all.and_then(|mut all| (all.len() == 1).then(|| all.remove(0)));
 				let one = one.filter(|transaction| transaction.id() == id);
-				let taken = one
-					.map(|transaction| pool.take(transaction, chain.outputs(), chain.height() + 1));
+				let taken = one.map(|transaction| {
+					let state = (chain.outputs(), chain.names());
+					pool.take(transaction, state, chain.height() + 1)
+				});
 				if matches!(taken, Some(Ok(_))) {
 					outcome.pooled.push(id);
 					outcome.send.extend(self.have(&[id], peers, Some(from)));
@@ -1121,12 +1850,35 @@ impl Sync {
 	/// the blocks that are wanted are asked for.
 	pub fn tick(
 		&mut self,
-		chain: &Chain,
+		chain: &mut Chain,
 		pool: &Pool,
 		peers: &[(SocketAddr, Cookie)],
 		now: u64,
 	) -> Outcome {
+		// The chain begins from outputs that have all come, once they
+		// are all kept: which may be now, with nothing having come.
 		let mut outcome = Outcome::default();
+		self.begin(chain, now, &mut outcome);
+		self.ticked(chain, pool, peers, now, &mut outcome);
+		self.kept(chain, &mut outcome);
+		outcome
+	}
+
+	/// What is to be done now that time has gone by, but for beginning
+	/// the chain and the keeping of the state.
+	fn ticked(
+		&mut self,
+		chain: &Chain,
+		pool: &Pool,
+		peers: &[(SocketAddr, Cookie)],
+		now: u64,
+		outcome: &mut Outcome,
+	) {
+		// Outputs that are in view are those of the chain as it was:
+		// they are let go when it has gone on.
+		if self.viewed != chain.best() {
+			self.views.clear();
+		}
 		self.told.retain(|peer, _| echo(peers, peer).is_some());
 		let due =
 			|told: Option<&u64>| told.is_none_or(|told| now.saturating_sub(*told) >= TELL_EVERY);
@@ -1163,7 +1915,7 @@ impl Sync {
 			seek.tries += 1;
 			match seek.tries > ASKS {
 				true => drop(self.seeks.remove(&peer)),
-				false => self.ask_headers(peers, peer, now, &mut outcome),
+				false => self.ask_headers(peers, peer, now, outcome),
 			}
 		}
 		// And parts.
@@ -1181,7 +1933,7 @@ impl Sync {
 					self.fetches.remove(&id);
 					self.unanswered(&id, now);
 				}
-				false => self.ask_parts(peers, &id, now, &mut outcome),
+				false => self.ask_parts(peers, &id, now, outcome),
 			}
 		}
 		// And transactions: one that does not come is asked for no
@@ -1198,12 +1950,13 @@ impl Sync {
 			fetch.tries += 1;
 			match fetch.tries > TRIES {
 				true => drop(self.loose.remove(&id)),
-				false => ask(&mut self.loose, peers, &id, now, &mut outcome),
+				false => ask(&mut self.loose, peers, &id, now, outcome),
 			}
 		}
-		// And the outputs that a node is to begin from: if they do not
-		// come, the peer has them no longer, its chain having gone on,
-		// and the node looks for another block to begin from.
+		// And the outputs that a node is to begin from. Roots that do
+		// not come are not to be had of that peer, and the node looks
+		// for a block to begin from again. A piece that does not come
+		// is asked for of another.
 		let asked: Vec<Digest> = self
 			.states
 			.iter()
@@ -1215,14 +1968,20 @@ impl Sync {
 				continue;
 			};
 			fetch.tries += 1;
-			match fetch.tries > TRIES {
-				true => self.quick_failed(now),
-				false => ask(&mut self.states, peers, &id, now, &mut outcome),
+			let piece = self.pieces.get(&id).copied();
+			match (fetch.tries > TRIES, piece) {
+				(false, _) => self.ask_state(peers, &id, now, outcome),
+				(true, Some(piece)) if piece != ROOTS => {
+					self.states.remove(&id);
+					self.pieces.remove(&id);
+					self.asking.remove(&piece);
+					self.piece_failed(now);
+				}
+				(true, _) => self.quick_failed(now),
 			}
 		}
-		self.pursue_loose(peers, now, &mut outcome);
-		self.pursue(chain, peers, now, &mut outcome);
-		outcome
+		self.pursue_loose(peers, now, outcome);
+		self.pursue(chain, peers, now, outcome);
 	}
 
 	/// The messages that tell each of `peers` of the last header of
@@ -1253,20 +2012,25 @@ impl Sync {
 #[cfg(test)]
 mod test {
 	use crate::chain::test::Stamped;
-	use crate::chain::{Block, COIN, Chain, Network, Proofs};
+	use crate::chain::{Block, COIN, Chain, Network, Piece, Proofs};
 	use crate::hash::{Digest, Domain, hash_in};
-	use crate::message::{Cookie, Message};
-	use crate::outputs::Outputs;
+	use crate::message::{Cookie, Message, ROOTS};
+	use crate::name::{self, Name, Op};
+	use crate::names::{self, Names};
+	use crate::outputs::{self, Outputs, Record, Under};
 	use crate::payment::{Input, Output, Transaction, commitment};
 	use crate::pool::{Pool, Unwanted};
 	use crate::signature::Secret;
 	use crate::sync::{
-		ASK_AGAIN, ASKS, FETCHES, Keep, LOOSE_FETCHES, LOOSE_MOST, Outcome, SPURN_FOR,
-		STATES_SERVED, Seek, Sync, TELL_EVERY, TRIES, state_id,
+		ASK_AGAIN, ASKS, Coming, FETCHES, Keep, LOOSE_FETCHES, LOOSE_MOST, NAMED, NAMES_A_PIECE,
+		Outcome, PIECE, Part, Parts, SPURN_FOR, STATES_SERVED, Seek, Sync, TELL_EVERY, TRIES,
+		VIEWS, cut, cut_by, named_bytes, named_from, named_nodes, named_top, piece_bytes,
+		piece_from, piece_id, piece_nodes, roots_bytes, roots_from, span, state_id, top_nodes,
 	};
 	use crate::target::{Schedule, Target};
+	use crate::tree::Tree;
 	use crate::work::Params;
-	use std::collections::VecDeque;
+	use std::collections::{BTreeMap, VecDeque};
 	use std::net::SocketAddr;
 	use std::sync::atomic::Ordering;
 	use std::sync::{Arc, OnceLock};
@@ -1311,6 +2075,8 @@ mod test {
 		Transaction {
 			inputs: Vec::new(),
 			outputs: vec![paid(1500 * COIN, memo)],
+			operations: Vec::new(),
+			..Transaction::default()
 		}
 	}
 
@@ -1335,16 +2101,98 @@ mod test {
 		Transaction {
 			inputs: spent.iter().enumerate().map(input).collect(),
 			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
+		}
+	}
+
+	/// What a node has kept of outputs that are coming to it, as a
+	/// store would have it.
+	#[derive(Clone, Default, PartialEq, Debug)]
+	struct Staged {
+		records: BTreeMap<u64, Record>,
+		nodes: BTreeMap<(usize, u64), Digest>,
+		named: BTreeMap<u128, name::Record>,
+		naming: BTreeMap<(usize, u128), Digest>,
+	}
+
+	impl Staged {
+		fn keep(&mut self, piece: &Piece) {
+			self.records.extend(piece.records.iter().copied());
+			let node = |((level, place), hash): &((u8, u64), Digest)| {
+				((usize::from(*level), *place), *hash)
+			};
+			self.nodes.extend(piece.nodes.iter().map(node));
+			self.named.extend(piece.named.iter().copied());
+			let part = |((level, place), hash): &((u8, u128), Digest)| {
+				((usize::from(*level), *place), *hash)
+			};
+			self.naming.extend(piece.naming.iter().map(part));
+		}
+
+		/// What is kept, as it is now: to be read as the outputs
+		/// and as the names.
+		fn under(&self) -> Coming {
+			let kept = Arc::new(self.clone());
+			(kept.clone(), kept)
+		}
+	}
+
+	impl names::Under for Staged {
+		fn record(&self, place: u128) -> Option<name::Record> {
+			self.named.get(&place).copied()
+		}
+
+		fn node(&self, level: usize, place: u128) -> Option<Digest> {
+			self.naming.get(&(level, place)).copied()
+		}
+
+		fn records(&self, from: u128, last: u128, visit: &mut dyn FnMut(u128, name::Record)) {
+			self.named
+				.range(from..=last)
+				.for_each(|(place, record)| visit(*place, *record));
+		}
+	}
+
+	impl Under for Staged {
+		fn record(&self, position: u64) -> Option<Record> {
+			self.records.get(&position).copied()
+		}
+
+		fn node(&self, level: usize, place: u64) -> Option<Digest> {
+			self.nodes.get(&(level, place)).copied()
+		}
+
+		fn records(&self, from: u64, until: u64, visit: &mut dyn FnMut(u64, Record)) {
+			self.records
+				.range(from..until)
+				.for_each(|(position, record)| visit(*position, *record));
+		}
+
+		fn nodes(&self, visit: &mut dyn FnMut((usize, u64), Digest)) {
+			self.nodes.iter().for_each(|(at, hash)| visit(*at, *hash));
+		}
+
+		fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool) {
+			let commitments = self.records.iter().filter(|(_, record)| record.amount == 0);
+			for (position, record) in commitments {
+				if !visit(*position, record.made) {
+					break;
+				}
+			}
 		}
 	}
 
 	/// A node: its chain, what it does about the chain's messages, and
-	/// all that it was told to keep.
+	/// all that it was told to keep. And what it has kept of outputs
+	/// that are coming, in how many pieces.
 	struct Node {
 		chain: Chain,
 		sync: Sync,
 		pool: Pool,
 		kept: Vec<Keep>,
+		staged: Staged,
+		pieces: u64,
 	}
 
 	/// Some nodes, each a peer of every other, and the messages that
@@ -1376,6 +2224,8 @@ mod test {
 				sync: Sync::new(),
 				pool: Pool::new(),
 				kept: Vec::new(),
+				staged: Staged::default(),
+				pieces: 0,
 			};
 			Self {
 				nodes: (0..nodes).map(node).collect(),
@@ -1409,7 +2259,25 @@ mod test {
 					self.sent.push_back((at, node_of(&to), read));
 				}
 			}
-			self.nodes[at].kept.extend(outcome.keep);
+			// What is to be kept of outputs that are coming is kept,
+			// and the node is told of it as it is when a store has
+			// written it.
+			let node = &mut self.nodes[at];
+			let was = node.pieces;
+			for keep in &outcome.keep {
+				match keep {
+					Keep::Piece(piece) => {
+						node.staged.keep(piece);
+						node.pieces += 1;
+					}
+					Keep::Unstage => node.staged = Staged::default(),
+					_ => {}
+				}
+			}
+			if node.pieces > was {
+				node.sync.staged(node.staged.under(), node.pieces);
+			}
+			node.kept.extend(outcome.keep);
 			if outcome.moved {
 				self.settle_pool(at);
 				self.announce(at);
@@ -1420,8 +2288,10 @@ mod test {
 		/// another last block.
 		fn settle_pool(&mut self, at: usize) {
 			let node = &mut self.nodes[at];
-			node.pool
-				.settle(node.chain.outputs(), node.chain.height() + 1);
+			node.pool.settle(
+				(node.chain.outputs(), node.chain.names()),
+				node.chain.height() + 1,
+			);
 		}
 
 		/// The node `at` is given `transaction` by whoever made it:
@@ -1430,9 +2300,11 @@ mod test {
 		fn submit(&mut self, at: usize, transaction: Transaction) -> Result<Digest, Unwanted> {
 			let peers = self.peers(at);
 			let node = &mut self.nodes[at];
-			let id = node
-				.pool
-				.take(transaction, node.chain.outputs(), node.chain.height() + 1)?;
+			let id = node.pool.take(
+				transaction,
+				(node.chain.outputs(), node.chain.names()),
+				node.chain.height() + 1,
+			)?;
 			let send = node.sync.have(&[id], &peers, None);
 			let outcome = Outcome {
 				send,
@@ -1481,9 +2353,23 @@ mod test {
 			for at in 0..self.nodes.len() {
 				let peers = self.peers(at);
 				let node = &mut self.nodes[at];
-				let outcome = node.sync.tick(&node.chain, &node.pool, &peers, self.now);
+				let outcome = node
+					.sync
+					.tick(&mut node.chain, &node.pool, &peers, self.now);
 				self.act(at, outcome);
 			}
+		}
+
+		/// The node `at` does what it does as time goes by, with none
+		/// having gone by: as it does when what it was to keep is
+		/// kept.
+		fn wake(&mut self, at: usize) {
+			let peers = self.peers(at);
+			let node = &mut self.nodes[at];
+			let outcome = node
+				.sync
+				.tick(&mut node.chain, &node.pool, &peers, self.now);
+			self.act(at, outcome);
 		}
 
 		/// Lets the nodes go on, for `seconds` at the most, until they
@@ -1507,6 +2393,8 @@ mod test {
 			let block = mined(chain, transactions);
 			let id = chain.take_header(&block.header, NOW / 1000).unwrap();
 			assert_eq!(chain.take_body(&id, block.body), Ok(true));
+			// The state is whoever keeps it's to keep: here, no one.
+			chain.changes();
 			id
 		}
 	}
@@ -1538,8 +2426,9 @@ mod test {
 			(10, theirs.chain.best())
 		);
 		assert_eq!(ours.chain.outputs().root(), theirs.chain.outputs().root());
-		// It was told to keep each header and each block's
-		// transactions, and the first node nothing.
+		// It was told to keep each header, each block's transactions,
+		// and what each block did to the state, after the block: and
+		// the first node nothing.
 		let headers = ours
 			.kept
 			.iter()
@@ -1550,7 +2439,25 @@ mod test {
 			.iter()
 			.filter(|keep| matches!(keep, Keep::Body(..)))
 			.count();
-		assert_eq!((headers, bodies, ours.kept.len()), (10, 10, 20));
+		assert_eq!((headers, bodies, ours.kept.len()), (10, 10, 30));
+		let states: Vec<(usize, u32)> = ours
+			.kept
+			.iter()
+			.enumerate()
+			.filter_map(|(at, keep)| match keep {
+				Keep::State(change) => Some((at, change.height)),
+				_ => None,
+			})
+			.collect();
+		assert_eq!(
+			states.iter().map(|(_, height)| *height).collect::<Vec<_>>(),
+			(1..=10).collect::<Vec<_>>()
+		);
+		for (at, height) in &states {
+			let id = ours.chain.at(*height).unwrap();
+			let block = |keep: &Keep| matches!(keep, Keep::Body(of, _) if *of == id);
+			assert!(ours.kept[..*at].iter().any(block), "block {}", height);
+		}
 		assert!(theirs.kept.is_empty());
 		// Nothing is being asked for any longer.
 		assert!(ours.sync.seeks.is_empty() && ours.sync.fetches.is_empty());
@@ -1564,7 +2471,7 @@ mod test {
 		assert_eq!(net.nodes[1].chain.best(), id);
 		// And the node that took it tells its peers in its turn: which
 		// know it already.
-		assert_eq!(net.nodes[1].kept.len(), 22);
+		assert_eq!(net.nodes[1].kept.len(), 33);
 		assert!(net.nodes[0].kept.is_empty());
 	}
 
@@ -1626,10 +2533,7 @@ mod test {
 			let id = net.grow(0, vec![reward(memo)]);
 			let (header, body) = {
 				let chain = &net.nodes[0].chain;
-				(
-					*chain.header(&id).unwrap(),
-					chain.body(&id).unwrap().to_vec(),
-				)
+				(*chain.header(&id).unwrap(), chain.body(&id).unwrap())
 			};
 			let chain = &mut net.nodes[1].chain;
 			chain.take_header(&header, NOW / 1000).unwrap();
@@ -1691,7 +2595,7 @@ mod test {
 			0,
 			vec![spending(&(0..14).collect::<Vec<u64>>()), reward(15)],
 		);
-		let bytes = crate::body::pack(net.nodes[0].chain.body(&id).unwrap(), &[]);
+		let bytes = crate::body::pack(&net.nodes[0].chain.body(&id).unwrap(), &[]);
 		assert!(bytes.len() > 32 * 1024);
 		net.announce(0);
 		assert!(net.settle(3));
@@ -2087,7 +2991,7 @@ mod test {
 			net.now += ASK_AGAIN;
 			let peers = net.peers(1);
 			let node = &mut net.nodes[1];
-			let outcome = node.sync.tick(&node.chain, &node.pool, &peers, net.now);
+			let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
 			asked += outcome
 				.send
 				.iter()
@@ -2252,7 +3156,7 @@ mod test {
 			net.now += ASK_AGAIN;
 			let peers = net.peers(1);
 			let node = &mut net.nodes[1];
-			let outcome = node.sync.tick(&node.chain, &node.pool, &peers, net.now);
+			let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
 			asked += outcome
 				.send
 				.iter()
@@ -2279,7 +3183,7 @@ mod test {
 			net.now += ASK_AGAIN;
 			let peers = net.peers(1);
 			let node = &mut net.nodes[1];
-			node.sync.tick(&node.chain, &node.pool, &peers, net.now);
+			node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
 		}
 		assert!(net.nodes[1].sync.spurned.contains_key(&first));
 		assert!(net.nodes[1].sync.fetches.is_empty());
@@ -2287,7 +3191,7 @@ mod test {
 		net.now += SPURN_FOR;
 		let peers = net.peers(1);
 		let node = &mut net.nodes[1];
-		let outcome = node.sync.tick(&node.chain, &node.pool, &peers, net.now);
+		let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
 		assert!(node.sync.spurned.is_empty());
 		assert!(node.sync.fetches.contains_key(&first));
 		assert!(
@@ -2299,7 +3203,7 @@ mod test {
 		node.sync.fetches.clear();
 		// With no peer at all, nothing is asked for.
 		let node = &mut net.nodes[1];
-		let outcome = node.sync.tick(&node.chain, &node.pool, &[], net.now);
+		let outcome = node.sync.tick(&mut node.chain, &node.pool, &[], net.now);
 		assert_eq!(outcome, Outcome::default());
 	}
 
@@ -2309,8 +3213,17 @@ mod test {
 	/// the first's proofs, and who checks the second's, which takes
 	/// them or does not.
 	fn proven(blocks: u8, takes: bool) -> (Net, Arc<Stamped>, Arc<Stamped>) {
+		proven_among(2, blocks, takes)
+	}
+
+	/// The same, among `nodes` nodes: those after the second take the
+	/// proofs, and apply every block.
+	fn proven_among(nodes: usize, blocks: u8, takes: bool) -> (Net, Arc<Stamped>, Arc<Stamped>) {
 		let (makes, checks) = (Stamped::new(true), Stamped::new(takes));
-		let mut net = Net::new(2);
+		let mut net = Net::new(nodes);
+		for node in &mut net.nodes {
+			node.chain = Chain::new(network()).proven_by(Stamped::new(true));
+		}
 		net.nodes[0].chain = Chain::new(network()).proven_by(makes.clone());
 		net.nodes[1].chain = Chain::new(network()).proven_by(checks.clone());
 		(net.nodes[1].sync.point, net.nodes[1].sync.behind) = (2, 4);
@@ -2323,26 +3236,155 @@ mod test {
 	/// The node `at` of `net` makes a block, with its proof, and takes
 	/// it: its id.
 	fn grow_proven(net: &mut Net, at: usize, makes: &Stamped, memo: u8) -> Digest {
+		grow_proven_of(net, at, makes, vec![reward(memo)])
+	}
+
+	/// The same, with a block of `transactions`.
+	fn grow_proven_of(
+		net: &mut Net,
+		at: usize,
+		makes: &Stamped,
+		transactions: Vec<Transaction>,
+	) -> Digest {
 		let chain = &mut net.nodes[at].chain;
-		let block = mined(chain, vec![reward(memo)]);
+		let block = mined(chain, transactions);
 		let id = chain.take_header(&block.header, NOW / 1000).unwrap();
 		let before = *chain.header(&block.header.before).unwrap();
-		let proof = makes.make(chain.outputs(), &before, &block.body, None);
+		let proof = makes.make(chain.outputs(), chain.names(), &before, &block.body, None);
 		assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
+		chain.changes();
 		id
 	}
 
-	fn bases(node: &Node) -> Vec<&Keep> {
-		let base = |keep: &&Keep| matches!(keep, Keep::Base(..));
-		node.kept.iter().filter(base).collect()
+	/// The blocks that `node` was told to keep the state as begun
+	/// anew from: each time as what was kept of it piece by piece,
+	/// with nothing of it told again.
+	fn bases(node: &Node) -> Vec<Digest> {
+		let base = |keep: &Keep| match keep {
+			Keep::State(change) if change.anew => {
+				assert!(change.staged && change.records.is_empty() && change.nodes.is_empty());
+				Some(change.to)
+			}
+			_ => None,
+		};
+		node.kept.iter().filter_map(base).collect()
 	}
 
-	/// What the node `at` of `net` is to keep, to have begun from its
-	/// block at the height `height`.
-	fn base_at(net: &Net, at: usize, height: u32) -> Keep {
-		let chain = &net.nodes[at].chain;
-		let id = chain.at(height).unwrap();
-		Keep::Base(id, chain.snapshot_at(&id).unwrap())
+	/// The block of the node `at` of `net` at the height `height`.
+	fn base_at(net: &Net, at: usize, height: u32) -> Digest {
+		net.nodes[at].chain.at(height).unwrap()
+	}
+
+	#[test]
+	fn sync_pieces() {
+		// Outputs of three pieces: the first with some spent, the
+		// second with all spent, the third begun. From the roots
+		// alone, the root of the tree: and from each piece alone, its
+		// root.
+		let record = |position: u64| Record {
+			commitment: [position as u8; 32],
+			memo: [(position >> 8) as u8; 20],
+			amount: position + 1,
+			made: 3,
+		};
+		let spent = |position: &u64| position % 7 == 3 || (1024..2048).contains(position);
+		let next = 2060;
+		let records: Vec<(u64, Record)> = (0..next)
+			.filter(|position| !spent(position))
+			.map(|position| (position, record(position)))
+			.collect();
+		let mut tree = Tree::new(outputs::HEIGHT, Domain::Outputs);
+		for (position, record) in &records {
+			tree.put(u128::from(*position), record.leaf());
+		}
+		let empty = Tree::new(PIECE, Domain::Outputs).root();
+		let root = |piece: u128| tree.kept_at(PIECE, piece).unwrap_or(empty);
+		let roots: Vec<Digest> = (0..3).map(root).collect();
+		assert!(roots[0] != empty && roots[1] == empty && roots[2] != empty);
+		assert_eq!(
+			roots_from(&roots_bytes(next, &roots, &[])),
+			Some((next, roots.clone(), Vec::new()))
+		);
+		let (top, above) = top_nodes(&roots);
+		assert_eq!(top, tree.root());
+		// Kept as they come, they are the tree, each hash of it and
+		// no other: and outputs over what was kept are those outputs.
+		let mut staged = Staged::default();
+		staged.keep(&Piece {
+			nodes: above,
+			..Piece::default()
+		});
+		for piece in 0..3 {
+			let first = u64::from(piece) << PIECE;
+			let within = |(position, _): &&(u64, Record)| (first..first + 1024).contains(position);
+			let own: Vec<(u64, Record)> = records.iter().filter(within).copied().collect();
+			let bytes = piece_bytes(piece, &own);
+			assert_eq!(bytes.len(), 2 + 66 * own.len());
+			assert_eq!(piece_from(piece, &bytes), Some(own.clone()));
+			let (root, nodes) = piece_nodes(piece, &own);
+			assert_eq!(root, roots[piece as usize]);
+			staged.keep(&Piece {
+				records: own,
+				nodes,
+				..Piece::default()
+			});
+			// A piece that is short of an output, or has one that is
+			// other than it was, is of another root.
+			if let Some((_, rest)) = piece_from(piece, &bytes).unwrap().split_first() {
+				assert_ne!(piece_nodes(piece, rest).0, root);
+			}
+		}
+		let narrow =
+			|((level, place), hash): ((usize, u128), Digest)| ((level, place as u64), hash);
+		let whole: BTreeMap<(usize, u64), Digest> = tree.parts().map(narrow).collect();
+		assert_eq!(staged.nodes, whole);
+		assert_eq!(staged.records.len(), records.len());
+		let over = Outputs::over(next, Arc::new(staged));
+		assert_eq!(
+			(over.root(), over.records()),
+			(tree.root(), records.clone())
+		);
+		for position in [0, 3, 1023, 1500, 2059] {
+			assert_eq!(over.beside(position), tree.beside(u128::from(position)));
+			assert_eq!(
+				over.record(position),
+				Some(record(position)).filter(|_| !spent(&position))
+			);
+		}
+
+		// No outputs: no piece, and the root of a tree with no leaf.
+		let none = Some((0, Vec::new(), Vec::new()));
+		assert_eq!(roots_from(&roots_bytes(0, &[], &[])), none);
+		assert_eq!(top_nodes(&[]), (Outputs::new().root(), Vec::new()));
+		// Roots that are not one for each piece up to the next
+		// position are none: nor is a next position that a tree has
+		// no place for.
+		let bytes = roots_bytes(next, &roots, &[]);
+		assert_eq!(roots_from(&bytes[..bytes.len() - 1]), None);
+		assert_eq!(roots_from(&roots_bytes(next, &roots[..2], &[])), None);
+		assert_eq!(roots_from(&roots_bytes(2048, &roots, &[])), None);
+		assert_eq!(roots_from(&roots_bytes(1 << 42, &[], &[])), None);
+		assert_eq!(roots_from(&[0; 7]), None);
+		// And a piece: its outputs each after the one before, each
+		// within the piece, and as many as it says.
+		let some = [(2048, record(1)), (2050, record(2))];
+		let bytes = piece_bytes(2, &some);
+		assert_eq!(piece_from(2, &bytes), Some(some.to_vec()));
+		assert_eq!(piece_from(2, &bytes[..bytes.len() - 1]), None);
+		assert_eq!(piece_from(2, &[bytes.as_slice(), &[0]].concat()), None);
+		let mut again = bytes.clone();
+		again[68..70].copy_from_slice(&[0, 0]);
+		assert_eq!(piece_from(2, &again), None);
+		again[68..70].copy_from_slice(&1024u16.to_le_bytes());
+		assert_eq!(piece_from(2, &again), None);
+		again[68..70].copy_from_slice(&1023u16.to_le_bytes());
+		assert_eq!(piece_from(2, &again).unwrap()[1].0, 2048 + 1023);
+		assert_eq!(piece_from(2, &[]), None);
+		assert_eq!(piece_from(2, &[0, 0]), Some(Vec::new()));
+		// What each is known by as it comes is its own.
+		assert_ne!(piece_id(&[1; 32], 0), state_id(&[1; 32]));
+		assert_ne!(piece_id(&[1; 32], 0), piece_id(&[1; 32], 1));
+		assert_ne!(piece_id(&[1; 32], 0), piece_id(&[2; 32], 0));
 	}
 
 	#[test]
@@ -2360,16 +3402,16 @@ mod test {
 		assert_eq!((ours.chain.begun(), theirs.chain.begun()), (7, 0));
 		assert_eq!(ours.chain.outputs().root(), theirs.chain.outputs().root());
 		assert_eq!(checks.checks.load(Ordering::Relaxed), 3);
-		// Three blocks were asked for, and the outputs: and are to be
-		// kept, with all the headers.
-		let asked = |net: &Net| {
-			net.names
-				.iter()
-				.filter(|name| **name == "GET_PARTS")
-				.count()
-		};
-		assert_eq!(asked(&net), 4);
-		assert_eq!(bases(ours), [&base_at(&net, 0, 7)]);
+		// Three blocks were asked for, and the outputs: their roots,
+		// and the one piece that they are. And are to be kept, with
+		// all the headers: the outputs as they came, and none of them
+		// with the state as it is told of after.
+		assert_eq!((sent(&net, "GET_PARTS"), sent(&net, "GET_STATE")), (3, 2));
+		assert_eq!(bases(ours), [base_at(&net, 0, 7)]);
+		assert_eq!((ours.pieces, ours.staged.records.len()), (2, 7));
+		// In mind are the two outputs of the blocks that it applied,
+		// with the hashes over them: and none of the seven that came.
+		assert_eq!(ours.chain.in_mind().0, 2 + 42 + 4);
 		let kept = |keep: &&Keep| matches!(keep, Keep::Body(..));
 		assert_eq!(ours.kept.iter().filter(kept).count(), 3);
 		let kept = |keep: &&Keep| matches!(keep, Keep::Header(..));
@@ -2377,7 +3419,7 @@ mod test {
 		for height in 0..=9 {
 			assert_eq!(ours.chain.at(height), theirs.chain.at(height));
 		}
-		let has = |height: u32| ours.chain.body(&ours.chain.at(height).unwrap()).is_some();
+		let has = |height: u32| ours.chain.has(&ours.chain.at(height).unwrap());
 		assert!(!has(6) && has(7) && has(8) && has(9));
 		assert!(ours.sync.states.is_empty() && ours.sync.quick_to.is_none());
 		// It goes on as any node does: and begins from nothing again.
@@ -2388,7 +3430,7 @@ mod test {
 		assert_eq!((ours.chain.height(), ours.chain.base()), (10, 7));
 		assert_eq!((ours.chain.best(), bases(ours).len()), (next, 1));
 		assert!(ours.sync.quick_to.is_none());
-		assert_eq!(asked(&net), 5);
+		assert_eq!((sent(&net, "GET_PARTS"), sent(&net, "GET_STATE")), (4, 2));
 
 		// A chain that it is not far behind is applied, each block:
 		// four blocks are not more than four.
@@ -2406,10 +3448,10 @@ mod test {
 			grow_proven(&mut net, 0, &makes, memo);
 		}
 		net.announce(0);
-		assert!(net.settle(3));
+		assert!(net.settle(4));
 		let ours = &net.nodes[1];
 		assert_eq!((ours.chain.height(), ours.chain.base()), (16, 14));
-		assert_eq!(bases(ours), [&base_at(&net, 0, 14)]);
+		assert_eq!(bases(ours), [base_at(&net, 0, 14)]);
 		assert!(checks.checks.load(Ordering::Relaxed) < 16);
 		// Five are more than four.
 		let (mut net, ..) = proven(5, true);
@@ -2433,6 +3475,392 @@ mod test {
 			assert_eq!((ours.chain.height(), ours.chain.base()), (9, 0));
 			assert!(bases(ours).is_empty());
 		}
+	}
+
+	#[test]
+	fn sync_begins_pieces() {
+		// Outputs of more than one piece, of which one is more than
+		// one message asks for: the node asks for each, some parts at
+		// a time, holds each to its root, and begins from them all.
+		let (mut net, makes, _) = proven(0, true);
+		let many = 1030;
+		let mut outputs: Vec<Output> = (0..many).map(|at| paid(1, at as u8)).collect();
+		outputs[0].amount = 1500 * COIN - (many - 1);
+		let first = Transaction {
+			inputs: Vec::new(),
+			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
+		};
+		grow_proven_of(&mut net, 0, &makes, vec![first]);
+		for memo in 2..=7 {
+			grow_proven(&mut net, 0, &makes, memo);
+		}
+		net.announce(0);
+		assert!(net.settle(4));
+		let (ours, theirs) = (&net.nodes[1], &net.nodes[0]);
+		assert_eq!((ours.chain.height(), ours.chain.base()), (7, 5));
+		assert_eq!(ours.chain.outputs().root(), theirs.chain.outputs().root());
+		assert_eq!(bases(ours), [base_at(&net, 0, 5)]);
+		// The roots, the first piece in five askings of sixteen parts,
+		// and the second in one: kept as the top of the tree and the
+		// two pieces.
+		assert_eq!(sent(&net, "GET_STATE"), 1 + 5 + 1);
+		assert_eq!((ours.pieces, ours.staged.records.len()), (3, 1034));
+		let (view, _) = theirs.chain.view_at(&base_at(&net, 0, 5)).unwrap();
+		let all: BTreeMap<(usize, u64), Digest> = view.nodes().into_iter().collect();
+		assert_eq!(ours.staged.nodes, all);
+		// Of all that, the node has in mind what the two blocks that
+		// it applied did.
+		assert!(ours.chain.in_mind().0 < 2 * 44);
+		for position in [0, 500, 1023, 1024, 1035] {
+			let (had, have) = (ours.chain.outputs(), theirs.chain.outputs());
+			assert_eq!(had.record(position), have.record(position));
+			assert_eq!(had.beside(position), have.beside(position));
+		}
+	}
+
+	/// A name's record, for the tests: of the owner `owner`.
+	fn named(name: &str, owner: [u8; 32]) -> name::Record {
+		name::Record {
+			name: Name::new(name).unwrap(),
+			owner,
+			value: [3; 32],
+			memo: [4; 32],
+		}
+	}
+
+	#[test]
+	fn sync_named() {
+		// The names, as they are given to a node that begins from a
+		// proof: by parts of their tree, each with few enough names
+		// under it, and the names under each part as a piece.
+		let mut names = Names::new();
+		for at in 0..40 {
+			names.put(named(&format!("name_{}", at), [at; 32]));
+		}
+		let all = names.range(0, u128::MAX);
+		let places: Vec<u128> = all.iter().map(|(place, _)| *place).collect();
+		// With four names to a part at the most: every name is under
+		// one part, each part has one to four, and the part above it
+		// has more.
+		let parts = cut_by(&places, 4);
+		let under = |part: Part| {
+			let (first, last) = span(part);
+			names.range(first, last)
+		};
+		let mut hashed: Parts = Vec::new();
+		for part in &parts {
+			assert!((1..=4).contains(&under(*part).len()));
+			assert!(under((part.0 + 1, part.1 >> 1)).len() > 4);
+			let hash = names.node(usize::from(part.0), part.1).unwrap();
+			hashed.push((*part, hash));
+		}
+		let within: usize = parts.iter().map(|part| under(*part).len()).sum();
+		assert_eq!(within, 40);
+		assert!(parts.len() > 10 && parts.iter().any(|part| part.0 != parts[0].0));
+		// As the roots have them: and the root of the whole tree is
+		// made from them.
+		let bytes = roots_bytes(0, &[], &hashed);
+		assert_eq!(bytes.len(), 8 + 49 * hashed.len());
+		assert_eq!(roots_from(&bytes), Some((0, Vec::new(), hashed.clone())));
+		let (root, above) = named_top(&hashed);
+		assert_eq!(root, names.root());
+		// Kept as they come, the pieces are the tree, each hash of it
+		// and no other: and names over what was kept are those names.
+		let mut staged = Staged::default();
+		staged.keep(&Piece {
+			naming: above,
+			..Piece::default()
+		});
+		for (part, hash) in &hashed {
+			let own = under(*part);
+			let bytes = named_bytes(&own);
+			assert_eq!(bytes.len(), 2 + 128 * own.len());
+			assert_eq!(named_from(*part, &bytes), Some(own.clone()));
+			let (made, naming) = named_nodes(*part, &own);
+			assert_eq!(made, *hash);
+			// Short of a name, a piece is of another hash: and it is
+			// no piece of a part that its names are not under.
+			assert_ne!(named_nodes(*part, &own[1..]).0, *hash);
+			let other = (part.0, part.1 ^ 1);
+			assert_eq!(named_from(other, &bytes), None);
+			staged.keep(&Piece {
+				named: own,
+				naming,
+				..Piece::default()
+			});
+		}
+		let whole: BTreeMap<(usize, u128), Digest> = (names.minded().1.into_iter())
+			.filter_map(|(at, hash)| Some((at, hash?)))
+			.collect();
+		assert_eq!(staged.naming, whole);
+		assert_eq!(staged.named.len(), 40);
+		let over = Names::over(Arc::new(staged));
+		assert_eq!((over.root(), over.in_mind()), (names.root(), 0));
+		assert_eq!(over.range(0, u128::MAX), all);
+		for (place, record) in &all {
+			assert_eq!(over.at(*place), Some(*record));
+			assert_eq!(over.beside(*place), names.beside(*place));
+		}
+
+		// Few names are one part, which is the whole tree: and its
+		// piece is all of them.
+		assert_eq!(cut(&places), [(128, 0)]);
+		let whole = [((128, 0), names.root())];
+		assert_eq!(named_top(&whole), (names.root(), whole.to_vec()));
+		assert_eq!(named_nodes((128, 0), &all).0, names.root());
+		// No names: no part, and the root of a tree with no leaf.
+		assert_eq!(cut(&[]), []);
+		assert_eq!(named_top(&[]), (Names::new().root(), Vec::new()));
+		// One name more than a piece has, all with the same bits
+		// first: the tree is parted where they part.
+		let dense: Vec<u128> = (0..=NAMES_A_PIECE as u128).collect();
+		assert_eq!(cut(&dense), [(8, 0), (8, 1)]);
+		assert_eq!(span((8, 1)), (256, 511));
+		let high: Vec<u128> = dense.iter().map(|at| u128::MAX - 256 + at).collect();
+		let last = u128::MAX >> 8;
+		assert_eq!(cut(&high), [(8, last - 1), (8, last)]);
+		// Down to the leaves, where two names are side by side.
+		assert_eq!(cut_by(&[4, 5, 1 << 127], 1), [(0, 4), (0, 5), (127, 1)]);
+		assert_eq!(span((0, 7)), (7, 7));
+		assert_eq!(span((128, 0)), (0, u128::MAX));
+
+		// Roots whose parts are not parts of the tree, each wholly
+		// after the one before and not empty, are none.
+		let (first, second) = (hashed[0], hashed[1]);
+		let roots = |parts: &[(Part, Digest)]| roots_from(&roots_bytes(0, &[], parts));
+		assert!(roots(&[first, second]).is_some());
+		assert_eq!(roots(&[second, first]), None);
+		assert_eq!(roots(&[first, first]), None);
+		// A part that is under another.
+		let (level, place) = first.0;
+		assert_eq!(roots(&[((level + 1, place >> 1), [7; 32]), first]), None);
+		assert_eq!(roots(&[first, ((level + 1, place >> 1), [7; 32])]), None);
+		// A level that the tree has not, and a place that the level
+		// has not.
+		assert_eq!(roots(&[((129, 0), [7; 32])]), None);
+		assert_eq!(roots(&[((128, 1), [7; 32])]), None);
+		assert_eq!(roots(&[((127, 2), [7; 32])]), None);
+		assert!(roots(&[((127, 1), [7; 32])]).is_some());
+		assert!(roots(&[((0, u128::MAX), [7; 32])]).is_some());
+		// An empty part, which the roots do not give.
+		assert_eq!(roots(&[((0, 5), [0; 32])]), None);
+		let empty = Names::new().root();
+		assert_eq!(roots(&[((128, 0), empty)]), None);
+		let bytes = roots_bytes(0, &[], &[first]);
+		assert_eq!(roots_from(&bytes[..bytes.len() - 1]), None);
+		// And a piece: its names each after the one before, at least
+		// one, no more than a piece has, and as many as it says.
+		let some = &all[..3];
+		let bytes = named_bytes(some);
+		assert_eq!(named_from((128, 0), &bytes), Some(some.to_vec()));
+		assert_eq!(named_from((128, 0), &bytes[..bytes.len() - 1]), None);
+		assert_eq!(named_from((128, 0), &named_bytes(&[])), None);
+		assert_eq!(
+			named_from((128, 0), &named_bytes(&[some[1], some[0]])),
+			None
+		);
+		assert_eq!(
+			named_from((128, 0), &named_bytes(&[some[0], some[0]])),
+			None
+		);
+		let mut many = vec![0; 2 + 128 * (NAMES_A_PIECE + 1)];
+		many[..2].copy_from_slice(&(NAMES_A_PIECE as u16 + 1).to_le_bytes());
+		assert_eq!(named_from((128, 0), &many), None);
+		// Bytes that are no name.
+		let mut wrong = bytes.clone();
+		wrong[2] = b'A';
+		assert_eq!(named_from((128, 0), &wrong), None);
+	}
+
+	#[test]
+	fn sync_begins_named() {
+		// A node that begins from a proof is given the names with the
+		// outputs: as they were after the block that it begins from,
+		// held to what that block's header states. What the blocks
+		// after it do to the names, the node does.
+		let (mut net, makes, _) = proven(0, true);
+		let owner = key().public();
+		let records = ["alice", "bob", "carol"].map(|name| named(name, owner.hash()));
+		let with = |operations: Vec<Op>, memo: u8| Transaction {
+			operations,
+			..reward(memo)
+		};
+		// A commitment a block, each the second output of its block:
+		// and all three revealed in the fourth.
+		for (at, record) in records.iter().enumerate() {
+			let commit = Op::Commit {
+				commit: record.commit(&[at as u8; 32]),
+				memo: [0; 20],
+			};
+			grow_proven_of(&mut net, 0, &makes, vec![with(vec![commit], at as u8)]);
+		}
+		let reveal = |(at, record): (usize, &name::Record)| Op::Reveal {
+			record: *record,
+			salt: [at as u8; 32],
+			position: 2 * at as u64 + 1,
+		};
+		let reveals: Vec<Op> = records.iter().enumerate().map(reveal).collect();
+		grow_proven_of(&mut net, 0, &makes, vec![with(reveals, 4)]);
+		for memo in 5..=6 {
+			grow_proven(&mut net, 0, &makes, memo);
+		}
+		// After the block that the node is to begin from, one of the
+		// names is handed on.
+		let later = named("alice", [9; 32]);
+		let update = Op::Update {
+			record: later,
+			key: owner,
+			signature: key().sign(0, &later.to_sign()),
+		};
+		grow_proven_of(&mut net, 0, &makes, vec![with(vec![update], 7)]);
+		grow_proven(&mut net, 0, &makes, 8);
+		net.announce(0);
+		assert!(net.settle(4));
+		let (ours, theirs) = (&net.nodes[1], &net.nodes[0]);
+		assert_eq!((ours.chain.height(), ours.chain.base()), (8, 6));
+		assert_eq!(bases(ours), [base_at(&net, 0, 6)]);
+		assert_eq!(ours.chain.names().root(), theirs.chain.names().root());
+		assert_eq!(ours.chain.outputs().root(), theirs.chain.outputs().root());
+		// The roots, the one piece of the outputs, and the one piece
+		// of the names: kept as the tops of the two trees, and the
+		// two pieces.
+		assert_eq!(sent(&net, "GET_STATE"), 3);
+		assert_eq!((ours.pieces, ours.staged.named.len()), (3, 3));
+		// What was kept is the names as they were after that block,
+		// with every hash of their tree: before the name was handed
+		// on.
+		let (_, view) = theirs.chain.view_at(&base_at(&net, 0, 6)).unwrap();
+		assert_eq!(view.record(&later.name), Some(records[0]));
+		let kept: Vec<(u128, name::Record)> = (ours.staged.named.iter())
+			.map(|(place, record)| (*place, *record))
+			.collect();
+		assert_eq!(kept, view.range(0, u128::MAX));
+		let whole: BTreeMap<(usize, u128), Digest> = (view.minded().1.into_iter())
+			.filter_map(|(at, hash)| Some((at, hash?)))
+			.collect();
+		assert_eq!(ours.staged.naming, whole);
+		// And the names are as the chain's are: of which the node has
+		// in mind what the blocks that it applied did.
+		for record in [later, records[1], records[2]] {
+			let (had, have) = (ours.chain.names(), theirs.chain.names());
+			assert_eq!(had.record(&record.name), Some(record));
+			let place = record.name.place();
+			assert_eq!(had.beside(place), have.beside(place));
+		}
+		assert_eq!(
+			ours.chain.names().minded().0,
+			[(later.name.place(), Some(later))]
+		);
+		assert!(ours.chain.in_mind().0 < 2 * 44 + 130);
+	}
+
+	/// A chain of six blocks with their proofs, among `nodes` nodes,
+	/// in which a name is committed to and then revealed: with its
+	/// record.
+	fn proven_named(nodes: usize) -> (Net, name::Record) {
+		let (mut net, makes, _) = proven_among(nodes, 0, true);
+		let record = named("alice", [1; 32]);
+		let commit = Op::Commit {
+			commit: record.commit(&[0; 32]),
+			memo: [0; 20],
+		};
+		let reveal = Op::Reveal {
+			record,
+			salt: [0; 32],
+			position: 1,
+		};
+		for (memo, operation) in [(1, commit), (2, reveal)] {
+			let with = Transaction {
+				operations: vec![operation],
+				..reward(memo)
+			};
+			grow_proven_of(&mut net, 0, &makes, vec![with]);
+		}
+		for memo in 3..=6 {
+			grow_proven(&mut net, 0, &makes, memo);
+		}
+		(net, record)
+	}
+
+	#[test]
+	fn sync_named_not() {
+		// Names that are not what the block's header states are not
+		// begun from. What a node gives of them, first: the one part,
+		// which is the whole tree, and the one name.
+		let state = |block: Digest, piece: u32| Message::GetState {
+			echo: [0; 16],
+			block,
+			piece,
+			from: 0,
+			count: 16,
+		};
+		let given = |net: &mut Net, piece: u32| {
+			let target = net.nodes[0].chain.at(4).unwrap();
+			match &answered(net, 0, 1, state(target, piece))[..] {
+				[] => None,
+				[Message::Part { bytes, .. }] => Some(bytes.clone()),
+				_ => panic!("not one part"),
+			}
+		};
+		let hash = |bytes: &Vec<u8>| hash_in(Domain::Parts, &[bytes]);
+		let (mut net, record) = proven_named(2);
+		let target = net.nodes[0].chain.at(4).unwrap();
+		let (next, roots, parts) = roots_from(&given(&mut net, ROOTS).unwrap()).unwrap();
+		let names = net.nodes[0].chain.names().root();
+		assert_eq!(parts, [((128, 0), names)]);
+		let place = record.name.place();
+		let piece = given(&mut net, NAMED).unwrap();
+		assert_eq!(named_from((128, 0), &piece), Some(vec![(place, record)]));
+		assert_eq!(given(&mut net, NAMED | 1), None);
+
+		// A peer that gives roots whose part of the names is of
+		// another tree: the node begins from nothing of them, keeps
+		// nothing, and comes to apply every block.
+		let bytes = roots_bytes(next, &roots, &[((128, 0), [7; 32])]);
+		let served = (state_id(&target), hash(&bytes), bytes);
+		net.nodes[0].sync.state_served.push_front(served);
+		net.announce(0);
+		assert!(net.settle(3));
+		let ours = &net.nodes[1];
+		assert_eq!((ours.chain.height(), ours.chain.base()), (6, 0));
+		assert!(bases(ours).is_empty() && ours.pieces == 0);
+		assert_eq!(ours.chain.names().record(&record.name), Some(record));
+
+		// A peer that gives the roots, and names that are not those
+		// of their part: another record, or bytes that are no piece.
+		// The node asks again, and with no other peer to ask, comes
+		// to apply every block. What it kept meanwhile is kept no
+		// longer.
+		let other = named("alice", [2; 32]);
+		for bytes in [named_bytes(&[(place, other)]), vec![1; 2000]] {
+			let (mut net, _) = proven_named(2);
+			let served = (piece_id(&target, NAMED), hash(&bytes), bytes);
+			net.nodes[0].sync.state_served.push_front(served);
+			net.announce(0);
+			assert!(net.settle(3));
+			let ours = &net.nodes[1];
+			assert_eq!((ours.chain.height(), ours.chain.base()), (6, 0));
+			assert!(bases(ours).is_empty() && ours.pieces > 0);
+			assert_eq!(ours.staged, Staged::default());
+			assert_eq!(ours.chain.names().record(&record.name), Some(record));
+		}
+
+		// With another peer that has that chain, it asks that one for
+		// the names: and begins from the block.
+		let (mut net, _) = proven_named(3);
+		let bytes = named_bytes(&[(place, other)]);
+		let served = (piece_id(&target, NAMED), hash(&bytes), bytes);
+		net.nodes[0].sync.state_served.push_front(served);
+		net.announce(0);
+		assert!(net.settle(10));
+		let ours = &net.nodes[1];
+		assert_eq!((ours.chain.height(), ours.chain.base()), (6, 4));
+		assert_eq!(bases(ours), [target]);
+		assert_eq!(ours.staged.named.get(&place), Some(&record));
+		assert_eq!(ours.chain.names().root(), names);
+		assert_eq!(ours.chain.names().in_mind(), 0);
 	}
 
 	#[test]
@@ -2477,40 +3905,75 @@ mod test {
 
 	#[test]
 	fn sync_begins_not() {
-		// A peer that gives outputs that are not those after the
-		// block: the node begins from nothing of them. It asks again,
-		// and after some times applies every block, as it would have.
-		let (mut net, ..) = proven(6, true);
-		let target = net.nodes[0].chain.at(4).unwrap();
-		let other = Outputs::new().to_bytes();
-		let served = (state_id(&target), hash_in(Domain::Parts, &[&other]), other);
-		net.nodes[0].sync.state_served.push_front(served);
-		net.announce(0);
-		assert!(net.settle(3));
-		let ours = &net.nodes[1];
-		assert_eq!((ours.chain.height(), ours.chain.base()), (6, 0));
-		assert!(ours.sync.quick_tries == 0 && ours.sync.quick_off > NOW);
-		assert!(bases(ours).is_empty());
-		assert_eq!(
-			ours.chain.outputs().root(),
-			net.nodes[0].chain.outputs().root()
-		);
-
-		// Bytes that are no outputs, and bytes that are not of the
-		// hash that they were said to have: the same.
-		for hash in [None, Some([7; 32])] {
+		// A peer that gives roots that are not those of the outputs
+		// after the block: the node begins from nothing of them, and
+		// keeps nothing. It asks again, and after some times applies
+		// every block, as it would have. So with bytes that are no
+		// roots, and bytes that are not of the hash that they were
+		// said to have.
+		let other = roots_bytes(0, &[], &[]);
+		let hash = |bytes: &Vec<u8>| hash_in(Domain::Parts, &[bytes]);
+		let none = vec![1; 2000];
+		for (bytes, hash) in [
+			(other.clone(), hash(&other)),
+			(none.clone(), hash(&none)),
+			(none.clone(), [7; 32]),
+		] {
 			let (mut net, ..) = proven(6, true);
 			let target = net.nodes[0].chain.at(4).unwrap();
-			let none = vec![1; 2000];
-			let hash = hash.unwrap_or(hash_in(Domain::Parts, &[&none]));
-			let served = (state_id(&target), hash, none);
+			let served = (state_id(&target), hash, bytes);
 			net.nodes[0].sync.state_served.push_front(served);
 			net.announce(0);
 			assert!(net.settle(3));
 			let ours = &net.nodes[1];
 			assert_eq!((ours.chain.height(), ours.chain.base()), (6, 0));
-			assert!(bases(ours).is_empty());
+			assert!(ours.sync.quick_tries == 0 && ours.sync.quick_off > NOW);
+			assert!(bases(ours).is_empty() && ours.pieces == 0);
+			assert_eq!(
+				ours.chain.outputs().root(),
+				net.nodes[0].chain.outputs().root()
+			);
 		}
+
+		// A peer that gives the roots, and a piece that is not what
+		// its root says: outputs that are not those, or bytes that are
+		// no piece. The node asks for the piece again, and with no
+		// other peer to ask, comes to apply every block. What it kept
+		// meanwhile is kept no longer.
+		for bytes in [piece_bytes(0, &[]), vec![1; 2000]] {
+			let (mut net, ..) = proven(6, true);
+			let target = net.nodes[0].chain.at(4).unwrap();
+			let served = (piece_id(&target, 0), hash(&bytes), bytes);
+			net.nodes[0].sync.state_served.push_front(served);
+			net.announce(0);
+			assert!(net.settle(3));
+			let ours = &net.nodes[1];
+			assert_eq!((ours.chain.height(), ours.chain.base()), (6, 0));
+			assert!(ours.sync.quick_tries == 0 && ours.sync.quick_off > NOW);
+			assert!(bases(ours).is_empty() && ours.pieces > 0);
+			assert_eq!(ours.staged, Staged::default());
+			assert!(matches!(
+				ours.kept.last(),
+				Some(Keep::Unstage) | Some(Keep::State(_))
+			));
+		}
+
+		// With another peer that has that chain, it asks that one for
+		// the piece: and begins from the block, the rest of what came
+		// being kept as it was.
+		let (mut net, ..) = proven_among(3, 6, true);
+		let target = net.nodes[0].chain.at(4).unwrap();
+		let bytes = piece_bytes(0, &[]);
+		let served = (piece_id(&target, 0), hash(&bytes), bytes);
+		net.nodes[0].sync.state_served.push_front(served);
+		net.announce(0);
+		assert!(net.settle(10));
+		let ours = &net.nodes[1];
+		assert_eq!((ours.chain.height(), ours.chain.base()), (6, 4));
+		assert_eq!((bases(ours), ours.sync.quick_tries), (vec![target], 0));
+		assert_eq!(ours.staged.records.len(), 4);
+		assert_eq!(net.nodes[2].chain.base(), 0);
+		assert!(sent(&net, "GET_STATE") >= 3);
 
 		// A proof that the node finds to be none: it begins from no
 		// block, and applies none.
@@ -2537,71 +4000,142 @@ mod test {
 		assert!(net.settle(60));
 		let ours = &net.nodes[1];
 		assert_eq!((ours.chain.height(), ours.chain.base()), (7, 4));
-		assert_eq!(bases(ours), [&base_at(&net, 0, 4)]);
+		assert_eq!(bases(ours), [base_at(&net, 0, 4)]);
+
+		// A node begins from outputs only when all that it kept of
+		// them is kept: until whoever keeps them says so, it waits.
+		let (mut net, ..) = proven(6, true);
+		net.announce(0);
+		net.deliver();
+		let peers = net.peers(1);
+		let node = &mut net.nodes[1];
+		assert!(
+			node.sync
+				.quick_to
+				.as_ref()
+				.is_some_and(|quick| quick.left == 0)
+		);
+		assert_eq!(
+			(node.chain.base(), node.pieces, node.sync.emitted),
+			(0, 2, 2)
+		);
+		node.sync.staged(node.staged.under(), 1);
+		let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
+		assert!(!outcome.moved && node.chain.base() == 0);
+		node.sync.staged(node.staged.under(), 2);
+		let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
+		assert!(outcome.moved && node.chain.base() == 4);
 	}
 
 	#[test]
 	fn sync_serves_outputs() {
-		// A node gives the outputs after any block of its chain that
-		// it can go back to, in parts as a block is given.
+		// A node gives the roots and the pieces of the outputs after
+		// any block of its chain that it can go back to, in parts as a
+		// block is given.
 		let (mut net, makes, _) = proven(5, true);
-		let parts = |id: Digest| Message::GetParts {
+		let state = |block: Digest, piece: u32| Message::GetState {
 			echo: [0; 16],
-			id,
+			block,
+			piece,
 			from: 0,
 			count: 16,
 		};
-		let bytes = |messages: Vec<Message>| -> Option<Vec<u8>> {
+		let bytes = |messages: Vec<Message>| -> Option<(Digest, Vec<u8>)> {
 			match &messages[..] {
 				[] => None,
-				[Message::Part { bytes, .. }] => Some(bytes.clone()),
+				[Message::Part { id, bytes, .. }] => Some((*id, bytes.clone())),
 				_ => panic!("not one part"),
 			}
 		};
 		let at = |net: &Net, height: u32| net.nodes[0].chain.at(height).unwrap();
-		let asked = |net: &mut Net, from: usize, height: u32| {
-			let id = state_id(&at(net, height));
-			bytes(answered(net, 0, from, parts(id)))
+		let asked = |net: &mut Net, from: usize, height: u32, piece: u32| {
+			let block = at(net, height);
+			let (id, bytes) = bytes(answered(net, 0, from, state(block, piece)))?;
+			let by = match piece {
+				ROOTS => state_id(&block),
+				piece => piece_id(&block, piece),
+			};
+			assert_eq!(id, by);
+			Some(bytes)
 		};
-		let was = net.nodes[0].chain.snapshot();
-		assert_eq!(was.len(), 16 + 72 * 5);
-		assert_eq!(asked(&mut net, 1, 5), Some(was.clone()));
-		let fourth = asked(&mut net, 1, 4).unwrap();
-		assert_eq!(fourth.len(), 16 + 72 * 4);
-		assert_eq!(
-			Some(&fourth),
-			net.nodes[0].chain.snapshot_at(&at(&net, 4)).as_ref()
-		);
-		assert_eq!(asked(&mut net, 1, 0), Some(vec![0; 16]));
+		// The roots: the next position, and the root of the one piece
+		// that five outputs are. They are what the block's header
+		// states, and no other's.
+		let was = asked(&mut net, 1, 5, ROOTS).unwrap();
+		let (next, roots, parts) = roots_from(&was).unwrap();
+		assert_eq!((was.len(), next, roots.len()), (40, 5, 1));
+		let chain = &net.nodes[0].chain;
+		assert_eq!(top_nodes(&roots).0, chain.outputs().root());
+		// With no names: no part of their tree, whose root is that
+		// of a tree with no leaf.
+		let none = named_top(&parts).0;
+		assert_eq!((parts.len(), none), (0, Names::new().root()));
+		assert!(chain.states(&at(&net, 5), next, &top_nodes(&roots).0, &none));
+		assert!(!chain.states(&at(&net, 4), next, &top_nodes(&roots).0, &none));
+		assert!(!chain.states(&at(&net, 5), next + 1, &top_nodes(&roots).0, &none));
+		assert!(!chain.states(&at(&net, 5), next, &top_nodes(&roots).0, &[9; 32]));
+		assert!(!chain.states(&[9; 32], next, &top_nodes(&roots).0, &none));
+		assert_eq!(asked(&mut net, 1, 5, NAMED), None);
+		// And the piece: the outputs, which are of that root.
+		let piece = asked(&mut net, 1, 5, 0).unwrap();
+		assert_eq!(piece.len(), 2 + 66 * 5);
+		let records = piece_from(0, &piece).unwrap();
+		assert_eq!(records, net.nodes[0].chain.outputs().records());
+		assert_eq!(piece_nodes(0, &records).0, roots[0]);
+		assert_eq!(asked(&mut net, 1, 5, 1), None);
+		// Those after the block before: as they were then.
+		let fourth = asked(&mut net, 1, 4, 0).unwrap();
+		assert_eq!(piece_from(0, &fourth).unwrap(), records[..4]);
+		let fourth_roots = asked(&mut net, 1, 4, ROOTS).unwrap();
+		let (next, roots, _) = roots_from(&fourth_roots).unwrap();
+		assert_eq!(next, 4);
+		let chain = &net.nodes[0].chain;
+		assert!(chain.states(&at(&net, 4), 4, &top_nodes(&roots).0, &none));
+		// After the first block of all there are none: the roots are
+		// none, and there is no piece.
+		assert_eq!(asked(&mut net, 1, 0, ROOTS), Some(vec![0; 8]));
+		assert_eq!(asked(&mut net, 1, 0, 0), None);
 		// Not those after a block that it does not know: and to one
 		// that is no peer, nothing.
-		let unknown = parts(state_id(&[9; 32]));
-		assert_eq!(bytes(answered(&mut net, 0, 1, unknown)), None);
-		assert_eq!(asked(&mut net, 5, 5), None);
+		let unknown = state([9; 32], ROOTS);
+		assert!(answered(&mut net, 0, 1, unknown).is_empty());
+		assert_eq!(asked(&mut net, 5, 5, ROOTS), None);
 		// Nor those after a block that it cannot go back to: but for
 		// what it was asked for when it still could, which one who is
-		// part way through them has to the end.
+		// part way through has to the end.
 		net.nodes[0].chain.keep_undo(2);
 		assert_eq!(net.nodes[0].chain.base(), 3);
-		let third = asked(&mut net, 1, 3).unwrap();
-		assert_eq!(third.len(), 16 + 72 * 3);
-		assert_eq!(asked(&mut net, 1, 2), None);
-		assert_eq!(asked(&mut net, 1, 4), Some(fourth.clone()));
+		let third = asked(&mut net, 1, 3, 0).unwrap();
+		assert_eq!(piece_from(0, &third).unwrap(), records[..3]);
+		assert_eq!(asked(&mut net, 1, 2, 0), None);
+		assert_eq!(asked(&mut net, 1, 2, ROOTS), None);
+		assert_eq!(asked(&mut net, 1, 4, 0), Some(fourth.clone()));
 		let next = grow_proven(&mut net, 0, &makes, 6);
 		assert_eq!(net.nodes[0].chain.base(), 4);
-		assert_eq!(asked(&mut net, 1, 3), Some(third));
-		assert_eq!(asked(&mut net, 1, 2), None);
-		assert_eq!(asked(&mut net, 1, 5), Some(was.clone()));
-		assert_eq!(asked(&mut net, 1, 6), Some(net.nodes[0].chain.snapshot()));
+		assert_eq!(asked(&mut net, 1, 3, 0), Some(third));
+		assert_eq!(asked(&mut net, 1, 3, ROOTS), None);
+		assert_eq!(asked(&mut net, 1, 2, 0), None);
+		// The chain having gone on, those after a block that it can
+		// go back to are made again, and are what they were.
+		assert_eq!(asked(&mut net, 1, 5, ROOTS), Some(was.clone()));
+		net.nodes[0].sync.state_served.clear();
+		assert_eq!(asked(&mut net, 1, 5, ROOTS), Some(was));
+		assert_eq!(asked(&mut net, 1, 4, 0), Some(fourth));
+		assert_eq!(asked(&mut net, 1, 4, ROOTS), Some(fourth_roots));
+		let sixth = asked(&mut net, 1, 6, 0).unwrap();
+		assert_eq!(piece_from(0, &sixth).unwrap().len(), 6);
 		// Of so many are they kept as they were asked for, and of no
-		// more. Those that were asked for first are let go for
-		// others: and are then given only if the block is one that
-		// can be gone back to.
-		assert_eq!(net.nodes[0].sync.state_served.len(), STATES_SERVED);
-		assert_eq!(asked(&mut net, 1, 0), Some(vec![0; 16]));
-		assert_eq!(asked(&mut net, 1, 5), Some(was));
-		assert_eq!(asked(&mut net, 1, 4), Some(fourth));
-		assert_eq!(asked(&mut net, 1, 0), None);
+		// more: and the outputs after so many blocks in view.
+		let served = &net.nodes[0].sync;
+		assert_eq!((served.state_served.len(), served.views.len()), (4, VIEWS));
+		for piece in 1..40 {
+			let id = piece_id(&next, piece);
+			net.nodes[0]
+				.sync
+				.state_served
+				.push_front((id, [0; 32], Vec::new()));
+		}
+		assert!(asked(&mut net, 1, 6, ROOTS).is_some());
 		assert_eq!(net.nodes[0].sync.state_served.len(), STATES_SERVED);
 		// What a block is asked for by is not what the outputs after
 		// it are.
@@ -2640,7 +4174,9 @@ mod test {
 		net.act(0, outcome);
 		for _ in 0..3 {
 			net.deliver();
+			net.wake(1);
 		}
+		net.deliver();
 		let first = net.nodes[0].chain.best();
 		let ours = &net.nodes[1].chain;
 		assert_eq!((ours.best(), ours.height(), ours.base()), (first, 6, 4));
@@ -2659,7 +4195,7 @@ mod test {
 			net.nodes[2].chain.outputs().root()
 		);
 		assert_eq!(bases(ours).len(), 2);
-		assert_eq!(bases(ours)[1], &base_at(&net, 2, 6));
+		assert_eq!(bases(ours)[1], base_at(&net, 2, 6));
 		let first = &net.nodes[0].chain;
 		assert_eq!((first.best(), first.base(), first.begun()), (last, 0, 0));
 		// A chain that goes on from where it is, it follows as any
@@ -2703,6 +4239,6 @@ mod test {
 			(ours.chain.best(), ours.chain.height(), ours.chain.base()),
 			(last, 7, 5)
 		);
-		assert_eq!(bases(ours), [&base_at(&net, 0, 5)]);
+		assert_eq!(bases(ours), [base_at(&net, 0, 5)]);
 	}
 }
