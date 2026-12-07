@@ -45,6 +45,19 @@
 //!   6  echo    16     6  echo    16
 //!  22  id      32    22  id      32
 //!                    54  leaves 512
+//!
+//!   SESSION (16)      SESSION_STATE (17) GET_ANNOUNCE (18)  ANNOUNCE (19)
+//!   6  echo    16     6  echo    16      6  echo    16      6  echo    16
+//!  22  id      32    22  id      32     22  id      32     22  id      32
+//!  54  seq      8    54  seq      8                        54  hash    32
+//!  62  hash    32                                          86  length   4
+//!  94  length   4
+//!
+//!   OFFER (20)        NOTICE (21)
+//!   6  echo    16     6  echo    16
+//!  22  to      32    22  id      32
+//!  54  id      32    54  what     1
+//!  86  length   4
 //! ```
 //!
 //! A run is a part's number and how many parts from it on, each in
@@ -127,6 +140,26 @@
 //! `id` are the root of, which are in no block and of no rule of the
 //! chain ([`crate::auxiliary`]): they come in LEAVES, all sixteen, one
 //! after another. A node that has none for it does not answer.
+//!
+//! # Wallets
+//!
+//! The messages by which wallets are reached, and pay each other, through
+//! the nodes that stand between them ([`crate::relay`],
+//! [`crate::online`]) are between peers too, with an echo. What they
+//! carry that is more than a datagram (an announcement, a sealed
+//! message) is asked for with GET_PARTS, by its hash or its id, and comes
+//! in PARTs.
+//!
+//! SESSION says that the wallet `id` is reached at the node that sends
+//! it, and the number, hash and length of what the wallet last announced;
+//! SESSION_STATE answers with the number of the announcement that is
+//! held for it, none being nothing. GET_ANNOUNCE asks for what the wallet
+//! `id` announced, and ANNOUNCE answers with its hash and length, or
+//! nothing for both, where none is held. OFFER says that there is a
+//! sealed message of the id `id` and of `length` bytes for `to`, which is
+//! a wallet's id, or the id of the message that it answers. NOTICE says
+//! what became of a message: passed on, not passed on for the wallet is
+//! not there, refused, or taken ([`crate::relay::Notice`]).
 
 use crate::auxiliary::{self, Leaves};
 use crate::hash::Digest;
@@ -270,6 +303,12 @@ const HAVE: u8 = 12;
 const GET_STATE: u8 = 13;
 const GET_LEAVES: u8 = 14;
 const LEAVES: u8 = 15;
+const SESSION: u8 = 16;
+const SESSION_STATE: u8 = 17;
+const GET_ANNOUNCE: u8 = 18;
+const ANNOUNCE: u8 = 19;
+const OFFER: u8 = 20;
+const NOTICE: u8 = 21;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -348,6 +387,39 @@ pub enum Message {
 		/// (Boxed: they are more than all else that a message has.)
 		leaves: Box<Leaves>,
 	},
+	Session {
+		echo: Cookie,
+		id: Digest,
+		seq: u64,
+		hash: Digest,
+		length: u32,
+	},
+	SessionState {
+		echo: Cookie,
+		id: Digest,
+		seq: u64,
+	},
+	GetAnnounce {
+		echo: Cookie,
+		id: Digest,
+	},
+	Announce {
+		echo: Cookie,
+		id: Digest,
+		hash: Digest,
+		length: u32,
+	},
+	Offer {
+		echo: Cookie,
+		to: Digest,
+		id: Digest,
+		length: u32,
+	},
+	Notice {
+		echo: Cookie,
+		id: Digest,
+		what: u8,
+	},
 }
 
 /// Why a datagram is not a message.
@@ -422,6 +494,12 @@ impl Message {
 			Message::GetState { .. } => "GET_STATE",
 			Message::GetLeaves { .. } => "GET_LEAVES",
 			Message::Leaves { .. } => "LEAVES",
+			Message::Session { .. } => "SESSION",
+			Message::SessionState { .. } => "SESSION_STATE",
+			Message::GetAnnounce { .. } => "GET_ANNOUNCE",
+			Message::Announce { .. } => "ANNOUNCE",
+			Message::Offer { .. } => "OFFER",
+			Message::Notice { .. } => "NOTICE",
 		}
 	}
 
@@ -436,7 +514,13 @@ impl Message {
 			| Message::Have { echo, .. }
 			| Message::GetState { echo, .. }
 			| Message::GetLeaves { echo, .. }
-			| Message::Leaves { echo, .. } => Some(echo),
+			| Message::Leaves { echo, .. }
+			| Message::Session { echo, .. }
+			| Message::SessionState { echo, .. }
+			| Message::GetAnnounce { echo, .. }
+			| Message::Announce { echo, .. }
+			| Message::Offer { echo, .. }
+			| Message::Notice { echo, .. } => Some(echo),
 			_ => None,
 		}
 	}
@@ -589,6 +673,61 @@ impl Message {
 				for leaf in leaves.iter() {
 					bytes.extend_from_slice(leaf);
 				}
+			}
+			Message::Session {
+				echo,
+				id,
+				seq,
+				hash,
+				length,
+			} => {
+				bytes.push(SESSION);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				bytes.extend_from_slice(&seq.to_be_bytes());
+				bytes.extend_from_slice(hash);
+				bytes.extend_from_slice(&length.to_be_bytes());
+			}
+			Message::SessionState { echo, id, seq } => {
+				bytes.push(SESSION_STATE);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				bytes.extend_from_slice(&seq.to_be_bytes());
+			}
+			Message::GetAnnounce { echo, id } => {
+				bytes.push(GET_ANNOUNCE);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+			}
+			Message::Announce {
+				echo,
+				id,
+				hash,
+				length,
+			} => {
+				bytes.push(ANNOUNCE);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				bytes.extend_from_slice(hash);
+				bytes.extend_from_slice(&length.to_be_bytes());
+			}
+			Message::Offer {
+				echo,
+				to,
+				id,
+				length,
+			} => {
+				bytes.push(OFFER);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(to);
+				bytes.extend_from_slice(id);
+				bytes.extend_from_slice(&length.to_be_bytes());
+			}
+			Message::Notice { echo, id, what } => {
+				bytes.push(NOTICE);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				bytes.push(*what);
 			}
 		}
 		bytes
@@ -779,6 +918,61 @@ impl Message {
 					leaves: Box::new(leaves.ok_or(Invalid::Length)?),
 				})
 			}
+			SESSION => {
+				let at = COOKIE_LEN + ID_LEN;
+				sized(at + 8 + ID_LEN + 4)?;
+				Ok(Message::Session {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+					seq: u64::from_be_bytes(eight(body, at).ok_or(Invalid::Length)?),
+					hash: id(at + 8),
+					length: number(at + 8 + ID_LEN),
+				})
+			}
+			SESSION_STATE => {
+				let at = COOKIE_LEN + ID_LEN;
+				sized(at + 8)?;
+				Ok(Message::SessionState {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+					seq: u64::from_be_bytes(eight(body, at).ok_or(Invalid::Length)?),
+				})
+			}
+			GET_ANNOUNCE => {
+				sized(COOKIE_LEN + ID_LEN)?;
+				Ok(Message::GetAnnounce {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+				})
+			}
+			ANNOUNCE | OFFER => {
+				let at = COOKIE_LEN + 2 * ID_LEN;
+				sized(at + 4)?;
+				let (echo, first, second) = (cookie(0), id(COOKIE_LEN), id(COOKIE_LEN + ID_LEN));
+				let length = number(at);
+				Ok(match bytes[5] {
+					ANNOUNCE => Message::Announce {
+						echo,
+						id: first,
+						hash: second,
+						length,
+					},
+					_ => Message::Offer {
+						echo,
+						to: first,
+						id: second,
+						length,
+					},
+				})
+			}
+			NOTICE => {
+				sized(COOKIE_LEN + ID_LEN + 1)?;
+				Ok(Message::Notice {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+					what: body[COOKIE_LEN + ID_LEN],
+				})
+			}
 			kind => Err(Invalid::Kind(kind)),
 		}
 	}
@@ -889,6 +1083,39 @@ mod test {
 				echo: [36; 16],
 				id: [37; 32],
 				leaves: Box::new(std::array::from_fn(|at| [38 + at as u8; 32])),
+			},
+			Message::Session {
+				echo: [60; 16],
+				id: [61; 32],
+				seq: 0x0102_0304_0506_0708,
+				hash: [62; 32],
+				length: 6532,
+			},
+			Message::SessionState {
+				echo: [63; 16],
+				id: [64; 32],
+				seq: 9,
+			},
+			Message::GetAnnounce {
+				echo: [65; 16],
+				id: [66; 32],
+			},
+			Message::Announce {
+				echo: [67; 16],
+				id: [68; 32],
+				hash: [69; 32],
+				length: 6532,
+			},
+			Message::Offer {
+				echo: [70; 16],
+				to: [71; 32],
+				id: [72; 32],
+				length: 2422,
+			},
+			Message::Notice {
+				echo: [73; 16],
+				id: [74; 32],
+				what: 4,
 			},
 		]
 	}
@@ -1114,6 +1341,70 @@ mod test {
 	}
 
 	#[test]
+	fn message_wallets() {
+		// The messages of wallets, each thing at its place, each with an
+		// echo.
+		let messages = &all()[18..];
+		let names: Vec<&str> = messages.iter().map(Message::name).collect();
+		let kinds = [
+			"SESSION",
+			"SESSION_STATE",
+			"GET_ANNOUNCE",
+			"ANNOUNCE",
+			"OFFER",
+			"NOTICE",
+		];
+		assert_eq!(names, kinds);
+		for (at, message) in messages.iter().enumerate() {
+			let bytes = message.encode();
+			assert_eq!(bytes[5], 16 + at as u8);
+			assert_eq!(
+				Some(&bytes[6..22]),
+				message.chain_echo().map(|echo| &echo[..])
+			);
+		}
+		let session = messages[0].encode();
+		assert_eq!(session.len(), 98);
+		assert_eq!(session[22..54], [61; 32]);
+		assert_eq!(session[54..62], [1, 2, 3, 4, 5, 6, 7, 8]);
+		assert_eq!(
+			(&session[62..94], &session[94..]),
+			(&[62; 32][..], &[0, 0, 0x19, 0x84][..])
+		);
+		let state = messages[1].encode();
+		assert_eq!(
+			(state.len(), &state[54..]),
+			(62, &[0, 0, 0, 0, 0, 0, 0, 9][..])
+		);
+		assert_eq!(messages[2].encode().len(), 54);
+		let announce = messages[3].encode();
+		assert_eq!(announce.len(), 90);
+		assert_eq!(
+			(&announce[22..54], &announce[54..86]),
+			(&[68; 32][..], &[69; 32][..])
+		);
+		let offer = messages[4].encode();
+		assert_eq!(offer.len(), 90);
+		assert_eq!(
+			(&offer[22..54], &offer[54..86]),
+			(&[71; 32][..], &[72; 32][..])
+		);
+		assert_eq!(offer[86..], [0, 0, 0x09, 0x76]);
+		let notice = messages[5].encode();
+		assert_eq!((notice.len(), notice[54]), (55, 4));
+		// Of another length, none is a message.
+		for message in messages {
+			let bytes = message.encode();
+			assert_eq!(
+				Message::decode(&bytes[..bytes.len() - 1]),
+				Err(Invalid::Length)
+			);
+			let longer = [&bytes[..], &[0]].concat();
+			assert_eq!(Message::decode(&longer), Err(Invalid::Length));
+		}
+	}
+
+	#[test]
 	fn message_part_into() {
 		// A PART written into a buffer is the PART message, as it is
 		// sent: whatever the buffer had before. (The last part of a
@@ -1255,7 +1546,7 @@ mod test {
 		assert_eq!(Message::decode(b"hello there"), Err(Invalid::Magic));
 		assert_eq!(Message::decode(b"TABM\x02\x01"), Err(Invalid::Version(2)));
 		assert_eq!(Message::decode(b"TABM\x01\x00"), Err(Invalid::Kind(0)));
-		assert_eq!(Message::decode(b"TABM\x01\x10"), Err(Invalid::Kind(16)));
+		assert_eq!(Message::decode(b"TABM\x01\x16"), Err(Invalid::Kind(22)));
 
 		// Each kind, a byte short and a byte long.
 		for message in all() {
@@ -1344,9 +1635,10 @@ mod test {
 			// that a message has.
 			if round % 4 != 0 && len >= 6 {
 				bytes[..5].copy_from_slice(b"TABM\x01");
-				bytes[5] = seed[2] % 16;
+				bytes[5] = seed[2] % 22;
 				let lens = [
 					70, 70, 38, 23, 41, 1175, 258, 27, 263, 971, 57, 600, 1116, 55, 1047, 54, 566,
+					98, 62, 90, 55,
 				];
 				bytes.truncate(lens[seed[3] as usize % lens.len()].min(len));
 				if bytes[5] == 4 && bytes.len() > 22 {

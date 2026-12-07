@@ -7,6 +7,7 @@
 // speed of whoever makes proofs. Each says so where it is.
 #![deny(unsafe_code)]
 
+pub mod aead;
 pub mod alg;
 pub mod argument;
 pub mod ask;
@@ -34,16 +35,20 @@ pub mod hash;
 pub mod hashes;
 pub mod header;
 pub mod items;
+pub mod keccak;
 pub mod leaf;
 pub mod logger;
 pub mod logic;
 pub mod machine;
 pub mod merkle;
 pub mod message;
+pub mod mldsa;
+pub mod mlkem;
 pub mod multilinear;
 pub mod name;
 pub mod names;
 pub mod node;
+pub mod online;
 pub mod outputs;
 pub mod par;
 pub mod payment;
@@ -57,7 +62,9 @@ pub mod proven;
 pub mod random;
 pub mod reach;
 pub mod recursion;
+pub mod relay;
 pub mod request;
+pub mod sealed;
 pub mod server;
 pub mod signature;
 pub mod signed;

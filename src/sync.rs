@@ -178,6 +178,7 @@ use crate::outputs::{self, Outputs, Record, Under};
 use crate::payment::Transaction;
 use crate::pool::Pool;
 use crate::request::Whole;
+use crate::sealed;
 use crate::tree;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -659,12 +660,54 @@ pub struct Outcome {
 	/// with the chain let go, before the pool has them
 	/// ([`Sync::loosed`]).
 	pub loose: Vec<(Transaction, SocketAddr)>,
-	/// The consensus files that have come whole, each the file of the
-	/// hash that it was asked for by.
-	pub files: Vec<(Digest, Vec<u8>)>,
+	/// The things that were asked for by their hashes and have come
+	/// whole ([`Sync::fetch_object`]): of what kind each is, its hash,
+	/// which it is held to, its bytes, and the peer it came of.
+	pub objects: Vec<(Object, Digest, Vec<u8>, SocketAddr)>,
 	/// What came whole by the part that the message was, if anything
 	/// did: whether or not it held.
 	pub whole: Option<Whole>,
+}
+
+/// A thing that is asked for by its hash, of no block: a consensus
+/// file ([`crate::consensus`]), or what wallets say to each other through
+/// the nodes between them: an announcement, or a sealed message
+/// ([`crate::sealed`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Object {
+	File,
+	Announce,
+	Sealed,
+}
+
+impl Object {
+	/// The most bytes that one may be.
+	fn most(self) -> u32 {
+		let most = match self {
+			Self::File => consensus::MOST,
+			Self::Announce => sealed::ANNOUNCE_LEN,
+			Self::Sealed => sealed::MAX_SEALED,
+		};
+		most as u32
+	}
+
+	/// The hash that `bytes` are of, as one of this kind.
+	pub fn hash(self, bytes: &[u8]) -> Digest {
+		match self {
+			Self::File => consensus::file_hash(bytes),
+			Self::Announce => sealed::announce_hash(bytes),
+			Self::Sealed => sealed::sealed_id(bytes),
+		}
+	}
+
+	/// What one is called in the request log, when it has come whole.
+	fn name(self) -> &'static str {
+		match self {
+			Self::File => "FILE",
+			Self::Announce => "ANNOUNCEMENT",
+			Self::Sealed => "SEALED",
+		}
+	}
 }
 
 /// What came whole, for the request log: of the kind `kind`, the bytes
@@ -1088,10 +1131,12 @@ pub struct Sync {
 	/// The transactions that are being asked for, and those that wait
 	/// to be, each with the peer that told of it.
 	loose: HashMap<Digest, Fetch>,
-	/// The consensus files that are being asked for, by their hashes:
-	/// and which peer is asked next.
-	files: HashMap<Digest, Fetch>,
-	file_turn: usize,
+	/// The things that are being asked for by their hashes, and of
+	/// what kind each is: and which peer is asked next, for one that
+	/// any may give.
+	objects: HashMap<Digest, Fetch>,
+	kinds: HashMap<Digest, Object>,
+	object_turn: usize,
 	waiting: VecDeque<(Digest, SocketAddr)>,
 	/// The transactions that were asked for or told of by this node,
 	/// which are not asked for again: and the order that they came
@@ -1392,21 +1437,22 @@ impl Sync {
 		outcome.send.push((peer, message));
 	}
 
-	/// The same, of the consensus file `hash`.
-	fn ask_file(
+	/// The same, of the thing of the hash `hash` ([`Object`]).
+	fn ask_object(
 		&mut self,
 		peers: &[(SocketAddr, Cookie)],
 		hash: &Digest,
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		let Some(peer) = self.files.get(hash).map(|fetch| fetch.peer) else {
+		let Some(peer) = self.objects.get(hash).map(|fetch| fetch.peer) else {
 			return;
 		};
 		let window = self.share(&peer);
-		let asked = echo(peers, &peer).zip(self.files.get_mut(hash));
+		let asked = echo(peers, &peer).zip(self.objects.get_mut(hash));
 		let Some((echo, fetch)) = asked else {
-			self.files.remove(hash);
+			self.objects.remove(hash);
+			self.kinds.remove(hash);
 			return;
 		};
 		let runs = fetch.round(window, now);
@@ -1429,15 +1475,36 @@ impl Sync {
 		hash: &Digest,
 		now: u64,
 	) -> Outcome {
+		self.fetch_object(peers, (Object::File, hash), None, now)
+	}
+
+	/// Asks for the thing of the kind and hash `object`, if it is not
+	/// being asked for: of the peer `of`, or with none, of the next of
+	/// `peers` in turn. What comes is held to the hash, and is told of
+	/// whole ([`Outcome::objects`]). One that does not come of the peer
+	/// is asked for no longer.
+	pub fn fetch_object(
+		&mut self,
+		peers: &[(SocketAddr, Cookie)],
+		(object, hash): (Object, &Digest),
+		of: Option<SocketAddr>,
+		now: u64,
+	) -> Outcome {
 		let mut outcome = Outcome::default();
-		if peers.is_empty() || self.files.contains_key(hash) {
+		if peers.is_empty() || self.objects.contains_key(hash) {
 			return outcome;
 		}
-		self.file_turn = self.file_turn.wrapping_add(1);
-		let peer = peers[self.file_turn % peers.len()].0;
+		let peer = match of {
+			Some(peer) => peer,
+			None => {
+				self.object_turn = self.object_turn.wrapping_add(1);
+				peers[self.object_turn % peers.len()].0
+			}
+		};
 		let tag = self.tag();
-		self.files.insert(*hash, Fetch::new(peer, tag, now));
-		self.ask_file(peers, hash, now, &mut outcome);
+		self.objects.insert(*hash, Fetch::new(peer, tag, now));
+		self.kinds.insert(*hash, object);
+		self.ask_object(peers, hash, now, &mut outcome);
 		outcome
 	}
 
@@ -2180,10 +2247,10 @@ impl Sync {
 					fetches.iter().find(tagged).map(|(id, _)| *id)
 				};
 				let (state, loose, block) = (of(&self.states), of(&self.loose), of(&self.fetches));
-				let file = of(&self.files);
-				if let Some(hash) = file {
+				let object = of(&self.objects);
+				if let Some(hash) = object {
 					let whole = (hash, check, length, tag as u16);
-					self.file_part(peers, from, whole, index, bytes, now, &mut outcome);
+					self.object_part(peers, from, whole, index, bytes, now, &mut outcome);
 				} else if let Some(id) = state {
 					let whole = (id, check, length, tag as u16);
 					self.state_part(chain, peers, from, whole, index, bytes, now, &mut outcome);
@@ -2461,11 +2528,11 @@ impl Sync {
 		self.pursue_loose(peers, now, outcome);
 	}
 
-	/// Takes the part `index` of the consensus file `whole.0`, likewise:
-	/// which, when all of it has come and it is the file of that hash,
-	/// is told of, to be held.
+	/// Takes the part `index` of the thing of the hash `whole.0`,
+	/// likewise: which, when all of it has come and it is of that hash,
+	/// is told of.
 	#[allow(clippy::too_many_arguments)]
-	fn file_part(
+	fn object_part(
 		&mut self,
 		peers: &[(SocketAddr, Cookie)],
 		from: SocketAddr,
@@ -2476,26 +2543,37 @@ impl Sync {
 		outcome: &mut Outcome,
 	) {
 		let (hash, check, length, round) = whole;
-		let Some(fetch) = self.files.get_mut(&hash) else {
+		let Some(object) = self.kinds.get(&hash).copied() else {
+			return;
+		};
+		let Some(fetch) = self
+			.objects
+			.get_mut(&hash)
+			.filter(|fetch| fetch.peer == from)
+		else {
 			return;
 		};
 		let link = self.links.entry(from).or_default();
-		let most = consensus::MOST as u32;
+		let most = object.most();
 		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
 		let unknown = fetch.whole.is_none();
 		match came {
-			// One that is more than a file may be is asked for no
-			// longer.
-			Came::Nothing if unknown => drop(self.files.remove(&hash)),
+			// One that is more than one of its kind may be is asked for
+			// no longer.
+			Came::Nothing if unknown => {
+				self.objects.remove(&hash);
+				self.kinds.remove(&hash);
+			}
 			Came::Nothing | Came::More => {}
-			Came::Round => self.ask_file(peers, &hash, now, outcome),
+			Came::Round => self.ask_object(peers, &hash, now, outcome),
 			Came::All => {
-				let fetch = self.files.remove(&hash).expect("a fetch that was found");
+				let fetch = self.objects.remove(&hash).expect("a fetch that was found");
+				self.kinds.remove(&hash);
 				let parts = fetch.parts.len();
 				let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
-				outcome.whole = Some(whole_of("FILE", &bytes, parts));
-				if consensus::file_hash(&bytes) == hash {
-					outcome.files.push((hash, bytes));
+				outcome.whole = Some(whole_of(object.name(), &bytes, parts));
+				if object.hash(&bytes) == hash {
+					outcome.objects.push((object, hash, bytes, from));
 				}
 			}
 		}
@@ -2692,13 +2770,17 @@ impl Sync {
 				false => self.ask_loose(peers, &id, now, outcome),
 			}
 		}
-		// And consensus files, likewise: one that does not come of a
-		// peer is asked of the next when it is next wanted.
-		for (hash, _, came) in self.overdue(&self.files, now) {
-			let fetch = self.files.get_mut(&hash).expect("a fetch that was found");
+		// And things asked for by their hashes, likewise: one that does
+		// not come of a peer is asked of the next when it is next
+		// wanted.
+		for (hash, _, came) in self.overdue(&self.objects, now) {
+			let fetch = self.objects.get_mut(&hash).expect("a fetch that was found");
 			match Self::fell_short(&mut self.links, fetch, came) {
-				true => drop(self.files.remove(&hash)),
-				false => self.ask_file(peers, &hash, now, outcome),
+				true => {
+					self.objects.remove(&hash);
+					self.kinds.remove(&hash);
+				}
+				false => self.ask_object(peers, &hash, now, outcome),
 			}
 		}
 		// And the outputs that a node is to begin from. Roots that do

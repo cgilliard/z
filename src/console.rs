@@ -35,6 +35,7 @@ use crate::terms::{self, Terms};
 use crate::tree::EMPTY;
 use crate::wallet::{State, Unable, Wallet};
 use std::io::{BufRead, Write};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// What the prompt says its commands are.
@@ -69,6 +70,12 @@ Commands:
                     Answer a slate: say what is to be paid, a key of this wallet's. Written to
                     OUT, or to FILE with '.answer' after it
   finalize FILE     Make the payment that an answered slate is of, and give it to the node
+  id                The wallet's id, which is what a wallet that pays it online is given: and
+                    the nodes it is reached at, and whether each has it
+  pay AMOUNT ID [FEE]
+                    Pay AMOUNT coins online to the wallet of ID (64 digits): a slate goes to it
+                    through the nodes it is reached at, and its answer back. The main log tells
+                    what comes of it
   names             The names that the wallet has, and those that it has committed to
   name-commit NAME [VALUE [FEE]]
                     Begin to take a name: commit to it, which says nothing of what name it is.
@@ -185,7 +192,7 @@ pub fn hash_of(text: &str) -> Option<Digest> {
 
 /// The first eight bytes of a hash, as it is told of: enough to know
 /// one by.
-fn short(hash: &Digest) -> String {
+pub(crate) fn short(hash: &Digest) -> String {
 	display::hex(&hash[..8])
 }
 
@@ -268,6 +275,9 @@ impl Console {
 			("receive", [file]) => self.receive(file, None),
 			("receive", [file, out]) => self.receive(file, Some(out)),
 			("finalize", [file]) => self.finalize(file),
+			("id", []) => self.id(),
+			("pay", [amount, to]) => self.pay(amount, to, None),
+			("pay", [amount, to, fee]) => self.pay(amount, to, Some(fee)),
 			("names", []) => self.names(),
 			("name-commit", [name]) => self.name_commit(name, None, None),
 			("name-commit", [name, value]) => self.name_commit(name, Some(value), None),
@@ -526,6 +536,72 @@ impl Console {
 		}
 		let to = slate.to.unwrap_or_default();
 		Ok(sent(slate.amount, slate.fee, &to, &id, (spends, makes)))
+	}
+
+	fn id(&self) -> Result<String, String> {
+		let guard = chained(&self.chain);
+		let online = guard.online.as_ref().ok_or("the node has no wallet")?;
+		let id = online.id();
+		let mut told = format!("{}\n", display::hex(&id));
+		let nodes = guard.reached_at(&id);
+		if nodes.is_empty() {
+			told += "  Reached at no node: none that wallets are reached at is looked up yet\n";
+		}
+		for node in nodes {
+			let state = match online.points().get(&node) {
+				Some(point) if point.held == online.seq() => "has it",
+				Some(point) if point.answered => "is told of it again",
+				_ => "is being told of it",
+			};
+			told += &format!("  Reached at {}, which {}\n", node, state);
+		}
+		if online.paying() > 0 {
+			let paying = counted(online.paying(), "payment", "payments");
+			told += &format!("  {} being made online\n", paying);
+		}
+		if let Some(relay) = &guard.relay {
+			told += &format!(
+				"This node is a relay: it holds sessions for {}, and passes on {}\n",
+				counted(relay.sessions(), "wallet", "wallets"),
+				counted(relay.held(), "message", "messages")
+			);
+		}
+		Ok(told)
+	}
+
+	fn pay(&self, sum: &str, to: &str, fee: Option<&str>) -> Result<String, String> {
+		let wallet = self.wallet()?;
+		let (paid, fee) = Self::amounts(sum, fee)?;
+		let none = || format!("'{}' is no wallet's id: sixty-four digits", to);
+		let to = hash_of(to).ok_or_else(none)?;
+		// The wallet first, and then the chain: as wherever both are
+		// taken.
+		let slate = purse(wallet).begin(paid, fee).map_err(unable)?;
+		// Of the nodes it is reached at, those that are peers: which are
+		// all that can be asked.
+		let reachable = self.peers.reachable();
+		let peer = |node: &SocketAddr| reachable.iter().any(|(at, _)| at == node);
+		let begun = {
+			let mut guard = chained(&self.chain);
+			let mut nodes = guard.reached_at(&to);
+			nodes.retain(peer);
+			let now = (self.now)();
+			match guard.online.as_mut() {
+				Some(online) => online.pay(to, slate, nodes, now),
+				None => Err(String::from("the node has no wallet online")),
+			}
+		};
+		if let Err(why) = begun {
+			purse(wallet).abandon(&slate.id);
+			return Err(why);
+		}
+		Ok(format!(
+			"Paying {} to wallet {}, leaving {}: the slate goes to it through the nodes it is \
+			 reached at. The main log tells what comes of it\n",
+			coins(paid),
+			short(&to),
+			coins(fee)
+		))
 	}
 
 	/// What gives a transaction to the node: or why nothing does.
@@ -1360,7 +1436,7 @@ fn leaves_lines(leaves: &Leaves) -> String {
 }
 
 /// Why the wallet does not make a payment, as it is said.
-fn unable(unable: Unable) -> String {
+pub(crate) fn unable(unable: Unable) -> String {
 	match unable {
 		Unable::Amount => String::from("nothing is paid by that"),
 		Unable::Short(have) => format!("the wallet has {} to spend", coins(have)),
@@ -1702,6 +1778,9 @@ mod test {
 			mining: true,
 			aux: crate::auxiliary::Aux::new(crate::auxiliary::NONE),
 			consensus: crate::consensus::Consensus::new(Vec::new()),
+			relay: None,
+			online: None,
+			seeds: Vec::new(),
 		};
 		Console {
 			chain: Arc::new(Mutex::new(chained)),
@@ -1815,7 +1894,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 32);
+		assert_eq!(commands.len(), 34);
 		assert!(commands.contains(&"send-file") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);

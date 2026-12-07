@@ -4234,6 +4234,101 @@ crate's own tests build with no seeds, as they build with quick work.
 The settings that a node writes as it starts have `seeds` and
 `no_seeds`.
 
+### Paying online
+
+A wallet may pay another by passing a slate to it and back as files
+(`send-file`, `receive`, `finalize`). It may also do so online: the
+slate goes to the other wallet through the nodes that stand between
+wallets, and the answer comes back the same way. Nothing of this is of
+the chain. A node that never pays or is paid online reads none of it,
+and the chain's rules do not read the miner's bytes that will say,
+once a consensus file names relays, which nodes those are.
+
+**A wallet's id.** A wallet that is reached online has a key that
+signs, ML-DSA-65 ([`mldsa`](../src/mldsa.rs)), made from its seed, so
+that a wallet made again from its seed has the same one. Its id is the
+hash of that key ([`sealed`](../src/sealed.rs), `id_of`). It is what a
+wallet that pays it is given (`id` at the prompt), and it has nothing
+to do with the keys that outputs are paid to: those are made anew for
+each payment, as for one by file. The chain's own signatures stay
+those of hashes alone ([`signature`](../src/signature.rs)): ML-DSA
+signs only what wallets say to each other, which is no block's.
+
+**An announcement.** To be reached, a wallet makes a key to seal to,
+ML-KEM-768 ([`mlkem`](../src/mlkem.rs)), and announces it: its key that
+signs, the key to seal to, a number that only rises (the time, in
+milliseconds, at which it was made), the time it holds until (two
+hours), and its signature over the rest. It makes another every half
+hour, and keeps each key for as long as an announcement of it holds,
+so that what was sealed to one a while ago is still opened.
+
+**A sealed message.** What is sent to a wallet is sealed to the key
+that it announced: encapsulated to it, and under the secret so agreed
+(ChaCha20-Poly1305, [`aead`](../src/aead.rs)) a key to seal the answer
+to, made for this message alone, the kind of what is said (a slate),
+and the slate. Nothing in it says who sent it; the node that passes it
+on learns whom it is for and how long it is. The answer is sealed to
+the key that the message carried, names the message, and is signed by
+the wallet that answers: so the wallet that pays takes an answer only
+from the wallet it pays, and to the slate that it sent. Each of the
+four is held to its standard's known answers, in the tests
+(`testdata/vectors`, and RFC 8439's).
+
+**Relays.** A node run with `--relay` stands between wallets
+([`relay`](../src/relay.rs)). A wallet tells each node that it is
+reached at, every thirty seconds, that it is there, and the number and
+hash of what it last announced (SESSION). The relay asks for the
+announcement if it holds an older one, checks it, and from then on
+holds a session for the wallet: what is offered for it is passed on
+there, and whoever asks is given its announcement. A wallet that says
+nothing for a hundred seconds is forgotten. A session moves to another
+address only with an announcement of a higher number, so that whoever
+has a wallet's announcement, which anyone may ask for, cannot say it
+from elsewhere and have the wallet's messages come to them instead.
+A relay holds no more than `--max-sessions` sessions (ten thousand),
+and no more than sixteen of one host.
+
+**Where a wallet is reached.** At up to three of the nodes that stand
+between wallets, chosen by a hash of its id and of the epoch (the
+height over 144), so that whoever has the id finds the same ones, and
+they change from epoch to epoch. For two blocks either side of where
+one epoch gives way to the next, it is reached at the nodes of both, so
+that a payer a block ahead or behind still finds it. While no
+consensus file names relays (init mode), those nodes are the seeds, in
+the order that they are built in: with two seeds, a wallet is reached
+at both. So the seeds are to be run with `--relay`. A file of onion
+mode will name the relays instead, which will be reached by ways
+through other relays: that is not built yet.
+
+**A payment** ([`online`](../src/online.rs)): `pay AMOUNT ID [FEE]`.
+
+1. The wallet that pays begins a slate, as for one by file. It asks a
+   node that the other is reached at for the other's announcement
+   (GET_ANNOUNCE, ANNOUNCE), fetches it, and holds it to the id.
+2. It seals the slate to it and offers it to that node (OFFER). The
+   node asks for it, and offers it on to the wallet that is paid,
+   remembering whom it took it from.
+3. That wallet answers the slate with a key of its own, as `receive`
+   does, and seals the answer back, signed. The node passes the answer
+   back to whoever offered the slate, and tells it what became of what
+   it offered (NOTICE): passed on, not passed on for the wallet is not
+   there, or refused.
+4. The wallet that pays opens the answer, holds it to be of the wallet
+   it pays and of the slate it sent, finishes the payment as
+   `finalize` does, and gives the transaction to the node.
+
+A node that does not have the wallet, or does not answer within twenty
+seconds, is passed over for the next that the wallet is reached at. An
+answer is waited for for five minutes. When there is no node left to
+try, the payment is given up, and nothing is spent. The main log tells
+of each step: a payment passed on, answered and sent, or given up; and
+on the side that is paid, a payment that came and was answered.
+
+Announcements and sealed messages are more than a datagram, and are
+fetched as a consensus file is: with GET_PARTS, by their hash or id,
+and held to it when they have come whole. The messages that carry the
+rest are those of [`message`](../src/message.rs), kinds 16 to 21.
+
 ## 13. The order to build in
 
 Each step is a module with tests of its own, and nothing depends on a

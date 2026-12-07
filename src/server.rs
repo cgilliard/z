@@ -14,15 +14,18 @@ use crate::logger::{self, Config, Logger};
 use crate::message::{self, Check, Cookie, Id, Message, Run};
 use crate::name::Op;
 use crate::names::Names;
+use crate::online::{Event, Online, Out};
 use crate::outputs::Outputs;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::peers::{self, Limits, Outcome, Peer, Peers};
 use crate::pool::{self, Pool, Settled, Unwanted};
 use crate::random;
+use crate::relay::{Act, Notice, Relay};
 use crate::request::{self, Proved, Request, Requests};
+use crate::sealed;
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
-use crate::sync::{self, Keep, Sync};
+use crate::sync::{self, Keep, Object, Sync};
 use crate::table::{self, Table};
 use crate::target::Target;
 use crate::time::{self, Moment};
@@ -195,6 +198,144 @@ pub(crate) struct Chained {
 	/// The consensus files that the miners vote for in their leaves,
 	/// and which is in force.
 	pub(crate) consensus: Consensus,
+	/// What the node holds of wallets, where it stands between them
+	/// ([`crate::relay`]): none, where it does not.
+	pub(crate) relay: Option<Relay>,
+	/// The node's wallet online: reached at the nodes that stand
+	/// between wallets, and paying and paid through them
+	/// ([`crate::online`]). None, for a node with no wallet.
+	pub(crate) online: Option<Online>,
+	/// The seeds, in the order that they are given, each once it is
+	/// looked up: where wallets are reached while no consensus file
+	/// names relays.
+	pub(crate) seeds: Vec<Option<SocketAddr>>,
+}
+
+impl Chained {
+	/// The nodes that the wallet of the id `id` is reached at now: of
+	/// the seeds that are looked up, those that its id and the
+	/// chain's height choose ([`sealed::reached_points`]).
+	pub(crate) fn reached_at(&self, id: &Digest) -> Vec<SocketAddr> {
+		let seeds: Vec<SocketAddr> = self.seeds.iter().flatten().copied().collect();
+		let points = sealed::reached_points(id, self.chain.height(), seeds.len());
+		points.into_iter().map(|point| seeds[point]).collect()
+	}
+}
+
+/// Random bytes, where a wallet online wants them: none, if the system
+/// gives none.
+fn chance() -> Option<[u8; 32]> {
+	random::bytes::<32>().ok()
+}
+
+/// The messages that what a wallet online and a relay say is to be
+/// done come to, each to the peer it is for, with the echo that peer
+/// gave: and what is to be asked for, asked for, as the parts of
+/// anything are ([`Sync::fetch_object`]). What is for a node that is no
+/// peer is not sent.
+fn carried(
+	sync: &mut Sync,
+	reachable: &[(SocketAddr, Cookie)],
+	(outs, acts): (Vec<Out>, Vec<Act>),
+	now: u64,
+) -> Vec<(SocketAddr, Message)> {
+	let mut send = Vec::new();
+	let fetch = |sync: &mut Sync, of: SocketAddr, object: Object, hash: &Digest| {
+		let asked = sync.fetch_object(reachable, (object, hash), Some(of), now);
+		asked.send
+	};
+	for out in outs {
+		let (to, message) = match out {
+			Out::Session(to, id, seq, hash, length) => {
+				let say = |echo| Message::Session {
+					echo,
+					id,
+					seq,
+					hash,
+					length,
+				};
+				(to, sync::echo(reachable, &to).map(say))
+			}
+			Out::GetAnnounce(to, id) => {
+				let say = |echo| Message::GetAnnounce { echo, id };
+				(to, sync::echo(reachable, &to).map(say))
+			}
+			Out::Offer(to, whom, id, length) => {
+				let say = |echo| Message::Offer {
+					echo,
+					to: whom,
+					id,
+					length,
+				};
+				(to, sync::echo(reachable, &to).map(say))
+			}
+			Out::Notice(to, id, notice) => {
+				let say = |echo| Message::Notice {
+					echo,
+					id,
+					what: notice.code(),
+				};
+				(to, sync::echo(reachable, &to).map(say))
+			}
+			Out::Fetch(of, object, hash) => {
+				send.extend(fetch(sync, of, object, &hash));
+				continue;
+			}
+		};
+		send.extend(message.map(|message| (to, message)));
+	}
+	for act in acts {
+		match act {
+			Act::Fetch(of, object, hash) => send.extend(fetch(sync, of, object, &hash)),
+			Act::Offer(to, whom, id, length) => {
+				let say = |echo| Message::Offer {
+					echo,
+					to: whom,
+					id,
+					length,
+				};
+				send.extend(sync::echo(reachable, &to).map(|echo| (to, say(echo))));
+			}
+			Act::Notice(to, id, notice) => {
+				let say = |echo| Message::Notice {
+					echo,
+					id,
+					what: notice.code(),
+				};
+				send.extend(sync::echo(reachable, &to).map(|echo| (to, say(echo))));
+			}
+		}
+	}
+	send
+}
+
+/// What a wallet online and a relay are to do of what came whole of
+/// the peer `from`: an announcement, which the relay asked for or the
+/// wallet did, to pay; or a sealed message, for the wallet, or for the
+/// relay to pass on.
+fn came_whole(
+	(relay, online): (&mut Option<Relay>, &mut Option<Online>),
+	(object, hash, bytes, from): (Object, Digest, Vec<u8>, SocketAddr),
+	now: u64,
+) -> (Vec<Out>, Vec<Act>, Vec<Event>) {
+	let (mut outs, mut acts, mut events) = (Vec::new(), Vec::new(), Vec::new());
+	if let Some(online) = online {
+		let (out, event) = match object {
+			Object::Announce => online.announcement(from, &hash, &bytes, now, &mut chance),
+			Object::Sealed => online.sealed(from, &hash, &bytes, now),
+			Object::File => (Vec::new(), Vec::new()),
+		};
+		outs.extend(out);
+		events.extend(event);
+	}
+	if let Some(relay) = relay {
+		match object {
+			Object::Announce => drop(relay.announced(from, &hash, bytes, now)),
+			Object::Sealed => acts.extend(relay.came(from, &hash, bytes, now)),
+			Object::File => {}
+		}
+	}
+	(outs, acts, events)
 }
 
 /// The chain as the threads share it.
@@ -565,15 +706,23 @@ fn resolved(name: &str) -> Result<Vec<SocketAddr>, String> {
 }
 
 /// Looks up the seeds `names`, and has `peers` try what each is, as it
-/// does the peers of the configuration: telling `log` of each. One
+/// does the peers of the configuration, and the chain `shared` note it
+/// as where wallets are reached ([`Chained::seeds`]): telling `log` of
+/// each. One
 /// that cannot be looked up is looked up again every minute, until it
 /// is: and told of the first time only.
-fn look_up(mut names: Vec<String>, peers: &Peers, log: &mut MainLog) {
+fn look_up(names: Vec<String>, (peers, shared): (&Peers, &Shared), log: &mut MainLog) {
 	let mut failed = HashSet::new();
+	// Each with its place among the seeds: where it is put, for wallets
+	// to be reached at, once it is looked up.
+	let mut names: Vec<(usize, String)> = names.into_iter().enumerate().collect();
 	loop {
-		names.retain(|name| match resolved(name) {
+		names.retain(|(place, name)| match resolved(name) {
 			Ok(addrs) => {
 				peers.seed(&addrs);
+				if let Some(seed) = chained(shared).seeds.get_mut(*place) {
+					*seed = addrs.first().copied();
+				}
 				let at: Vec<String> = addrs.iter().map(SocketAddr::to_string).collect();
 				log.log(&format!("Seed {} is at {}", name, at.join(", ")));
 				false
@@ -1378,6 +1527,17 @@ impl Server {
 			let ready = thread::Builder::new().name(String::from("setup"));
 			ready.spawn(move || proofs.ready())?;
 		}
+		// The wallet is online, with a key that signs of its seed; and
+		// the node holds sessions for wallets, if it is a relay.
+		let online = wallet.as_ref().and_then(|wallet| {
+			let identity = purse(wallet).identity();
+			Online::new(identity, time::now(), &mut chance)
+		});
+		let relay = self
+			.config
+			.relay
+			.then(|| Relay::new(self.config.max_sessions));
+		let names = self.config.all_seeds();
 		let chain = Arc::new(Mutex::new(Chained {
 			chain,
 			sync,
@@ -1385,6 +1545,9 @@ impl Server {
 			mining: !self.config.no_mine,
 			aux: Aux::new(own),
 			consensus: Consensus::new(held),
+			relay,
+			online,
+			seeds: vec![None; names.len()],
 		}));
 		// The first to run is the one that is kept.
 		let _ = self.chain.set(Arc::clone(&chain));
@@ -1513,11 +1676,11 @@ impl Server {
 		}
 		// The seeds are looked up by a thread of their own: a name may
 		// take its time, and nothing waits for it.
-		let names = self.config.all_seeds();
 		if !names.is_empty() {
 			let (seeded, mut told) = (Arc::clone(&peers), log()?);
+			let shared = Arc::clone(&chain);
 			let thread = thread::Builder::new().name(String::from("seeds"));
-			thread.spawn(move || look_up(names, &seeded, &mut told))?;
+			thread.spawn(move || look_up(names, (&seeded, &shared), &mut told))?;
 		}
 		log()?.log_all("Server is ready!");
 		Ok((results, peers))
@@ -1570,6 +1733,8 @@ impl Server {
 			("peers", peers),
 			("seeds", seeds),
 			("no_seeds", c.no_seeds.to_string()),
+			("relay", c.relay.to_string()),
+			("max_sessions", display::commas(c.max_sessions as u64)),
 			// Those that the store has from the last time the node ran.
 			("known_peers", display::commas(known as u64)),
 			("peer_max_age", max_age(c.peer_max_age)),
@@ -1937,26 +2102,48 @@ impl Listener {
 					self.take_leaves(&shared, from, &id, &leaves);
 					return;
 				}
+				// And what wallets say through the node, which is the
+				// relay's and the wallet's.
+				message @ (Message::Session { .. }
+				| Message::SessionState { .. }
+				| Message::GetAnnounce { .. }
+				| Message::Announce { .. }
+				| Message::Offer { .. }
+				| Message::Notice { .. }) => {
+					self.wallets(&shared, &reachable, from, message, request);
+					return;
+				}
 				message => message,
 			};
 			// The work of headers is done before the chain is taken.
 			let done = self.work(&shared, &from, &message);
-			let (mut outcome, begun, unverified, tip) = {
+			let (mut outcome, begun, unverified, tip, (wallets, events)) = {
 				let mut guard = chained(&shared);
 				let Chained {
 					chain,
 					sync,
 					pool,
 					consensus,
+					relay,
+					online,
 					..
 				} = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
 				chain.worked(done);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
-				// A consensus file that came whole is held.
-				for (hash, bytes) in outcome.files.drain(..) {
-					consensus.came(&hash, bytes);
+				// A consensus file that came whole is held; and what
+				// wallets say through the node is the relay's and the
+				// wallet's.
+				let (mut said, mut events) = (Vec::new(), Vec::new());
+				for came in outcome.objects.drain(..) {
+					if came.0 == Object::File {
+						consensus.came(&came.1, came.2);
+						continue;
+					}
+					let (outs, acts, more) = came_whole((relay, online), came, now);
+					said.extend(carried(sync, &reachable, (outs, acts), now));
+					events.extend(more);
 				}
 				// What is to be kept is asked for before another
 				// thread has the chain: so that it is kept in the
@@ -1967,9 +2154,13 @@ impl Listener {
 				// block as it is copied out here.
 				let tip = Some(()).filter(|()| !outcome.loose.is_empty());
 				let tip = tip.map(|()| chain.tip());
-				(outcome, begun, chain.unverified(), tip)
+				(outcome, begun, chain.unverified(), tip, (said, events))
 			};
 			self.tell_begun(begun);
+			for (to, message) in &wallets {
+				self.send(*to, message);
+			}
+			self.wallet_events(&shared, &reachable, events);
 			let loose = std::mem::take(&mut outcome.loose);
 			request.whole = outcome.whole.take();
 			self.follow(Some(request), outcome, &reachable, now);
@@ -2164,7 +2355,22 @@ impl Listener {
 					};
 					// Or a consensus file, by its hash.
 					let file = || guard.consensus.file(&guard.chain, id).map(Held::Bytes);
-					guard.chain.held(id).or_else(loose).or_else(file)
+					// Or what wallets say through the node: an
+					// announcement, by its hash, or a sealed message, by
+					// its id, of the relay or of the wallet.
+					let relayed = || guard.relay.as_ref()?.object(id);
+					let own = || guard.online.as_ref()?.object(id);
+					let said = || {
+						relayed()
+							.or_else(own)
+							.map(|bytes| Held::Bytes(bytes.to_vec()))
+					};
+					guard
+						.chain
+						.held(id)
+						.or_else(loose)
+						.or_else(file)
+						.or_else(said)
 				};
 				let bytes = match held? {
 					Held::Bytes(bytes) => bytes,
@@ -2306,6 +2512,239 @@ impl Listener {
 					block, from
 				);
 				self.main_log.log(&told);
+			}
+		}
+	}
+
+	/// Does what `message`, of what wallets say through the node, calls
+	/// for: which is the relay's ([`crate::relay`]), where the node is
+	/// one, and the wallet's ([`crate::online`]). What is said back to
+	/// `from` is noted on `request`.
+	fn wallets(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		message: Message,
+		request: &mut Request,
+	) {
+		let now = time::now();
+		let echo = sync::echo(reachable, &from);
+		let (back, send, events) = {
+			let mut guard = chained(shared);
+			let Chained {
+				relay,
+				online,
+				sync,
+				..
+			} = &mut *guard;
+			let (mut back, mut outs, mut acts, mut events) =
+				(None, Vec::new(), Vec::new(), Vec::new());
+			match message {
+				// A wallet is here: what is held of it is said back, and
+				// its last announcement asked for.
+				Message::Session { id, seq, hash, .. } => {
+					if let Some(relay) = relay {
+						let (held, act) = relay.said(from, (id, seq, hash), now);
+						let say = |echo| Message::SessionState {
+							echo,
+							id,
+							seq: held,
+						};
+						back = echo.map(say);
+						acts.extend(act);
+					}
+				}
+				Message::SessionState { id, seq, .. } => {
+					let state = online
+						.as_mut()
+						.and_then(|online| online.state(from, &id, seq));
+					events.extend(state);
+				}
+				Message::GetAnnounce { id, .. } => {
+					if let Some(relay) = relay {
+						let (hash, length) = relay.announcement(&id).unwrap_or(([0; 32], 0));
+						let say = |echo| Message::Announce {
+							echo,
+							id,
+							hash,
+							length,
+						};
+						back = echo.map(say);
+					}
+				}
+				Message::Announce { id, hash, .. } => {
+					if let Some(online) = online {
+						let (out, more) = online.announced_is(from, &id, &hash, now);
+						outs.extend(out);
+						events.extend(more);
+					}
+				}
+				// What is offered for this wallet, or in answer to what
+				// it sent, is its; anything else is the relay's to pass
+				// on, if it is one.
+				Message::Offer { to, id, length, .. } => {
+					let mine = online
+						.as_mut()
+						.and_then(|online| online.offered(from, &to, &id, length));
+					match (mine, relay) {
+						(Some(out), _) => outs.push(out),
+						(None, Some(relay)) => {
+							acts.push(relay.offered(from, (to, id, length), now))
+						}
+						(None, None) => {}
+					}
+				}
+				Message::Notice { id, what, .. } => {
+					if let Some(notice) = Notice::of(what) {
+						if let Some(online) = online {
+							let (out, more) = online.noticed(from, &id, notice, now);
+							outs.extend(out);
+							events.extend(more);
+						}
+						if let Some(relay) = relay {
+							acts.extend(relay.noticed(from, &id, notice));
+						}
+					}
+				}
+				_ => {}
+			}
+			let send = carried(sync, reachable, (outs, acts), now);
+			(back, send, events)
+		};
+		if let Some(back) = back
+			&& let Some(sent) = self.send(from, &back)
+		{
+			request.replied(back.name(), sent);
+		}
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+		self.wallet_events(shared, reachable, events);
+	}
+
+	/// Does what the wallet online says is to be done, or told of: a
+	/// slate that came is answered, the answer to one that this wallet
+	/// sent finishes the payment, and the rest is told of in the main
+	/// log. The wallet is taken before the chain, as wherever both
+	/// are.
+	fn wallet_events(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		events: Vec<Event>,
+	) {
+		let now = time::now();
+		for event in events {
+			let Some(wallet) = self.wallet.clone() else {
+				return;
+			};
+			match event {
+				Event::Asked(asked) => {
+					let answered = purse(&wallet).answer(&asked.slate);
+					let paid = console::coins(asked.slate.amount);
+					let answer = match answered {
+						Ok(answer) => answer,
+						Err(why) => {
+							let told = format!(
+								"A payment of {} came by {}, and was not answered: {}",
+								paid,
+								asked.by,
+								console::unable(why)
+							);
+							self.main_log.log(&told);
+							continue;
+						}
+					};
+					let send = {
+						let mut guard = chained(shared);
+						let Chained { online, sync, .. } = &mut *guard;
+						let out = online
+							.as_mut()
+							.and_then(|online| online.answer(&asked, &answer, now, &mut chance));
+						carried(
+							sync,
+							reachable,
+							(out.into_iter().collect(), Vec::new()),
+							now,
+						)
+					};
+					for (to, message) in &send {
+						self.send(*to, message);
+					}
+					let key = answer.to.as_ref().map_or_else(String::new, console::short);
+					let told = format!(
+						"A payment of {} came by {}: answered, to be paid to this wallet's key {}",
+						paid, asked.by, key
+					);
+					self.main_log.log(&told);
+				}
+				Event::Answered(answer, to) => {
+					let paid = console::coins(answer.amount);
+					let finished = purse(&wallet).finish(&answer);
+					let transaction = match finished {
+						Ok(transaction) => transaction,
+						Err(why) => {
+							let told = format!(
+								"The payment of {} to wallet {} was answered, and not finished: {}",
+								paid,
+								console::short(&to),
+								console::unable(why)
+							);
+							self.main_log.log(&told);
+							continue;
+						}
+					};
+					let id = transaction.id();
+					let told = match self.submit(transaction) {
+						Ok(_) => format!(
+							"The payment of {} to wallet {} was answered: transaction {} sent",
+							paid,
+							console::short(&to),
+							console::short(&id)
+						),
+						Err(unwanted) => {
+							// It is the wallet's again, and the slate is to be
+							// finished yet: as at the prompt.
+							let mut wallet = purse(&wallet);
+							wallet.release(&id);
+							wallet.reopen(&answer);
+							let _ = wallet.save();
+							format!(
+								"The payment of {} to wallet {} was answered, and the pool did not take it: {:?}",
+								paid,
+								console::short(&to),
+								unwanted
+							)
+						}
+					};
+					self.main_log.log(&told);
+				}
+				Event::Passed(slate, to) => {
+					let told = format!(
+						"The payment of {} to wallet {} was passed on to it: its answer is waited for",
+						console::coins(slate.amount),
+						console::short(&to)
+					);
+					self.main_log.log(&told);
+				}
+				Event::Failed(slate, to, why) => {
+					purse(&wallet).abandon(&slate.id);
+					let told = format!(
+						"The payment of {} to wallet {} was given up, and nothing spent: {}",
+						console::coins(slate.amount),
+						console::short(&to),
+						why
+					);
+					self.main_log.log(&told);
+				}
+				Event::Twin(at) => {
+					let told = format!(
+						"This wallet is announced at {} by another node as well: is it running twice?",
+						at
+					);
+					self.main_log.log(&told);
+				}
 			}
 		}
 	}
@@ -3016,6 +3455,9 @@ impl Listener {
 					pool,
 					aux,
 					consensus,
+					relay,
+					online,
+					seeds,
 					..
 				} = &mut *guard;
 				self.rebase(chain);
@@ -3042,17 +3484,41 @@ impl Listener {
 					let asked = sync.fetch_file(&reachable, &hash, now);
 					outcome.send.extend(asked.send);
 				}
-				(outcome, begun, (leaves, looked.said))
+				// The relay lets go of what is old, and the wallet says
+				// where it is, and goes on with its payments: to the
+				// nodes it is reached at that are peers now, which are
+				// all that can be told.
+				let acts = relay
+					.as_mut()
+					.map_or_else(Vec::new, |relay| relay.tick(now));
+				let (outs, events) = match online.as_ref().map(Online::id) {
+					Some(id) => {
+						let seeds: Vec<SocketAddr> = seeds.iter().flatten().copied().collect();
+						let points = sealed::reached_points(&id, chain.height(), seeds.len());
+						let peer = |node: &SocketAddr| reachable.iter().any(|(at, _)| at == node);
+						let nodes: Vec<SocketAddr> = points
+							.into_iter()
+							.map(|point| seeds[point])
+							.filter(peer)
+							.collect();
+						let online = online.as_mut().expect("a wallet online");
+						online.tick(&nodes, now, &mut chance)
+					}
+					None => (Vec::new(), Vec::new()),
+				};
+				let wallets = carried(sync, &reachable, (outs, acts), now);
+				(outcome, begun, (leaves, looked.said, wallets, events))
 			};
 			self.tell_begun(begun);
 			self.follow(None, outcome, &reachable, now);
-			let (leaves, said) = leaves;
-			for (to, message) in &leaves {
+			let (leaves, said, wallets, events) = leaves;
+			for (to, message) in leaves.iter().chain(&wallets) {
 				self.send(*to, message);
 			}
 			for told in &said {
 				self.main_log.log(told);
 			}
+			self.wallet_events(&shared, &reachable, events);
 		}
 		// What else is to be done every so often goes here.
 	}
@@ -3223,12 +3689,12 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 41);
+		assert_eq!(lines.len(), 43);
 		// The chain that the store has is told of: none yet. And the
 		// wallet, which is made, there being none: with where it is
 		// kept, and what that file is to whoever has it.
 		assert!(
-			lines[39].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
+			lines[41].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
 			"{}",
 			s
 		);
@@ -3237,7 +3703,7 @@ mod test {
 			"] Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
 			wallet.display()
 		);
-		assert!(lines[40].ends_with(&made), "{}", s);
+		assert!(lines[42].ends_with(&made), "{}", s);
 		assert!(wallet.is_file() && opened.wallet.is_some());
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
@@ -3257,7 +3723,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[38], "-".repeat(100));
+		assert_eq!(lines[40], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -3942,10 +4408,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[29].contains("] no_mine: "), "{}", s);
+		assert!(lines[31].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:             '{}'", table.display());
-		assert!(lines[31].ends_with(&table), "{}", s);
+		assert!(lines[33].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -3953,30 +4419,30 @@ mod test {
 			"{}",
 			s
 		);
-		assert!(lines[32].ends_with("] sync_point:            144"), "{}", s);
+		assert!(lines[34].ends_with("] sync_point:            144"), "{}", s);
 		assert!(
-			lines[33].ends_with("] sync_behind:           1,008"),
+			lines[35].ends_with("] sync_behind:           1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[34].ends_with("] max_undo_blocks:       1,008"),
+			lines[36].ends_with("] max_undo_blocks:       1,008"),
 			"{}",
 			s
 		);
-		assert!(lines[35].ends_with("] max_block_leaves:      4"), "{}", s);
+		assert!(lines[37].ends_with("] max_block_leaves:      4"), "{}", s);
 		assert!(
-			lines[36].ends_with("] no_prompt:             false"),
+			lines[38].ends_with("] no_prompt:             false"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[37].ends_with("] no_wallet:             true"),
+			lines[39].ends_with("] no_wallet:             true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[38..41], all);
+		assert_eq!(lines[40..43], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -3996,7 +4462,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[41], "-".repeat(100));
+		assert_eq!(lines[43], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -4955,6 +5421,98 @@ mod test {
 			consensus::load_held(&store).ok()
 		};
 		assert!(wait_long(|| read() == Some(vec![hash])), "{:?}", read());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A node of a chain of `network`, in `dir`, whose seeds are the
+	/// nodes at `seeds`, by name: with a wallet and mining, or not, or
+	/// a relay, with no wallet.
+	fn wallet_node(
+		dir: &Path,
+		seeds: &[SocketAddr],
+		network: Network,
+		(mine, relay): (bool, bool),
+	) -> (Server, Running, SocketAddr) {
+		fs::create_dir_all(dir).unwrap();
+		let mut config = local();
+		let seed = |seed: &SocketAddr| format!("localhost:{}", seed.port());
+		config.seeds = seeds.iter().map(seed).collect();
+		(config.no_mine, config.no_wallet, config.relay) = (!mine, relay, relay);
+		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		let (stopped, peers) = server.run(opened).unwrap();
+		(server, Running { stopped, peers }, addr)
+	}
+
+	#[test]
+	fn server_paid_online() {
+		// A wallet pays another online, through a relay that both have
+		// for a seed: the slate goes to the wallet that is paid, its
+		// answer comes back, and the payment is made. Once a block has
+		// it, it is the other wallet's.
+		let dir = fresh("server_paid_online");
+		let network = network(time::now() / 1000);
+		let (relay, _relaying, at) = wallet_node(&dir.join("relay"), &[], network, (false, true));
+		let (alice, _mining, _) = wallet_node(&dir.join("alice"), &[at], network, (true, false));
+		let (bob, _following, _) = wallet_node(&dir.join("bob"), &[at], network, (false, false));
+		let id_of = |server: &Server| {
+			let shared = server.chain().unwrap();
+			let guard = chained(&shared);
+			guard.online.as_ref().unwrap().id()
+		};
+		let (alice_id, bob_id) = (id_of(&alice), id_of(&bob));
+		assert_ne!(alice_id, bob_id);
+		// Bob is reached at the relay: and says so.
+		let relayed = relay.chain().unwrap();
+		let reached = || {
+			let guard = chained(&relayed);
+			guard.relay.as_ref().unwrap().session(&bob_id).is_some()
+		};
+		assert!(wait_long(reached));
+		let said = |server: &Server, line: &str| match server.console().unwrap().run(line) {
+			console::Reply::Said(said) => said,
+			other => panic!("{:?}", other),
+		};
+		let told = said(&bob, "id");
+		assert!(told.starts_with(&display::hex(&bob_id)), "{}", told);
+		let has = || said(&bob, "id").contains(&format!("Reached at {}, which has it", at));
+		assert!(wait_long(has), "{}", said(&bob, "id"));
+		assert_eq!(said(&relay, "id"), "the node has no wallet\n");
+		// Alice has something to pay with.
+		let alices = alice.console().unwrap().wallet.unwrap();
+		assert!(wait_long(|| purse(&alices).balance().unspent >= 10 * COIN));
+		// What is no wallet's id is not paid.
+		let told = said(&alice, "pay 3 nobody");
+		assert_eq!(told, "'nobody' is no wallet's id: sixty-four digits\n");
+		let told = said(&alice, &format!("pay 3 {} 1", display::hex(&bob_id)));
+		let paying = format!(
+			"Paying 3 to wallet {}, leaving 1: ",
+			display::hex(&bob_id[..8])
+		);
+		assert!(told.starts_with(&paying), "{}", told);
+		// Bob answers it, and Alice finishes it.
+		let log =
+			|name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap_or_default();
+		let asked = "] A payment of 3 came by ";
+		assert!(wait_long(|| log("bob").contains(asked)), "{}", log("bob"));
+		let answered = format!(
+			"] The payment of 3 to wallet {} was answered: transaction ",
+			display::hex(&bob_id[..8])
+		);
+		assert!(
+			wait_long(|| log("alice").contains(&answered)),
+			"{}",
+			log("alice")
+		);
+		let passed = "was passed on to it: its answer is waited for";
+		assert!(log("alice").contains(passed), "{}", log("alice"));
+		// And once a block has it, it is Bob's.
+		let bobs = bob.console().unwrap().wallet.unwrap();
+		let paid = || purse(&bobs).balance().unspent == 3 * COIN;
+		assert!(wait_long(paid), "{:?}", purse(&bobs).balance());
+		assert_eq!(purse(&alices).begun(), 0);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -6531,6 +7089,9 @@ mod test {
 			mining: false,
 			aux: crate::auxiliary::Aux::new(crate::auxiliary::NONE),
 			consensus: crate::consensus::Consensus::new(Vec::new()),
+			relay: None,
+			online: None,
+			seeds: Vec::new(),
 		}));
 		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);

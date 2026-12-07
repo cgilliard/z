@@ -12,6 +12,7 @@
 use crate::display;
 use crate::genesis;
 use crate::platform;
+use crate::relay;
 use std::ffi::OsString;
 use std::fmt;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
@@ -185,7 +186,8 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-peers-per-host"
 		| "--max-peers-per-network"
 		| "--max-undo-blocks"
-		| "--max-block-leaves" => "a whole number from 1 to 1,048,576",
+		| "--max-block-leaves"
+		| "--max-sessions" => "a whole number from 1 to 1,048,576",
 		"--max-outbound-peers"
 		| "--max-stored-peers"
 		| "--max-unconfirmed-peers"
@@ -315,6 +317,12 @@ pub struct NodeConfig {
 	/// put in a block, and so of how long its proof takes: no rule of
 	/// what a block may be.
 	pub max_block_leaves: usize,
+	/// Whether the node stands between wallets ([`crate::relay`]): holds
+	/// sessions for those that are reached at it, and passes on what is
+	/// sealed to them; and for how many wallets it holds one, at the
+	/// most.
+	pub relay: bool,
+	pub max_sessions: usize,
 	/// Whether the node has no prompt, though it is started at a
 	/// terminal: it has none anyway where it is not.
 	pub no_prompt: bool,
@@ -363,6 +371,8 @@ impl Default for NodeConfig {
 			sync_behind: DEFAULT_SYNC_BEHIND,
 			max_undo_blocks: DEFAULT_MAX_UNDO_BLOCKS,
 			max_block_leaves: DEFAULT_MAX_BLOCK_LEAVES,
+			relay: false,
+			max_sessions: relay::DEFAULT_MOST,
 			no_prompt: false,
 			no_wallet: false,
 			debug: false,
@@ -633,6 +643,10 @@ impl NodeConfig {
 				Some("--max-block-leaves") => {
 					config.max_block_leaves = count(a, "--max-block-leaves", 1, MAX_COUNT)?
 				}
+				Some("--relay") => config.relay = true,
+				Some("--max-sessions") => {
+					config.max_sessions = count(a, "--max-sessions", 1, MAX_COUNT)?
+				}
 				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Usage::Help),
 				Some("--version" | "-V") => return Err(Usage::Version),
@@ -799,6 +813,7 @@ pub fn help() -> String {
 	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
 	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
+	let sessions = display::commas(relay::DEFAULT_MOST as u64);
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
 	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
@@ -860,6 +875,8 @@ General node configuration options:
   --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
   --no-prompt                     Run the node with no prompt, though it is started at a terminal
   --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key
+  --relay                         Stand between wallets: hold their sessions, pass on what they seal
+  --max-sessions <n>              With --relay: most wallets held a session for [default: {sessions}]
   --help, -h                      Print this message and exit
   --version, -V                   Print the version and exit
 "
@@ -1551,8 +1568,16 @@ mod test {
 			lines[50],
 			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
 		);
-		assert!(lines[51].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 53);
+		assert_eq!(
+			lines[51],
+			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
+		);
+		assert_eq!(
+			lines[52],
+			"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
+		);
+		assert!(lines[53].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 55);
 		assert_eq!(
 			lines[27],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1584,7 +1609,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 39);
+		assert_eq!(flags.len(), 41);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1794,6 +1819,11 @@ mod test {
 		assert!(parse(&["--no-prompt"]).unwrap().no_prompt);
 		assert!(!parse(&[]).unwrap().no_wallet);
 		assert!(parse(&["--no-wallet"]).unwrap().no_wallet);
+		let c = parse(&[]).unwrap();
+		assert_eq!((c.relay, c.max_sessions), (false, 10_000));
+		let c = parse(&["--relay", "--max-sessions", "5"]).unwrap();
+		assert_eq!((c.relay, c.max_sessions), (true, 5));
+		assert!(parse(&["--max-sessions", "0"]).is_err());
 	}
 
 	#[test]

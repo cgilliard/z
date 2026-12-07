@@ -123,12 +123,14 @@ use crate::body::Body;
 use crate::chain::{Chain, Seen, UNDO};
 use crate::error::{Code, Error};
 use crate::hash::Digest;
+use crate::mldsa;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
 use crate::names::Names;
 use crate::outputs::Outputs;
 use crate::payment::{self, Input, MEMO, Output, Transaction};
 use crate::platform;
 use crate::policy::{self, Condition, Shown};
+use crate::sealed;
 use crate::signature::{PLAIN, Public, Secret, Signature};
 use crate::slate::Slate;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -804,6 +806,20 @@ impl Wallet {
 	/// finished.
 	pub fn begun(&self) -> usize {
 		self.begun.len()
+	}
+
+	/// Forgets the payment by slate `id`, which was begun and is not
+	/// to be finished: as one that was given up.
+	pub fn abandon(&mut self, id: &[u8; 16]) {
+		if self.begun.remove(id).is_some() {
+			let _ = self.save();
+		}
+	}
+
+	/// The wallet's key that signs on the message layer, of its seed: the
+	/// same for a wallet made again from the seed ([`crate::sealed`]).
+	pub fn identity(&self) -> mldsa::SecretKey {
+		sealed::identity(&self.seed)
 	}
 
 	/// A transaction that pays `amount` to `to`, which is the hash of

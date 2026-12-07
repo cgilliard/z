@@ -310,7 +310,13 @@ fn cookie_of(message: &Message) -> Option<Cookie> {
 		| Message::Part { .. }
 		| Message::Have { .. }
 		| Message::GetLeaves { .. }
-		| Message::Leaves { .. } => None,
+		| Message::Leaves { .. }
+		| Message::Session { .. }
+		| Message::SessionState { .. }
+		| Message::GetAnnounce { .. }
+		| Message::Announce { .. }
+		| Message::Offer { .. }
+		| Message::Notice { .. } => None,
 	}
 }
 
@@ -330,7 +336,13 @@ fn echo_of(message: &Message) -> Option<Cookie> {
 		| Message::Part { echo, .. }
 		| Message::Have { echo, .. }
 		| Message::GetLeaves { echo, .. }
-		| Message::Leaves { echo, .. } => Some(*echo),
+		| Message::Leaves { echo, .. }
+		| Message::Session { echo, .. }
+		| Message::SessionState { echo, .. }
+		| Message::GetAnnounce { echo, .. }
+		| Message::Announce { echo, .. }
+		| Message::Offer { echo, .. }
+		| Message::Notice { echo, .. } => Some(*echo),
 		Message::Hello { .. } => None,
 	}
 }
@@ -427,6 +439,36 @@ impl Sender {
 			},
 			Message::GetLeaves { id, .. } => Message::GetLeaves { echo, id },
 			Message::Leaves { id, leaves, .. } => Message::Leaves { echo, id, leaves },
+			Message::Session {
+				id,
+				seq,
+				hash,
+				length,
+				..
+			} => Message::Session {
+				echo,
+				id,
+				seq,
+				hash,
+				length,
+			},
+			Message::SessionState { id, seq, .. } => Message::SessionState { echo, id, seq },
+			Message::GetAnnounce { id, .. } => Message::GetAnnounce { echo, id },
+			Message::Announce {
+				id, hash, length, ..
+			} => Message::Announce {
+				echo,
+				id,
+				hash,
+				length,
+			},
+			Message::Offer { to, id, length, .. } => Message::Offer {
+				echo,
+				to,
+				id,
+				length,
+			},
+			Message::Notice { id, what, .. } => Message::Notice { echo, id, what },
 		}
 	}
 
@@ -534,7 +576,13 @@ fn places(message: &Message) -> (Option<usize>, Option<usize>) {
 		| Message::Part { .. }
 		| Message::Have { .. }
 		| Message::GetLeaves { .. }
-		| Message::Leaves { .. } => (Some(6), None),
+		| Message::Leaves { .. }
+		| Message::Session { .. }
+		| Message::SessionState { .. }
+		| Message::GetAnnounce { .. }
+		| Message::Announce { .. }
+		| Message::Offer { .. }
+		| Message::Notice { .. } => (Some(6), None),
 	}
 }
 

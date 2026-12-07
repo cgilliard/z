@@ -173,6 +173,15 @@ pub enum Domain {
 	/// What a consensus file is known by, and voted for by
 	/// ([`crate::consensus`]).
 	Consensus = 55,
+	/// A wallet's id: of its key that signs on the message layer
+	/// ([`crate::sealed`]); and that key, of the wallet's seed.
+	Wallet = 56,
+	Identity = 57,
+	/// What a wallet's announcement is known by, a sealed message, and
+	/// the nodes a wallet is reached at.
+	Announced = 58,
+	Sealed = 59,
+	Point = 60,
 }
 
 impl Domain {

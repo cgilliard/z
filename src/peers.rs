@@ -771,7 +771,13 @@ impl Peers {
 			| Message::Part { .. }
 			| Message::Have { .. }
 			| Message::GetLeaves { .. }
-			| Message::Leaves { .. } => {}
+			| Message::Leaves { .. }
+			| Message::Session { .. }
+			| Message::SessionState { .. }
+			| Message::GetAnnounce { .. }
+			| Message::Announce { .. }
+			| Message::Offer { .. }
+			| Message::Notice { .. } => {}
 		}
 		outcome
 	}
