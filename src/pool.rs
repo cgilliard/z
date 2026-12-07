@@ -24,7 +24,7 @@
 //!
 //! Nothing here reads a clock, a socket or a file.
 
-use crate::body;
+use crate::body::Body;
 use crate::hash::Digest;
 use crate::logic::Refused;
 use crate::name::{self, Op};
@@ -258,7 +258,8 @@ impl Pool {
 	/// miner would have in a block is not left for ever, and is in a
 	/// block by itself.
 	pub fn chosen(&self, inputs: usize, bytes: usize) -> Vec<Transaction> {
-		let (mut chosen, mut spent, mut size) = (Vec::new(), 0, 4);
+		let (mut chosen, mut spent) = (Vec::new(), 0);
+		let mut size = Body::default().len();
 		let (mut commits, mut reveals) = (0, 0);
 		for (_, transaction) in &self.held {
 			// A block has only so many commits of names, and reveals:
@@ -271,9 +272,9 @@ impl Pool {
 			let under = |spend: &Spend| spend.signers().max(1);
 			let under: usize = transaction.policies.iter().map(under).sum();
 			spent += transaction.inputs.len() + under;
-			// As it is in a body, less the four bytes that say how many
-			// transactions the body has.
-			size += body::encode(std::slice::from_ref(transaction)).len() - 4;
+			// As much as it adds to a block's body: what it spends,
+			// makes and names, and none of its signatures.
+			size += Body::cost(transaction);
 			let alone = chosen.is_empty() && inputs > 0;
 			if (spent > inputs && !alone) || size > bytes {
 				break;
@@ -355,7 +356,7 @@ impl Settled {
 
 #[cfg(test)]
 mod test {
-	use crate::body;
+	use crate::body::{self, Body};
 	use crate::logic::Refused;
 	use crate::name::{Name, Op, Record};
 	use crate::names::Names;
@@ -462,7 +463,7 @@ mod test {
 		assert_eq!(other.chosen(2, body::MOST), std::slice::from_ref(&second));
 		assert_eq!(other.chosen(3, body::MOST).len(), 2);
 		assert!(other.chosen(0, body::MOST).is_empty());
-		let size = body::encode(std::slice::from_ref(&first)).len();
+		let size = Body::of(std::slice::from_ref(&first)).len();
 		assert_eq!(pool.chosen(8, size), std::slice::from_ref(&first));
 		assert!(pool.chosen(8, size - 1).is_empty());
 		// A block of them holds, with what they leave paid out.

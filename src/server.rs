@@ -1,5 +1,5 @@
-use crate::body;
-use crate::chain::{self, Chain, Held, Network, Proofs, Stored, Tip, Unverified};
+use crate::body::{self, Body};
+use crate::chain::{self, Chain, Held, Named, Network, Proofs, Stored, Tip, Unverified};
 use crate::chained::{Prover, Setup, Unproven};
 use crate::config::NodeConfig;
 use crate::console::{self, Console, Ended};
@@ -361,7 +361,7 @@ impl Proofs for Later {
 		outputs: &Outputs,
 		before: &Header,
 		header: &Header,
-		body: &[Transaction],
+		body: &Body,
 		proof: &[u8],
 	) -> bool {
 		let held = self.prover().check(outputs, before, header, body, proof);
@@ -911,58 +911,42 @@ fn filled(
 /// What is told of the inputs under policies and of the operations
 /// on names of the chain's last block: a line for each. A commit is told of with where its output lies,
 /// which whoever reveals the name is to say.
-fn names_lines(body: &[Transaction], next: u64) -> Vec<String> {
-	// Where the block's first output lies: it made an output for each
-	// of its transactions' outputs, and for each commit.
-	let commits = |transaction: &Transaction| {
-		let commit = |operation: &&Op| matches!(operation, Op::Commit { .. });
-		transaction.operations.iter().filter(commit).count()
-	};
-	let made = |transaction: &Transaction| transaction.outputs.len() + commits(transaction);
-	let all: usize = body.iter().map(made).sum();
-	let mut position = next.saturating_sub(all as u64);
+fn names_lines(body: &Body, next: u64, before: &Named) -> Vec<String> {
+	// Where the block's first output lies: it made each of those that
+	// it has, a commitment among them.
+	let first = next.saturating_sub(body.made.len() as u64);
 	let short = |hash: &[u8; 32]| display::hex(&hash[..8]);
 	let mut told = Vec::new();
-	for transaction in body {
-		// An input under a policy: which output, by which of the
-		// policy's leaves, and how many keys signed for it.
-		for spend in &transaction.policies {
-			let conditions = spend.conditions.len();
+	for (position, output) in (first..).zip(&body.made) {
+		if output.amount == 0 {
+			let at = display::commas(position);
 			told.push(format!(
-				"Output at position {} spent under a policy: by its leaf {}, of {} condition{}, {} signing",
-				display::commas(spend.position),
-				spend.index,
-				conditions,
-				if conditions == 1 { "" } else { "s" },
-				spend.signers()
+				"Name committed to, at position {}: {}",
+				at,
+				short(&output.key)
 			));
 		}
-		position += transaction.outputs.len() as u64;
-		for operation in &transaction.operations {
-			told.push(match operation {
-				Op::Commit { commit, .. } => {
-					position += 1;
-					let at = display::commas(position - 1);
-					format!("Name committed to, at position {}: {}", at, short(commit))
-				}
-				Op::Reveal { record, .. } => format!(
-					"Name '{}' registered: owner {}, value {}",
-					record.name,
-					short(&record.owner),
-					short(&record.value)
-				),
-				Op::Update { record, .. } => format!(
-					"Name '{}' handed on: owner {}, value {}",
-					record.name,
-					short(&record.owner),
-					short(&record.value)
-				),
-				Op::Sweep { position } => format!(
-					"Commitment to a name swept, at position {}",
-					display::commas(*position)
-				),
-			});
-		}
+	}
+	// A record put where the names had none is of a name registered:
+	// and one put where they had one, or after another of the same
+	// name in this block, of a name handed on.
+	let mut seen = Vec::new();
+	for (_, record) in &body.named {
+		let place = record.name.place();
+		let had = before.iter().find(|(at, _)| *at == place);
+		let registered = !seen.contains(&place) && had.is_some_and(|(_, was)| was.is_none());
+		seen.push(place);
+		let what = match registered {
+			true => "registered",
+			false => "handed on",
+		};
+		told.push(format!(
+			"Name '{}' {}: owner {}, value {}",
+			record.name,
+			what,
+			short(&record.owner),
+			short(&record.value)
+		));
 	}
 	told
 }
@@ -1561,7 +1545,6 @@ impl Server {
 			("pow_table", quoted(&c.pow_table_path(&self.data_path))),
 			("began", display::commas(c.began)),
 			("work_zeros", display::commas(u64::from(c.work_zeros))),
-			("no_proofs", c.no_proofs.to_string()),
 			("sync_point", display::commas(c.sync_point as u64)),
 			("sync_behind", display::commas(c.sync_behind as u64)),
 			("max_undo_blocks", display::commas(c.max_undo_blocks as u64)),
@@ -1581,6 +1564,11 @@ impl Server {
 		let set = [
 			("--debug", self.config.debug),
 			("--verbose-request-log", self.config.verbose_request_log),
+			// A node with no proofs checks nothing of a block but
+			// that it is what its header says: whether its
+			// transactions were signed, and held to the rules, is
+			// its proof's to show.
+			("--no-proofs", self.config.no_proofs),
 		];
 		let warning = |flag: &str| {
 			format!(
@@ -2028,31 +2016,18 @@ impl Listener {
 		now: u64,
 	) {
 		for (id, header, body, proof) in blocks {
-			// The proof, and the signatures of the transactions: which
-			// no header is over, so that the block's own are to be
-			// seen to be those that came.
-			// A transaction that the pool holds, the same to the last
-			// byte, was found to be signed when the pool took it.
-			let ids: Vec<Digest> = body.iter().map(Transaction::id).collect();
-			let (proofs, pooled, tip) = {
+			// The proof: which stands for the signatures of the
+			// block's transactions, and for all else of them.
+			let (proofs, tip) = {
 				let mut guard = chained(shared);
 				self.rebase(&mut guard.chain);
-				let same = |(id, transaction): (&Digest, &Transaction)| {
-					guard.pool.get(id) == Some(transaction)
-				};
-				let pooled: Vec<bool> = ids.iter().zip(&body).map(same).collect();
 				// The chain's last block, copied out, if this is the
 				// block after it.
 				let chain = &guard.chain;
 				let after = header.before == chain.best();
-				(chain.proofs(), pooled, after.then(|| chain.tip()))
+				(chain.proofs(), after.then(|| chain.tip()))
 			};
 			let held = proofs.and_then(|proofs| proofs.verify(&header, &proof));
-			let signed = || {
-				let mut all = body.iter().zip(&pooled);
-				all.all(|(transaction, pooled)| *pooled || transaction.signed())
-			};
-			let held = held.map(|held| held && signed());
 			// And the block is applied, to that copy: the tree gone
 			// through for every output that it spends and makes,
 			// which for a full block is long. The chain takes what
@@ -2184,13 +2159,21 @@ impl Listener {
 		// The chain is held for as long as it takes to copy out what
 		// is wanted of it: the block is read, and the pool gone
 		// through, with it let go.
-		let (send, tip, last, pooled) = {
+		let (send, tip, last, pooled, before) = {
 			let mut guard = chained(&shared);
 			let Chained {
 				chain, sync, pool, ..
 			} = &mut *guard;
 			let send = sync.announce(chain, reachable, now);
-			(send, chain.tip(), chain.held(&chain.best()), pool.all())
+			let before = chain.named_before(&chain.best()).cloned();
+			let last = chain.held(&chain.best());
+			(
+				send,
+				chain.tip(),
+				last,
+				pool.all(),
+				before.unwrap_or_default(),
+			)
 		};
 		for (to, message) in &send {
 			self.send(*to, message);
@@ -2214,7 +2197,7 @@ impl Listener {
 		});
 		let body = last.and_then(|bytes| body::unpack(&bytes));
 		let body = body.map(|(body, _)| body).unwrap_or_default();
-		let named = names_lines(&body, tip.outputs().next());
+		let named = names_lines(&body, tip.outputs().next(), &before);
 		let height = display::commas(u64::from(height));
 		let told = format!(
 			"Chain is at height {}: block {}",
@@ -2617,6 +2600,10 @@ impl Listener {
 			// And its header's work is done again, as any header's
 			// is that is given to the chain: before it is given.
 			let worked = (block.header.id(), block.header.worked(&work));
+			// What the block is, as it is sent and kept: what it spends,
+			// makes and names, and its proof, which stands for the
+			// rest of its transactions.
+			let body = Body::of(&block.body);
 			// And the block is applied to a copy of the chain's
 			// state, where its proof was checked here: for the chain
 			// to take for its own, if it is still at the block
@@ -2628,10 +2615,10 @@ impl Listener {
 					self.rebase(&mut guard.chain);
 					guard.chain.tip()
 				};
-				tip.ahead(&block.header, &block.body)
+				tip.ahead(&block.header, &body)
 			});
-			let (body, given) = (block.body.clone(), proof.clone());
-			let packed = body::pack(&block.body, &proof);
+			let packed = body::pack(&body, &proof);
+			let given = proof.clone();
 			let taken = {
 				let chain = &mut chained(&shared).chain;
 				if let Some(ahead) = ahead {
@@ -2864,7 +2851,7 @@ impl Listener {
 
 #[cfg(test)]
 mod test {
-	use crate::body;
+	use crate::body::{self, Body};
 	use crate::chain::test::Stamped;
 	use crate::chain::{self, COIN, Chain, Network, Proofs};
 	use crate::config::NodeConfig;
@@ -3016,12 +3003,12 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 42);
+		assert_eq!(lines.len(), 41);
 		// The chain that the store has is told of: none yet. And the
 		// wallet, which is made, there being none: with where it is
 		// kept, and what that file is to whoever has it.
 		assert!(
-			lines[40].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
+			lines[39].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
 			"{}",
 			s
 		);
@@ -3030,7 +3017,7 @@ mod test {
 			"] Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
 			wallet.display()
 		);
-		assert!(lines[41].ends_with(&made), "{}", s);
+		assert!(lines[40].ends_with(&made), "{}", s);
 		assert!(wallet.is_file() && opened.wallet.is_some());
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
@@ -3050,7 +3037,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[39], "-".repeat(100));
+		assert_eq!(lines[38], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -3065,7 +3052,7 @@ mod test {
 		assert!(flags.len() > 20);
 		for flag in flags {
 			let name = match flag.trim_end_matches(',') {
-				"help" | "version" | "debug" | "verbose-request-log" => continue,
+				"help" | "version" | "debug" | "verbose-request-log" | "no-proofs" => continue,
 				"peer" => String::from("peers"),
 				flag => flag.replace('-', "_"),
 			};
@@ -3105,6 +3092,7 @@ mod test {
 		assert!(!s.contains("WARNING"));
 		assert!(!s.contains("] debug:"));
 		assert!(!s.contains("] verbose_request_log:"));
+		assert!(!s.contains("] no_proofs:"));
 		assert!(has(String::from("] threads:               3")));
 		assert!(has(String::from("] peers:                 none")));
 		assert!(has(String::from("] known_peers:           0")));
@@ -3712,15 +3700,20 @@ mod test {
 			)
 		};
 		let mut config = local();
+		config.no_proofs = false;
 		let server = Server::new(config.clone(), dir.clone(), dir.clone());
 		assert_eq!(server.warnings(), Vec::<String>::new());
 		config.debug = true;
 		let server = Server::new(config.clone(), dir.clone(), dir.clone());
 		assert_eq!(server.warnings(), [warning("--debug")]);
 		config.verbose_request_log = true;
-		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let server = Server::new(config.clone(), dir.clone(), dir.clone());
 		let both = [warning("--debug"), warning("--verbose-request-log")];
 		assert_eq!(server.warnings(), both);
+		config.no_proofs = true;
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		let all = [both[0].clone(), both[1].clone(), warning("--no-proofs")];
+		assert_eq!(server.warnings(), all);
 
 		let _opened = server.open().unwrap();
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
@@ -3731,32 +3724,30 @@ mod test {
 		let table = format!("] pow_table:             '{}'", table.display());
 		assert!(lines[29].ends_with(&table), "{}", s);
 		assert!(lines[31].contains("] work_zeros: "), "{}", s);
+		assert!(lines[32].ends_with("] sync_point:            144"), "{}", s);
+		assert!(
+			lines[33].ends_with("] sync_behind:           1,008"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[34].ends_with("] max_undo_blocks:       1,008"),
+			"{}",
+			s
+		);
+		assert!(lines[35].ends_with("] max_block_leaves:      4"), "{}", s);
+		assert!(
+			lines[36].ends_with("] no_prompt:             false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[37].ends_with("] no_wallet:             true"),
+			"{}",
+			s
+		);
 		// As they are, with no time before them, and with no colour.
-		assert!(lines[32].contains("] no_proofs: "), "{}", s);
-		assert!(lines[33].ends_with("] sync_point:            144"), "{}", s);
-		assert!(
-			lines[34].ends_with("] sync_behind:           1,008"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[35].ends_with("] max_undo_blocks:       1,008"),
-			"{}",
-			s
-		);
-		assert!(lines[36].ends_with("] max_block_leaves:      4"), "{}", s);
-		assert!(
-			lines[37].ends_with("] no_prompt:             false"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[38].ends_with("] no_wallet:             true"),
-			"{}",
-			s
-		);
-		assert_eq!(lines[39], both[0]);
-		assert_eq!(lines[40], both[1]);
+		assert_eq!(lines[38..41], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -3766,6 +3757,10 @@ mod test {
 			"\x1b[31mWARNING\x1b[0m: --debug set. Must not be set in a production environment."
 		);
 		assert_eq!(painted(&both[0], false), both[0]);
+		assert_eq!(
+			painted(&all[2], true),
+			"\x1b[31mWARNING\x1b[0m: --no-proofs set. Must not be set in a production environment."
+		);
 		assert_eq!(painted("other", true), "other");
 		assert!(coloured(None, true));
 		assert!(coloured(Some("".into()), true));
@@ -3773,7 +3768,7 @@ mod test {
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
 		assert_eq!(lines[41], "-".repeat(100));
-		assert!(!s.contains("] debug:"));
+		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -4537,6 +4532,17 @@ mod test {
 		chained(&server.chain().unwrap()).chain.height()
 	}
 
+	/// Whether `body` is of a block whose first transaction is
+	/// `transaction`, and whose others make `then` outputs after its:
+	/// what it spends is what that spends, and what it makes begins
+	/// with what that makes.
+	fn begins(body: &Body, transaction: &Transaction, then: usize) -> bool {
+		let made = transaction.outputs.len();
+		body.spent == transaction.spends().collect::<Vec<u64>>()
+			&& body.made.len() == made + then
+			&& body.made[..made] == transaction.outputs
+	}
+
 	/// Copies the store of `server`, which runs, to the file `to`:
 	/// whether it did. The node has the file to itself, and where
 	/// the system holds every other to that, no other can read it:
@@ -4611,7 +4617,8 @@ mod test {
 			let guard = chained(&shared);
 			let first = guard.chain.at(1).unwrap();
 			assert!(guard.chain.has(&first) && guard.chain.block(&first).is_some());
-			assert_eq!(guard.chain.body(&first).map(|body| body.len()), Some(1));
+			let body = guard.chain.body(&first).unwrap();
+			assert_eq!((body.spent.len(), body.made.len()), (0, 1));
 			assert!(guard.chain.outputs().record(0).is_some());
 			assert_eq!(guard.chain.outputs().next(), u64::from(last));
 		}
@@ -4913,7 +4920,8 @@ mod test {
 		chained(&mining).mining = false;
 		assert!(wait_long(|| height(&follower) == height(&miner)));
 		let block = block_at(&follower, before + 1).unwrap();
-		assert_eq!(chained(&following).chain.body(&block).unwrap()[0], spend);
+		let body = chained(&following).chain.body(&block).unwrap();
+		assert!(begins(&body, &spend, 1), "{:?}", body);
 		// Every block of the miner's was applied so, and the last of
 		// the follower's at the least: those that it began with may
 		// have come more than one at once.
@@ -4948,8 +4956,13 @@ mod test {
 				let had = (outputs.root(), outputs.next(), outputs.record(0));
 				Some((chain.height(), chain.best(), had))
 			};
-			let ours = (mined.1, mined.2, mined.3);
-			assert!(wait_long(|| read() == Some(ours)), "{}: {:?}", name, read());
+			// (The miner's state as it is then: it may have made one
+			// more before it was told to stop.)
+			let ours = || {
+				let (_, height, best, had) = state(&mining);
+				Some((height, best, had))
+			};
+			assert!(wait_long(|| read() == ours()), "{}: {:?}", name, read());
 		}
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -5025,7 +5038,8 @@ mod test {
 		chained(&mining).mining = false;
 		assert!(wait_long(|| height(&follower) == height(&miner)));
 		let block = block_at(&follower, before + 1).unwrap();
-		assert_eq!(chained(&following).chain.body(&block).unwrap()[0], spend);
+		let body = chained(&following).chain.body(&block).unwrap();
+		assert!(begins(&body, &spend, 1), "{:?}", body);
 		assert!(wait_long(|| chained(&following).pool.is_empty()));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -5092,8 +5106,9 @@ mod test {
 		let guard = chained(&shared);
 		let block = guard.chain.at(before + 1).unwrap();
 		let body = guard.chain.body(&block).unwrap();
-		assert_eq!((body.len(), &body[0]), (2, &spend));
-		assert_eq!(body[1].outputs[0].amount, chain::subsidy(before + 1) + 5);
+		assert!(begins(&body, &spend, 1), "{:?}", body);
+		let reward = body.made[spend.outputs.len()].amount;
+		assert_eq!(reward, chain::subsidy(before + 1) + 5);
 		assert!(guard.chain.outputs().record(0).is_none());
 		drop(guard);
 		// And the pool has it no longer, once the node has gone
@@ -5369,22 +5384,24 @@ mod test {
 		let made = commitment(&[3; 32], given - 10);
 		let records = guard.chain.outputs().records();
 		assert!(records.iter().any(|(_, record)| record.commitment == made));
-		// The block has it, before the miner's own.
-		let last = guard.chain.best();
-		let body = guard.chain.body(&last).unwrap();
-		assert_eq!((body.len(), &body[0]), (2, &spends));
+		// The block that spends it has it, before the miner's own.
+		// (It may not be the last: the miner may have made another
+		// before it was told to stop.)
+		let chain = &guard.chain;
+		let body = |height: u32| chain.at(height).and_then(|id| chain.body(&id));
+		let spent = |height: &u32| body(*height).is_some_and(|body| body.spent.contains(&position));
+		let at = (1..=chain.height())
+			.find(spent)
+			.expect("the block that spends it");
+		let body = body(at).unwrap();
+		assert!(begins(&body, &spends, 1), "{:?}", body);
 		drop(guard);
 		let log = || fs::read_to_string(dir.join("main.log")).unwrap();
 		let taken = format!(
 			"] Transaction {} taken: spends 1 (1 under policies), makes 1, leaves 5",
 			display::hex(&spends.id()[..8])
 		);
-		let spent = format!(
-			"] Output at position {} spent under a policy: by its leaf 0, of 2 conditions, 1 signing",
-			position
-		);
-		let told = || log().contains(&taken) && log().contains(&spent);
-		assert!(wait_long(told), "{}", log());
+		assert!(wait_long(|| log().contains(&taken)), "{}", log());
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -5464,9 +5481,9 @@ mod test {
 		for (at, spend) in spends.iter().enumerate() {
 			let block = guard.chain.at(before + 1 + at as u32).unwrap();
 			let body = guard.chain.body(&block).unwrap();
-			assert_eq!((body.len(), &body[0]), (2, spend), "block {}", at);
+			assert!(begins(&body, spend, 1), "block {}: {:?}", at, body);
 			let given = chain::subsidy(before + 1 + at as u32) + 5;
-			assert_eq!(body[1].outputs[0].amount, given);
+			assert_eq!(body.made[spend.outputs.len()].amount, given);
 		}
 		drop(guard);
 		assert!(wait_long(|| chained(&shared).pool.is_empty()));
@@ -5703,7 +5720,10 @@ mod test {
 		let guard = chained(&shared);
 		assert_eq!(guard.chain.names().record(&alice.name), Some(alice));
 		assert!(guard.chain.outputs().record(position).is_none());
-		let id = guard.chain.at(at).unwrap();
+		// (The state is the last block's: the miner may have made
+		// another before it was told to stop.)
+		assert!(guard.chain.height() >= at);
+		let id = guard.chain.best();
 		let header = *guard.chain.header(&id).unwrap();
 		let (outputs, names) = (guard.chain.outputs().root(), guard.chain.names().root());
 		assert_eq!(header.state, chain::state_of(&outputs, &names));
@@ -6022,7 +6042,8 @@ mod test {
 		});
 		for block in &blocks {
 			updates.keep(Keep::Header(block.header));
-			updates.keep(Keep::Body(block.header.id(), body::pack(&block.body, &[])));
+			let packed = body::pack(&Body::of(&block.body), &[]);
+			updates.keep(Keep::Body(block.header.id(), packed));
 		}
 		// The last block's transactions are kept, and then are not.
 		updates.keep(Keep::Forget(blocks[2].header.id()));
@@ -6047,7 +6068,7 @@ mod test {
 			operations: Vec::new(),
 			..Transaction::default()
 		};
-		chain::save_body(&mut txn, &blocks[1].header.id(), &[other]).unwrap();
+		chain::save_body(&mut txn, &blocks[1].header.id(), &Body::of(&[other])).unwrap();
 		txn.commit().unwrap();
 		drop(loaded);
 		drop(store);
@@ -6205,14 +6226,7 @@ mod test {
 			Some(bytes)
 		}
 
-		fn check(
-			&self,
-			_: &Outputs,
-			_: &Header,
-			header: &Header,
-			_: &[Transaction],
-			proof: &[u8],
-		) -> bool {
+		fn check(&self, _: &Outputs, _: &Header, header: &Header, _: &Body, proof: &[u8]) -> bool {
 			Proofs::verify(self, header, proof) == Some(true)
 		}
 
@@ -6443,7 +6457,7 @@ mod test {
 			let chain = &guard.chain;
 			let has = |height: &u32| {
 				let body = chain.at(*height).and_then(|block| chain.body(&block));
-				body.is_some_and(|body| body.first() == Some(&fan))
+				body.is_some_and(|body| begins(&body, &fan, 1))
 			};
 			let height = (1..=chain.height())
 				.find(has)
@@ -6582,19 +6596,26 @@ mod test {
 			.into_iter()
 			.flat_map(|probe| probe.join().unwrap())
 			.collect();
-		// And a while for what is on its way to come.
+		// And a while for what is on its way to come. A transaction
+		// has come to a node that has it in its pool, or has a block
+		// that spends what it spends: each spends an output of its
+		// own.
 		let ids: Vec<Digest> = spends.iter().map(Transaction::id).collect();
 		let reached = |server: &Server| {
 			let shared = server.chain().unwrap();
 			let guard = chained(&shared);
 			let chain = &guard.chain;
-			let mut had: std::collections::HashSet<Digest> =
+			let pooled: std::collections::HashSet<Digest> =
 				guard.pool.ids(usize::MAX).into_iter().collect();
+			let mut spent = std::collections::HashSet::new();
 			for height in began.0..=chain.height() {
 				let body = chain.at(height).and_then(|block| chain.body(&block));
-				had.extend(body.unwrap_or_default().iter().map(Transaction::id));
+				spent.extend(body.unwrap_or_default().spent);
 			}
-			ids.iter().filter(|id| had.contains(*id)).count()
+			let came = |(id, spend): (&Digest, &Transaction)| {
+				pooled.contains(id) || spent.contains(&spend.inputs[0].position)
+			};
+			ids.iter().zip(&spends).filter(|one| came(*one)).count()
 		};
 		wait_long(|| reached(&tried) == count && height(&tried) == height(&source));
 		chained(&shared).mining = false;

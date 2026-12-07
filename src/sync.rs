@@ -2682,6 +2682,19 @@ mod test {
 		}
 	}
 
+	/// The transaction that takes what a block is given, in `count`
+	/// outputs: so many that the block is of many parts, as a block is
+	/// of what it makes, and not of its transactions' signatures.
+	fn spread(memo: u8, count: u64) -> Transaction {
+		let (all, each) = (1500 * COIN, 1500 * COIN / count);
+		let mut outputs: Vec<Output> = (0..count).map(|_| paid(each, memo)).collect();
+		outputs[0].amount += all - each * count;
+		Transaction {
+			outputs,
+			..Transaction::default()
+		}
+	}
+
 	/// A transaction that spends the outputs at the positions
 	/// `spent`, each of what a block is given, and makes one of all of
 	/// it.
@@ -2962,13 +2975,12 @@ mod test {
 				// checks them when it has let it go.
 				let waiting = node.chain.unverified();
 				self.act(to, outcome);
-				for (id, header, body, proof) in waiting {
+				for (id, header, _, proof) in waiting {
 					let node = &mut self.nodes[to];
 					let proofs = node.chain.proofs().expect("proofs, where one waits");
 					let held = proofs
 						.verify(&header, &proof)
 						.expect("proofs checked apart");
-					let held = held && body.iter().all(Transaction::signed);
 					let block = (&id, &proof[..]);
 					let outcome =
 						node.sync
@@ -3238,7 +3250,7 @@ mod test {
 		}
 		let id = net.grow(
 			0,
-			vec![spending(&(0..14).collect::<Vec<u64>>()), reward(15)],
+			vec![spending(&(0..14).collect::<Vec<u64>>()), spread(15, 600)],
 		);
 		let bytes = crate::body::pack(&net.nodes[0].chain.body(&id).unwrap(), &[]);
 		assert!(bytes.len() > 32 * 1024);
@@ -3507,10 +3519,10 @@ mod test {
 				*chain.header(&second).unwrap(),
 			)
 		};
-		// The node that has them sends, for the first, the
-		// transactions of another block: which are transactions, and
-		// of the hash that it says, and not that block's.
-		let wrong = crate::body::pack(&[reward(9)], &[]);
+		// The node that has them sends, for the first, the body of
+		// another block: which is a body, and of the hash that it
+		// says, and not that block's.
+		let wrong = crate::body::pack(&crate::body::Body::of(&[reward(9)]), &[]);
 		let part = |tag: u64| Message::Part {
 			echo: [0; 16],
 			tag,
@@ -5356,7 +5368,7 @@ mod test {
 		net.announce(0);
 		assert!(net.settle(3));
 		let spends = spending(&(0..14).collect::<Vec<u64>>());
-		let id = net.grow(0, vec![spends, reward(15)]);
+		let id = net.grow(0, vec![spends, spread(15, 600)]);
 		let bytes = net.nodes[0].chain.block(&id).unwrap();
 		let parts = bytes.len().div_ceil(PART_LEN);
 		assert!((24..64).contains(&parts));

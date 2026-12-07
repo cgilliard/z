@@ -99,7 +99,8 @@
 //! that tag: so a PART need not say again, each time, the thirty-two
 //! bytes of what it is a part of. Each PART says which part it is,
 //! how many bytes there are in all (a block is its body and its
-//! proof, [`crate::body::pack`]), and the first eight bytes of the
+//! proof, [`crate::body::pack`]: what it spends, makes and names, and
+//! none of its transactions' signatures), and the first eight bytes of the
 //! hash of them all: so that the parts are known for parts of one
 //! thing, and the whole for whole. A header itself is as it is hashed,
 //! its numbers the least byte first ([`crate::header`]).
@@ -107,8 +108,8 @@
 //! HAVE tells of transactions that a node has and that are in no block
 //! yet, by their ids, no more than 32 to a message. One that is wanted
 //! is asked for as a block's transactions are, with GET_PARTS, by its
-//! id, and comes in parts: as the body of a block that has it alone
-//! ([`crate::body::encode`]).
+//! id, and comes in parts, whole, with its signatures, which the pool
+//! that takes it checks ([`crate::body::encode`]).
 //!
 //! GET_STATE asks for a piece of the outputs as they were after the
 //! block of the header `block` ([`crate::sync`] has what the pieces

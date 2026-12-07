@@ -600,6 +600,54 @@ impl Outputs {
 		self.apply_as(names, height, given, signed, transactions, how)
 	}
 
+	/// Applies the block whose body is `body` at the height `height`:
+	/// all of it, or if any of it cannot be, nothing. Each position
+	/// that it spends is to have an output, which is taken out, and
+	/// each output that it makes is put at the next position: one of
+	/// no amount as a commitment to a name. Each record that it puts
+	/// is put among the names. That is all: whether its transactions
+	/// were signed and held to the rules is for its proof to say, as
+	/// is whether what it puts and takes is what they would.
+	pub fn apply_body(
+		&mut self,
+		names: &mut Names,
+		height: u32,
+		body: &crate::body::Body,
+	) -> Result<(), Refused> {
+		let mut after = self.clone();
+		for position in &body.spent {
+			after.record(*position).ok_or(Refused::NotThere)?;
+			let beside = after.beside(*position);
+			after.tree.put_beside(u128::from(*position), EMPTY, &beside);
+			after.set(*position, None);
+		}
+		for output in &body.made {
+			let position = after.next;
+			if position >= CAPACITY {
+				return Err(Refused::Full);
+			}
+			let record = Record {
+				commitment: crate::body::Body::commitment(output),
+				memo: output.memo,
+				amount: output.amount,
+				made: height,
+			};
+			let beside = after.beside(position);
+			after
+				.tree
+				.put_beside(u128::from(position), record.leaf(), &beside);
+			after.set(position, Some(record));
+			after.next = position + 1;
+		}
+		let mut registry = names.clone();
+		for (_, record) in &body.named {
+			registry.put(*record);
+		}
+		*self = after;
+		*names = registry;
+		Ok(())
+	}
+
 	/// Whether the block of `transactions` at the height `height`,
 	/// which is given `given` to begin with, would be applied: with
 	/// what refuses it, if it would not. Nothing is changed, and the

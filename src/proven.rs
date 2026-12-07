@@ -41,7 +41,7 @@
 
 use crate::argument::{self, Part, Proof, Stated, Timed, Zero, commit_programs_of};
 use crate::block;
-use crate::chain::{Proofs, subsidy};
+use crate::chain::subsidy;
 use crate::circuit::Circuit;
 use crate::commit::{Opening, Params as Commitment};
 use crate::field::F;
@@ -582,10 +582,10 @@ impl Proving {
 			template: Commitment::proven(0, 2, LEVEL),
 		}
 	}
-}
 
-impl Proofs for Proving {
-	fn make(
+	/// The proof of the block of `body` after the header `before`,
+	/// when the outputs are `outputs`: none, if the block is refused.
+	pub fn make(
 		&self,
 		outputs: &Outputs,
 		_: &Names,
@@ -606,7 +606,12 @@ impl Proofs for Proving {
 		proven.ok().map(|proven| proven.to_bytes())
 	}
 
-	fn check(
+	/// Whether `proof` is one, of the block of the header `header`
+	/// and of the transactions `body`. A proof of this kind is checked
+	/// against the block's transactions, whole: which is why it is no
+	/// chain's ([`crate::chain::Proofs`]), whose blocks do not have
+	/// them ([`crate::body::Body`]).
+	pub fn check(
 		&self,
 		outputs: &Outputs,
 		before: &Header,
@@ -632,7 +637,6 @@ impl Proofs for Proving {
 #[cfg(test)]
 mod test {
 	use crate::argument::{Part, Proof, Zero};
-	use crate::chain::Proofs;
 	use crate::chain::{Chain, Network, subsidy};
 	use crate::circuit::{Table, balanced};
 	use crate::commit::Opening;

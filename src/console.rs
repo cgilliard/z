@@ -1065,18 +1065,35 @@ impl Console {
 		};
 		match body {
 			Some(body) => {
+				// What it spent and made, and the names that it put:
+				// its transactions are not in it, as its proof stands
+				// for them.
 				let proof = chain.proof(&id).map_or(0, |proof| proof.len());
-				told += &format!("  {}", counted(body.len(), "transaction", "transactions"));
+				let commits = body.made.iter().filter(|made| made.amount == 0).count();
+				told += &format!(
+					"  spends {}, makes {}",
+					counted(body.spent.len(), "output", "outputs"),
+					counted(body.made.len() - commits, "output", "outputs")
+				);
+				if commits > 0 {
+					told += &format!(
+						", {}",
+						counted(commits, "commitment to a name", "commitments to names")
+					);
+				}
+				if !body.named.is_empty() {
+					told += &format!(", puts {}", counted(body.named.len(), "name", "names"));
+				}
 				told += &match proof {
 					0 => String::from(", no proof\n"),
 					bytes => format!(", a proof of {}\n", display::size(bytes as u64)),
 				};
-				for transaction in &body {
-					told += &format!("  {}\n", transaction_line(transaction));
+				for (_, record) in &body.named {
+					told += &format!("  name '{}': owner {}\n", record.name, short(&record.owner));
 				}
 			}
-			None if height == 0 => told += "  the first block: it has no transactions\n",
-			None => told += "  its transactions are not kept here\n",
+			None if height == 0 => told += "  the first block: it has nothing in it\n",
+			None => told += "  it is not kept here\n",
 		}
 		Ok(told)
 	}
@@ -1735,13 +1752,12 @@ mod test {
 		let id = chained(&console.chain).chain.best();
 		assert!(told.starts_with(&format!("Block 4: {}\n", display::hex(&id))));
 		assert!(told.contains("  made 1.17 hr ago\n"), "{}", told);
-		assert!(
-			told.contains("  2 transactions, a proof of 32 B\n"),
-			"{}",
-			told
-		);
-		assert!(told.contains(&format!("  {}", line)), "{}", told);
-		assert!(told.contains(": spends 0, makes 1\n"), "{}", told);
+		// What it spent and made: the payment's output and the
+		// miner's, and the commitment. Its transactions are not in
+		// it, as its proof stands for them.
+		let what = "  spends 1 output, makes 2 outputs, 1 commitment to a name, a proof of 32 B\n";
+		assert!(told.contains(what), "{}", told);
+		assert!(!told.contains("transaction"), "{}", told);
 		assert_eq!(said(&console, "block 4"), told);
 		assert!(said(&console, "block 1").starts_with("Block 1: "));
 		assert_eq!(
@@ -1801,12 +1817,13 @@ mod test {
 		assert!(told.contains(&format!("  value {}\n", "03".repeat(32))));
 		assert!(!told.contains("bytes"));
 		assert!(said(&console, "name Alice").starts_with("'Alice' is no name: "));
-		// And the block that did both.
-		let line = format!(
-			"  {}: spends 1 (1 under policies), makes 1, on names: reveal, leaves 0.5\n",
-			display::hex(&spends.id()[..8])
-		);
-		assert!(said(&console, "block").contains(&line));
+		// And the block that did both: what it spent, made and
+		// named.
+		let told = said(&console, "block");
+		let what = "  spends 2 outputs, makes 2 outputs, puts 1 name, a proof of 32 B\n";
+		assert!(told.contains(what), "{}", told);
+		let line = format!("  name 'alice': owner {}\n", display::hex(&owner[..8]));
+		assert!(told.contains(&line), "{}", told);
 	}
 
 	#[test]

@@ -1931,7 +1931,10 @@ file in it:
   the work that a target stands for, `2^256 / (target + 1)`.
 - [`body`](../src/body.rs): a block's transactions as bytes, read
   strictly, two million at the most. An input of a key of four
-  levels is 2,373 bytes, and an output 60.
+  levels is 2,373 bytes, and an output 60. (A block's body is other
+  now, as section 2 has it: "A block is what it spends, makes and
+  names", below. Transactions are still sent whole so, from pool to
+  pool.)
 - [`chain`](../src/chain.rs): the headers that are taken, the blocks
   that are applied, the outputs after the last. A header is held to
   its height, its time (after the middle one of eleven, no more than
@@ -2910,7 +2913,10 @@ and tells of them.
 - **A body's bytes** ([`body`](../src/body.rs)) have a transaction's
   operations after its outputs, each by its kind: a commit is 53
   bytes, a reveal 169, a sweep 9, and an update a record and a
-  signature, some 2,500.
+  signature, some 2,500. (In a block now, a commit is an output of
+  no amount, 60 bytes; a reveal and an update are the record that
+  they put, 132; a reveal and a sweep spend a position, 6: "A block
+  is what it spends, makes and names", below.)
 - **The chain keeps the names** ([`chain`](../src/chain.rs)) as it
   keeps the outputs: over its store, with only what a block has done
   since in mind ([`names`](../src/names.rs)). A block is applied to
@@ -3814,14 +3820,14 @@ on the copy.
   proof of the block before is read, all with the chain let go.
   And its own header's work is told to the chain as any header's
   is.
-- **The signatures of a block's transactions** are checked with its
-  proof, by the thread that the block came to: they were checked
-  when the block was applied, which is with the chain held, and a
-  full block has some two thousand of them. A transaction that
+- **A block's proof is checked** by the thread that the block came
+  to, and nothing else of the block is: its proof stands for its
+  transactions' signatures and rules, which are not in it ("A block
+  is what it spends, makes and names", below). A transaction that
   comes of a peer, or from the prompt, is held to the rules of the
-  next block against the last block as it is copied out, and the
-  pool takes one that held with no more than a look at what it has:
-  unless the chain has gone on meanwhile.
+  next block, its signatures checked, against the last block as it
+  is copied out, and the pool takes one that held with no more than
+  a look at what it has: unless the chain has gone on meanwhile.
 - **The pool is gone through**, when the chain has another last
   block, on a copy of what it held, which is of where the
   transactions are and no more. The pool is then made what that
@@ -3959,6 +3965,84 @@ What it leaves to be looked at: that the transactions are given at
 an even fifty a second, by one peer, where what comes of many peers
 comes unevenly and is told of by each; and that its blocks are of
 sixty transactions, where a full one has two thousand.
+
+### A block is what it spends, makes and names
+
+Section 2 has a block list what a node needs to keep the state and
+no more, with its proof standing for the rest. What was built had
+blocks carry their transactions whole: every input's key, amount,
+position and signature, and every policy's leaf, conditions and
+signers. An input was 2,373 bytes where it is to be 6, so a body of
+two million bytes held some 800 payments of one input and two
+outputs where it holds some 15,800 now. And a node that followed
+checked every signature again, and every transaction's logic, which
+the proof had shown. Now a block is as section 2 has it
+([`Body`](../src/body.rs)):
+
+| what | bytes | |
+|---|---|---|
+| a position spent | 6 | by an input, by an input under a policy, by a reveal of a name (its commitment), by a sweep |
+| an output made | 60 | what it is paid to, the amount, its bytes: of no amount, a commitment to a name, which the first 32 bytes are |
+| a record of a name put | 132 | by a reveal or an update: the record, and how many outputs were made before it |
+| counts | 10 | how many of each |
+
+The positions are in the order that the transactions spend them,
+and the outputs and the records in the order that they make them:
+which is all that the header's hashes of what is spent and what is
+made are over ([`Body::hashes`](../src/body.rs)). So a body is its
+header's by those two hashes, before anything is done with it. A
+payment of one input and two outputs is 126 bytes of a block
+whatever its keys, and whatever its policy; the pool chooses a
+block's transactions by that ([`Body::cost`](../src/body.rs)).
+
+What a node that follows does with a block is now:
+
+1. checks its proof, by the header and the proof alone;
+2. finds that the body's hashes are the header's;
+3. takes out each output that it spends, which is to be there, and
+   puts in each that it makes, at the next position, and each record
+   among the names ([`Outputs::apply_body`](../src/outputs.rs));
+4. finds that the state after is what the header says, and the
+   reach of the chain.
+
+It does not check a signature, a sum, a policy, a name's window or
+its owner: those are the proof's. A chain that has no proofs, as in
+some tests, takes any body that its header says and that spends what
+is there: so a node started with `--no-proofs` says so as it starts,
+as it does of `--debug`, with a warning that is red at a terminal
+unless `NO_COLOR` is set, and in the place of a setting. What a node still checks of a transaction whole is what
+comes to its pool: signatures and rules, against the last block.
+Whoever mines has the block's transactions whole, from its pool, to
+prove; the block that it sends is what they come to.
+
+What this changes elsewhere:
+
+- **Blocks of an earlier build are of the other kind**, which this
+  build does not read, from a peer or from a store: every node is to
+  start again, from an empty data path. (The protocol's version is
+  still 1: nothing is released, and all nodes are started again.)
+- **The wallet follows a block** by the positions that it spends
+  and the outputs that it makes, its own by what they are paid to,
+  and by the records that it puts. The prompt's `block` says what a
+  block spent, made and named.
+- **What the node logs of a block** is of names: what was committed
+  to, and registered or handed on. It no longer says that an output
+  was spent under a policy, by which leaf and with how many signing:
+  the block does not say.
+- **The second stage's proofs** ([`proven`](../src/proven.rs)),
+  which are checked against a block's transactions, are no longer a
+  chain's: the chain's are the third stage's, checked against what
+  the header states.
+
+A body of two million bytes, which is the most that one may be, is
+now some 15,800 payments of one input and two outputs, and its proof
+may be a megabyte besides. Section 8 reckons a block of two megabytes
+with its proof in it: some 12,300 payments, which at one block every
+ten minutes is some 20 a second. Which of the two is the bound is
+not settled here. A miner still puts
+no more inputs in a block than its proof's leaves hold (15 a leaf,
+and four leaves unless it is told more): what it proves in time is
+what is in its blocks.
 
 ## 13. The order to build in
 

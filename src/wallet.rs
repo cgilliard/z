@@ -119,6 +119,7 @@
 //! word, that is to be kept from others.
 
 use crate::blake3;
+use crate::body::Body;
 use crate::chain::{Chain, Seen, UNDO};
 use crate::error::{Code, Error};
 use crate::hash::Digest;
@@ -162,9 +163,9 @@ pub trait Followed {
 	fn height(&self) -> u32;
 	/// The id of the block of the chain at a height.
 	fn at(&self, height: u32) -> Option<Digest>;
-	/// The transactions of a block, and the next position as it was
-	/// before the block at a height.
-	fn body(&self, id: &Digest) -> Option<Vec<Transaction>>;
+	/// The body of a block, and the next position as it was before
+	/// the block at a height.
+	fn body(&self, id: &Digest) -> Option<Body>;
 	fn next_before(&self, height: u32) -> Option<u64>;
 	/// The outputs and the names after the last block.
 	fn outputs(&self) -> &Outputs;
@@ -184,7 +185,7 @@ impl Followed for Chain {
 		Chain::at(self, height)
 	}
 
-	fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+	fn body(&self, id: &Digest) -> Option<Body> {
 		Chain::body(self, id)
 	}
 
@@ -214,7 +215,7 @@ impl Followed for Seen {
 		Seen::at(self, height)
 	}
 
-	fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+	fn body(&self, id: &Digest) -> Option<Body> {
 		Seen::body(self, id)
 	}
 
@@ -499,41 +500,34 @@ impl Wallet {
 	/// id is `id`, when the next position before it is `next`: what it
 	/// pays to the wallet's keys is the wallet's, and what it takes
 	/// out of what the wallet has is spent.
-	fn take(&mut self, height: u32, id: Digest, body: &[Transaction], next: u64) {
-		let mut position = next;
-		for transaction in body {
-			for spent in transaction.spends() {
-				if let Some(owned) = self.outputs.get_mut(&spent) {
-					owned.state = State::Spent(height);
-				}
+	fn take(&mut self, height: u32, id: Digest, body: &Body, next: u64) {
+		for spent in &body.spent {
+			if let Some(owned) = self.outputs.get_mut(spent) {
+				owned.state = State::Spent(height);
 			}
-			for output in &transaction.outputs {
-				if let Some(key) = self.by_hash.get(&output.key) {
-					let owned = Owned {
-						amount: output.amount,
-						memo: output.memo,
-						made: height,
-						key: *key,
-						state: State::Unspent,
-					};
-					self.outputs.insert(position, owned);
-					self.keys[*key as usize].paid = true;
-				}
-				position += 1;
+		}
+		for (position, output) in (next..).zip(&body.made) {
+			// A commitment to a name is an output too, of no amount,
+			// and has a position: which, of one of the wallet's own,
+			// is where it is to be revealed from.
+			if output.amount == 0 {
+				self.committed(&output.key, position, height);
+				continue;
 			}
-			for operation in &transaction.operations {
-				match operation {
-					// A commitment to a name is an output too, and
-					// has a position: which, of one of the wallet's
-					// own, is where it is to be revealed from.
-					Op::Commit { commit, .. } => {
-						self.committed(commit, position, height);
-						position += 1;
-					}
-					Op::Reveal { record, .. } | Op::Update { record, .. } => self.owned(record),
-					Op::Sweep { .. } => {}
-				}
+			if let Some(key) = self.by_hash.get(&output.key) {
+				let owned = Owned {
+					amount: output.amount,
+					memo: output.memo,
+					made: height,
+					key: *key,
+					state: State::Unspent,
+				};
+				self.outputs.insert(position, owned);
+				self.keys[*key as usize].paid = true;
 			}
+		}
+		for (_, record) in &body.named {
+			self.owned(record);
 		}
 		self.trail.push_back(id);
 		self.height = height;

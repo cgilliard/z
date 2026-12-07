@@ -1,7 +1,40 @@
-//! The body of a block: its transactions, as they are sent and kept.
+//! The body of a block, and transactions, as they are sent and kept.
+//!
+//! # A block
+//!
+//! A block's body is what a node needs to keep the state, and no
+//! more: the positions that it spends, the outputs that it makes, and
+//! the records of the names that it puts ([`Body`]). Signatures and
+//! keys are not in it, nor anything else of the transactions: the
+//! block's proof stands for them, that they were signed and held to
+//! the rules.
 //!
 //! ```text
-//! body         how many transactions (4), then each
+//! body         how many positions spent (4), then each (6); how many
+//!              outputs made (4), then each; how many records of names
+//!              put (2), then each
+//! output       what it is paid to (32), the amount (8), its bytes
+//!              (20): of no amount, a commitment to a name, which the
+//!              first 32 bytes are
+//! record put   how many outputs were made before it (4), the record
+//! ```
+//!
+//! A position is six bytes, as no position is of more than 41 bits
+//! ([`crate::logic::CAPACITY`]). The positions are in the order that
+//! the block's transactions spend them, and the outputs and the
+//! records in the order that they make them: each record comes where
+//! it does among the outputs, which is all that its count says. That
+//! is what the header's hashes of what is spent and made are over
+//! ([`Body::hashes`]).
+//!
+//! # A transaction
+//!
+//! A transaction is whole, as it goes from pool to pool, where its
+//! signatures are checked: and as a block's transactions are, to whoever
+//! proves the block.
+//!
+//! ```text
+//! transactions how many (4), then each
 //! transaction  how many inputs by keys (2), how many under policies
 //!              (2), how many outputs (2), how many of them are
 //!              covered (2), how many operations on names (2): then
@@ -46,21 +79,207 @@
 //!
 //! A block is sent and kept as its body with its proof after it
 //! ([`pack`]): the proof is bytes here, and what they are is for
-//! whoever checks it ([`crate::proven`]).
+//! whoever checks it ([`crate::chained`]).
 //!
-//! No header is over these bytes. A header says what its block spends
-//! and makes ([`crate::chain`]), and the signatures are not in that:
-//! so a body is known for its header's by being applied.
+//! No header is over these bytes as they are. A header says what its
+//! block spends and makes ([`crate::chain`]), which is what a body
+//! comes to ([`Body::hashes`]).
 
+use crate::hash::{Digest, Domain, hash_in};
 use crate::name::{COMMIT, Op, REVEAL, Record, SWEEP, UPDATE};
-use crate::payment::{Input, MEMO, Output, Transaction};
+use crate::payment::{self, Input, MEMO, Output, Transaction};
 use crate::policy::{
 	AFTER, CONDITIONS, Condition, KEYS, LOCK, OLDER, OUTPUTS, REBIND, SIGNED, STATE, Shown, Spend,
 };
 use crate::signature::{CHAINS, HEIGHT_MOST, Public, Signature};
 
-/// The most bytes that a body may be.
+/// The most bytes that a body may be: and that transactions may be,
+/// as they are written.
 pub const MOST: usize = 2_000_000;
+
+/// How many bytes a position spent is, in a body, and an output made,
+/// and a record of a name put.
+pub const SPENT: usize = 6;
+pub const MADE: usize = 60;
+pub const NAMED: usize = 4 + Record::BYTES;
+
+/// The body of a block: what it spends, makes and names, in the
+/// order that its transactions do.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Body {
+	/// The positions of the outputs that it takes out of the tree: by
+	/// inputs, by inputs under policies, and by the operations on
+	/// names that take one.
+	pub spent: Vec<u64>,
+	/// The outputs that it puts in, each at the next position. One of
+	/// no amount is a commitment to a name, whose `key` is the
+	/// commitment.
+	pub made: Vec<Output>,
+	/// The records of names that it puts, by reveals and by updates:
+	/// each with how many outputs were made before it.
+	pub named: Vec<(u32, Record)>,
+}
+
+impl Body {
+	/// The body of the block of `transactions`.
+	pub fn of(transactions: &[Transaction]) -> Self {
+		let mut body = Self::default();
+		for transaction in transactions {
+			body.spent.extend(transaction.spends());
+			body.made.extend(&transaction.outputs);
+			for operation in &transaction.operations {
+				let made = body.made.len() as u32;
+				match operation {
+					Op::Commit { commit, memo } => body.made.push(Output {
+						key: *commit,
+						amount: 0,
+						memo: *memo,
+					}),
+					Op::Reveal { record, .. } | Op::Update { record, .. } => {
+						body.named.push((made, *record));
+					}
+					Op::Sweep { .. } => {}
+				}
+			}
+		}
+		body
+	}
+
+	/// The commitment of the output `output`, as the tree has it: of
+	/// its key and its amount, or the key itself, for a commitment to
+	/// a name.
+	pub fn commitment(output: &Output) -> Digest {
+		match output.amount {
+			0 => output.key,
+			_ => output.commitment(),
+		}
+	}
+
+	/// The hashes of all that it spends and of all that it makes, as
+	/// the logic of its transactions takes them in
+	/// ([`crate::logic::Registers`]): what its header is to say.
+	pub fn hashes(&self) -> (Digest, Digest) {
+		let spent = |spends: Digest, position: &u64| {
+			hash_in(Domain::Spends, &[&spends, &position.to_le_bytes()])
+		};
+		let spends = self.spent.iter().fold([0; 32], spent);
+		let mut makes = [0; 32];
+		let mut named = self.named.iter().peekable();
+		for at in 0..=self.made.len() {
+			while let Some((_, record)) = named.next_if(|(before, _)| *before as usize == at) {
+				makes = hash_in(Domain::Makes, &[&makes, &record.hash()]);
+			}
+			if let Some(output) = self.made.get(at) {
+				let item = payment::item(&Self::commitment(output), &output.memo, output.amount);
+				makes = hash_in(Domain::Makes, &[&makes, &item]);
+			}
+		}
+		(spends, makes)
+	}
+
+	/// How many bytes `transaction` adds to a block's body: six for
+	/// each position that it spends, sixty for each output that it
+	/// makes, a commitment among them, and a record for each name
+	/// that it puts.
+	pub fn cost(transaction: &Transaction) -> usize {
+		let mut cost = SPENT * transaction.spends().count() + MADE * transaction.outputs.len();
+		for operation in &transaction.operations {
+			cost += match operation {
+				Op::Commit { .. } => MADE,
+				Op::Reveal { .. } | Op::Update { .. } => NAMED,
+				Op::Sweep { .. } => 0,
+			};
+		}
+		cost
+	}
+
+	/// How many bytes it is, as it is written.
+	pub fn len(&self) -> usize {
+		4 + SPENT * self.spent.len() + 4 + MADE * self.made.len() + 2 + NAMED * self.named.len()
+	}
+
+	/// Whether it spends, makes and names nothing.
+	pub fn is_empty(&self) -> bool {
+		self.spent.is_empty() && self.made.is_empty() && self.named.is_empty()
+	}
+
+	/// Its bytes.
+	pub fn encode(&self) -> Vec<u8> {
+		let mut bytes = Vec::with_capacity(self.len());
+		bytes.extend((self.spent.len() as u32).to_le_bytes());
+		for position in &self.spent {
+			bytes.extend(&position.to_le_bytes()[..SPENT]);
+		}
+		bytes.extend((self.made.len() as u32).to_le_bytes());
+		for output in &self.made {
+			bytes.extend(output.key);
+			bytes.extend(output.amount.to_le_bytes());
+			bytes.extend(output.memo);
+		}
+		bytes.extend((self.named.len() as u16).to_le_bytes());
+		for (before, record) in &self.named {
+			bytes.extend(before.to_le_bytes());
+			bytes.extend(record.to_bytes());
+		}
+		bytes
+	}
+
+	/// The body that `bytes` are: none, if they are none, or more than
+	/// a body may be. The records are to be in their order among the
+	/// outputs, each after no more outputs than there are.
+	pub fn decode(bytes: &[u8]) -> Option<Self> {
+		if bytes.len() > MOST {
+			return None;
+		}
+		let mut reading = Reading(bytes);
+		let mut body = Self::default();
+		// What is said to be there is to be there, before room is
+		// made for it.
+		let count = |reading: &Reading, count: usize, each: usize| {
+			(count.checked_mul(each)? <= reading.0.len()).then_some(count)
+		};
+		let said = u32::from_le_bytes(reading.take()?) as usize;
+		let spent = count(&reading, said, SPENT)?;
+		body.spent.reserve(spent);
+		for _ in 0..spent {
+			let mut position = [0; 8];
+			position[..SPENT].copy_from_slice(&reading.take::<SPENT>()?);
+			body.spent.push(u64::from_le_bytes(position));
+		}
+		let said = u32::from_le_bytes(reading.take()?) as usize;
+		let made = count(&reading, said, MADE)?;
+		body.made.reserve(made);
+		for _ in 0..made {
+			let key = reading.take()?;
+			let amount = u64::from_le_bytes(reading.take()?);
+			let memo: [u8; MEMO] = reading.take()?;
+			body.made.push(Output { key, amount, memo });
+		}
+		let said = usize::from(u16::from_le_bytes(reading.take()?));
+		let named = count(&reading, said, NAMED)?;
+		for _ in 0..named {
+			let before = u32::from_le_bytes(reading.take()?);
+			let after_last = body.named.last().is_some_and(|(last, _)| before < *last);
+			if before as usize > body.made.len() || after_last {
+				return None;
+			}
+			body.named.push((before, reading.record()?));
+		}
+		reading.0.is_empty().then_some(body)
+	}
+}
+
+impl From<Vec<Transaction>> for Body {
+	fn from(transactions: Vec<Transaction>) -> Self {
+		Self::of(&transactions)
+	}
+}
+
+impl From<&[Transaction]> for Body {
+	fn from(transactions: &[Transaction]) -> Self {
+		Self::of(transactions)
+	}
+}
 
 /// The most bytes that a block's proof may be, and that a block may be
 /// as it is sent and kept: its body's length, its body, and its proof.
@@ -69,8 +288,8 @@ pub const BLOCK_MOST: usize = 4 + MOST + PROOF_MOST;
 
 /// A block as it is sent and kept: how many bytes its body is (4), the
 /// body, and then its proof, which is all the rest and may be nothing.
-pub fn pack(transactions: &[Transaction], proof: &[u8]) -> Vec<u8> {
-	let body = encode(transactions);
+pub fn pack(body: &Body, proof: &[u8]) -> Vec<u8> {
+	let body = body.encode();
 	let mut bytes = Vec::with_capacity(4 + body.len() + proof.len());
 	bytes.extend((body.len() as u32).to_le_bytes());
 	bytes.extend(body);
@@ -78,19 +297,19 @@ pub fn pack(transactions: &[Transaction], proof: &[u8]) -> Vec<u8> {
 	bytes
 }
 
-/// The transactions and the proof of the block that `bytes` are: none,
-/// if they are no block, or more than one may be.
-pub fn unpack(bytes: &[u8]) -> Option<(Vec<Transaction>, Vec<u8>)> {
+/// The body and the proof of the block that `bytes` are: none, if
+/// they are no block, or more than one may be.
+pub fn unpack(bytes: &[u8]) -> Option<(Body, Vec<u8>)> {
 	let (length, rest) = bytes.split_at_checked(4)?;
 	let length = u32::from_le_bytes(length.try_into().ok()?) as usize;
 	let (body, proof) = rest.split_at_checked(length)?;
 	if proof.len() > PROOF_MOST {
 		return None;
 	}
-	Some((decode(body)?, proof.to_vec()))
+	Some((Body::decode(body)?, proof.to_vec()))
 }
 
-/// The bytes of the body whose transactions are `transactions`.
+/// The bytes of `transactions`, whole.
 pub fn encode(transactions: &[Transaction]) -> Vec<u8> {
 	let mut bytes = Vec::new();
 	bytes.extend((transactions.len() as u32).to_le_bytes());
@@ -353,8 +572,8 @@ impl Reading<'_> {
 	}
 }
 
-/// The transactions of the body that `bytes` are: none, if they are
-/// not a body, or are more than a body may be.
+/// The transactions that `bytes` are: none, if they are not
+/// transactions, or are more than a body may be.
 pub fn decode(bytes: &[u8]) -> Option<Vec<Transaction>> {
 	if bytes.len() > MOST {
 		return None;
@@ -428,7 +647,10 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<Transaction>> {
 
 #[cfg(test)]
 mod test {
-	use crate::body::{BLOCK_MOST, MOST, PROOF_MOST, decode, encode, pack, unpack};
+	use crate::body::{
+		BLOCK_MOST, Body, MADE, MOST, NAMED, PROOF_MOST, SPENT, decode, encode, pack, unpack,
+	};
+	use crate::hash::{Domain, hash_in};
 	use crate::name::{Name, Op, Record};
 	use crate::payment::{Input, Output, Transaction};
 	use crate::policy::{Condition, KEYS, Shown, Spend};
@@ -708,16 +930,87 @@ mod test {
 	}
 
 	#[test]
+	fn body_of_block() {
+		// A block's body is what its transactions spend, make and
+		// name, in their order: and none of their keys or signatures.
+		let (payment, naming) = (shaped(2, 4), named());
+		let body = Body::of(&[payment.clone(), naming.clone()]);
+		let positions = payment.inputs.iter().map(|input| input.position);
+		let mut spent: Vec<u64> = positions.collect();
+		spent.extend([1 << 34 | 7, 8]);
+		assert_eq!(body.spent, spent);
+		// The outputs, and the commitment as an output of no amount
+		// whose key is the commitment.
+		let commit = Output {
+			key: [4; 32],
+			amount: 0,
+			memo: [5; 20],
+		};
+		let mut made = payment.outputs.clone();
+		made.extend(naming.outputs.clone());
+		made.push(commit);
+		assert_eq!(body.made, made);
+		assert_eq!(Body::commitment(&commit), [4; 32]);
+		assert_eq!(Body::commitment(&made[0]), made[0].commitment());
+		// The reveal and the update each put the record, after all
+		// the outputs that were made before them, the commitment's
+		// among them.
+		let Op::Reveal { record, .. } = naming.operations[1] else {
+			panic!("a reveal");
+		};
+		assert_eq!(body.named, [(5, record), (5, record)]);
+		// Its bytes: six a position, sixty an output, and the record
+		// with its place among the outputs.
+		let bytes = body.encode();
+		assert_eq!(bytes.len(), body.len());
+		assert_eq!(body.len(), 4 + 4 * SPENT + 4 + 5 * MADE + 2 + 2 * NAMED);
+		assert_eq!((SPENT, MADE, NAMED), (6, 60, 132));
+		assert_eq!(Body::decode(&bytes), Some(body.clone()));
+		assert_eq!(
+			Body::from(vec![payment.clone()]),
+			Body::of(std::slice::from_ref(&payment))
+		);
+		// A payment of one input and two outputs is 126 bytes of a
+		// block, whatever its signature: some 2,500 as it is sent.
+		let paid = Body::of(&[shaped(1, 4)]);
+		assert_eq!(paid.len() - Body::default().len(), SPENT + 2 * MADE);
+		assert_eq!(Body::cost(&shaped(1, 4)), SPENT + 2 * MADE);
+		let both = Body::cost(&payment) + Body::cost(&naming);
+		assert_eq!(body.len(), Body::default().len() + both);
+		assert!(encode(&[shaped(1, 4)]).len() > 2400);
+		assert_eq!(Body::default().len(), 10);
+		assert!(Body::default().is_empty() && !paid.is_empty());
+		// What it spends and makes, as the logic takes them in: the
+		// positions as eight bytes, and the items, the records'
+		// hashes where they come among them.
+		let fold = |all: &[[u8; 32]], domain| {
+			all.iter()
+				.fold([0; 32], |so_far, one| hash_in(domain, &[&so_far, one]))
+		};
+		let spends = body.spent.iter().fold([0; 32], |so_far, position| {
+			hash_in(Domain::Spends, &[&so_far, &position.to_le_bytes()])
+		});
+		let mut items: Vec<[u8; 32]> = made.iter().map(Output::item).collect();
+		items[4] = crate::payment::item(&[4; 32], &[5; 20], 0);
+		items.extend([record.hash(), record.hash()]);
+		assert_eq!(body.hashes(), (spends, fold(&items, Domain::Makes)));
+	}
+
+	#[test]
 	fn body_packed() {
 		// A block is its body and its proof: read back as written,
 		// with a proof or with none.
-		let body = vec![shaped(1, 2), shaped(0, 0)];
+		let body = Body::of(&[shaped(1, 2), named()]);
 		for proof in [vec![], vec![7u8; 1000]] {
 			let bytes = pack(&body, &proof);
-			assert_eq!(bytes.len(), 4 + encode(&body).len() + proof.len());
+			assert_eq!(bytes.len(), 4 + body.len() + proof.len());
 			assert_eq!(unpack(&bytes), Some((body.clone(), proof)));
 		}
-		assert_eq!(pack(&[], &[]), [4, 0, 0, 0, 0, 0, 0, 0]);
+		let empty = Body::default();
+		assert_eq!(
+			pack(&empty, &[]),
+			[10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+		);
 		// What is no block: too short to say how long its body is, a
 		// body that is not all there or is none, a proof of more than
 		// one may be.
@@ -728,11 +1021,54 @@ mod test {
 		let mut other = bytes.clone();
 		other[0] ^= 1;
 		assert_eq!(unpack(&other), None);
-		let most = pack(&[], &vec![0; PROOF_MOST]);
+		let most = pack(&empty, &vec![0; PROOF_MOST]);
 		assert!(unpack(&most).is_some());
-		assert_eq!(most.len(), 4 + 4 + PROOF_MOST);
+		assert_eq!(most.len(), 4 + 10 + PROOF_MOST);
 		assert_eq!(BLOCK_MOST, 4 + MOST + PROOF_MOST);
-		assert_eq!(unpack(&pack(&[], &vec![0; PROOF_MOST + 1])), None);
+		assert_eq!(unpack(&pack(&empty, &vec![0; PROOF_MOST + 1])), None);
+	}
+
+	#[test]
+	fn body_of_block_strict() {
+		// Bytes that are not a block's body are none: cut short
+		// anywhere, with more after, saying more of a thing than they
+		// have, with a record after more outputs than there are or
+		// before the record before it, or of more than a body may be.
+		let body = Body::of(&[shaped(1, 2), named()]);
+		let bytes = body.encode();
+		for len in 0..bytes.len() {
+			assert_eq!(Body::decode(&bytes[..len]), None, "{} bytes", len);
+		}
+		let mut more = bytes.clone();
+		more.push(0);
+		assert_eq!(Body::decode(&more), None);
+		for count in [[0xff, 0xff, 0xff, 0xff], [0, 0, 0, 1]] {
+			let mut said = bytes.clone();
+			said[..4].copy_from_slice(&count);
+			assert_eq!(Body::decode(&said), None);
+		}
+		let named = 4 + SPENT * body.spent.len() + 4 + MADE * body.made.len() + 2;
+		let mut past = bytes.clone();
+		past[named..named + 4].copy_from_slice(&(body.made.len() as u32 + 1).to_le_bytes());
+		assert_eq!(Body::decode(&past), None);
+		let mut late = bytes.clone();
+		let second = named + NAMED;
+		late[second..second + 4].copy_from_slice(&(body.made.len() as u32 - 1).to_le_bytes());
+		assert_eq!(Body::decode(&late), None);
+		let mut first = bytes.clone();
+		first[named..named + 4].copy_from_slice(&0u32.to_le_bytes());
+		assert!(Body::decode(&first).is_some());
+		// The most that a body may be is one, and a byte more is not.
+		let outputs = (MOST - 10) / MADE;
+		let made = Body {
+			made: vec![shaped(0, 0).outputs[0]; outputs],
+			..Body::default()
+		};
+		assert!(made.len() <= MOST && made.len() + MADE > MOST);
+		assert_eq!(Body::decode(&made.encode()), Some(made.clone()));
+		let mut over = made;
+		over.made.push(over.made[0]);
+		assert_eq!(Body::decode(&over.encode()), None);
 	}
 
 	#[test]

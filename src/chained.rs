@@ -55,6 +55,7 @@
 //! header's work met its target, which is seen from the headers.
 
 use crate::argument::{Proof, Timed};
+use crate::body::Body;
 use crate::chain::{Proofs, subsidy};
 use crate::commit::Params as Commitment;
 use crate::hash::{Digest, Domain, hash_in};
@@ -530,14 +531,7 @@ impl Proofs for Prover {
 		self.proven(outputs, names, before, body, was).ok()
 	}
 
-	fn check(
-		&self,
-		_: &Outputs,
-		_: &Header,
-		header: &Header,
-		_: &[Transaction],
-		proof: &[u8],
-	) -> bool {
+	fn check(&self, _: &Outputs, _: &Header, header: &Header, _: &Body, proof: &[u8]) -> bool {
 		Chained::from_bytes(proof).is_some_and(|chained| self.verify(&chained, &header.statement))
 	}
 
@@ -579,6 +573,7 @@ impl Proofs for Prover {
 
 #[cfg(test)]
 mod test {
+	use crate::body::Body;
 	use crate::chain::{Chain, Network, Proofs, subsidy};
 	use crate::chained::{Chained, Prover, Setup, Unproven};
 	use crate::header::Header;
@@ -835,9 +830,15 @@ mod test {
 			assert_eq!(Chained::from_bytes(&bytes[..40]), None);
 			assert!(bytes.len() <= crate::body::PROOF_MOST);
 			let outputs = crate::outputs::Outputs::new();
-			assert!(prover.check(&outputs, &before, &block.header, &[], &bytes));
-			assert!(!prover.check(&outputs, &before, &before, &[], &bytes));
-			assert!(!prover.check(&outputs, &before, &block.header, &[], b"no proof"));
+			assert!(prover.check(&outputs, &before, &block.header, &Body::default(), &bytes));
+			assert!(!prover.check(&outputs, &before, &before, &Body::default(), &bytes));
+			assert!(!prover.check(
+				&outputs,
+				&before,
+				&block.header,
+				&Body::default(),
+				b"no proof"
+			));
 			println!("  {} bytes in all", bytes.len());
 			proofs.push((chained, block.header));
 		}

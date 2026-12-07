@@ -341,6 +341,19 @@ impl Names {
 		self.set(record.name.place(), Some(record));
 	}
 
+	/// What is at each of `places`: to take back by ([`Names::undo`]),
+	/// what puts records there. Each place is given once, with what it
+	/// has before any of them.
+	pub fn was(&self, places: impl IntoIterator<Item = u128>) -> Vec<(u128, Option<Record>)> {
+		let mut was: Vec<(u128, Option<Record>)> = Vec::new();
+		for place in places {
+			if was.iter().all(|(had, _)| *had != place) {
+				was.push((place, self.at(place)));
+			}
+		}
+		was
+	}
+
 	/// What is at each place that the operations `operations` put a
 	/// record at: to take them back by ([`Names::undo`]). Each place
 	/// is given once, with what it has before any of them.

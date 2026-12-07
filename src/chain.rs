@@ -36,7 +36,7 @@
 //! the two part, and the other's applied: and if one of those does not
 //! hold, all is put back as it was.
 
-use crate::body;
+use crate::body::{self, Body};
 use crate::error::{Code, Error};
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::{self, Header};
@@ -115,6 +115,54 @@ pub fn reached(header: &Header, outputs: &Outputs, names: &Digest) -> Reach {
 	}
 }
 
+/// Applies the block of the header `header`, whose body is `body`, to
+/// `outputs` and `names`, which are the state after the block before
+/// it: and gives what takes it back. If it does not hold, they are as
+/// they were. That it spends and makes what its header says is seen
+/// before anything is done, and that the state after it is what the
+/// header says, after.
+fn apply_body(
+	outputs: &mut Outputs,
+	names: &mut Names,
+	header: &Header,
+	body: &Body,
+) -> Result<Undo, Invalid> {
+	let (spends, makes) = body.hashes();
+	if body_of(&spends, &makes) != header.body {
+		return Err(Invalid::Body);
+	}
+	// What takes it back: each output that it spends, and what the
+	// names have where it puts a record.
+	let next = outputs.next();
+	let record = |position: &u64| outputs.record(*position).map(|record| (*position, record));
+	let taken: Vec<(u64, Record)> = body.spent.iter().filter_map(record).collect();
+	let named = names.was(body.named.iter().map(|(_, record)| record.name.place()));
+	outputs
+		.apply_body(names, header.height, body)
+		.map_err(Invalid::Refused)?;
+	let root = names.root();
+	let said = [
+		(
+			state_of(&outputs.root(), &root),
+			header.state,
+			Invalid::State,
+		),
+		(
+			reached(header, outputs, &root).hash(),
+			header.statement,
+			Invalid::Statement,
+		),
+	];
+	for (is, to_be, invalid) in said {
+		if is != to_be {
+			outputs.undo(&taken, next);
+			names.undo(&named);
+			return Err(invalid);
+		}
+	}
+	Ok((taken, next, named))
+}
+
 /// A network: what its chain begins from, and what it goes by.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
@@ -174,9 +222,9 @@ struct Known {
 	header: Header,
 	/// The work of its chain, from the beginning to it.
 	sum: Work,
-	/// Its block's transactions, if they are in mind: which are held
-	/// to the rules when the block is applied, and not before.
-	body: Option<Vec<Transaction>>,
+	/// Its block's body, if it is in mind: which is applied when the
+	/// block is, and not before.
+	body: Option<Body>,
 	/// The block's proof, as it came with them: and whether it was
 	/// checked, which it is once and not again.
 	proof: Vec<u8>,
@@ -257,13 +305,14 @@ pub trait Proofs: Send + Sync {
 	) -> Option<Vec<usize>> {
 		None
 	}
-	/// Whether `proof` is one, of the block of the header `header`.
+	/// Whether `proof` is one, of the block of the header `header`,
+	/// whose body is `body`.
 	fn check(
 		&self,
 		outputs: &Outputs,
 		before: &Header,
 		header: &Header,
-		body: &[Transaction],
+		body: &Body,
 		proof: &[u8],
 	) -> bool;
 	/// Whether a proof is checked by the header and the proof alone,
@@ -383,29 +432,14 @@ impl Tip {
 	///
 	/// Nothing, of a block that does not hold: the chain finds that
 	/// for itself, and says why.
-	pub fn ahead(&self, header: &Header, body: &[Transaction]) -> Option<Ahead> {
+	pub fn ahead(&self, header: &Header, body: &Body) -> Option<Ahead> {
 		if header.before != self.id || header.height != self.header.height + 1 {
 			return None;
 		}
 		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
-		let next = outputs.next();
 		outputs.stamp(self.seq + 1);
 		names.stamp(self.seq + 1);
-		let spent = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
-		let record = |position: u64| outputs.record(position).map(|record| (position, record));
-		let taken: Vec<(u64, Record)> = body.iter().flat_map(spent).filter_map(record).collect();
-		let operations = body.iter().flat_map(|transaction| &transaction.operations);
-		let named = names.before(operations);
-		let given = subsidy(header.height);
-		let done = outputs.apply_signed(&mut names, header.height, given, [0; 32], body);
-		let done = done.ok()?;
-		let root = names.root();
-		let holds = body_of(&done.logic.spends, &done.logic.makes) == header.body
-			&& state_of(&outputs.root(), &root) == header.state
-			&& reached(header, &outputs, &root).hash() == header.statement;
-		if !holds {
-			return None;
-		}
+		let (taken, next, named) = apply_body(&mut outputs, &mut names, header, body).ok()?;
 		let spent = taken.iter().map(|(position, _)| *position);
 		let positions: Vec<u64> = spent.chain(next..outputs.next()).collect();
 		let places: Vec<u128> = named.iter().map(|(place, _)| *place).collect();
@@ -523,7 +557,7 @@ impl Tip {
 
 /// A block that waits for its proof to be checked: its header's id,
 /// its header, its transactions, and its proof.
-pub type Unverified = (Digest, Header, Vec<Transaction>, Vec<u8>);
+pub type Unverified = (Digest, Header, Body, Vec<u8>);
 
 /// The outputs and the names as they are after the chain's last
 /// block, with what takes back each block after some block of it:
@@ -588,9 +622,9 @@ impl Seen {
 		self.block(height).and_then(|(_, next, _)| *next)
 	}
 
-	/// The transactions of the block of the header `id`: read from
-	/// where the block is, which waits on nothing of the chain.
-	pub fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+	/// The body of the block of the header `id`: read from where the
+	/// block is, which waits on nothing of the chain.
+	pub fn body(&self, id: &Digest) -> Option<Body> {
 		let (_, _, held) = self.blocks.iter().find(|(of, ..)| of == id)?;
 		let (body, _) = match held.as_ref()? {
 			Held::Bytes(bytes) => body::unpack(bytes)?,
@@ -804,7 +838,7 @@ impl Chain {
 		let first = Known {
 			header,
 			sum: Work::default(),
-			body: Some(Vec::new()),
+			body: Some(Body::default()),
 			proof: Vec::new(),
 			checked: true,
 			kept: false,
@@ -855,7 +889,7 @@ impl Chain {
 	/// proof, if the block is had: from mind, or read from the store.
 	/// Nothing, too, for one that the store has and that is no block
 	/// as it is kept.
-	fn read(&self, id: &Digest) -> Option<(Vec<Transaction>, Vec<u8>)> {
+	fn read(&self, id: &Digest) -> Option<(Body, Vec<u8>)> {
 		let known = self.known.get(id)?;
 		if let Some(body) = &known.body {
 			return Some((body.clone(), known.proof.clone()));
@@ -1110,6 +1144,14 @@ impl Chain {
 			undo,
 		};
 		self.changes.push(change);
+	}
+
+	/// What the names had, where the block of the header `id` put a
+	/// record, before it did: of a block of the chain that can be
+	/// taken back.
+	pub fn named_before(&self, id: &Digest) -> Option<&Named> {
+		let applied = self.applied.iter().rev().find(|applied| applied.id == *id);
+		applied.map(|applied| &applied.named)
 	}
 
 	/// The id of the block of that chain at the height `height`.
@@ -1473,8 +1515,8 @@ impl Chain {
 		self.known.get(id).map(|known| &known.header)
 	}
 
-	/// The transactions of the block of the id `id`, if they are had.
-	pub fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+	/// The body of the block of the id `id`, if it is had.
+	pub fn body(&self, id: &Digest) -> Option<Body> {
 		self.read(id).map(|(body, _)| body)
 	}
 
@@ -1616,70 +1658,24 @@ impl Chain {
 		// The block, from mind or from the store: one that the store
 		// has and that is no block is as one that does not hold.
 		let (body, proof) = self.read(id).ok_or(Invalid::Malformed)?;
-		let (body, known) = (&body[..], &self.known[id]);
-		let header = &known.header;
+		let known = &self.known[id];
+		let header = known.header;
 		// Its proof, if blocks are to have one: which is checked once,
 		// against the outputs as they are before it.
 		if let (Some(proofs), false) = (&self.proofs, known.checked) {
 			let before = &self.known[&header.before].header;
 			let held = match self.trusting {
 				true => !proof.is_empty(),
-				false => proofs.check(&self.outputs, before, header, body, &proof),
+				false => proofs.check(&self.outputs, before, &header, &body, &proof),
 			};
 			if !held {
 				return Err(Invalid::Proof);
 			}
 		}
-		let next = self.outputs.next();
 		self.outputs.stamp(self.seq + 1);
 		self.names.stamp(self.seq + 1);
-		// What takes it back: each output that it spends, by an input
-		// or by an operation on names, and what the names have where
-		// it puts a record.
-		let spent = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
-		let record = |position: u64| {
-			self.outputs
-				.record(position)
-				.map(|record| (position, record))
-		};
-		let taken: Vec<(u64, Record)> = body.iter().flat_map(spent).filter_map(record).collect();
-		let operations = body.iter().flat_map(|transaction| &transaction.operations);
-		let named = self.names.before(operations);
-		let given = subsidy(header.height);
-		// The signatures of a block that whoever gave it has checked,
-		// with its proof, are not checked again.
 		let (outputs, names) = (&mut self.outputs, &mut self.names);
-		let done = match self.defers && known.checked {
-			true => outputs.apply_signed(names, header.height, given, [0; 32], body),
-			false => outputs.apply_with(names, header.height, given, [0; 32], body),
-		};
-		let done = done.map_err(Invalid::Refused)?;
-		// What it spends and makes, and what it leaves, are to be what
-		// the header says: or it is taken back.
-		let said = [
-			(
-				body_of(&done.logic.spends, &done.logic.makes),
-				header.body,
-				Invalid::Body,
-			),
-			(
-				state_of(&self.outputs.root(), &self.names.root()),
-				header.state,
-				Invalid::State,
-			),
-			(
-				reached(header, &self.outputs, &self.names.root()).hash(),
-				header.statement,
-				Invalid::Statement,
-			),
-		];
-		for (is, to_be, invalid) in said {
-			if is != to_be {
-				self.outputs.undo(&taken, next);
-				self.names.undo(&named);
-				return Err(invalid);
-			}
-		}
+		let (taken, next, named) = apply_body(outputs, names, &header, &body)?;
 		self.known
 			.get_mut(id)
 			.expect("a header that is known")
@@ -1722,7 +1718,7 @@ impl Chain {
 	/// kept to, and all the blocks of it are had. Whether the chain
 	/// that is kept to is then another is given. If a block does not
 	/// hold, its transactions are forgotten, and all is as it was.
-	pub fn take_body(&mut self, id: &Digest, body: Vec<Transaction>) -> Result<bool, Invalid> {
+	pub fn take_body(&mut self, id: &Digest, body: impl Into<Body>) -> Result<bool, Invalid> {
 		self.take_block(id, body, Vec::new())
 	}
 
@@ -1737,14 +1733,14 @@ impl Chain {
 	pub fn take_block(
 		&mut self,
 		id: &Digest,
-		body: Vec<Transaction>,
+		body: impl Into<Body>,
 		proof: Vec<u8>,
 	) -> Result<bool, Invalid> {
 		let known = self.known.get_mut(id).ok_or(Invalid::NoHeader)?;
 		if known.had() {
 			return Ok(false);
 		}
-		(known.body, known.proof) = (Some(body), proof);
+		(known.body, known.proof) = (Some(body.into()), proof);
 		self.held.insert(*id);
 		// Where proofs are checked by whoever gives the block, the
 		// block waits for that.
@@ -2045,9 +2041,9 @@ pub fn save_header(txn: &mut Txn, header: &Header) -> Result<(), Error> {
 	txn.put(HEADERS_TABLE, &header_key(header), &header.to_bytes())
 }
 
-/// Puts `body` in the store, as the transactions of the block of the
-/// header `id`, with no proof.
-pub fn save_body(txn: &mut Txn, id: &Digest, body: &[Transaction]) -> Result<(), Error> {
+/// Puts `body` in the store, as the body of the block of the header
+/// `id`, with no proof.
+pub fn save_body(txn: &mut Txn, id: &Digest, body: &Body) -> Result<(), Error> {
 	save_encoded(txn, id, &body::pack(body, &[]))
 }
 
@@ -2904,7 +2900,7 @@ pub fn load(
 
 #[cfg(test)]
 pub(crate) mod test {
-	use crate::body;
+	use crate::body::{self, Body};
 	use crate::chain::Proofs;
 	use crate::chain::{
 		AHEAD, Block, COIN, Chain, Invalid, Network, Piece, Stored, UNDO, body_of, forget_body,
@@ -2954,14 +2950,7 @@ pub(crate) mod test {
 			None
 		}
 
-		fn check(
-			&self,
-			_: &Outputs,
-			_: &Header,
-			header: &Header,
-			_: &[Transaction],
-			proof: &[u8],
-		) -> bool {
+		fn check(&self, _: &Outputs, _: &Header, header: &Header, _: &Body, proof: &[u8]) -> bool {
 			self.checks.fetch_add(1, Ordering::Relaxed);
 			proof == header.statement
 		}
@@ -3004,8 +2993,8 @@ pub(crate) mod test {
 			})
 		}
 
-		fn stamp(before: &Header, height: u32, body: &[Transaction]) -> Vec<u8> {
-			let of = [&before.id()[..], &height.to_le_bytes(), &body::encode(body)].concat();
+		fn stamp(before: &Header, height: u32, body: &Body) -> Vec<u8> {
+			let of = [&before.id()[..], &height.to_le_bytes(), &body.encode()].concat();
 			crate::blake3::hash(&of).to_vec()
 		}
 	}
@@ -3021,7 +3010,7 @@ pub(crate) mod test {
 		) -> Option<Vec<u8>> {
 			let made = (before.height + 1, was.map(<[u8]>::to_vec));
 			self.made.lock().unwrap().push(made);
-			Some(Self::stamp(before, before.height + 1, body))
+			Some(Self::stamp(before, before.height + 1, &Body::of(body)))
 		}
 
 		fn check(
@@ -3029,7 +3018,7 @@ pub(crate) mod test {
 			_: &Outputs,
 			before: &Header,
 			header: &Header,
-			body: &[Transaction],
+			body: &Body,
 			proof: &[u8],
 		) -> bool {
 			self.checks.fetch_add(1, Ordering::Relaxed);
@@ -3208,7 +3197,7 @@ pub(crate) mod test {
 		assert_eq!((chain.best(), chain.height()), (first.id(), 0));
 		assert_eq!((chain.at(0), chain.at(1)), (Some(first.id()), None));
 		assert_eq!(chain.header(&first.id()), Some(&first));
-		assert_eq!(chain.body(&first.id()), Some(Vec::new()));
+		assert_eq!(chain.body(&first.id()), Some(Body::default()));
 		assert_eq!(chain.work(&first.id()), Some(Work::default()));
 		assert_eq!(chain.target_after(&first.id()), Some(Target::of_zeros(3)));
 		assert_eq!(chain.target_after(&[1; 32]), None);
@@ -3256,8 +3245,12 @@ pub(crate) mod test {
 			(chain.at(1), chain.at(3), chain.at(4)),
 			(Some(first), Some(third), None)
 		);
-		assert_eq!(chain.body(&third).map(|body| body.len()), Some(2));
-		assert_eq!(chain.body(&third).unwrap()[0], spend);
+		// Its body: what it spent, and what it made, the reward
+		// among it.
+		let body = chain.body(&third).unwrap();
+		assert_eq!(body.spent, spend.spends().collect::<Vec<u64>>());
+		assert_eq!(body.made.len(), spend.outputs.len() + 1);
+		assert_eq!(body.made[..spend.outputs.len()], spend.outputs);
 		// A header's block is said in it: what it does, and the state
 		// that it leaves.
 		let header = *chain.header(&third).unwrap();
@@ -3275,11 +3268,8 @@ pub(crate) mod test {
 		assert_eq!(chain.work(&first), Some(one));
 		assert_eq!(chain.work(&third), Some(one.with(&one).with(&one)));
 		// A block that was taken is taken again, with nothing done.
-		let block = Block {
-			header,
-			body: chain.body(&third).unwrap().to_vec(),
-		};
-		assert_eq!(taken(&mut chain, &block), Ok(false));
+		let body = chain.body(&third).unwrap();
+		assert_eq!(chain.take_body(&third, body), Ok(false));
 		assert_eq!(chain.height(), 3);
 	}
 
@@ -3381,8 +3371,13 @@ pub(crate) mod test {
 
 	#[test]
 	fn chain_bodies() {
-		// Each rule that a block's transactions are held to: and one
-		// that does not hold leaves all as it was, and is forgotten.
+		// What a block's body is held to by the chain: that it spends
+		// and makes what its header says, that each position that it
+		// spends has an output, and that the state that it leaves is
+		// what the header says. One that does not hold leaves all as
+		// it was, and is forgotten. That its transactions were signed
+		// and held to the rules is not in its body, and is for its
+		// proof to show: this chain has no proofs.
 		let mut chain = Chain::new(network());
 		let given = 1500 * COIN;
 		grown(&mut chain, vec![reward(given, 1)]);
@@ -3394,40 +3389,49 @@ pub(crate) mod test {
 		);
 		assert_eq!(chain.take_header(&block.header, due(2)), Ok(id));
 		let before = (chain.best(), chain.outputs().root(), chain.outputs().next());
-		let mut refused = |body: Vec<Transaction>| {
-			let refused = chain.take_body(&id, body).unwrap_err();
+		// (With a header besides, that is another of the same block:
+		// one that says what a body that spends what is not there
+		// spends.)
+		let mut absent = Body::of(&block.body);
+		absent.spent = vec![7];
+		let mut forged = block.header;
+		let (spends, makes) = absent.hashes();
+		forged.body = super::body_of(&spends, &makes);
+		assert!(chain.mine(&mut forged, 0, 10_000));
+		let forged = chain.take_header(&forged, due(2)).unwrap();
+		let mut refused = |id: &Digest, body: Body| {
+			let refused = chain.take_body(id, body).unwrap_err();
 			assert_eq!(
 				(chain.best(), chain.outputs().root(), chain.outputs().next()),
 				before
 			);
-			assert!(chain.body(&id).is_none());
+			assert!(chain.body(id).is_none());
 			refused
 		};
-		// Transactions that do not make what the header says.
-		assert_eq!(refused(vec![reward(given, 3)]), Invalid::Body);
+		// Bodies that do not spend and make what the header says:
+		// another output, the same amount made otherwise, nothing, or
+		// a position spent besides.
+		let of = |transactions: &[Transaction]| Body::of(transactions);
+		assert_eq!(refused(&id, of(&[reward(given, 3)])), Invalid::Body);
+		let split = [reward(given - 1, 2), reward(1, 2)];
+		assert_eq!(refused(&id, of(&split)), Invalid::Body);
+		assert_eq!(refused(&id, Body::default()), Invalid::Body);
+		let mut more = of(&block.body);
+		more.spent.push(0);
+		assert_eq!(refused(&id, more), Invalid::Body);
+		// One whose header says so, but that spends a position that
+		// has no output.
 		assert_eq!(
-			refused(vec![reward(given - 1, 2), reward(1, 2)]),
-			Invalid::Body
-		);
-		// That make more than the block is given, or less.
-		assert_eq!(
-			refused(vec![reward(given + 1, 2)]),
-			Invalid::Refused(Refused::Amounts)
-		);
-		assert_eq!(refused(Vec::new()), Invalid::Refused(Refused::Amounts));
-		// That spend what is not there, or with a signature that is
-		// none.
-		let absent = spending(&[(7, given)], vec![paid(given, 9)], 0);
-		assert_eq!(
-			refused(vec![absent, reward(given, 2)]),
+			refused(&forged, absent),
 			Invalid::Refused(Refused::NotThere)
 		);
-		let mut unsigned = spending(&[(0, given)], vec![paid(given, 9)], 0);
-		unsigned.inputs[0].signature.randomizer[0] ^= 1;
-		assert_eq!(
-			refused(vec![unsigned, reward(given, 2)]),
-			Invalid::Refused(Refused::Unsigned)
-		);
+		// A transaction that is changed after it was signed is the
+		// same body, if it spends and makes the same: the chain
+		// cannot tell, and its proof would not hold.
+		let mut changed = spending(&[(0, given)], vec![paid(given, 9)], 0);
+		let body = of(std::slice::from_ref(&changed));
+		changed.inputs[0].signature.randomizer[0] ^= 1;
+		assert_eq!(of(&[changed]), body);
 		// And the block's own are taken after all that.
 		assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
 		assert_eq!(chain.best(), id);
@@ -3471,6 +3475,13 @@ pub(crate) mod test {
 				.build(vec![reward(given + 1, 3)], due(3), [0; 32])
 				.err(),
 			Some(Invalid::Refused(Refused::Amounts))
+		);
+		// Nor is one whose signatures do not hold.
+		let mut unsigned = spending(&[(0, given)], vec![paid(given, 9)], 0);
+		unsigned.inputs[0].signature.randomizer[0] ^= 1;
+		assert_eq!(
+			chain.build(vec![unsigned], due(3), [0; 32]).err(),
+			Some(Invalid::Refused(Refused::Unsigned))
 		);
 	}
 
@@ -3620,7 +3631,7 @@ pub(crate) mod test {
 			save_header(&mut txn, &block.header).unwrap();
 		}
 		for block in blocks.iter().chain(&other[..1]) {
-			save_body(&mut txn, &block.header.id(), &block.body).unwrap();
+			save_body(&mut txn, &block.header.id(), &Body::of(&block.body)).unwrap();
 		}
 		txn.commit().unwrap();
 		drop(store);
@@ -3651,7 +3662,12 @@ pub(crate) mod test {
 		// until it is wanted.
 		let side = other[0].header.id();
 		txn.put(super::BODIES_TABLE, &side, b"not a block").unwrap();
-		save_body(&mut txn, &blocks[3].header.id(), &[reward(given, 5)]).unwrap();
+		save_body(
+			&mut txn,
+			&blocks[3].header.id(),
+			&Body::of(&[reward(given, 5)]),
+		)
+		.unwrap();
 		txn.commit().unwrap();
 		let loaded = load(&store, network(), None, UNDO).unwrap();
 		assert_eq!((loaded.headers, loaded.bodies, loaded.strays), (6, 4, 2));
@@ -3759,7 +3775,7 @@ pub(crate) mod test {
 		assert_eq!(stamped.checks.swap(0, Ordering::Relaxed), 3);
 		// A block is sent and kept with its proof, and taken so.
 		let packed = ours.block(&id).unwrap();
-		assert_eq!(packed, body::pack(&own.body, &proof));
+		assert_eq!(packed, body::pack(&Body::of(&own.body), &proof));
 		assert_eq!(ours.proof(&id), Some(proof.clone()));
 		assert_eq!(
 			(ours.proof(&[9; 32]), ours.proof(&ours.at(0).unwrap())),
@@ -3832,7 +3848,7 @@ pub(crate) mod test {
 		assert_eq!(stamped.checks.load(Ordering::Relaxed), 0);
 		assert!(loaded.bad.is_empty());
 		let mut txn = store.begin();
-		save_body(&mut txn, &second_id, &second.body).unwrap();
+		save_body(&mut txn, &second_id, &Body::of(&second.body)).unwrap();
 		txn.commit().unwrap();
 		let loaded = load(&store, network(), Some(stamped.clone()), UNDO).unwrap();
 		assert_eq!((loaded.chain.height(), loaded.bad), (1, vec![second_id]));
@@ -4613,13 +4629,11 @@ pub(crate) mod test {
 		assert_eq!(taken(&mut chain, &block), Ok(true));
 		assert_eq!(chain.outputs().record(0), None);
 		assert_eq!(chain.outputs().next(), 3);
-		// The body as it is kept: with the input, and what it shows.
+		// The body as it is kept: the position that the input under
+		// the policy spent, and no more of it. The proof stands for
+		// what it showed.
 		let id = block.header.id();
-		assert_eq!(chain.body(&id).unwrap()[0], spent);
-		assert_eq!(
-			body::decode(&body::encode(&block.body)),
-			Some(block.body.clone())
-		);
+		assert_eq!(chain.body(&id).unwrap().spent, [0]);
 		// What takes the block back has the output that it spent.
 		let changes = chain.changes();
 		let undo = changes[1].undo.as_ref().unwrap();
@@ -4747,7 +4761,7 @@ pub(crate) mod test {
 		let mut txn = store.begin();
 		for block in &blocks {
 			save_header(&mut txn, &block.header).unwrap();
-			save_body(&mut txn, &block.header.id(), &block.body).unwrap();
+			save_body(&mut txn, &block.header.id(), &Body::of(&block.body)).unwrap();
 		}
 		// Which outputs are commitments to names is kept with them:
 		// the one that the first block made, until it was revealed.
@@ -4830,9 +4844,10 @@ pub(crate) mod test {
 		assert_eq!(read.names().root(), chain.names().root());
 		assert_eq!(read.names().record(&alice.name), Some(later));
 		assert_eq!(read.in_mind().0, 0);
-		// The body, as it was kept: with its operation.
+		// The body, as it was kept: with the record that it put.
 		let body = read.body(&blocks[2].header.id()).unwrap();
-		assert_eq!(body, blocks[2].body);
+		assert_eq!(body, Body::of(&blocks[2].body));
+		assert_eq!(body.named.len(), 1);
 
 		// A branch of more work, which parts after the first block and
 		// has nothing of the name: the chain goes over to it, and the
@@ -4865,7 +4880,7 @@ pub(crate) mod test {
 		let mut txn = store.begin();
 		for block in &branch {
 			save_header(&mut txn, &block.header).unwrap();
-			save_body(&mut txn, &block.header.id(), &block.body).unwrap();
+			save_body(&mut txn, &block.header.id(), &Body::of(&block.body)).unwrap();
 		}
 		for change in &changes {
 			save_state(&mut txn, change).unwrap();
@@ -5260,7 +5275,7 @@ pub(crate) mod test {
 			assert_eq!((ours.seq, ours.in_mind()), (plain.seq, plain.in_mind()));
 		};
 		let ahead = |chain: &mut Chain, block: &Block| {
-			let ahead = chain.tip().ahead(&block.header, &block.body);
+			let ahead = chain.tip().ahead(&block.header, &Body::of(&block.body));
 			chain.ahead(ahead.expect("a block that holds"));
 		};
 		for (at, block) in blocks[..3].iter().enumerate() {
@@ -5275,9 +5290,18 @@ pub(crate) mod test {
 		// Nothing comes of a block that is not the one after, nor of
 		// one whose transactions are not what its header says.
 		let tip = ours.tip();
-		assert!(tip.ahead(&blocks[4].header, &blocks[4].body).is_none());
-		assert!(tip.ahead(&blocks[2].header, &blocks[2].body).is_none());
-		assert!(tip.ahead(&blocks[3].header, &blocks[2].body).is_none());
+		assert!(
+			tip.ahead(&blocks[4].header, &Body::of(&blocks[4].body))
+				.is_none()
+		);
+		assert!(
+			tip.ahead(&blocks[2].header, &Body::of(&blocks[2].body))
+				.is_none()
+		);
+		assert!(
+			tip.ahead(&blocks[3].header, &Body::of(&blocks[2].body))
+				.is_none()
+		);
 		// The chain is set over a store after the copy is made, and
 		// before what came of the copy is given: that is set over
 		// the store too, and has in mind what the block did and no
@@ -5288,7 +5312,10 @@ pub(crate) mod test {
 		let stored = kept(&mut store, &mut ours, &all, &mut seq);
 		plain.changes();
 		let fourth = &blocks[3];
-		let made = ours.tip().ahead(&fourth.header, &fourth.body).unwrap();
+		let made = ours
+			.tip()
+			.ahead(&fourth.header, &Body::of(&fourth.body))
+			.unwrap();
 		for chain in [&mut ours, &mut plain] {
 			chain.rebase((stored.clone(), stored.clone()), stored.clone(), seq);
 			assert_eq!(chain.in_mind(), (0, 0));
@@ -5306,7 +5333,7 @@ pub(crate) mod test {
 		// that are more work. The chain applies the fifth itself.
 		let stale = ours
 			.tip()
-			.ahead(&blocks[4].header, &blocks[4].body)
+			.ahead(&blocks[4].header, &Body::of(&blocks[4].body))
 			.unwrap();
 		let id = give(&mut ours, &other);
 		give(&mut plain, &other);
@@ -5334,7 +5361,10 @@ pub(crate) mod test {
 		// signatures hold.
 		let mut checks = Chain::new(network()).proven_by(Arc::new(Stated::default()));
 		let first = &blocks[0];
-		let made = checks.tip().ahead(&first.header, &first.body).unwrap();
+		let made = checks
+			.tip()
+			.ahead(&first.header, &Body::of(&first.body))
+			.unwrap();
 		checks.ahead(made);
 		let id = checks
 			.take_header(&first.header, first.header.time)
@@ -5384,7 +5414,7 @@ pub(crate) mod test {
 		assert!(chain.wanted(8, &HashSet::new()).is_empty());
 		// It is told of, once, with its header and its proof.
 		let waiting = chain.unverified();
-		let body = blocks[1].body.clone();
+		let body = Body::of(&blocks[1].body);
 		assert_eq!(
 			waiting,
 			[(ids[1], blocks[1].header, body, proof(&blocks[1]))]
