@@ -5,6 +5,7 @@ use crate::config::NodeConfig;
 use crate::console::{self, Console, Ended};
 use crate::display;
 use crate::error::{Code, Error};
+use crate::genesis;
 use crate::hash::Digest;
 use crate::header::Header;
 use crate::logger::{self, Config, Logger};
@@ -21,7 +22,7 @@ use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
 use crate::sync::{self, Keep, Sync};
 use crate::table::{self, Table};
-use crate::target::{Schedule, Target};
+use crate::target::Target;
 use crate::time::{self, Moment};
 use crate::wallet::Wallet;
 use crate::work::{self, Params};
@@ -47,32 +48,12 @@ const SPACER: &str = "----------------------------------------------------------
 /// The name of the file of the store, in the directory of the data.
 const STORE_FILE: &str = "store";
 
-/// What the first header of the node's network holds for its miner's
-/// bytes: there is one network yet, which is for trying the node out.
-const NETWORK: [u8; 32] = *b"tabminer: a network for trying..";
-
 /// How many nonces the miner tries before it looks whether the chain
 /// has another last block, and how long it searches for one block
 /// before it makes another, with a later time.
 const TRIES_AT_ONCE: u64 = 4;
 /// And with its table, which is hundreds of times as quick.
 const TRIES_BY_TABLE: u64 = 1 << 10;
-/// The work of the node's network: the chain's. Where this crate is
-/// built for its own tests, which are not built to be quick, it is
-/// work that is: the chain's cache alone is some millions of
-/// compressions to make, and every node makes it to know its first
-/// header.
-const WORK: Params = match cfg!(test) {
-	false => Params::MAIN,
-	true => Params {
-		steps: 2,
-		reads: 2,
-		log_items: 6,
-		log_most: 8,
-		epoch: 10,
-		log_cache: 6,
-	},
-};
 
 /// How many items of a table that is read are made again, to see that
 /// it is one ([`Table::sound`]).
@@ -1013,17 +994,10 @@ impl Server {
 		}
 	}
 
-	/// The network that the node is of: as the configuration says, with
-	/// the chain's own work, a block every ten minutes, and a target
-	/// that is never more than the first.
+	/// The network that the node is of: the network's
+	/// ([`crate::genesis`]), which is no setting of any node's.
 	fn network(&self) -> Network {
-		let first = Target::of_zeros(self.config.work_zeros);
-		self.network.unwrap_or(Network {
-			began: self.config.began,
-			named: NETWORK,
-			schedule: Schedule::main(first, first),
-			work: WORK,
-		})
+		self.network.unwrap_or_else(genesis::network)
 	}
 
 	/// Who makes and checks the proofs of blocks: at the level that the
@@ -1543,8 +1517,6 @@ impl Server {
 					.map_or(String::from("none"), |key| display::hex(&key)),
 			),
 			("pow_table", quoted(&c.pow_table_path(&self.data_path))),
-			("began", display::commas(c.began)),
-			("work_zeros", display::commas(u64::from(c.work_zeros))),
 			("sync_point", display::commas(c.sync_point as u64)),
 			("sync_behind", display::commas(c.sync_behind as u64)),
 			("max_undo_blocks", display::commas(c.max_undo_blocks as u64)),
@@ -3003,12 +2975,12 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 41);
+		assert_eq!(lines.len(), 39);
 		// The chain that the store has is told of: none yet. And the
 		// wallet, which is made, there being none: with where it is
 		// kept, and what that file is to whoever has it.
 		assert!(
-			lines[39].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
+			lines[37].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
 			"{}",
 			s
 		);
@@ -3017,7 +2989,7 @@ mod test {
 			"] Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
 			wallet.display()
 		);
-		assert!(lines[40].ends_with(&made), "{}", s);
+		assert!(lines[38].ends_with(&made), "{}", s);
 		assert!(wallet.is_file() && opened.wallet.is_some());
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
@@ -3037,7 +3009,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[38], "-".repeat(100));
+		assert_eq!(lines[36], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -3723,31 +3695,37 @@ mod test {
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:             '{}'", table.display());
 		assert!(lines[29].ends_with(&table), "{}", s);
-		assert!(lines[31].contains("] work_zeros: "), "{}", s);
-		assert!(lines[32].ends_with("] sync_point:            144"), "{}", s);
+		// (The network is no setting: what it began from is the
+		// network's, and is not told of here.)
 		assert!(
-			lines[33].ends_with("] sync_behind:           1,008"),
+			!s.contains("] began:") && !s.contains("work_zeros"),
+			"{}",
+			s
+		);
+		assert!(lines[30].ends_with("] sync_point:            144"), "{}", s);
+		assert!(
+			lines[31].ends_with("] sync_behind:           1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[34].ends_with("] max_undo_blocks:       1,008"),
+			lines[32].ends_with("] max_undo_blocks:       1,008"),
 			"{}",
 			s
 		);
-		assert!(lines[35].ends_with("] max_block_leaves:      4"), "{}", s);
+		assert!(lines[33].ends_with("] max_block_leaves:      4"), "{}", s);
 		assert!(
-			lines[36].ends_with("] no_prompt:             false"),
+			lines[34].ends_with("] no_prompt:             false"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[37].ends_with("] no_wallet:             true"),
+			lines[35].ends_with("] no_wallet:             true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[38..41], all);
+		assert_eq!(lines[36..39], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -3767,7 +3745,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[41], "-".repeat(100));
+		assert_eq!(lines[39], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -4462,6 +4440,7 @@ mod test {
 		Network {
 			began,
 			named: [7; 32],
+			nonce: [0; 32],
 			schedule: Schedule {
 				spacing: 600,
 				half_life: 600,

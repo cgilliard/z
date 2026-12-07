@@ -1465,6 +1465,7 @@ mod test {
 		Network {
 			began: BEGAN,
 			named: [7; 32],
+			nonce: [0; 32],
 			schedule: Schedule {
 				spacing: 600,
 				half_life: 600,

@@ -171,6 +171,10 @@ pub struct Network {
 	/// What the first header holds for its miner's bytes: which is
 	/// what tells one network from another.
 	pub named: Digest,
+	/// What the first header holds for its nonce: what it commits to,
+	/// that nobody could have known before the network began
+	/// ([`crate::genesis::NONCE`]).
+	pub nonce: Digest,
 	pub schedule: Schedule,
 	pub work: Params,
 }
@@ -808,10 +812,9 @@ impl Network {
 			statement: Reach::beginning().hash(),
 			aux: self.named,
 			mix: [0; 32],
-			nonce: [0; 32],
+			nonce: self.nonce,
 		};
-		// Its mix is what its work comes to, with the nonce that is
-		// nothing: so that the proof of the block after it shows the
+		// Its mix is what its work comes to, with its nonce: so that the proof of the block after it shows the
 		// work of this header as of any other. It meets no target, and
 		// is asked to meet none. The work is done once for a network,
 		// however often its first header is asked for.
@@ -3063,6 +3066,7 @@ pub(crate) mod test {
 		Network {
 			began: BEGAN,
 			named: [0xaa; 32],
+			nonce: [0; 32],
 			schedule: Schedule::main(Target::of_zeros(3), Target::MOST),
 			work: Params {
 				steps: 2,

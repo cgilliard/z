@@ -1991,7 +1991,8 @@ taken. A node starts with the chain that its store has.
 A network is told by three options, as there is none yet but those
 made to try the node out: when it began (`--began`), how many zero
 bits its first target has (`--work-zeros`), and what mined blocks
-pay (`--mine-to`).
+pay (`--mine-to`). (The first two are options no longer: a network
+is built into the node, "The network is built in", below.)
 
 Run as two processes on one machine, one mining and one not: 139
 blocks in half a minute at six zero bits, each taken by the other
@@ -4043,6 +4044,50 @@ not settled here. A miner still puts
 no more inputs in a block than its proof's leaves hold (15 a leaf,
 and four leaves unless it is told more): what it proves in time is
 what is in its blocks.
+
+### The network is built in
+
+When the network began and how many zero bits its first target has
+were options of each node (`--began`, `--work-zeros`), which every
+node of a network had to be given the same, or be of another
+network. They are no options now: they are in
+[`genesis`](../src/genesis.rs), with all else that a network is, and
+a node is of the network that it was built with.
+
+| constant | what | now |
+|---|---|---|
+| `TIMESTAMP` | the time of the first header, in seconds since 1970 | 1,796,590,594 |
+| `INITIAL_DIFFICULTY_ZEROS` | the zero bits of the first target, which is the most that a target is | 6 |
+| `NAMED` | the first header's miner's bytes, which tell one network from another | `tabminer: a network for trying..` |
+| `NONCE` | what the first header commits to, as its nonce | nothing yet |
+| `WORK` | the work: the chain's, and a quick one for the crate's own tests | `Params::MAIN` |
+
+`NONCE` is for what nobody could have known before the network
+began: the hash of a Bitcoin block that is new on the day, as
+Bitcoin's own first block has a newspaper's words of its day. It is
+written as 64 digits of base sixteen, as a block explorer shows it,
+and is read when the node is built: anything else, and the node is
+not built. The first header has it for its nonce, which is free for
+it: the first header is asked to meet no target. Its work is done
+with it all the same, as any header's is, so the proof of the block
+after it shows the work of a header that has it. Another nonce is
+another first header, and so another network.
+
+What the first header commits to, and so what makes another network
+with another first header, whose chain has nothing of this one's:
+`TIMESTAMP` (its time), `NAMED` (its miner's bytes), `NONCE` (its
+nonce), and of `WORK` what its own work is done by (the steps, the
+reads, the size of the items and of the cache: its mix is other with
+any of them). What it does not commit to is what is of later headers
+alone: `INITIAL_DIFFICULTY_ZEROS`, which is no part of any header or
+any proof, and of `WORK` how many blocks a cache is kept for and how
+large the items grow to. Nodes that differ in those have the one
+first header and the one chain, and part at the first block that one
+takes and the other does not.
+
+The settings that a node writes as it starts no longer have the two.
+To start a network anew, every node is built with what is to be the
+new network's, and starts from an empty data path.
 
 ## 13. The order to build in
 

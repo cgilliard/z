@@ -2646,6 +2646,7 @@ mod test {
 		Network {
 			began: BEGAN,
 			named: [0xaa; 32],
+			nonce: [0; 32],
 			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
 			work: Params {
 				steps: 2,

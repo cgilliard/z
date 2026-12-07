@@ -27,6 +27,7 @@ pub mod display;
 pub mod error;
 pub mod field;
 pub mod free;
+pub mod genesis;
 pub mod hash;
 pub mod hashes;
 pub mod header;

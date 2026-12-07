@@ -760,6 +760,7 @@ mod test {
 		let network = Network {
 			began: 1_000_000,
 			named: [0xaa; 32],
+			nonce: [0; 32],
 			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
 			work: Params::MAIN,
 		};
@@ -953,6 +954,7 @@ mod test {
 		let network = Network {
 			began: 1_000_000,
 			named: [0xaa; 32],
+			nonce: [0; 32],
 			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
 			work,
 		};
@@ -1061,6 +1063,7 @@ mod test {
 		let network = Network {
 			began: 1_000_000,
 			named: [0xaa; 32],
+			nonce: [0; 32],
 			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
 			work,
 		};

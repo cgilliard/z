@@ -43,13 +43,6 @@ pub const DEFAULT_MAX_UNCONFIRMED_PEERS: usize = 1024;
 pub const DEFAULT_MAX_PEERS_PER_HOST: usize = 2;
 /// The most peers that there are at once in one network, by default.
 pub const DEFAULT_MAX_PEERS_PER_NETWORK: usize = 8;
-/// When the chain of the node's network began, by default: the first
-/// of December 2026. There is no network yet but those that are made
-/// to try the node out, which are told when they began.
-pub const DEFAULT_BEGAN: u64 = 1_796_083_200;
-/// How many of its highest bits are nothing in the first target, by
-/// default, and at the most that it may be set to.
-pub const DEFAULT_WORK_ZEROS: u32 = 12;
 /// What the file of the miner's table of the work is called, in the
 /// directory of the data, unless another is given.
 pub const POW_TABLE_FILE: &str = "pow.table";
@@ -64,7 +57,6 @@ pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
 /// How many leaves the proof of a block that is mined here is made of,
 /// at the most, unless the node is told otherwise.
 pub const DEFAULT_MAX_BLOCK_LEAVES: usize = 4;
-pub const MAX_WORK_ZEROS: usize = 64;
 /// The most that a count may be set to: of peers, or of requests that
 /// wait. More would be more than a machine has the memory for.
 pub const MAX_COUNT: usize = 1 << 20;
@@ -198,8 +190,6 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--sync-point"
 		| "--sync-behind" => "a whole number, 1,048,576 at the most",
 		"--mine-to" => "the hash of a key, as 64 digits of base sixteen",
-		"--began" => "a whole number of seconds since the start of 1970",
-		"--work-zeros" => "a whole number, 64 at the most",
 		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
 			"a whole number of milliseconds"
 		}
@@ -292,13 +282,6 @@ pub struct NodeConfig {
 	/// The file that the miner's table of the work is kept in: with
 	/// none, it is `pow.table` in the directory of the data.
 	pub pow_table: Option<PathBuf>,
-	/// When the chain of the node's network began, in seconds since
-	/// the start of 1970: the nodes of a network all have the one.
-	pub began: u64,
-	/// How many of its highest bits are nothing, in the target of the
-	/// first block after the beginning: the nodes of a network all
-	/// have the one.
-	pub work_zeros: u32,
 	/// Whether blocks are taken without their proofs, and mined
 	/// without one being made: which is for trying the node out, and
 	/// is no chain that another node need take.
@@ -365,8 +348,6 @@ impl Default for NodeConfig {
 			no_mine: false,
 			mine_to: None,
 			pow_table: None,
-			began: DEFAULT_BEGAN,
-			work_zeros: DEFAULT_WORK_ZEROS,
 			no_proofs: false,
 			sync_point: DEFAULT_SYNC_POINT,
 			sync_behind: DEFAULT_SYNC_BEHIND,
@@ -611,10 +592,6 @@ impl NodeConfig {
 				Some("--no-mine") => config.no_mine = true,
 				Some("--mine-to") => config.mine_to = Some(hash(a, "--mine-to")?),
 				Some("--pow-table") => config.pow_table = Some(path(a, "--pow-table")?),
-				Some("--began") => config.began = number(a, "--began")?,
-				Some("--work-zeros") => {
-					config.work_zeros = count(a, "--work-zeros", 0, MAX_WORK_ZEROS)? as u32
-				}
 				Some("--no-proofs") => config.no_proofs = true,
 				Some("--no-prompt") => config.no_prompt = true,
 				Some("--no-wallet") => config.no_wallet = true,
@@ -779,7 +756,6 @@ pub fn help() -> String {
 	let queue = display::commas(DEFAULT_REQUEST_LOG_QUEUE as u64);
 	let peer_age = display::age(DEFAULT_PEER_MAX_AGE);
 	let store_interval = display::age(DEFAULT_PEER_STORE_INTERVAL);
-	let (began, zeros) = (display::commas(DEFAULT_BEGAN), DEFAULT_WORK_ZEROS);
 	let point = display::commas(DEFAULT_SYNC_POINT as u64);
 	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
@@ -836,8 +812,6 @@ General node configuration options:
   --no-mine                       Run the node without mining
   --mine-to <hex>                 Hash of the key that mined blocks pay [default: the wallet's]
   --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]
-  --began <s>                     Second since 1970 the network began [default: {began}]
-  --work-zeros <n>                Zero bits in the network's first target [default: {zeros}]
   --no-proofs                     Take blocks without their proofs, and mine without proving
   --sync-point <n>                Blocks under the best header to sync at; 0: never [default: {point}]
   --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
@@ -1472,42 +1446,34 @@ mod test {
 		);
 		assert_eq!(
 			lines[42],
-			"  --began <s>                     Second since 1970 the network began [default: 1,796,083,200]"
-		);
-		assert_eq!(
-			lines[43],
-			"  --work-zeros <n>                Zero bits in the network's first target [default: 12]"
-		);
-		assert_eq!(
-			lines[44],
 			"  --no-proofs                     Take blocks without their proofs, and mine without proving"
 		);
 		assert_eq!(
-			lines[45],
+			lines[43],
 			"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
 		);
 		assert_eq!(
-			lines[46],
+			lines[44],
 			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 1,008]"
 		);
 		assert_eq!(
-			lines[47],
+			lines[45],
 			"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
 		);
 		assert_eq!(
-			lines[48],
+			lines[46],
 			"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
 		);
 		assert_eq!(
-			lines[49],
+			lines[47],
 			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
 		);
 		assert_eq!(
-			lines[50],
+			lines[48],
 			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
 		);
-		assert!(lines[51].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 53);
+		assert!(lines[49].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 51);
 		assert_eq!(
 			lines[25],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1539,7 +1505,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 39);
+		assert_eq!(flags.len(), 37);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1881,35 +1847,29 @@ mod test {
 
 	#[test]
 	fn config_chain() {
-		// What the node mines to, and the network that it is of.
+		// What the node mines to. The network that it is of is no
+		// setting: it is the network's (`crate::genesis`), and there
+		// is no option for it.
 		let c = parse(&[]).unwrap();
 		// Blocks have proofs, unless the node is told that they do not.
 		assert!(!c.no_proofs);
 		assert!(parse(&["--no-proofs"]).unwrap().no_proofs);
-		assert_eq!(
-			(c.mine_to, c.began, c.work_zeros),
-			(None, 1_796_083_200, 12)
-		);
+		assert_eq!(c.mine_to, None);
 		let key = "00ff".repeat(16);
-		let c = parse(&[
-			"--mine-to",
-			&key,
-			"--began",
-			"1,800,000,000",
-			"--work-zeros",
-			"0",
-		])
-		.unwrap();
+		let c = parse(&["--mine-to", &key]).unwrap();
 		let mut hash = [0u8; 32];
 		hash.iter_mut()
 			.skip(1)
 			.step_by(2)
 			.for_each(|byte| *byte = 0xff);
-		assert_eq!(
-			(c.mine_to, c.began, c.work_zeros),
-			(Some(hash), 1_800_000_000, 0)
-		);
-		assert_eq!(parse(&["--work-zeros", "64"]).unwrap().work_zeros, 64);
+		assert_eq!(c.mine_to, Some(hash));
+		for gone in ["--began", "--work-zeros"] {
+			assert!(
+				matches!(parse(&[gone, "6"]), Err(Usage::UnknownArg(_))),
+				"{}",
+				gone
+			);
+		}
 		// A key's hash is 64 digits of base sixteen, and nothing else.
 		for value in [
 			"",
@@ -1926,16 +1886,6 @@ mod test {
 			);
 			assert_eq!(told, expected);
 		}
-		let told = parse(&["--began", "then"]).unwrap_err().to_string();
-		assert_eq!(
-			told,
-			"invalid value 'then' for --began: it takes a whole number of seconds since the start of 1970"
-		);
-		let told = parse(&["--work-zeros", "65"]).unwrap_err().to_string();
-		assert_eq!(
-			told,
-			"invalid value '65' for --work-zeros: it takes a whole number, 64 at the most"
-		);
 		assert!(matches!(
 			parse(&["--mine-to"]),
 			Err(Usage::MissingValue("--mine-to"))

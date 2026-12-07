@@ -985,6 +985,7 @@ mod test {
 		Network {
 			began: 1_000_000,
 			named: [0xaa; 32],
+			nonce: [0; 32],
 			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
 			work,
 		}

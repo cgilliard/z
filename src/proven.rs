@@ -673,6 +673,7 @@ mod test {
 		Network {
 			began: 1_000_000,
 			named: [0xaa; 32],
+			nonce: [0; 32],
 			schedule: Schedule::main(first, Target::MOST),
 			work,
 		}
