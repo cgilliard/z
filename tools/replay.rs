@@ -386,25 +386,23 @@ impl Sender {
 				from,
 				headers,
 			},
-			Message::GetParts {
-				id, from, count, ..
-			} => Message::GetParts {
+			Message::GetParts { id, tag, runs, .. } => Message::GetParts {
 				echo,
 				id,
-				from,
-				count,
+				tag,
+				runs,
 			},
 			Message::Part {
-				id,
-				hash,
+				tag,
+				check,
 				length,
 				index,
 				bytes,
 				..
 			} => Message::Part {
 				echo,
-				id,
-				hash,
+				tag,
+				check,
 				length,
 				index,
 				bytes,
@@ -413,15 +411,15 @@ impl Sender {
 			Message::GetState {
 				block,
 				piece,
-				from,
-				count,
+				tag,
+				runs,
 				..
 			} => Message::GetState {
 				echo,
 				block,
 				piece,
-				from,
-				count,
+				tag,
+				runs,
 			},
 		}
 	}

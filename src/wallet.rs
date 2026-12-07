@@ -119,10 +119,12 @@
 //! word, that is to be kept from others.
 
 use crate::blake3;
-use crate::chain::{Chain, UNDO};
+use crate::chain::{Chain, Seen, UNDO};
 use crate::error::{Code, Error};
 use crate::hash::Digest;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
+use crate::names::Names;
+use crate::outputs::Outputs;
 use crate::payment::{self, Input, MEMO, Output, Transaction};
 use crate::platform;
 use crate::policy::{self, Condition, Shown};
@@ -150,6 +152,84 @@ const SALT_LABEL: &[u8] = b"tabminer: the salt of a name";
 
 /// What a key is made from, with the seed and the key's number.
 const KEY_LABEL: &[u8] = b"tabminer: a key of the wallet";
+
+/// What the wallet follows: a chain, or as much of one as was copied
+/// out for it, so that it follows with the chain let go
+/// ([`Chain::seen`]).
+pub trait Followed {
+	/// The last block of the chain, and its height.
+	fn best(&self) -> Digest;
+	fn height(&self) -> u32;
+	/// The id of the block of the chain at a height.
+	fn at(&self, height: u32) -> Option<Digest>;
+	/// The transactions of a block, and the next position as it was
+	/// before the block at a height.
+	fn body(&self, id: &Digest) -> Option<Vec<Transaction>>;
+	fn next_before(&self, height: u32) -> Option<u64>;
+	/// The outputs and the names after the last block.
+	fn outputs(&self) -> &Outputs;
+	fn names(&self) -> &Names;
+}
+
+impl Followed for Chain {
+	fn best(&self) -> Digest {
+		Chain::best(self)
+	}
+
+	fn height(&self) -> u32 {
+		Chain::height(self)
+	}
+
+	fn at(&self, height: u32) -> Option<Digest> {
+		Chain::at(self, height)
+	}
+
+	fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+		Chain::body(self, id)
+	}
+
+	fn next_before(&self, height: u32) -> Option<u64> {
+		Chain::next_before(self, height)
+	}
+
+	fn outputs(&self) -> &Outputs {
+		Chain::outputs(self)
+	}
+
+	fn names(&self) -> &Names {
+		Chain::names(self)
+	}
+}
+
+impl Followed for Seen {
+	fn best(&self) -> Digest {
+		Seen::best(self)
+	}
+
+	fn height(&self) -> u32 {
+		Seen::height(self)
+	}
+
+	fn at(&self, height: u32) -> Option<Digest> {
+		Seen::at(self, height)
+	}
+
+	fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+		Seen::body(self, id)
+	}
+
+	fn next_before(&self, height: u32) -> Option<u64> {
+		Seen::next_before(self, height)
+	}
+
+	fn outputs(&self) -> &Outputs {
+		Seen::outputs(self)
+	}
+
+	fn names(&self) -> &Names {
+		Seen::names(self)
+	}
+}
 
 /// A key of the wallet, as it is kept: what all may know of it, which
 /// of its one-time keys have signed, a bit for each, and whether
@@ -387,6 +467,28 @@ impl Wallet {
 		balance
 	}
 
+	/// The blocks that the wallet has gone through and remembers,
+	/// the last of them last, and the height of that one: for
+	/// whoever copies out of the chain what the wallet is to follow
+	/// ([`Chain::seen`]).
+	pub fn trail(&self) -> (u32, Vec<Digest>) {
+		(self.height, self.trail.iter().copied().collect())
+	}
+
+	/// The ids of the transactions of the wallet's that are in no
+	/// block yet, as far as the wallet knows: those that spend what
+	/// it holds as sent.
+	pub fn sent(&self) -> Vec<Digest> {
+		let sent = |owned: &Owned| match owned.state {
+			State::Sent(id) => Some(id),
+			_ => None,
+		};
+		let mut ids: Vec<Digest> = self.outputs.values().filter_map(sent).collect();
+		ids.sort();
+		ids.dedup();
+		ids
+	}
+
 	/// The height of the last block that the wallet has gone through,
 	/// and its id: none, if it has gone through none.
 	pub fn at(&self) -> Option<(u32, Digest)> {
@@ -503,7 +605,7 @@ impl Wallet {
 	/// is of the key's hash and the amount: so each output is tried
 	/// against each key. A wallet of many keys on a chain of many
 	/// outputs is long about it.
-	pub fn scan(&mut self, chain: &Chain) -> usize {
+	pub fn scan(&mut self, chain: &impl Followed) -> usize {
 		/// How many positions are read at a time.
 		const AT_ONCE: u64 = 1 << 12;
 		self.outputs.clear();
@@ -571,7 +673,7 @@ impl Wallet {
 	///
 	/// Whether anything of the wallet is other than it was is given:
 	/// which is then to be kept ([`Wallet::save`]).
-	pub fn follow(&mut self, chain: &Chain, pooled: &dyn Fn(&Digest) -> bool) -> bool {
+	pub fn follow(&mut self, chain: &impl Followed, pooled: &dyn Fn(&Digest) -> bool) -> bool {
 		let kept = |wallet: &Self| (wallet.at(), wallet.outputs.clone(), wallet.keys.clone());
 		let before = (kept(self), self.names.clone());
 		if self.trail.is_empty() {
@@ -2175,5 +2277,103 @@ mod test {
 		// What is used is kept.
 		let read = Wallet::from_bytes(&wallet.to_bytes()).unwrap();
 		assert_eq!(used(&read), used(&wallet));
+	}
+
+	#[test]
+	fn wallet_follows_copied() {
+		// The wallet follows what was copied out of the chain for it
+		// as it follows the chain itself: block by block, over to
+		// another branch, and by reading every output.
+		let mut chain = Chain::new(network());
+		let (mut wallet, mut twin) = (Wallet::new([1; 32]), Wallet::new([1; 32]));
+		// The twin goes by the copy: and has the keys that the wallet
+		// has made, which it would have made by doing what the wallet
+		// does.
+		let copied = |twin: &mut Wallet, wallet: &Wallet, chain: &Chain| {
+			while twin.keys() < wallet.keys() {
+				twin.derive();
+			}
+			let (height, trail) = twin.trail();
+			let seen = chain.seen(height, &trail);
+			twin.follow(&seen, &none)
+		};
+		let same = |twin: &Wallet, wallet: &Wallet| {
+			assert_eq!(twin.at(), wallet.at());
+			assert_eq!(
+				(&twin.outputs, &twin.trail),
+				(&wallet.outputs, &wallet.trail)
+			);
+		};
+		wallet.follow(&chain, &none);
+		copied(&mut twin, &wallet, &chain);
+		same(&twin, &wallet);
+		for _ in 0..3 {
+			let to = wallet.address();
+			grow(&mut chain, &to, 0, Vec::new());
+			assert!(wallet.follow(&chain, &none));
+			assert!(copied(&mut twin, &wallet, &chain));
+			same(&twin, &wallet);
+		}
+		assert!(!copied(&mut twin, &wallet, &chain));
+		// What is copied: the ids from the first block that the
+		// wallet remembers, and no block that it has gone through.
+		let (height, trail) = twin.trail();
+		let seen = chain.seen(height, &trail);
+		assert_eq!((height, trail.len(), seen.height()), (3, 4, 3));
+		assert_eq!((seen.at(0), seen.at(3)), (chain.at(0), chain.at(3)));
+		assert!(seen.at(4).is_none() && seen.body(&chain.best()).is_none());
+		// A block that it has not: with its transactions.
+		let payment = wallet.pay(&[9; 32], 5, 0).unwrap();
+		let to = wallet.address();
+		grow(&mut chain, &to, 0, vec![payment]);
+		let seen = chain.seen(height, &trail);
+		assert_eq!(seen.body(&chain.best()), chain.body(&chain.best()));
+		assert_eq!(seen.next_before(4), chain.next_before(4));
+		assert!(seen.body(&chain.at(3).unwrap()).is_none());
+		wallet.follow(&chain, &none);
+		copied(&mut twin, &wallet, &chain);
+		same(&twin, &wallet);
+		// Another branch, longer, from the second block: the blocks
+		// that are of the chain no longer are taken back, and those
+		// of the branch gone through.
+		let mut other = Chain::new(network());
+		for height in 1..=2 {
+			let id = chain.at(height).unwrap();
+			let header = *chain.header(&id).unwrap();
+			other.take_header(&header, BEGAN + 600 * 5).unwrap();
+			other.take_body(&id, chain.body(&id).unwrap()).unwrap();
+		}
+		for tag in 1..=4 {
+			grow(&mut other, &[8; 32], tag, Vec::new());
+		}
+		for height in 3..=6 {
+			let id = other.at(height).unwrap();
+			let header = *other.header(&id).unwrap();
+			chain.take_header(&header, BEGAN + 600 * 7).unwrap();
+			chain.take_body(&id, other.body(&id).unwrap()).unwrap();
+		}
+		chain.changes();
+		assert_eq!(chain.best(), other.best());
+		assert!(wallet.follow(&chain, &none));
+		assert!(copied(&mut twin, &wallet, &chain));
+		same(&twin, &wallet);
+		assert_eq!(twin.at(), Some((6, chain.best())));
+		// And every output read: from a copy of no blocks at all.
+		let mut scanned = Wallet::new([1; 32]);
+		while scanned.keys() < wallet.keys() {
+			scanned.derive();
+		}
+		let found = scanned.scan(&chain.seen(0, &[]));
+		let mut direct = Wallet::new([1; 32]);
+		while direct.keys() < wallet.keys() {
+			direct.derive();
+		}
+		assert_eq!(found, direct.scan(&chain));
+		assert_eq!(scanned.outputs, direct.outputs);
+		assert_eq!(scanned.at(), Some((6, chain.best())));
+		// The transactions of the wallet's that are in no block yet.
+		assert!(wallet.sent().is_empty());
+		let payment = wallet.pay(&[9; 32], 5, 0).unwrap();
+		assert_eq!(wallet.sent(), [payment.id()]);
 	}
 }

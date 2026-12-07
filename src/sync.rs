@@ -26,11 +26,51 @@
 //! What is wanted follows from the headers that are known, and from
 //! nothing else: the blocks on the way to the header of the most work,
 //! whose transactions are not had ([`Chain::wanted`]). A few are asked
-//! for at a time, each of one peer, in parts: the first run of parts
-//! says how many bytes there are and what their hash is, and the rest
-//! are asked for a run at a time. When all have come, and are the
-//! bytes of that hash, they are given to the chain, which holds them
-//! to the rules.
+//! for at a time, each of one peer, in parts: the first parts that
+//! come say how many bytes there are and what their hash begins
+//! with, and the rest are asked for some at a time. When all have
+//! come, and are the bytes of that hash, they are given to the chain,
+//! which holds them to the rules.
+//!
+//! # How much is asked for at once
+//!
+//! A peer sends what it is asked for, all at once, and keeps nothing
+//! of who asked: so it is whoever asks that sets the pace, and how
+//! much it asks for at once is how much is on the way at once. That
+//! is kept for each peer ([`Link`]), by what came of what was asked
+//! of it. It begins at sixty-four parts, is twice as much after each
+//! asking that came whole, up to 512, and is what came of it after
+//! one that lost more than a part or two in a hundred: from then on
+//! it is raised by a little each time, and not doubled, above what
+//! the way was seen to bear. A way that loses a part now and then
+//! whatever is sent, as one by a satellite does, is held to bear
+//! what was asked. What is known of a peer is kept from one block to
+//! the next, so that only the first block of a peer begins small.
+//!
+//! What did not come is asked for again alone, as runs of parts, with
+//! what has not been asked for yet after it: and soon. A peer sends
+//! the parts in their order, so when the last of an asking has come
+//! the others were lost, or are a moment behind it. Where the last
+//! has not come, the asking is over when nothing has come for twice
+//! the time that the peer takes to answer, which is kept for each
+//! peer as well, from an asking to its first part. An asking that
+//! nothing comes of is waited on as long as it ever was, and says
+//! nothing of the way: the peer may have nothing to send. All of
+//! this is looked at many times a second ([`Sync::pace`]), between
+//! one tick and the next.
+//!
+//! On a way that is slow, what is asked of a peer waits its turn
+//! behind what was asked of it before: several blocks are asked for
+//! together, and a peer answers in the order that it is asked. So
+//! while anything comes of a peer, nothing that is asked of it is
+//! overdue for not having begun to come. And each asking has a
+//! number, which its parts carry in their tag: when a part comes of
+//! an asking that was made after another, that other has had all
+//! that it is to have, and what is missing of it is asked for again
+//! at once. Nor is more asked for at once than comes in a few
+//! seconds at the rate that parts are seen to come at ([`DRAIN`]):
+//! what a peer sends at once is not to stand in the way, for long,
+//! of whatever else it has to say.
 //!
 //! Transactions that do not hold may be no fault of the block: no
 //! header is over the signatures, so a peer can send others than the
@@ -127,12 +167,13 @@ use crate::chain::{Chain, Change, Invalid, Piece};
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::Header;
 use crate::message::{
-	Cookie, MAX_ASKED_HEADERS, MAX_ASKED_PARTS, MAX_HAVE, MAX_HEADERS, MOST_LENGTH, Message, ROOTS,
-	part_len, parts,
+	CHECK_LEN, Check, Cookie, MAX_ASKED_HEADERS, MAX_ASKED_PARTS, MAX_HAVE, MAX_HEADERS, MAX_RUNS,
+	MOST_LENGTH, Message, ROOTS, Run, part_len, parts,
 };
 use crate::name;
 use crate::names::{self, Names};
 use crate::outputs::{self, Outputs, Record, Under};
+use crate::payment::Transaction;
 use crate::pool::Pool;
 use crate::tree;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -142,6 +183,33 @@ use std::sync::{Arc, OnceLock};
 /// How long what was asked for is waited for before it is asked for
 /// again, in milliseconds.
 pub const ASK_AGAIN: u64 = 2_000;
+/// How many parts are asked for at once of a peer that nothing is
+/// known of yet: and the most, and the fewest, that are asked for of
+/// any ([`Link`]).
+pub const WINDOW_FIRST: u16 = 64;
+pub const WINDOW_MOST: u16 = MAX_ASKED_PARTS;
+pub const WINDOW_LEAST: u16 = 8;
+/// One part in so many may be lost of what was asked for, and the way
+/// to the peer still be held to have borne it.
+pub const LOST_MOST: usize = 32;
+/// How long parts that have begun to come are waited for, with no
+/// more of them coming, before those that have not come are asked
+/// for again: twice the time that the peer takes to answer, and no
+/// less and no more than this, in milliseconds.
+pub const WAIT_LEAST: u64 = 100;
+pub const WAIT_MOST: u64 = 4_000;
+/// How long after the last part that was asked for has come the
+/// others are waited for, which were sent before it: in
+/// milliseconds.
+pub const SETTLE: u64 = 20;
+/// How long what is asked for at once is to take to come, at the most,
+/// at the rate that parts are seen to come at: in milliseconds. A
+/// peer sends all that it is asked for at once, and on a slow way it
+/// waits there, with whatever else the peer says behind it.
+pub const DRAIN: u64 = 4_000;
+/// How often what is being asked for is looked at, to ask again for
+/// what has not come ([`Sync::pace`]): in milliseconds.
+pub const PACE: u64 = 10;
 /// How often a peer is told of the last header, though it is not new.
 pub const TELL_EVERY: u64 = 30_000;
 /// How many blocks are asked for at once.
@@ -573,6 +641,11 @@ pub struct Outcome {
 	pub moved: bool,
 	/// The transactions that were taken into the pool, by their ids.
 	pub pooled: Vec<Digest>,
+	/// The transactions that have come whole of a peer, each with
+	/// the peer: to be held to the rules by whoever has the chain,
+	/// with the chain let go, before the pool has them
+	/// ([`Sync::loosed`]).
+	pub loose: Vec<(Transaction, SocketAddr)>,
 }
 
 /// The headers that are being asked of a peer.
@@ -588,19 +661,376 @@ struct Seek {
 	tries: u32,
 	/// When headers that were not known last came of it, if any have.
 	came: Option<u64>,
+	/// The headers that were asked for and came before their turn,
+	/// by the height of the first of each message: they are taken
+	/// when their turn comes. The messages of one answer come one
+	/// behind another, and a thread takes each: so the second may
+	/// well be taken before the first, whose headers' work is still
+	/// being done.
+	early: BTreeMap<u32, Vec<Header>>,
 }
 
-/// The transactions of a block, as they are being asked of a peer.
+/// What is known of the way to a peer, by what has come of what was
+/// asked of it: how many parts are asked for at once, and how long
+/// it takes to answer.
+///
+/// Whoever asks sets the pace: a peer sends what it is asked for,
+/// all at once, and keeps nothing of who asked. So how much is asked
+/// for at once is how much is on the way at once. After an asking
+/// that came whole it is more: twice as much, until some asking has
+/// lost a good part of what it was for, and from then on a little
+/// more each time above what that one bore. An asking that lost a
+/// part or two in a hundred is held to have come whole, for this: a
+/// way that loses a part now and then whatever is sent, as one by a
+/// satellite does, is not one that bears less. After an asking that
+/// lost more, what is asked for at once is what came of it: so a way
+/// that let half through is asked for half.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Link {
+	window: u16,
+	/// What the way was last seen not to bear more than: up to it,
+	/// what is asked for at once is doubled, and above it, raised by
+	/// a little.
+	limit: u16,
+	/// How long the peer takes to answer, in milliseconds: from an
+	/// asking to the first part of it, evened out over the askings.
+	trip: Option<u64>,
+	/// How many parts come in a second, while they are coming: of
+	/// the askings that were long enough in coming to tell by.
+	rate: Option<u64>,
+	/// When a part last came of the peer, whatever it was a part of:
+	/// and when the latest asking was made that a part has come of.
+	/// A peer answers what it is asked in the order that it is
+	/// asked, and what it sends comes one behind another: so while
+	/// anything comes, the peer is there and the way is in use, and
+	/// when a later asking is being answered, an earlier one has
+	/// had all that it is to have.
+	heard: u64,
+	served: u64,
+}
+
+impl Default for Link {
+	fn default() -> Self {
+		Self {
+			window: WINDOW_FIRST,
+			limit: WINDOW_MOST,
+			trip: None,
+			rate: None,
+			heard: 0,
+			served: 0,
+		}
+	}
+}
+
+impl Link {
+	/// The first part of an asking came after `sample` milliseconds.
+	fn timed(&mut self, sample: u64) {
+		self.trip = Some(match self.trip {
+			Some(trip) => (3 * trip + sample) / 4,
+			None => sample,
+		});
+	}
+
+	/// How long parts that have begun to come are waited for, with
+	/// no more of them coming.
+	fn quiet(&self) -> u64 {
+		self.trip
+			.map_or(ASK_AGAIN, |trip| (2 * trip).clamp(WAIT_LEAST, WAIT_MOST))
+	}
+
+	/// How long an asking is waited on that nothing has come of.
+	fn silent(&self) -> u64 {
+		self.quiet().max(ASK_AGAIN)
+	}
+
+	/// An asking came whole: and was for as much as is asked for at
+	/// once, if `full` is set, so that the way bore that much.
+	fn whole(&mut self, full: bool) {
+		if !full {
+			return;
+		}
+		let more = match self.window < self.limit {
+			true => self.window.saturating_mul(2).min(self.limit),
+			false => self.window.saturating_add((self.window / 16).max(1)),
+		};
+		self.window = more.min(WINDOW_MOST);
+	}
+
+	/// Of an asking for `asked` parts, `came` did, and not nothing:
+	/// it having been for as much as is asked for at once, if `full`
+	/// is set. Where no more than one in thirty-two did not come, or
+	/// one part alone, the way bore what was asked, as if all had.
+	/// Where more did not, it bore what came: as much of what is
+	/// asked for at once as came of what was asked. (An asking for
+	/// fewer than is asked for at once, all sent at once, shows that
+	/// too, if it was for enough to tell by.)
+	fn short(&mut self, came: usize, asked: usize, full: bool) {
+		let lost = asked.saturating_sub(came);
+		if lost <= (asked / LOST_MOST).max(1) {
+			return self.whole(full);
+		}
+		let bore = match full {
+			true => usize::from(self.window) * came / asked.max(1),
+			false if asked >= 2 * usize::from(WINDOW_LEAST) => came,
+			false => return,
+		};
+		self.window = (bore.min(usize::from(self.window)) as u16).max(WINDOW_LEAST);
+		self.limit = self.window;
+	}
+
+	/// Of an asking, `came` parts came between the times `from` and
+	/// `to`: at so many a second, if that is enough parts over long
+	/// enough to tell by.
+	fn flowed(&mut self, came: usize, from: u64, to: u64) {
+		if came < usize::from(WINDOW_LEAST) || to <= from {
+			return;
+		}
+		let sample = ((came as u64 - 1) * 1000 / (to - from)).max(1);
+		self.rate = Some(match self.rate {
+			Some(rate) => (3 * rate + sample) / 4,
+			None => sample,
+		});
+	}
+
+	/// How many parts are asked for at once: what the way bears, and
+	/// no more than come in the time that an asking is to take to
+	/// come ([`DRAIN`]), at the rate that parts are seen to come at.
+	fn most(&self) -> u16 {
+		let timely = self.rate.map_or(u64::MAX, |rate| rate * DRAIN / 1000);
+		(u64::from(self.window).min(timely) as u16).max(WINDOW_LEAST)
+	}
+}
+
+/// The transactions of a block, as they are being asked of a peer:
+/// or anything else that comes in parts.
 struct Fetch {
 	peer: SocketAddr,
-	/// The hash of all the bytes, and how many there are: as the first
-	/// part that came said.
-	whole: Option<(Digest, u32)>,
+	/// What this is known by between the two: the parts that come
+	/// say it, and not what they are parts of.
+	tag: u64,
+	/// The first bytes of the hash of all the bytes, and how many
+	/// there are: as the first part that came said.
+	whole: Option<(Check, u32)>,
 	parts: Vec<Option<Vec<u8>>>,
-	/// How many of the parts have been asked for, from the first.
-	until: usize,
+	/// How many of the parts have not come.
+	left: usize,
+	/// The asking that is out: its number among the askings for
+	/// this, which the parts that answer it say; the parts that were
+	/// asked for and have not come, how many of it have, and the
+	/// last of it.
+	round: u16,
+	awaited: BTreeSet<u16>,
+	came: usize,
+	top: u16,
+	/// When it was asked, when the first part of it came, and when a
+	/// part last came, or it was asked.
 	asked: u64,
+	first: u64,
+	heard: u64,
+	/// Whether it was for as much as is asked for at once: and
+	/// whether a part of it has come, by which the answer is timed.
+	full: bool,
+	timed: bool,
+	/// How many askings, one after another, nothing has come of.
 	tries: u32,
+}
+
+impl Fetch {
+	/// Of the peer `peer`, known between the two by `tag`: with
+	/// nothing asked for yet.
+	fn new(peer: SocketAddr, tag: u64, now: u64) -> Self {
+		Self {
+			peer,
+			tag,
+			whole: None,
+			parts: Vec::new(),
+			left: 0,
+			round: 0,
+			awaited: BTreeSet::new(),
+			came: 0,
+			top: 0,
+			asked: now,
+			first: now,
+			heard: now,
+			full: false,
+			timed: false,
+			tries: 0,
+		}
+	}
+
+	/// Begins an asking, for `window` parts at the most: the runs
+	/// that are to be asked for. They are the first parts that have
+	/// not come: or the first parts of all, while none has and it is
+	/// not known how many there are.
+	fn round(&mut self, window: u16, now: u64) -> Vec<Run> {
+		let window = usize::from(window.clamp(1, MAX_ASKED_PARTS));
+		let lack =
+			|(index, part): (usize, &Option<Vec<u8>>)| part.is_none().then_some(index as u16);
+		let wanted: Vec<u16> = match self.whole {
+			None => (0..window as u16).collect(),
+			Some(_) => (self.parts.iter().enumerate())
+				.filter_map(lack)
+				.take(window)
+				.collect(),
+		};
+		let mut runs: Vec<Run> = Vec::new();
+		self.awaited.clear();
+		for index in wanted {
+			// One more of the run before it, if it is the next part
+			// after that: or a run of its own, if there may be one.
+			let next = |(from, count): &Run| u32::from(*from) + u32::from(*count);
+			let follows = runs.last().is_some_and(|run| next(run) == u32::from(index));
+			let full = runs.len() == MAX_RUNS;
+			match runs.last_mut().filter(|_| follows) {
+				Some((_, count)) => *count += 1,
+				None if full => break,
+				None => runs.push((index, 1)),
+			}
+			(self.top, _) = (index, self.awaited.insert(index));
+		}
+		self.full = self.awaited.len() == window;
+		self.round = self.round.wrapping_add(1);
+		(self.came, self.timed) = (0, false);
+		(self.asked, self.heard) = (now, now);
+		runs
+	}
+
+	/// What the asking that is out is known by between the two: the
+	/// thing's tag, and the asking's number after it.
+	fn tagged(&self) -> u64 {
+		self.tag << 16 | u64::from(self.round)
+	}
+
+	/// Whether `tag`, as a part has it, is of this: of whichever
+	/// asking for it.
+	fn is_tagged(&self, tag: u64) -> bool {
+		tag >> 16 == self.tag & (u64::MAX >> 16)
+	}
+
+	/// Puts the part `index` with the others, when the bytes are said
+	/// to begin their hash with `whole.0` and to be `whole.1` in all:
+	/// which is to be what the first part that came said, and no more
+	/// than `most`. The part answers the asking of the number
+	/// `round`, and what its coming says of the way to the peer is
+	/// noted in `link`. What came of it is given.
+	#[allow(clippy::too_many_arguments)]
+	fn place_of(
+		&mut self,
+		link: &mut Link,
+		round: u16,
+		whole: (Check, u32),
+		index: u16,
+		bytes: Vec<u8>,
+		now: u64,
+		most: u32,
+	) -> Came {
+		if self.whole.is_none() && whole.1 <= most {
+			let count = parts(whole.1) as usize;
+			self.whole = Some(whole);
+			self.parts = vec![None; count];
+			self.left = count;
+			// What was asked for past the last part is not to come:
+			// and the asking was then not for as much as may be.
+			let asked = self.awaited.len();
+			self.awaited.retain(|index| usize::from(*index) < count);
+			if self.awaited.len() < asked {
+				self.full = false;
+				self.top = self.top.min(count.saturating_sub(1) as u16);
+			}
+		}
+		if self.whole != Some(whole) {
+			return Came::Nothing;
+		}
+		let Some(part) = self.parts.get_mut(usize::from(index)) else {
+			return Came::Nothing;
+		};
+		// The peer is there, and answering this asking if the part
+		// is of it: whether or not the part came before.
+		let current = round == self.round;
+		link.heard = now;
+		if current {
+			link.served = link.served.max(self.asked);
+		}
+		if part.is_some() {
+			// It came before: sent twice, or asked for twice.
+			return Came::More;
+		}
+		*part = Some(bytes);
+		self.left -= 1;
+		(self.heard, self.tries) = (now, 0);
+		if self.awaited.remove(&index) {
+			self.came += 1;
+			// The first part of the asking that is out says how long
+			// the peer took to answer: one that answers an earlier
+			// asking says nothing of that.
+			if !self.timed && current {
+				(self.timed, self.first) = (true, now);
+				link.timed(now.saturating_sub(self.asked));
+			}
+		}
+		let came = match (self.left, self.awaited.is_empty()) {
+			(0, _) => Came::All,
+			(_, true) => Came::Round,
+			(_, false) => Came::More,
+		};
+		// All that was asked for has come: the way bore it, at the
+		// rate that it came at.
+		if came != Came::More {
+			if self.timed {
+				link.flowed(self.came, self.first, now);
+			}
+			link.whole(self.full);
+		}
+		came
+	}
+
+	/// The same, of a part that answers the asking that is out.
+	#[cfg(test)]
+	fn place(
+		&mut self,
+		link: &mut Link,
+		whole: (Check, u32),
+		index: u16,
+		bytes: Vec<u8>,
+		now: u64,
+		most: u32,
+	) -> Came {
+		self.place_of(link, self.round, whole, index, bytes, now, most)
+	}
+
+	/// Whether the asking that is out is over at `now`, though not
+	/// all of it has come, when the way to the peer is `link`:
+	/// nothing more is to be waited for of it.
+	///
+	/// A peer sends the parts in their order, and answers what it is
+	/// asked in the order that it is asked. So when the last part of
+	/// the asking has come, or a part of an asking that was made
+	/// after it, those that have not come were lost, or are a moment
+	/// behind: they are waited for no longer than that. Otherwise the
+	/// asking is over when nothing has come for as long as the peer
+	/// is given to answer in. While nothing of it has come at all,
+	/// that is counted from the last thing that came of the peer,
+	/// whatever it was: what was asked for before is on the way
+	/// still, and this is behind it.
+	fn over(&self, link: &Link, now: u64) -> bool {
+		if self.awaited.is_empty() {
+			return false;
+		}
+		let sent = link.served > self.asked || !self.awaited.contains(&self.top);
+		let quiet = now.saturating_sub(self.heard);
+		let idle = now.saturating_sub(self.asked.max(link.heard));
+		match (self.came, sent) {
+			(0, true) => true,
+			(0, false) => idle >= link.silent(),
+			(_, true) => quiet >= SETTLE,
+			(_, false) => quiet >= link.quiet(),
+		}
+	}
+
+	/// How many parts the asking that is out was for.
+	fn asked_for(&self) -> usize {
+		self.came + self.awaited.len()
+	}
 }
 
 /// What a node does about the chain's messages.
@@ -608,6 +1038,10 @@ struct Fetch {
 pub struct Sync {
 	seeks: HashMap<SocketAddr, Seek>,
 	fetches: HashMap<Digest, Fetch>,
+	/// What is known of the way to each peer that parts were asked
+	/// of: and the tag of the last thing that was asked for.
+	links: HashMap<SocketAddr, Link>,
+	tags: u64,
 	/// When each peer was last told of the last header.
 	told: HashMap<SocketAddr, u64>,
 	/// Who told of each header whose block is not yet had.
@@ -621,7 +1055,7 @@ pub struct Sync {
 	spurned: HashMap<Digest, u64>,
 	/// The bytes of the block that was last asked for, with their
 	/// hash: so that they are not made again for each run of parts.
-	served: Option<(Digest, Digest, Vec<u8>)>,
+	served: Option<(Digest, Check, Vec<u8>)>,
 	/// The transactions that are being asked for, and those that wait
 	/// to be, each with the peer that told of it.
 	loose: HashMap<Digest, Fetch>,
@@ -664,7 +1098,7 @@ pub struct Sync {
 	/// this node's chain, as they were asked for of late: each by
 	/// what it is known by, with its hash. And the outputs after those
 	/// blocks, in view.
-	state_served: VecDeque<(Digest, Digest, Vec<u8>)>,
+	state_served: VecDeque<(Digest, Check, Vec<u8>)>,
 	views: VecDeque<(Digest, (Outputs, Names))>,
 	/// The parts of the names' tree that the names after some of
 	/// those blocks are given by: which are made from all the names,
@@ -698,109 +1132,102 @@ struct Quick {
 	failed: u32,
 }
 
+/// Whether the piece `piece` is one that the parts of the names are
+/// wanted for ([`cuts_of`]): the roots, or a piece of the names.
+pub(crate) fn names_wanted(piece: u32) -> bool {
+	piece == ROOTS || piece & NAMED != 0
+}
+
+/// The piece `piece` of `outputs`, as it is sent: if there is one.
+pub(crate) fn outputs_piece(outputs: &Outputs, piece: u32) -> Option<Vec<u8>> {
+	let pieces = outputs.next().div_ceil(1 << PIECE);
+	let first = u64::from(piece) << PIECE;
+	let records = outputs.range(first, first + (1 << PIECE));
+	(u64::from(piece) < pieces).then(|| piece_bytes(piece, &records))
+}
+
+/// The parts that the names `names` are given by: made by going
+/// through the places of all of them.
+pub(crate) fn cuts_of(names: &Names) -> Vec<Part> {
+	let mut places = Vec::new();
+	names.each(0, u128::MAX, &mut |place, _| places.push(place));
+	cut(&places)
+}
+
+/// The roots, or the piece `piece` of the names, of the outputs and
+/// the names `view`, as they are sent: when the names are given by
+/// the parts `parts`.
+pub(crate) fn named_piece(view: &(Outputs, Names), parts: &[Part], piece: u32) -> Option<Vec<u8>> {
+	let (outputs, names) = view;
+	if piece == ROOTS {
+		let pieces = outputs.next().div_ceil(1 << PIECE);
+		let root = |piece: u64| outputs.node(PIECE, piece).unwrap_or(empties()[PIECE]);
+		let roots: Vec<Digest> = (0..pieces).map(root).collect();
+		let hashed = |part: &Part| Some((*part, names.node(usize::from(part.0), part.1)?));
+		let parts: Option<Parts> = parts.iter().map(hashed).collect();
+		return Some(roots_bytes(outputs.next(), &roots, &parts?));
+	}
+	let (first, last) = span(*parts.get((piece & !NAMED) as usize)?);
+	Some(named_bytes(&names.range(first, last)))
+}
+
 /// What came of a part that was put with the others of what is being
 /// asked for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Came {
 	/// Nothing: it was not a part of that.
 	Nothing,
-	/// More are to come: and all that was asked for has, if this is
-	/// set, so that the next run is to be asked for.
-	More(bool),
+	/// More of what was asked for are to come.
+	More,
+	/// All that was asked for has come, and there is more to ask for.
+	Round,
 	/// All of it has come.
 	All,
 }
 
-/// Puts the part `index` with those of `fetch`, when the bytes are
-/// said to have the hash `whole.0` and to be `whole.1` in all: which
-/// is to be what the first part that came said, and no more than
-/// `most`.
-fn place(
-	fetch: &mut Fetch,
-	whole: (Digest, u32),
-	index: u16,
-	bytes: Vec<u8>,
-	now: u64,
-	most: u32,
-) -> Came {
-	if fetch.whole.is_none() && whole.1 <= most {
-		fetch.whole = Some(whole);
-		fetch.parts = vec![None; parts(whole.1) as usize];
-	}
-	if fetch.whole != Some(whole) {
-		return Came::Nothing;
-	}
-	let Some(part) = fetch.parts.get_mut(usize::from(index)) else {
-		return Came::Nothing;
-	};
-	*part = Some(bytes);
-	(fetch.asked, fetch.tries) = (now, 0);
-	if fetch.parts.iter().all(Option::is_some) {
-		return Came::All;
-	}
-	let come = fetch.parts.iter().take_while(|part| part.is_some()).count();
-	Came::More(come >= fetch.until)
+/// The first bytes of the hash of `bytes`, as each part of them says
+/// it.
+pub(crate) fn check_of(bytes: &[u8]) -> Check {
+	let hash = hash_in(Domain::Parts, &[bytes]);
+	let mut check = [0; CHECK_LEN];
+	check.copy_from_slice(&hash[..CHECK_LEN]);
+	check
 }
 
-/// Asks for the next run of the parts that have not come, of what is
-/// being asked for under `id` among `fetches`.
-fn ask(
-	fetches: &mut HashMap<Digest, Fetch>,
-	peers: &[(SocketAddr, Cookie)],
-	id: &Digest,
-	now: u64,
-	outcome: &mut Outcome,
-) {
-	let Some(fetch) = fetches.get_mut(id) else {
-		return;
-	};
-	let Some(echo) = echo(peers, &fetch.peer) else {
-		fetches.remove(id);
-		return;
-	};
-	let from = fetch.parts.iter().position(Option::is_none).unwrap_or(0);
-	(fetch.until, fetch.asked) = (from + usize::from(MAX_ASKED_PARTS), now);
-	let message = Message::GetParts {
-		echo,
-		id: *id,
-		from: from as u16,
-		count: MAX_ASKED_PARTS,
-	};
-	outcome.send.push((fetch.peer, message));
-}
-
-/// Sends `to.0`, with the echo `to.1`, the parts of `bytes` from the
-/// part `first` on, as many as `count`, and as there are: as parts of
-/// what is known by `of.0` and has the hash `of.1`.
-fn parts_of(
+/// Sends `to.0`, with the echo `to.1`, the parts of `bytes` that
+/// `runs` ask for, as there are: as parts of what the asking gave the
+/// tag `of.0`, whose hash begins with `of.1`.
+pub(crate) fn parts_of(
 	outcome: &mut Outcome,
 	to: (SocketAddr, Cookie),
-	of: (Digest, Digest),
+	of: (u64, Check),
 	bytes: &[u8],
-	first: u16,
-	count: u8,
+	runs: &[Run],
 ) {
 	let length = bytes.len() as u32;
-	for index in first..first.saturating_add(u16::from(count)) {
-		let part = part_len(length, index);
-		if part == 0 {
-			break;
+	for (first, count) in runs {
+		for index in *first..first.saturating_add(*count) {
+			let part = part_len(length, index);
+			if part == 0 {
+				break;
+			}
+			let at = usize::from(index) * crate::message::PART_LEN;
+			let message = Message::Part {
+				echo: to.1,
+				tag: of.0,
+				check: of.1,
+				length,
+				index,
+				bytes: bytes[at..at + part].to_vec(),
+			};
+			outcome.send.push((to.0, message));
 		}
-		let at = usize::from(index) * crate::message::PART_LEN;
-		let message = Message::Part {
-			echo: to.1,
-			id: of.0,
-			hash: of.1,
-			length,
-			index,
-			bytes: bytes[at..at + part].to_vec(),
-		};
-		outcome.send.push((to.0, message));
 	}
 }
 
 /// The echo of a message to `to`: the last cookie that it gave this
 /// node, if it is among `peers`.
-fn echo(peers: &[(SocketAddr, Cookie)], to: &SocketAddr) -> Option<Cookie> {
+pub(crate) fn echo(peers: &[(SocketAddr, Cookie)], to: &SocketAddr) -> Option<Cookie> {
 	peers
 		.iter()
 		.find(|(addr, _)| addr == to)
@@ -845,6 +1272,7 @@ impl Sync {
 			return;
 		};
 		(seek.until, seek.asked) = (seek.next.saturating_add(u32::from(MAX_ASKED_HEADERS)), now);
+		seek.early.clear();
 		let message = Message::GetHeaders {
 			echo,
 			from: seek.next,
@@ -853,8 +1281,29 @@ impl Sync {
 		outcome.send.push((peer, message));
 	}
 
-	/// Asks for the next run of the parts that have not come, of the
-	/// block `id`.
+	/// The tag of the next thing that is asked for.
+	fn tag(&mut self) -> u64 {
+		self.tags += 1;
+		self.tags
+	}
+
+	/// How many parts are asked for at once of the peer `peer`, for
+	/// one of the things that are being asked of it: what the way to
+	/// it bears, shared among the blocks and the pieces that are
+	/// being asked of it together.
+	fn share(&self, peer: &SocketAddr) -> u16 {
+		let of = |fetches: &HashMap<Digest, Fetch>| {
+			let asked = fetches.values().filter(|fetch| fetch.peer == *peer);
+			asked.count()
+		};
+		let sharing = (of(&self.fetches) + of(&self.states)).clamp(1, 64) as u16;
+		let window = self.links.get(peer).map_or(WINDOW_FIRST, Link::most);
+		(window / sharing).max(WINDOW_LEAST)
+	}
+
+	/// Asks for the next parts that have not come, of the block
+	/// `id`: of the peer that it is being asked of, if it is a peer
+	/// still.
 	fn ask_parts(
 		&mut self,
 		peers: &[(SocketAddr, Cookie)],
@@ -862,7 +1311,52 @@ impl Sync {
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		ask(&mut self.fetches, peers, id, now, outcome);
+		let Some(peer) = self.fetches.get(id).map(|fetch| fetch.peer) else {
+			return;
+		};
+		let window = self.share(&peer);
+		let asked = echo(peers, &peer).zip(self.fetches.get_mut(id));
+		let Some((echo, fetch)) = asked else {
+			self.fetches.remove(id);
+			return;
+		};
+		// (The asking is begun first: its number is in the tag.)
+		let runs = fetch.round(window, now);
+		let message = Message::GetParts {
+			echo,
+			id: *id,
+			tag: fetch.tagged(),
+			runs,
+		};
+		outcome.send.push((peer, message));
+	}
+
+	/// The same, of the transaction `id`.
+	fn ask_loose(
+		&mut self,
+		peers: &[(SocketAddr, Cookie)],
+		id: &Digest,
+		now: u64,
+		outcome: &mut Outcome,
+	) {
+		let Some(peer) = self.loose.get(id).map(|fetch| fetch.peer) else {
+			return;
+		};
+		let window = self.share(&peer);
+		let asked = echo(peers, &peer).zip(self.loose.get_mut(id));
+		let Some((echo, fetch)) = asked else {
+			self.loose.remove(id);
+			return;
+		};
+		// (The asking is begun first: its number is in the tag.)
+		let runs = fetch.round(window, now);
+		let message = Message::GetParts {
+			echo,
+			id: *id,
+			tag: fetch.tagged(),
+			runs,
+		};
+		outcome.send.push((peer, message));
 	}
 
 	/// Notes that the transaction `id` was asked for, or told of: so
@@ -914,17 +1408,10 @@ impl Sync {
 			if echo(peers, &peer).is_none() || self.loose.contains_key(&id) {
 				continue;
 			}
-			let fetch = Fetch {
-				peer,
-				whole: None,
-				parts: Vec::new(),
-				until: 0,
-				asked: now,
-				tries: 0,
-			};
-			self.loose.insert(id, fetch);
+			let tag = self.tag();
+			self.loose.insert(id, Fetch::new(peer, tag, now));
 			self.see(&id);
-			ask(&mut self.loose, peers, &id, now, outcome);
+			self.ask_loose(peers, &id, now, outcome);
 		}
 	}
 
@@ -1059,16 +1546,9 @@ impl Sync {
 		}
 		let quick = self.quick_to.as_mut().expect("what was just made");
 		let (target, peer) = (quick.target, quick.peer);
-		let fetch = |peer: SocketAddr| Fetch {
-			peer,
-			whole: None,
-			parts: Vec::new(),
-			until: 0,
-			asked: now,
-			tries: 0,
-		};
 		if !chain.has(&target) && !self.fetches.contains_key(&target) {
-			self.fetches.insert(target, fetch(peer));
+			let tag = self.tag();
+			self.fetches.insert(target, Fetch::new(peer, tag, now));
 			self.ask_parts(peers, &target, now, outcome);
 		}
 		// The roots first: and then the pieces that have not come and
@@ -1111,7 +1591,8 @@ impl Sync {
 				(0, _) | (_, 0) => peer,
 				(turn, others) => peers[(turn + piece as usize) % others].0,
 			};
-			self.states.insert(id, fetch(of));
+			let tag = self.tag();
+			self.states.insert(id, Fetch::new(of, tag, now));
 			self.pieces.insert(id, piece);
 			if piece != ROOTS {
 				self.asking.insert(piece);
@@ -1134,25 +1615,27 @@ impl Sync {
 		let (Some(quick), Some(piece)) = (&self.quick_to, self.pieces.get(id).copied()) else {
 			return;
 		};
-		let Some(fetch) = self.states.get_mut(id) else {
+		let block = quick.target;
+		let Some(peer) = self.states.get(id).map(|fetch| fetch.peer) else {
 			return;
 		};
-		let Some(echo) = echo(peers, &fetch.peer) else {
+		let window = self.share(&peer);
+		let asked = echo(peers, &peer).zip(self.states.get_mut(id));
+		let Some((echo, fetch)) = asked else {
 			self.states.remove(id);
 			self.pieces.remove(id);
 			self.asking.remove(&piece);
 			return;
 		};
-		let from = fetch.parts.iter().position(Option::is_none).unwrap_or(0);
-		(fetch.until, fetch.asked) = (from + usize::from(MAX_ASKED_PARTS), now);
+		let runs = fetch.round(window, now);
 		let message = Message::GetState {
 			echo,
-			block: quick.target,
+			block,
 			piece,
-			from: from as u16,
-			count: MAX_ASKED_PARTS,
+			tag: fetch.tagged(),
+			runs,
 		};
-		outcome.send.push((fetch.peer, message));
+		outcome.send.push((peer, message));
 	}
 
 	/// Lets go of what is being asked for of the outputs.
@@ -1185,31 +1668,18 @@ impl Sync {
 			self.views.truncate(VIEWS - 1);
 			self.views.push_front((*block, view));
 		}
-		let (_, (view, names)) = self.views.iter().find(|(of, _)| of == block)?;
-		let pieces = view.next().div_ceil(1 << PIECE);
-		if piece != ROOTS && piece & NAMED == 0 {
-			let first = u64::from(piece) << PIECE;
-			let records = view.range(first, first + (1 << PIECE));
-			return (u64::from(piece) < pieces).then(|| piece_bytes(piece, &records));
+		let (_, view) = self.views.iter().find(|(of, _)| of == block)?;
+		if !names_wanted(piece) {
+			return outputs_piece(&view.0, piece);
 		}
 		// The parts that the names are given by: made once, by going
 		// through the places of all of them, and kept.
 		if !self.cuts.iter().any(|(of, _)| of == block) {
-			let mut places = Vec::new();
-			names.each(0, u128::MAX, &mut |place, _| places.push(place));
 			self.cuts.truncate(CUTS - 1);
-			self.cuts.push_front((*block, Arc::new(cut(&places))));
+			self.cuts.push_front((*block, Arc::new(cuts_of(&view.1))));
 		}
 		let (_, parts) = self.cuts.iter().find(|(of, _)| of == block)?;
-		if piece == ROOTS {
-			let root = |piece: u64| view.node(PIECE, piece).unwrap_or(empties()[PIECE]);
-			let roots: Vec<Digest> = (0..pieces).map(root).collect();
-			let hashed = |part: &Part| Some((*part, names.node(usize::from(part.0), part.1)?));
-			let parts: Option<Parts> = parts.iter().map(hashed).collect();
-			return Some(roots_bytes(view.next(), &roots, &parts?));
-		}
-		let (first, last) = span(*parts.get((piece & !NAMED) as usize)?);
-		Some(named_bytes(&names.range(first, last)))
+		named_piece(view, parts, piece)
 	}
 
 	/// Takes the part `index` of the roots, or of the piece, that is
@@ -1225,13 +1695,13 @@ impl Sync {
 		chain: &Chain,
 		peers: &[(SocketAddr, Cookie)],
 		from: SocketAddr,
-		whole: (Digest, Digest, u32),
+		whole: (Digest, Check, u32, u16),
 		index: u16,
 		bytes: Vec<u8>,
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		let (id, hash, length) = whole;
+		let (id, check, length, round) = whole;
 		let Some(piece) = self.pieces.get(&id).copied() else {
 			return;
 		};
@@ -1243,16 +1713,18 @@ impl Sync {
 			piece if piece & NAMED != 0 => NAMED_MOST,
 			_ => PIECE_MOST,
 		};
-		match place(fetch, (hash, length), index, bytes, now, most) {
-			Came::Nothing | Came::More(false) => return,
-			Came::More(true) => return self.ask_state(peers, &id, now, outcome),
+		let link = self.links.entry(from).or_default();
+		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
+		match came {
+			Came::Nothing | Came::More => return,
+			Came::Round => return self.ask_state(peers, &id, now, outcome),
 			Came::All => {}
 		}
 		let fetch = self.states.remove(&id).expect("a fetch that was found");
 		self.pieces.remove(&id);
 		self.asking.remove(&piece);
 		let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
-		let held = hash_in(Domain::Parts, &[&bytes]) == hash;
+		let held = check_of(&bytes) == check;
 		let Some(quick) = self.quick_to.as_mut() else {
 			return;
 		};
@@ -1360,7 +1832,10 @@ impl Sync {
 		let (Some((next, ..)), Some((staged, written))) = (&quick.state, &self.staged) else {
 			return;
 		};
-		if quick.left > 0 || *written < self.emitted || !chain.has(&quick.target) {
+		// The block that is begun from is had, and its proof checked
+		// if that is whoever has the chain's to do first.
+		let had = chain.has(&quick.target) && !chain.awaits(&quick.target);
+		if quick.left > 0 || *written < self.emitted || !had {
 			return;
 		}
 		let outputs = Outputs::over(*next, Arc::clone(&staged.0));
@@ -1432,15 +1907,8 @@ impl Sync {
 				.get(&id)
 				.filter(|peer| echo(peers, peer).is_some());
 			let peer = told.copied().unwrap_or(peers[turn % peers.len()].0);
-			let fetch = Fetch {
-				peer,
-				whole: None,
-				parts: Vec::new(),
-				until: 0,
-				asked: now,
-				tries: 0,
-			};
-			self.fetches.insert(id, fetch);
+			let tag = self.tag();
+			self.fetches.insert(id, Fetch::new(peer, tag, now));
 			self.ask_parts(peers, &id, now, outcome);
 		}
 	}
@@ -1519,6 +1987,7 @@ impl Sync {
 						asked: now,
 						tries: 0,
 						came: None,
+						early: BTreeMap::new(),
 					};
 					self.seeks.insert(from, seek);
 					self.ask_headers(peers, from, now, &mut outcome);
@@ -1559,12 +2028,7 @@ impl Sync {
 				headers,
 				..
 			} => self.headers(chain, peers, from, first, &headers, now, &mut outcome),
-			Message::GetParts {
-				id,
-				from: first,
-				count,
-				..
-			} => {
+			Message::GetParts { id, tag, runs, .. } => {
 				let Some(echo) = echo(peers, &from) else {
 					return outcome;
 				};
@@ -1575,19 +2039,21 @@ impl Sync {
 						pool.get(&id)
 							.map(|transaction| body::encode(std::slice::from_ref(transaction)))
 					};
-					let Some(bytes) = chain.block(&id).or_else(loose) else {
+					let block = Some(()).filter(|()| !chain.awaits(&id));
+					let block = block.and_then(|()| chain.block(&id));
+					let Some(bytes) = block.or_else(loose) else {
 						return outcome;
 					};
-					self.served = Some((id, hash_in(Domain::Parts, &[&bytes]), bytes));
+					self.served = Some((id, check_of(&bytes), bytes));
 				}
-				let (_, hash, bytes) = self.served.as_ref().expect("what was just made");
-				parts_of(&mut outcome, (from, echo), (id, *hash), bytes, first, count);
+				let (_, check, bytes) = self.served.as_ref().expect("what was just made");
+				parts_of(&mut outcome, (from, echo), (tag, *check), bytes, &runs);
 			}
 			Message::GetState {
 				block,
 				piece,
-				from: first,
-				count,
+				tag,
+				runs,
 				..
 			} => {
 				let Some(echo) = echo(peers, &from) else {
@@ -1604,63 +2070,43 @@ impl Sync {
 					let Some(bytes) = self.state_piece(chain, &block, piece) else {
 						return outcome;
 					};
-					let hash = hash_in(Domain::Parts, &[&bytes]);
+					let check = check_of(&bytes);
 					self.state_served.truncate(STATES_SERVED - 1);
-					self.state_served.push_front((id, hash, bytes));
+					self.state_served.push_front((id, check, bytes));
 				}
 				let served = self.state_served.iter().find(|served| served.0 == id);
-				let (_, hash, bytes) = served.expect("what was just made");
-				parts_of(&mut outcome, (from, echo), (id, *hash), bytes, first, count);
+				let (_, check, bytes) = served.expect("what was just made");
+				parts_of(&mut outcome, (from, echo), (tag, *check), bytes, &runs);
 			}
 			Message::Part {
-				id,
-				hash,
+				tag,
+				check,
 				length,
 				index,
 				bytes,
 				..
-			} if self.states.contains_key(&id) => {
-				self.state_part(
-					chain,
-					peers,
-					from,
-					(id, hash, length),
-					index,
-					bytes,
-					now,
-					&mut outcome,
-				);
+			} => {
+				// Which of the things that are being asked of that
+				// peer it is a part of, by the tag that the asking
+				// gave: a piece of the outputs, a transaction, or a
+				// block.
+				let of = |fetches: &HashMap<Digest, Fetch>| {
+					let tagged =
+						|(_, fetch): &(&Digest, &Fetch)| fetch.peer == from && fetch.is_tagged(tag);
+					fetches.iter().find(tagged).map(|(id, _)| *id)
+				};
+				let (state, loose, block) = (of(&self.states), of(&self.loose), of(&self.fetches));
+				if let Some(id) = state {
+					let whole = (id, check, length, tag as u16);
+					self.state_part(chain, peers, from, whole, index, bytes, now, &mut outcome);
+				} else if let Some(id) = loose {
+					let whole = (id, check, length, tag as u16);
+					self.loose_part(peers, from, whole, index, bytes, now, &mut outcome);
+				} else if let Some(id) = block {
+					let whole = (id, check, length, tag as u16);
+					self.part(chain, peers, from, whole, index, bytes, now, &mut outcome);
+				}
 			}
-			Message::Part {
-				id,
-				hash,
-				length,
-				index,
-				bytes,
-				..
-			} => match self.loose.get(&id).is_some_and(|fetch| fetch.peer == from) {
-				true => self.loose_part(
-					chain,
-					pool,
-					peers,
-					from,
-					(id, hash, length),
-					index,
-					bytes,
-					now,
-					&mut outcome,
-				),
-				false => self.part(
-					chain,
-					peers,
-					from,
-					(id, hash, length),
-					index,
-					bytes,
-					now,
-					&mut outcome,
-				),
-			},
 			Message::Have { ids, .. } => {
 				// Those that this node has not, and has not asked
 				// for, wait to be asked for.
@@ -1694,11 +2140,44 @@ impl Sync {
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		// Only what was asked for, and only the next of it: what comes
-		// before its turn is asked for again when its turn comes.
-		if self.seeks.get(&from).is_none_or(|seek| seek.next != first) {
+		// Only what was asked for. What comes before its turn is kept
+		// for its turn: and taken then, after what is taken here.
+		let Some(seek) = self.seeks.get_mut(&from) else {
+			return;
+		};
+		if first > seek.next && first < seek.until && headers.len() <= MAX_HEADERS {
+			seek.early.entry(first).or_insert_with(|| headers.to_vec());
 			return;
 		}
+		if seek.next != first {
+			return;
+		}
+		let mut turn = Some((first, headers.to_vec()));
+		while let Some((first, headers)) = turn.take() {
+			let ended = self.headers_in_turn(chain, peers, from, first, &headers, now, outcome);
+			if ended {
+				return;
+			}
+			let seek = self.seeks.get_mut(&from);
+			turn = seek.and_then(|seek| Some((seek.next, seek.early.remove(&seek.next)?)));
+		}
+	}
+
+	/// Takes the headers `headers`, which are the next that are
+	/// waited for of the peer `from`: whether that is the end of what
+	/// is taken of it for now, with nothing to take after them that
+	/// came before its turn.
+	#[allow(clippy::too_many_arguments)]
+	fn headers_in_turn(
+		&mut self,
+		chain: &mut Chain,
+		peers: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		first: u32,
+		headers: &[Header],
+		now: u64,
+		outcome: &mut Outcome,
+	) -> bool {
 		let known = outcome.keep.len();
 		for (at, header) in headers.iter().enumerate() {
 			let placed = first.checked_add(at as u32) == Some(header.height);
@@ -1717,11 +2196,11 @@ impl Sync {
 					seek.next = first.saturating_sub(seek.back).max(1);
 					seek.back = seek.back.saturating_mul(4);
 					self.ask_headers(peers, from, now, outcome);
-					return;
+					return true;
 				}
 				Err(_) => {
 					self.seeks.remove(&from);
-					return;
+					return true;
 				}
 			}
 		}
@@ -1733,9 +2212,22 @@ impl Sync {
 		// Fewer than a message holds are the last that there are.
 		if headers.len() < MAX_HEADERS {
 			self.seeks.remove(&from);
-		} else if seek.next >= seek.until {
-			self.ask_headers(peers, from, now, outcome);
+			return true;
 		}
+		if seek.next >= seek.until {
+			self.ask_headers(peers, from, now, outcome);
+			return true;
+		}
+		false
+	}
+
+	/// Whether headers from the height `first` on are waited for of
+	/// the peer `from`: asked for, and not yet come. The work of such
+	/// headers is worth doing though the header before them is not
+	/// known yet, which is on its way too.
+	pub fn expects(&self, from: &SocketAddr, first: u32) -> bool {
+		let asked = |seek: &Seek| seek.next <= first && first < seek.until;
+		self.seeks.get(from).is_some_and(asked)
 	}
 
 	/// Takes the part `index` of the transactions of the block
@@ -1747,34 +2239,30 @@ impl Sync {
 		chain: &mut Chain,
 		peers: &[(SocketAddr, Cookie)],
 		from: SocketAddr,
-		whole: (Digest, Digest, u32),
+		whole: (Digest, Check, u32, u16),
 		index: u16,
 		bytes: Vec<u8>,
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		let (id, hash, length) = whole;
+		let (id, check, length, round) = whole;
 		// Only of what is being asked of that peer.
 		let Some(fetch) = self.fetches.get_mut(&id).filter(|fetch| fetch.peer == from) else {
 			return;
 		};
-		match place(
-			fetch,
-			(hash, length),
-			index,
-			bytes,
-			now,
-			body::BLOCK_MOST as u32,
-		) {
-			Came::Nothing | Came::More(false) => return,
-			Came::More(true) => return self.ask_parts(peers, &id, now, outcome),
+		let most = body::BLOCK_MOST as u32;
+		let link = self.links.entry(from).or_default();
+		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
+		match came {
+			Came::Nothing | Came::More => return,
+			Came::Round => return self.ask_parts(peers, &id, now, outcome),
 			Came::All => {}
 		}
 		// All of it: which is to be the bytes of that hash, and the
 		// transactions of the block.
 		let fetch = self.fetches.remove(&id).expect("a fetch that was found");
 		let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
-		let held = hash_in(Domain::Parts, &[&bytes]) == hash;
+		let held = check_of(&bytes) == check;
 		let was = chain.best();
 		let taken = held.then(|| chain.take_packed(&id, &bytes));
 		// The chain may be at another block though a block on the way
@@ -1786,6 +2274,10 @@ impl Sync {
 		// not the bytes that it was said to be, has failed.
 		let none = matches!(taken, None | Some(Err(Invalid::Malformed)));
 		match chain.has(&id) {
+			// Its proof is to be checked first, by whoever has the
+			// chain: it is kept when that is done, if it holds
+			// ([`Sync::verified`]).
+			true if chain.awaits(&id) => {}
 			true => {
 				outcome.keep.push(Keep::Body(id, bytes));
 				self.source.remove(&id);
@@ -1796,52 +2288,119 @@ impl Sync {
 		self.forget(chain, now, outcome);
 	}
 
+	/// The proof `proof` of the block of the header `id`, which the
+	/// chain had waiting for it ([`Chain::unverified`]), was checked:
+	/// and holds, or does not. The chain goes on by the block, if it
+	/// holds, and it is to be kept: and what follows of that is done,
+	/// as when a block's last part has come.
+	pub fn verified(
+		&mut self,
+		chain: &mut Chain,
+		peers: &[(SocketAddr, Cookie)],
+		(id, proof): (&Digest, &[u8]),
+		held: bool,
+		now: u64,
+	) -> Outcome {
+		let mut outcome = Outcome::default();
+		let was = chain.best();
+		let _ = chain.verified(id, proof, held);
+		outcome.moved = chain.best() != was;
+		if chain.has(id) && !chain.awaits(id) {
+			if let Some(bytes) = chain.block(id) {
+				outcome.keep.push(Keep::Body(*id, bytes));
+			}
+			self.source.remove(id);
+		}
+		// One that did not hold is forgotten by the chain, which
+		// tells of it.
+		self.forget(chain, now, &mut outcome);
+		self.begin(chain, now, &mut outcome);
+		self.pursue(chain, peers, now, &mut outcome);
+		self.kept(chain, &mut outcome);
+		outcome
+	}
+
 	/// Takes the part `index` of the transaction `whole.0`, likewise:
-	/// which, when all of it has come, is taken into the pool if it
-	/// would hold in the next block, and the other peers told of.
+	/// which, when all of it has come, is told of, to be held to the
+	/// rules of the next block and taken into the pool
+	/// ([`Sync::loosed`]).
 	#[allow(clippy::too_many_arguments)]
 	fn loose_part(
 		&mut self,
-		chain: &Chain,
-		pool: &mut Pool,
 		peers: &[(SocketAddr, Cookie)],
 		from: SocketAddr,
-		whole: (Digest, Digest, u32),
+		whole: (Digest, Check, u32, u16),
 		index: u16,
 		bytes: Vec<u8>,
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		let (id, hash, length) = whole;
+		let (id, check, length, round) = whole;
 		let Some(fetch) = self.loose.get_mut(&id) else {
 			return;
 		};
-		match place(fetch, (hash, length), index, bytes, now, LOOSE_MOST) {
+		let link = self.links.entry(from).or_default();
+		let came = fetch.place_of(link, round, (check, length), index, bytes, now, LOOSE_MOST);
+		let unknown = fetch.whole.is_none();
+		match came {
 			// One that is more than a transaction may be is asked
 			// for no longer.
-			Came::Nothing if fetch.whole.is_none() => drop(self.loose.remove(&id)),
-			Came::Nothing | Came::More(false) => {}
-			Came::More(true) => ask(&mut self.loose, peers, &id, now, outcome),
+			Came::Nothing if unknown => drop(self.loose.remove(&id)),
+			Came::Nothing | Came::More => {}
+			Came::Round => self.ask_loose(peers, &id, now, outcome),
 			Came::All => {
 				let fetch = self.loose.remove(&id).expect("a fetch that was found");
 				let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
 				// The bytes of that hash: and one transaction, of that
 				// id.
-				let held = hash_in(Domain::Parts, &[&bytes]) == hash;
+				let held = check_of(&bytes) == check;
 				let all = held.then(|| body::decode(&bytes)).flatten();
 				let one = all.and_then(|mut all| (all.len() == 1).then(|| all.remove(0)));
 				let one = one.filter(|transaction| transaction.id() == id);
-				let taken = one.map(|transaction| {
-					let state = (chain.outputs(), chain.names());
-					pool.take(transaction, state, chain.height() + 1)
-				});
-				if matches!(taken, Some(Ok(_))) {
-					outcome.pooled.push(id);
-					outcome.send.extend(self.have(&[id], peers, Some(from)));
-				}
+				// Whether it would hold in the next block is long to
+				// see, its signatures being checked for that: it is
+				// for whoever has the chain to see with the chain let
+				// go, and then to say ([`Sync::loosed`]).
+				outcome
+					.loose
+					.extend(one.map(|transaction| (transaction, from)));
 			}
 		}
 		self.pursue_loose(peers, now, outcome);
+	}
+
+	/// Takes `transaction` into the pool, which came whole of the
+	/// peer `from`: and tells the other peers of it, if it is taken.
+	///
+	/// `checked` is what came of holding it to the rules of the next
+	/// block with the chain let go ([`crate::pool::holds`]): the last
+	/// block of the chain as it was then, and whether the transaction
+	/// held. If the chain is at that block still, the pool takes one
+	/// that held with no more ado. If the chain has gone on, or
+	/// nothing was checked, it is held to the rules here.
+	pub fn loosed(
+		&mut self,
+		chain: &Chain,
+		pool: &mut Pool,
+		peers: &[(SocketAddr, Cookie)],
+		(transaction, from): (Transaction, SocketAddr),
+		checked: Option<(Digest, bool)>,
+	) -> Outcome {
+		let mut outcome = Outcome::default();
+		let id = transaction.id();
+		let taken = match checked.filter(|(at, _)| *at == chain.best()) {
+			Some((_, true)) => pool.take_checked(transaction),
+			Some((_, false)) => return outcome,
+			None => {
+				let state = (chain.outputs(), chain.names());
+				pool.take(transaction, state, chain.height() + 1)
+			}
+		};
+		if taken.is_ok() {
+			outcome.pooled.push(id);
+			outcome.send.extend(self.have(&[id], peers, Some(from)));
+		}
+		outcome
 	}
 
 	/// What is to be done at the time `now`: each peer that has not
@@ -1919,16 +2478,71 @@ impl Sync {
 			}
 		}
 		// And parts.
-		let fetching: Vec<Digest> = self
-			.fetches
-			.iter()
-			.filter(|(_, fetch)| late(fetch.asked))
-			.map(|(id, _)| *id)
-			.collect();
-		for id in fetching {
+		self.links.retain(|peer, _| echo(peers, peer).is_some());
+		self.paced(peers, now, outcome);
+		self.pursue_loose(peers, now, outcome);
+		self.pursue(chain, peers, now, outcome);
+	}
+
+	/// Looks at what is being asked for, at the time `now`, between
+	/// one tick and the next: parts that are waited for no longer are
+	/// asked for again, with what that says of the way to the peer.
+	/// It is quick.
+	pub fn pace(&mut self, chain: &mut Chain, peers: &[(SocketAddr, Cookie)], now: u64) -> Outcome {
+		let mut outcome = Outcome::default();
+		self.paced(peers, now, &mut outcome);
+		// And a node that is to begin from outputs that have all
+		// come begins as soon as they are kept: which it is told of
+		// between one message and the next.
+		if self.quick_to.is_some() {
+			self.begin(chain, now, &mut outcome);
+			self.kept(chain, &mut outcome);
+		}
+		outcome
+	}
+
+	/// The askings that are over though not all of them has come
+	/// ([`Fetch::over`]), among `fetches`: each with its peer, how
+	/// many parts of it came, and how many it was for.
+	fn overdue(
+		&self,
+		fetches: &HashMap<Digest, Fetch>,
+		now: u64,
+	) -> Vec<(Digest, SocketAddr, usize)> {
+		let over = |(_, fetch): &(&Digest, &Fetch)| {
+			let link = self.links.get(&fetch.peer).copied().unwrap_or_default();
+			fetch.over(&link, now)
+		};
+		let found = fetches.iter().filter(over);
+		found
+			.map(|(id, fetch)| (*id, fetch.peer, fetch.came))
+			.collect()
+	}
+
+	/// An asking of `fetch` is over, with `came` of its parts: the
+	/// way to the peer bore so much of what was asked. Whether
+	/// nothing came at all, and that more times than a peer is given.
+	fn fell_short(links: &mut HashMap<SocketAddr, Link>, fetch: &mut Fetch, came: usize) -> bool {
+		if came > 0 {
+			// (Of nothing coming, nothing is learnt: the peer may
+			// have nothing to send.)
+			let link = links.entry(fetch.peer).or_default();
+			if fetch.timed {
+				link.flowed(came, fetch.first, fetch.heard);
+			}
+			link.short(came, fetch.asked_for(), fetch.full);
+			return false;
+		}
+		fetch.tries += 1;
+		fetch.tries > TRIES
+	}
+
+	fn paced(&mut self, peers: &[(SocketAddr, Cookie)], now: u64, outcome: &mut Outcome) {
+		// Blocks: one that a peer sends nothing of is asked of
+		// another.
+		for (id, _, came) in self.overdue(&self.fetches, now) {
 			let fetch = self.fetches.get_mut(&id).expect("a fetch that was found");
-			fetch.tries += 1;
-			match fetch.tries > TRIES {
+			match Self::fell_short(&mut self.links, fetch, came) {
 				true => {
 					self.fetches.remove(&id);
 					self.unanswered(&id, now);
@@ -1939,37 +2553,24 @@ impl Sync {
 		// And transactions: one that does not come is asked for no
 		// more, until it is told of again by a peer that this node has
 		// not asked.
-		let asked: Vec<Digest> = self
-			.loose
-			.iter()
-			.filter(|(_, fetch)| late(fetch.asked))
-			.map(|(id, _)| *id)
-			.collect();
-		for id in asked {
+		for (id, _, came) in self.overdue(&self.loose, now) {
 			let fetch = self.loose.get_mut(&id).expect("a fetch that was found");
-			fetch.tries += 1;
-			match fetch.tries > TRIES {
+			match Self::fell_short(&mut self.links, fetch, came) {
 				true => drop(self.loose.remove(&id)),
-				false => ask(&mut self.loose, peers, &id, now, outcome),
+				false => self.ask_loose(peers, &id, now, outcome),
 			}
 		}
 		// And the outputs that a node is to begin from. Roots that do
 		// not come are not to be had of that peer, and the node looks
 		// for a block to begin from again. A piece that does not come
 		// is asked for of another.
-		let asked: Vec<Digest> = self
-			.states
-			.iter()
-			.filter(|(_, fetch)| late(fetch.asked))
-			.map(|(id, _)| *id)
-			.collect();
-		for id in asked {
+		for (id, _, came) in self.overdue(&self.states, now) {
 			let Some(fetch) = self.states.get_mut(&id) else {
 				continue;
 			};
-			fetch.tries += 1;
+			let gone = Self::fell_short(&mut self.links, fetch, came);
 			let piece = self.pieces.get(&id).copied();
-			match (fetch.tries > TRIES, piece) {
+			match (gone, piece) {
 				(false, _) => self.ask_state(peers, &id, now, outcome),
 				(true, Some(piece)) if piece != ROOTS => {
 					self.states.remove(&id);
@@ -1980,8 +2581,6 @@ impl Sync {
 				(true, _) => self.quick_failed(now),
 			}
 		}
-		self.pursue_loose(peers, now, outcome);
-		self.pursue(chain, peers, now, outcome);
 	}
 
 	/// The messages that tell each of `peers` of the last header of
@@ -2011,10 +2610,11 @@ impl Sync {
 
 #[cfg(test)]
 mod test {
-	use crate::chain::test::Stamped;
+	use crate::chain::test::{Stamped, Stated};
 	use crate::chain::{Block, COIN, Chain, Network, Piece, Proofs};
-	use crate::hash::{Digest, Domain, hash_in};
-	use crate::message::{Cookie, Message, ROOTS};
+	use crate::hash::{Digest, Domain};
+	use crate::header::Header;
+	use crate::message::{Cookie, MAX_RUNS, Message, PART_LEN, ROOTS, Run};
 	use crate::name::{self, Name, Op};
 	use crate::names::{self, Names};
 	use crate::outputs::{self, Outputs, Record, Under};
@@ -2022,15 +2622,17 @@ mod test {
 	use crate::pool::{Pool, Unwanted};
 	use crate::signature::Secret;
 	use crate::sync::{
-		ASK_AGAIN, ASKS, Coming, FETCHES, Keep, LOOSE_FETCHES, LOOSE_MOST, NAMED, NAMES_A_PIECE,
-		Outcome, PIECE, Part, Parts, SPURN_FOR, STATES_SERVED, Seek, Sync, TELL_EVERY, TRIES,
-		VIEWS, cut, cut_by, named_bytes, named_from, named_nodes, named_top, piece_bytes,
-		piece_from, piece_id, piece_nodes, roots_bytes, roots_from, span, state_id, top_nodes,
+		ASK_AGAIN, ASKS, Came, Coming, FETCHES, Fetch, Keep, LOOSE_FETCHES, LOOSE_MOST, Link,
+		NAMED, NAMES_A_PIECE, Outcome, PACE, PIECE, Part, Parts, SETTLE, SPURN_FOR, STATES_SERVED,
+		Seek, Sync, TELL_EVERY, TRIES, VIEWS, WAIT_LEAST, WAIT_MOST, WINDOW_FIRST, WINDOW_LEAST,
+		WINDOW_MOST, check_of, cut, cut_by, named_bytes, named_from, named_nodes, named_top,
+		parts_of, piece_bytes, piece_from, piece_id, piece_nodes, roots_bytes, roots_from, span,
+		state_id, top_nodes,
 	};
 	use crate::target::{Schedule, Target};
 	use crate::tree::Tree;
 	use crate::work::Params;
-	use std::collections::{BTreeMap, VecDeque};
+	use std::collections::{BTreeMap, HashMap, VecDeque};
 	use std::net::SocketAddr;
 	use std::sync::atomic::Ordering;
 	use std::sync::{Arc, OnceLock};
@@ -2205,6 +2807,8 @@ mod test {
 		/// each number is lost.
 		count: usize,
 		lost: fn(usize) -> bool,
+		/// The numbers of other messages that are lost.
+		dropped: Vec<usize>,
 		/// The kind of each message that was sent, lost or not.
 		names: Vec<&'static str>,
 	}
@@ -2233,6 +2837,7 @@ mod test {
 				now: NOW,
 				count: 0,
 				lost: |_| false,
+				dropped: Vec::new(),
 				names: Vec::new(),
 			}
 		}
@@ -2247,7 +2852,18 @@ mod test {
 		}
 
 		/// Does what `outcome` says, which the node `at` came to.
-		fn act(&mut self, at: usize, outcome: Outcome) {
+		fn act(&mut self, at: usize, mut outcome: Outcome) {
+			// Transactions that came whole are held to the rules,
+			// and the pool has those that hold.
+			for loose in std::mem::take(&mut outcome.loose) {
+				let peers = self.peers(at);
+				let node = &mut self.nodes[at];
+				let taken = node
+					.sync
+					.loosed(&node.chain, &mut node.pool, &peers, loose, None);
+				outcome.send.extend(taken.send);
+				outcome.pooled.extend(taken.pooled);
+			}
 			for (to, message) in outcome.send {
 				// As it goes on the wire, and is read from it.
 				let read = Message::decode(&message.encode()).unwrap();
@@ -2255,7 +2871,7 @@ mod test {
 				assert!(message.encode().len() < 1200);
 				self.count += 1;
 				self.names.push(read.name());
-				if !(self.lost)(self.count) {
+				if !(self.lost)(self.count) && !self.dropped.contains(&self.count) {
 					self.sent.push_back((at, node_of(&to), read));
 				}
 			}
@@ -2341,7 +2957,24 @@ mod test {
 					message,
 					self.now,
 				);
+				// The proofs of blocks that wait to be checked apart
+				// from the chain are checked, as whoever has the chain
+				// checks them when it has let it go.
+				let waiting = node.chain.unverified();
 				self.act(to, outcome);
+				for (id, header, body, proof) in waiting {
+					let node = &mut self.nodes[to];
+					let proofs = node.chain.proofs().expect("proofs, where one waits");
+					let held = proofs
+						.verify(&header, &proof)
+						.expect("proofs checked apart");
+					let held = held && body.iter().all(Transaction::signed);
+					let block = (&id, &proof[..]);
+					let outcome =
+						node.sync
+							.verified(&mut node.chain, &peers, block, held, self.now);
+					self.act(to, outcome);
+				}
 				delivered += 1;
 			}
 			delivered
@@ -2356,6 +2989,18 @@ mod test {
 				let outcome = node
 					.sync
 					.tick(&mut node.chain, &node.pool, &peers, self.now);
+				self.act(at, outcome);
+			}
+		}
+
+		/// So many milliseconds go by, and every node looks at what it
+		/// is asking for: as it does between one second and the next.
+		fn pace(&mut self, millis: u64) {
+			self.now += millis;
+			for at in 0..self.nodes.len() {
+				let peers = self.peers(at);
+				let node = &mut self.nodes[at];
+				let outcome = node.sync.pace(&mut node.chain, &peers, self.now);
 				self.act(at, outcome);
 			}
 		}
@@ -2687,13 +3332,30 @@ mod test {
 		let answer = answered(&mut net, 0, 1, asked(1, 1));
 		assert_eq!(answer[0].chain_echo(), Some(&[1; 16]));
 		// The parts of a block: of one that it has not, nothing.
-		let parts = |id: Digest, from: u16, count: u8| Message::GetParts {
+		let parts = |id: Digest, from: u16, count: u16| Message::GetParts {
 			echo: [0; 16],
 			id,
-			from,
-			count,
+			tag: 7,
+			runs: vec![(from, count)],
 		};
-		assert_eq!(answered(&mut net, 0, 1, parts(ids[4], 0, 16)).len(), 1);
+		// Each part has the tag that the asking gave, and the first
+		// bytes of the hash of the whole.
+		let block = net.nodes[0].chain.block(&ids[4]).unwrap();
+		let answer = answered(&mut net, 0, 1, parts(ids[4], 0, 16));
+		let [
+			Message::Part {
+				tag,
+				check,
+				index,
+				bytes,
+				..
+			},
+		] = &answer[..]
+		else {
+			panic!("not one part");
+		};
+		assert_eq!((*tag, *check, *index), (7, check_of(&block), 0));
+		assert_eq!(*bytes, block);
 		assert!(answered(&mut net, 0, 1, parts(ids[4], 1, 16)).is_empty());
 		assert!(answered(&mut net, 0, 1, parts([9; 32], 0, 16)).is_empty());
 		// And to one that is no peer, or no longer one, nothing.
@@ -2720,15 +3382,15 @@ mod test {
 		};
 		assert!(answered(&mut net, 1, 0, headers.clone()).is_empty());
 		assert!(net.nodes[1].chain.header(&id).is_none());
-		let part = |hash: Digest| Message::Part {
+		let part = |tag: u64| Message::Part {
 			echo: [0; 16],
-			id,
-			hash,
+			tag,
+			check: [1; 8],
 			length: 5,
 			index: 0,
 			bytes: vec![0; 5],
 		};
-		assert!(answered(&mut net, 1, 0, part([1; 32])).is_empty());
+		assert!(answered(&mut net, 1, 0, part(1)).is_empty());
 		// With the header told of, its block is asked of the node that
 		// told: and parts from another are not taken, nor parts of
 		// another thing than the first part said.
@@ -2737,13 +3399,36 @@ mod test {
 			header,
 		};
 		let asked = answered(&mut net, 1, 0, tip);
-		assert!(matches!(asked[..], [Message::GetParts { from: 0, .. }]));
-		answered(&mut net, 1, 2, part([1; 32]));
+		// The first parts are asked for, as many as are asked of a
+		// peer that nothing is known of: under a tag.
+		let [
+			Message::GetParts {
+				id: of, tag, runs, ..
+			},
+		] = &asked[..]
+		else {
+			panic!("not asked for");
+		};
+		assert_eq!((*of, &runs[..]), (id, &[(0, WINDOW_FIRST)][..]));
+		let tag = *tag;
+		answered(&mut net, 1, 2, part(tag));
+		assert!(net.nodes[1].sync.fetches[&id].whole.is_none());
+		// Nor a part with another tag than the asking gave.
+		answered(&mut net, 1, 0, part(tag + (1 << 16)));
 		assert!(net.nodes[1].sync.fetches[&id].whole.is_none());
 		// Bytes that are not of the hash that they were said to have
-		// are no block: it has failed once, and is asked for again.
-		let again = answered(&mut net, 1, 0, part([1; 32]));
-		assert!(matches!(again[..], [Message::GetParts { from: 0, .. }]));
+		// are no block: it has failed once, and is asked for again,
+		// as another thing.
+		let again = answered(&mut net, 1, 0, part(tag));
+		let [
+			Message::GetParts {
+				tag: next, runs, ..
+			},
+		] = &again[..]
+		else {
+			panic!("not asked for again");
+		};
+		assert!(*next != tag && runs[0].0 == 0);
 		assert_eq!(net.nodes[1].sync.failed[&id], 1);
 	}
 
@@ -2826,14 +3511,13 @@ mod test {
 		// transactions of another block: which are transactions, and
 		// of the hash that it says, and not that block's.
 		let wrong = crate::body::pack(&[reward(9)], &[]);
-		let hash = crate::hash::hash_in(crate::hash::Domain::Parts, &[&wrong]);
-		let part = Message::Part {
+		let part = |tag: u64| Message::Part {
 			echo: [0; 16],
-			id: first,
-			hash,
+			tag,
+			check: check_of(&wrong),
 			length: wrong.len() as u32,
 			index: 0,
-			bytes: wrong,
+			bytes: wrong.clone(),
 		};
 		for header in [one, two] {
 			answered(
@@ -2848,7 +3532,8 @@ mod test {
 		}
 		for failed in 1..=TRIES {
 			assert!(net.nodes[1].sync.fetches.contains_key(&first));
-			answered(&mut net, 1, 0, part.clone());
+			let tag = net.nodes[1].sync.fetches[&first].tagged();
+			answered(&mut net, 1, 0, part(tag));
 			// The last time, it is spurned: with nothing against it
 			// when it is wanted again.
 			let counted = net.nodes[1].sync.failed.get(&first).copied();
@@ -2976,7 +3661,7 @@ mod test {
 		assert!(
 			asked
 				.iter()
-				.all(|message| matches!(message, Message::GetParts { from: 0, .. }))
+				.all(|message| matches!(message, Message::GetParts { runs, .. } if runs[0].0 == 0))
 		);
 		let sync = &net.nodes[1].sync;
 		assert_eq!(
@@ -3018,9 +3703,10 @@ mod test {
 		let spend = spending(&[0]);
 		let other = spending(&[1]);
 		let bytes_of = |all: &[Transaction]| crate::body::encode(all);
-		let hash_of = |bytes: &[u8]| crate::hash::hash_in(crate::hash::Domain::Parts, &[bytes]);
-		let cases: Vec<(Vec<u8>, Option<Digest>)> = vec![
-			(bytes_of(std::slice::from_ref(&spend)), Some([9; 32])),
+		let hash_of = |bytes: &[u8]| check_of(bytes);
+		let tag_of = |net: &Net, id: &Digest| net.nodes[1].sync.loose[id].tagged();
+		let cases: Vec<(Vec<u8>, Option<[u8; 8]>)> = vec![
+			(bytes_of(std::slice::from_ref(&spend)), Some([9; 8])),
 			(b"none".to_vec(), None),
 			(bytes_of(&[spend.clone(), other.clone()]), None),
 			(bytes_of(std::slice::from_ref(&other)), None),
@@ -3039,12 +3725,13 @@ mod test {
 			);
 			let hash = hash.unwrap_or_else(|| hash_of(&bytes));
 			let length = bytes.len() as u32;
+			let tag = tag_of(&net, &id);
 			let mut sent = Vec::new();
-			for (index, part) in bytes.chunks(1024).enumerate() {
+			for (index, part) in bytes.chunks(PART_LEN).enumerate() {
 				let part = Message::Part {
 					echo: [0; 16],
-					id,
-					hash,
+					tag,
+					check: hash,
 					length,
 					index: index as u16,
 					bytes: part.to_vec(),
@@ -3069,11 +3756,11 @@ mod test {
 		);
 		let long = Message::Part {
 			echo: [0; 16],
-			id,
-			hash: [1; 32],
+			tag: tag_of(&net, &id),
+			check: [1; 8],
 			length: LOOSE_MOST + 1,
 			index: 0,
-			bytes: vec![0; 1024],
+			bytes: vec![0; PART_LEN],
 		};
 		assert!(answered(&mut net, 1, 0, long).is_empty());
 		assert!(net.nodes[1].sync.loose.is_empty());
@@ -3091,11 +3778,11 @@ mod test {
 		let bytes = bytes_of(std::slice::from_ref(&spend));
 		let part = Message::Part {
 			echo: [0; 16],
-			id,
-			hash: hash_of(&bytes),
+			tag: tag_of(&net, &id),
+			check: hash_of(&bytes),
 			length: bytes.len() as u32,
 			index: 0,
-			bytes: bytes[..1024].to_vec(),
+			bytes: bytes[..PART_LEN].to_vec(),
 		};
 		answered(&mut net, 1, 2, part);
 		assert!(net.nodes[1].sync.loose[&id].whole.is_none());
@@ -3114,11 +3801,12 @@ mod test {
 			},
 		);
 		let bytes = bytes_of(std::slice::from_ref(&absent));
-		for (index, part) in bytes.chunks(1024).enumerate() {
+		let tag = tag_of(&net, &id);
+		for (index, part) in bytes.chunks(PART_LEN).enumerate() {
 			let part = Message::Part {
 				echo: [0; 16],
-				id,
-				hash: hash_of(&bytes),
+				tag,
+				check: hash_of(&bytes),
 				length: bytes.len() as u32,
 				index: index as u16,
 				bytes: part.to_vec(),
@@ -3502,10 +4190,10 @@ mod test {
 		assert_eq!((ours.chain.height(), ours.chain.base()), (7, 5));
 		assert_eq!(ours.chain.outputs().root(), theirs.chain.outputs().root());
 		assert_eq!(bases(ours), [base_at(&net, 0, 5)]);
-		// The roots, the first piece in five askings of sixteen parts,
-		// and the second in one: kept as the top of the tree and the
-		// two pieces.
-		assert_eq!(sent(&net, "GET_STATE"), 1 + 5 + 1);
+		// The roots, and each of the two pieces in one asking, the
+		// first being of some sixty parts: kept as the top of the tree
+		// and the two pieces.
+		assert_eq!(sent(&net, "GET_STATE"), 1 + 1 + 1);
 		assert_eq!((ours.pieces, ours.staged.records.len()), (3, 1034));
 		let (view, _) = theirs.chain.view_at(&base_at(&net, 0, 5)).unwrap();
 		let all: BTreeMap<(usize, u64), Digest> = view.nodes().into_iter().collect();
@@ -3793,8 +4481,8 @@ mod test {
 			echo: [0; 16],
 			block,
 			piece,
-			from: 0,
-			count: 16,
+			tag: u64::from(piece) + 1,
+			runs: vec![(0, 16)],
 		};
 		let given = |net: &mut Net, piece: u32| {
 			let target = net.nodes[0].chain.at(4).unwrap();
@@ -3804,7 +4492,7 @@ mod test {
 				_ => panic!("not one part"),
 			}
 		};
-		let hash = |bytes: &Vec<u8>| hash_in(Domain::Parts, &[bytes]);
+		let hash = |bytes: &Vec<u8>| check_of(bytes);
 		let (mut net, record) = proven_named(2);
 		let target = net.nodes[0].chain.at(4).unwrap();
 		let (next, roots, parts) = roots_from(&given(&mut net, ROOTS).unwrap()).unwrap();
@@ -3876,6 +4564,7 @@ mod test {
 			asked: NOW,
 			tries: 0,
 			came,
+			early: BTreeMap::new(),
 		};
 		let (mut net, ..) = proven(3, true);
 		net.nodes[1].sync.seeks.insert(addr(7), seek(None));
@@ -3912,12 +4601,12 @@ mod test {
 		// roots, and bytes that are not of the hash that they were
 		// said to have.
 		let other = roots_bytes(0, &[], &[]);
-		let hash = |bytes: &Vec<u8>| hash_in(Domain::Parts, &[bytes]);
+		let hash = |bytes: &Vec<u8>| check_of(bytes);
 		let none = vec![1; 2000];
 		for (bytes, hash) in [
 			(other.clone(), hash(&other)),
 			(none.clone(), hash(&none)),
-			(none.clone(), [7; 32]),
+			(none.clone(), [7; 8]),
 		] {
 			let (mut net, ..) = proven(6, true);
 			let target = net.nodes[0].chain.at(4).unwrap();
@@ -4037,25 +4726,22 @@ mod test {
 			echo: [0; 16],
 			block,
 			piece,
-			from: 0,
-			count: 16,
+			tag: u64::from(piece) + 1,
+			runs: vec![(0, 16)],
 		};
-		let bytes = |messages: Vec<Message>| -> Option<(Digest, Vec<u8>)> {
+		let bytes = |messages: Vec<Message>| -> Option<(u64, Vec<u8>)> {
 			match &messages[..] {
 				[] => None,
-				[Message::Part { id, bytes, .. }] => Some((*id, bytes.clone())),
+				[Message::Part { tag, bytes, .. }] => Some((*tag, bytes.clone())),
 				_ => panic!("not one part"),
 			}
 		};
 		let at = |net: &Net, height: u32| net.nodes[0].chain.at(height).unwrap();
 		let asked = |net: &mut Net, from: usize, height: u32, piece: u32| {
 			let block = at(net, height);
-			let (id, bytes) = bytes(answered(net, 0, from, state(block, piece)))?;
-			let by = match piece {
-				ROOTS => state_id(&block),
-				piece => piece_id(&block, piece),
-			};
-			assert_eq!(id, by);
+			// Each part has the tag that the asking gave.
+			let (tag, bytes) = bytes(answered(net, 0, from, state(block, piece)))?;
+			assert_eq!(tag, u64::from(piece) + 1);
 			Some(bytes)
 		};
 		// The roots: the next position, and the root of the one piece
@@ -4133,7 +4819,7 @@ mod test {
 			net.nodes[0]
 				.sync
 				.state_served
-				.push_front((id, [0; 32], Vec::new()));
+				.push_front((id, [0; 8], Vec::new()));
 		}
 		assert!(asked(&mut net, 1, 6, ROOTS).is_some());
 		assert_eq!(net.nodes[0].sync.state_served.len(), STATES_SERVED);
@@ -4240,5 +4926,961 @@ mod test {
 			(last, 7, 5)
 		);
 		assert_eq!(bases(ours), [base_at(&net, 0, 5)]);
+	}
+
+	#[test]
+	fn sync_fetch() {
+		// What is asked for of a thing in parts, and when an asking
+		// is over though not all of it has come.
+		let peer = addr(0);
+		let bytes: Vec<u8> = (0..30 * PART_LEN - 7).map(|at| at as u8).collect();
+		let whole = (check_of(&bytes), bytes.len() as u32);
+		let part = |index: usize| bytes.chunks(PART_LEN).nth(index).unwrap().to_vec();
+		let most = u32::MAX;
+		// The first asking: the first parts, as many as the window,
+		// it not being known how many there are.
+		let mut fetch = Fetch::new(peer, 9, 0);
+		assert_eq!(fetch.round(64, 0), [(0, 64)]);
+		assert_eq!((fetch.asked_for(), fetch.full, fetch.top), (64, true, 63));
+		assert_eq!(fetch.tagged(), 9 << 16 | 1);
+		assert!(fetch.is_tagged(9 << 16 | 5) && !fetch.is_tagged(10 << 16 | 1));
+		// Nothing of it has come: it is waited on as long as anything
+		// is that a peer does not answer, and no trip shortens that.
+		let (unknown, mut link) = (Link::default(), Link::default());
+		link.timed(10);
+		for link in [&unknown, &link] {
+			assert!(!fetch.over(link, ASK_AGAIN - 1) && fetch.over(link, ASK_AGAIN));
+		}
+		// While other things come of the peer, it is behind them on
+		// the way, and is waited on from the last of them.
+		let busy = Link {
+			heard: 1500,
+			..Link::default()
+		};
+		assert!(!fetch.over(&busy, 1500 + ASK_AGAIN - 1) && fetch.over(&busy, 1500 + ASK_AGAIN));
+		// But when a part has come of what was asked of the peer
+		// after this, it has sent all that it had of this: nothing.
+		let passed = Link {
+			heard: 1500,
+			served: 1,
+			..Link::default()
+		};
+		assert!(fetch.over(&passed, 1500));
+		// The first part: it says how many there are, which is fewer
+		// than was asked for. So the asking was not for as much as
+		// may be, and its last part is the thing's last. And it says
+		// how long the peer took to answer.
+		let mut link = Link::default();
+		assert_eq!(
+			fetch.place(&mut link, whole, 0, part(0), 10, most),
+			Came::More
+		);
+		assert_eq!((link.trip, link.heard, link.served), (Some(10), 10, 0));
+		let known = (fetch.asked_for(), fetch.full, fetch.top, fetch.left);
+		assert_eq!(known, (30, false, 29, 29));
+		// More come: none of them times the answer again, and one
+		// that comes twice is one part.
+		assert_eq!(
+			fetch.place(&mut link, whole, 5, part(5), 12, most),
+			Came::More
+		);
+		assert_eq!(
+			fetch.place(&mut link, whole, 5, part(5), 13, most),
+			Came::More
+		);
+		assert_eq!((fetch.came, fetch.left, fetch.heard), (2, 28, 12));
+		assert_eq!((link.trip, link.heard), (Some(10), 13));
+		// What is no part of it: of another whole, or past its end.
+		let other = ([7; 8], whole.1);
+		assert_eq!(
+			fetch.place(&mut link, other, 6, part(6), 14, most),
+			Came::Nothing
+		);
+		assert_eq!(
+			fetch.place(&mut link, whole, 30, part(6), 14, most),
+			Came::Nothing
+		);
+		assert_eq!((fetch.left, link.heard), (28, 13));
+		// With parts coming and the last not come, it is over when
+		// nothing has come for twice the peer's time to answer, and no
+		// less than a tenth of a second.
+		assert_eq!((link.quiet(), link.silent()), (WAIT_LEAST, ASK_AGAIN));
+		assert!(!fetch.over(&link, 12 + WAIT_LEAST - 1) && fetch.over(&link, 12 + WAIT_LEAST));
+		let mut far = Link::default();
+		far.timed(600);
+		assert_eq!((far.quiet(), far.silent()), (1200, ASK_AGAIN));
+		assert!(!fetch.over(&far, 1211) && fetch.over(&far, 1212));
+		far.timed(9000);
+		assert_eq!(
+			(far.trip, far.quiet(), far.silent()),
+			(Some(2700), WAIT_MOST, WAIT_MOST)
+		);
+		// With the last come, the others were sent before it: they
+		// are waited for a moment, and no longer. And so when what
+		// was asked of the peer after this is being answered.
+		let later = Link { served: 1, ..far };
+		assert!(!fetch.over(&later, 12 + SETTLE - 1) && fetch.over(&later, 12 + SETTLE));
+		assert_eq!(
+			fetch.place(&mut link, whole, 29, part(29), 20, most),
+			Came::More
+		);
+		for link in [&link, &far] {
+			assert!(!fetch.over(link, 20 + SETTLE - 1) && fetch.over(link, 20 + SETTLE));
+		}
+		// The next asking is for those that have not come, as runs:
+		// as many as the window. It has the next number.
+		assert_eq!(fetch.round(64, 200), [(1, 4), (6, 23)]);
+		assert_eq!((fetch.asked_for(), fetch.full, fetch.top), (27, false, 28));
+		assert_eq!(fetch.round(10, 200), [(1, 4), (6, 6)]);
+		assert_eq!((fetch.asked_for(), fetch.full, fetch.top), (10, true, 11));
+		assert_eq!(fetch.tagged(), 9 << 16 | 3);
+		// A part that answers an earlier asking is a part all the
+		// same: but it does not say how long the peer took to answer
+		// this one, nor that this one is being answered.
+		let came = fetch.place_of(&mut link, 1, whole, 1, part(1), 250, most);
+		assert_eq!((came, fetch.came, fetch.timed), (Came::More, 1, false));
+		assert_eq!((link.trip, link.heard, link.served), (Some(10), 250, 0));
+		assert_eq!(
+			fetch.place(&mut link, whole, 2, part(2), 300, most),
+			Came::More
+		);
+		assert_eq!((link.trip, link.served, fetch.first), (Some(32), 200, 300));
+		// All that was asked for has come, with more to ask for: the
+		// way bore it. And then all of it.
+		for index in [3, 4, 6, 7, 8, 9, 10] {
+			assert_eq!(
+				fetch.place(&mut link, whole, index, part(index.into()), 300, most),
+				Came::More
+			);
+		}
+		assert_eq!(link.window, WINDOW_FIRST);
+		assert_eq!(
+			fetch.place(&mut link, whole, 11, part(11), 300, most),
+			Came::Round
+		);
+		assert_eq!(link.window, 2 * WINDOW_FIRST);
+		assert!(!fetch.over(&link, 1 << 40));
+		assert_eq!(fetch.round(64, 300), [(12, 17)]);
+		for index in 12..28 {
+			assert_eq!(
+				fetch.place(&mut link, whole, index, part(index.into()), 300, most),
+				Came::More
+			);
+		}
+		assert_eq!(
+			fetch.place(&mut link, whole, 28, part(28), 300, most),
+			Came::All
+		);
+		assert_eq!(link.window, 2 * WINDOW_FIRST);
+		let all: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+		assert_eq!(all, bytes);
+		// No more runs than a message has: of parts that came every
+		// other one, the first sixteen that did not.
+		let long: Vec<u8> = vec![5; 40 * PART_LEN];
+		let whole_long = (check_of(&long), long.len() as u32);
+		let mut fetch = Fetch::new(peer, 9, 0);
+		fetch.round(64, 0);
+		for index in (0..40).step_by(2) {
+			fetch.place(&mut link, whole_long, index, vec![5; PART_LEN], 0, most);
+		}
+		let runs = fetch.round(64, 0);
+		let odd: Vec<Run> = (0..MAX_RUNS as u16).map(|at| (2 * at + 1, 1)).collect();
+		assert_eq!(runs, odd);
+		assert_eq!((fetch.asked_for(), fetch.full, fetch.top), (16, false, 31));
+		// A thing that is more than it may be is no thing.
+		let mut fetch = Fetch::new(peer, 9, 0);
+		fetch.round(64, 0);
+		assert_eq!(
+			fetch.place(&mut link, whole, 0, part(0), 0, whole.1 - 1),
+			Came::Nothing
+		);
+		assert!(fetch.whole.is_none());
+	}
+
+	#[test]
+	fn sync_link() {
+		// How much is asked for at once of a peer, by what came of
+		// what was asked.
+		let mut link = Link::default();
+		assert_eq!((link.window, link.limit), (WINDOW_FIRST, WINDOW_MOST));
+		// An asking that was not for as much as may be says nothing.
+		link.whole(false);
+		assert_eq!(link.window, 64);
+		// Twice as much after each that came whole: to the most.
+		let grown: Vec<u16> = (0..5).map(|_| (link.whole(true), link.window).1).collect();
+		assert_eq!(grown, [128, 256, 512, 512, 512]);
+		// A part or two lost in a hundred: the way bore it.
+		link.short(500, 512, true);
+		assert_eq!((link.window, link.limit), (512, WINDOW_MOST));
+		let mut small = Link::default();
+		small.short(62, 64, true);
+		assert_eq!(small.window, 128);
+		// One part alone, of however few.
+		small.short(9, 10, false);
+		small.short(9, 10, true);
+		assert_eq!((small.window, small.limit), (256, WINDOW_MOST));
+		// More lost: it bore what came, and from there what is asked
+		// for is raised by a little, not doubled.
+		link.short(300, 512, true);
+		assert_eq!((link.window, link.limit), (300, 300));
+		link.whole(true);
+		assert_eq!(link.window, 318);
+		link.short(315, 318, true);
+		assert_eq!(link.window, 337);
+		link.short(100, 337, true);
+		assert_eq!((link.window, link.limit), (100, 100));
+		// An asking for fewer than may be at once: what came of it is
+		// what the way bore, if it was for enough to tell by.
+		link.short(3, 9, false);
+		assert_eq!((link.window, link.limit), (100, 100));
+		link.short(60, 90, false);
+		assert_eq!((link.window, link.limit), (60, 60));
+		// Never fewer than the fewest: and from below what the way
+		// was seen to bear, twice as much again up to it.
+		link.short(1, 60, false);
+		assert_eq!((link.window, link.limit), (WINDOW_LEAST, WINDOW_LEAST));
+		link.limit = 100;
+		let grown: Vec<u16> = (0..6).map(|_| (link.whole(true), link.window).1).collect();
+		assert_eq!(grown, [16, 32, 64, 100, 106, 112]);
+		// The time to answer is evened out.
+		assert_eq!(link.trip, None);
+		link.timed(600);
+		link.timed(200);
+		assert_eq!(link.trip, Some(500));
+		// No more is asked for at once than comes in four seconds,
+		// at the rate that parts are seen to come at: which is told
+		// by an asking of enough parts, over some time.
+		let mut link = Link {
+			window: 512,
+			..Link::default()
+		};
+		assert_eq!(link.most(), 512);
+		link.flowed(7, 0, 1000);
+		link.flowed(100, 500, 500);
+		assert_eq!((link.rate, link.most()), (None, 512));
+		link.flowed(101, 0, 10_000);
+		assert_eq!((link.rate, link.most()), (Some(10), 40));
+		link.flowed(41, 0, 400);
+		assert_eq!((link.rate, link.most()), (Some(32), 128));
+		link.flowed(9, 0, 60_000);
+		link.rate = Some(1);
+		assert_eq!(link.most(), WINDOW_LEAST);
+		link.rate = Some(100_000);
+		assert_eq!(link.most(), 512);
+	}
+
+	/// A way to a peer, as a thing is fetched over it: how long an
+	/// asking takes there and back, which of the parts that are sent
+	/// are lost, by their number among all that are sent, and how
+	/// many parts of one asking it lets through.
+	struct Way {
+		trip: u64,
+		lost: fn(usize) -> bool,
+		burst: usize,
+	}
+
+	/// Fetches `bytes` over `way`, from a peer that `link` is what is
+	/// known of the way to: how many askings it took, how many parts
+	/// were sent, and how long it was.
+	fn fetched(bytes: &[u8], link: &mut Link, way: &Way) -> (usize, usize, u64) {
+		let peer = addr(0);
+		// (The hash of the whole is made once, as whoever serves a
+		// thing makes it once.)
+		let check = check_of(bytes);
+		let mut links = HashMap::from([(peer, *link)]);
+		let mut fetch = Fetch::new(peer, 1, 0);
+		let (mut now, mut askings, mut sent) = (0, 0, 0);
+		loop {
+			let runs = fetch.round(links[&peer].window, now);
+			askings += 1;
+			assert!(!runs.is_empty() && runs.len() <= MAX_RUNS && askings < 1000);
+			let asked = Message::GetParts {
+				echo: [0; 16],
+				id: [0; 32],
+				tag: 1,
+				runs: runs.clone(),
+			};
+			assert_eq!(Message::decode(&asked.encode()), Ok(asked));
+			let mut outcome = Outcome::default();
+			parts_of(&mut outcome, (peer, [0; 16]), (1, check), bytes, &runs);
+			now += way.trip;
+			let mut last = Came::Nothing;
+			for (at, (_, message)) in outcome.send.into_iter().enumerate() {
+				sent += 1;
+				let Message::Part {
+					check,
+					length,
+					index,
+					bytes,
+					..
+				} = message
+				else {
+					panic!("not a part");
+				};
+				if (way.lost)(sent) || at >= way.burst {
+					continue;
+				}
+				let link = links.get_mut(&peer).unwrap();
+				last = fetch.place(link, (check, length), index, bytes, now, u32::MAX);
+			}
+			match last {
+				Came::All => break,
+				Came::Round => continue,
+				_ => {}
+			}
+			// It is looked at every so often, until the asking is
+			// over: and what came of it is what the way bore.
+			while !fetch.over(&links[&peer], now) {
+				now += PACE;
+			}
+			let came = fetch.came;
+			let gone = Sync::fell_short(&mut links, &mut fetch, came);
+			assert!(!gone, "nothing came, too many times");
+		}
+		let all: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+		assert!(all == bytes);
+		*link = links[&peer];
+		(askings, sent, now)
+	}
+
+	#[test]
+	fn sync_window() {
+		// A full block, fetched over ways of several kinds.
+		let parts = 2400;
+		let bytes: Vec<u8> = (0..parts * PART_LEN - 100)
+			.map(|at| (at / 7) as u8)
+			.collect();
+		// A way that loses nothing: twice as much each time, to the
+		// most. And from the same peer again, the most from the first.
+		let clean = Way {
+			trip: 100,
+			lost: |_| false,
+			burst: usize::MAX,
+		};
+		let mut link = Link::default();
+		assert_eq!(fetched(&bytes, &mut link, &clean), (7, parts, 700));
+		assert_eq!((link.window, link.limit, link.trip), (512, 512, Some(100)));
+		assert_eq!(fetched(&bytes, &mut link, &clean), (5, parts, 500));
+
+		// By a satellite: six tenths of a second there and back, and
+		// one part in a hundred lost. What is asked for at once grows
+		// as if nothing were lost, only what was lost is sent again,
+		// and it is known for lost a moment after the last part of
+		// an asking has come.
+		let far = Way {
+			trip: 600,
+			lost: |sent| sent.is_multiple_of(100),
+			burst: usize::MAX,
+		};
+		let mut link = Link::default();
+		let (askings, sent, took) = fetched(&bytes, &mut link, &far);
+		println!(
+			"by a satellite: {} askings, {} parts sent, {} ms",
+			askings, sent, took
+		);
+		assert_eq!((askings, sent), (8, parts + 24));
+		assert_eq!((link.window, link.trip), (512, Some(600)));
+		assert!((4_800..6_500).contains(&took), "{}", took);
+		// As it was before this: sixteen parts to an asking, one
+		// asking at a time, and two seconds for each that lost a
+		// part. (For the measure of it.)
+		let before = (bytes.len().div_ceil(1024).div_ceil(16) as u64) * 600;
+		assert!(before > 15 * took, "{} against {}", before, took);
+		// And from that peer again.
+		let (askings, _, took) = fetched(&bytes, &mut link, &far);
+		assert!(askings <= 6 && took < 4_500, "{} in {}", askings, took);
+
+		// A way that lets a hundred parts through of each asking, and
+		// no more: what is asked for at once comes to that, and stays
+		// by it, with little sent for nothing.
+		let narrow = Way {
+			trip: 100,
+			lost: |_| false,
+			burst: 100,
+		};
+		let mut link = Link::default();
+		let (askings, sent, _) = fetched(&bytes, &mut link, &narrow);
+		println!(
+			"a hundred parts at once: {} askings, {} parts sent",
+			askings, sent
+		);
+		assert!((100..=106).contains(&link.window), "{:?}", link);
+		assert_eq!(link.limit, 100);
+		assert!(
+			askings <= 26 && sent <= parts + parts / 20,
+			"{} {}",
+			askings,
+			sent
+		);
+
+		// A way that loses one part in ten: it is asked for little
+		// at once, and all of the thing comes.
+		let poor = Way {
+			trip: 100,
+			lost: |sent| sent.is_multiple_of(10),
+			burst: usize::MAX,
+		};
+		let mut link = Link::default();
+		let (askings, sent, _) = fetched(&bytes[..300 * PART_LEN], &mut link, &poor);
+		println!(
+			"one in ten lost: {} askings, {} parts sent, {:?}",
+			askings, sent, link
+		);
+		assert!(
+			link.window < 64 && sent <= 300 + 300 / 8,
+			"{:?} {}",
+			link,
+			sent
+		);
+
+		// A thing of three parts says nothing of how much the way
+		// bears: nor does one that an asking for the most just holds.
+		let mut link = Link::default();
+		assert_eq!(
+			fetched(&bytes[..3 * PART_LEN], &mut link, &clean),
+			(1, 3, 100)
+		);
+		assert_eq!(link.window, WINDOW_FIRST);
+		assert_eq!(fetched(&bytes[..64 * PART_LEN], &mut link, &clean).0, 1);
+		assert_eq!(link.window, 2 * WINDOW_FIRST);
+	}
+
+	/// Two nodes, the first with fourteen blocks that the second has
+	/// too, and one more that it has not, of some thirty parts: its
+	/// id, and how many parts it is.
+	fn parted() -> (Net, Digest, usize) {
+		let mut net = Net::new(2);
+		for memo in 1..=14 {
+			net.grow(0, vec![reward(memo)]);
+		}
+		net.announce(0);
+		assert!(net.settle(3));
+		let spends = spending(&(0..14).collect::<Vec<u64>>());
+		let id = net.grow(0, vec![spends, reward(15)]);
+		let bytes = net.nodes[0].chain.block(&id).unwrap();
+		let parts = bytes.len().div_ceil(PART_LEN);
+		assert!((24..64).contains(&parts));
+		net.names.clear();
+		net.count = 0;
+		(net, id, parts)
+	}
+
+	/// The runs that the GET_PARTS messages on their way ask for.
+	fn asked_runs(net: &Net) -> Vec<Vec<Run>> {
+		let runs = |(_, _, message): &(usize, usize, Message)| match message {
+			Message::GetParts { runs, .. } => Some(runs.clone()),
+			_ => None,
+		};
+		net.sent.iter().filter_map(runs).collect()
+	}
+
+	#[test]
+	fn sync_asks_again() {
+		// A part that is lost on the way is asked for again, alone,
+		// a moment after the last part came: and not two seconds on.
+		let (mut net, id, parts) = parted();
+		// The messages: the header told of, the asking, and the
+		// parts. The tenth part is lost.
+		net.dropped = vec![2 + 10];
+		net.announce(0);
+		net.deliver();
+		assert_eq!(net.names[..3], ["TIP", "GET_PARTS", "PART"]);
+		assert_eq!(sent(&net, "PART"), parts);
+		let fetch = &net.nodes[1].sync.fetches[&id];
+		assert_eq!(
+			(fetch.left, fetch.came, fetch.asked_for()),
+			(1, parts - 1, parts)
+		);
+		net.pace(SETTLE - 1);
+		assert!(asked_runs(&net).is_empty());
+		net.pace(1);
+		assert_eq!(asked_runs(&net), [vec![(9, 1)]]);
+		net.deliver();
+		assert_eq!(net.nodes[1].chain.best(), id);
+		assert_eq!(
+			(sent(&net, "GET_PARTS"), sent(&net, "PART")),
+			(2, parts + 1)
+		);
+		// One part lost says nothing of what the way bears: nor does
+		// an asking that was not for as much as may be at once.
+		let link = net.nodes[1].sync.links[&addr(0)];
+		let known = (link.window, link.limit, link.trip);
+		assert_eq!(known, (WINDOW_FIRST, WINDOW_MOST, Some(0)));
+
+		// The last part lost: there is nothing to say that the peer
+		// has sent it, and it is asked for again when nothing has
+		// come for as long as the peer is given to answer in.
+		let (mut net, id, parts) = parted();
+		net.dropped = vec![2 + parts];
+		net.announce(0);
+		net.deliver();
+		net.pace(SETTLE);
+		assert!(asked_runs(&net).is_empty());
+		net.pace(WAIT_LEAST - SETTLE - 1);
+		assert!(asked_runs(&net).is_empty());
+		net.pace(1);
+		assert_eq!(asked_runs(&net), [vec![(parts as u16 - 1, 1)]]);
+		net.deliver();
+		assert_eq!(net.nodes[1].chain.best(), id);
+
+		// The asking itself lost: nothing comes, and it is asked
+		// again as anything is that a peer does not answer. Nothing
+		// is learnt of the way by that.
+		let (mut net, id, parts) = parted();
+		net.dropped = vec![2];
+		net.announce(0);
+		net.deliver();
+		assert_eq!(sent(&net, "PART"), 0);
+		net.pace(ASK_AGAIN - 1);
+		assert!(asked_runs(&net).is_empty());
+		net.pace(1);
+		assert_eq!(asked_runs(&net), [vec![(0, WINDOW_FIRST)]]);
+		assert_eq!(net.nodes[1].sync.fetches[&id].tries, 1);
+		let link = net.nodes[1].sync.links[&addr(0)];
+		assert_eq!(
+			(link.window, link.limit, link.trip),
+			(WINDOW_FIRST, WINDOW_MOST, Some(0))
+		);
+		net.deliver();
+		assert_eq!(net.nodes[1].chain.best(), id);
+		assert_eq!(sent(&net, "PART"), parts);
+		assert_eq!(net.nodes[1].sync.links[&addr(0)].window, WINDOW_FIRST);
+
+		// A peer of which little is asked at once, as one whose way
+		// lost much: a block of it takes more askings, each for twice
+		// as much, and what is known of the way is kept for the next.
+		let (mut net, id, parts) = parted();
+		let narrow = Link {
+			window: WINDOW_LEAST,
+			..Link::default()
+		};
+		net.nodes[1].sync.links.insert(addr(0), narrow);
+		net.announce(0);
+		net.deliver();
+		assert_eq!(net.nodes[1].chain.best(), id);
+		assert_eq!((sent(&net, "GET_PARTS"), sent(&net, "PART")), (3, parts));
+		assert_eq!(net.nodes[1].sync.links[&addr(0)].window, 4 * WINDOW_LEAST);
+		// And what is known of a peer that is one no longer is let go.
+		let node = &mut net.nodes[1];
+		node.sync.tick(&mut node.chain, &node.pool, &[], NOW + 1000);
+		assert!(node.sync.links.is_empty());
+	}
+
+	/// A way that is narrow: how many bits it carries in a second,
+	/// how long a datagram is on it each way, in milliseconds, how
+	/// many datagrams wait at its narrow place before more are let
+	/// fall, and which of those that are sent are lost besides.
+	struct Narrow {
+		rate: u64,
+		delay: u64,
+		queue: usize,
+		lost: fn(usize) -> bool,
+	}
+
+	/// What came of fetching over a narrow way.
+	#[derive(Debug)]
+	struct Crawl {
+		/// How long it took, in milliseconds: none, if it was not
+		/// done in the time that it was given.
+		took: Option<u64>,
+		/// How many parts were sent, and how many askings.
+		sent: usize,
+		askings: usize,
+		/// How many askings nothing had come of when they were given
+		/// up, and how many times a thing was let go for that.
+		silent: usize,
+		gone: usize,
+		link: Link,
+	}
+
+	/// Fetches `count` things of `bytes` each, `together` of them at
+	/// once, over `way`, from one peer: as a node does, looking at
+	/// what it asks for every hundredth of a second, for `most`
+	/// milliseconds at the most. The datagrams go through the way's
+	/// narrow place one behind another, each taking as long as its
+	/// bits take at the way's rate.
+	fn crawled(bytes: &[u8], count: usize, together: usize, way: &Narrow, most: u64) -> Crawl {
+		let peer = addr(0);
+		let check = check_of(bytes);
+		let mut links: HashMap<SocketAddr, Link> = HashMap::new();
+		let mut fetches: Vec<Option<Fetch>> = Vec::new();
+		let (mut begun, mut done) = (0, 0);
+		// Askings on their way to the peer, and parts on their way
+		// back: each with when it comes, in microseconds.
+		let mut asked: VecDeque<(u64, u64, Vec<Run>)> = VecDeque::new();
+		let mut coming: VecDeque<(u64, usize, Message)> = VecDeque::new();
+		// When each datagram that waits at the narrow place leaves it.
+		let mut leaving: VecDeque<u64> = VecDeque::new();
+		let mut crawl = Crawl {
+			took: None,
+			sent: 0,
+			askings: 0,
+			silent: 0,
+			gone: 0,
+			link: Link::default(),
+		};
+		let delay = way.delay * 1000;
+		let mut now = 0u64;
+		while now <= most {
+			let micros = now * 1000;
+			// As many are asked for together as may be.
+			while begun < count && fetches.iter().flatten().count() < together {
+				fetches.push(Some(Fetch::new(peer, fetches.len() as u64 + 1, now)));
+				begun += 1;
+			}
+			let sharing = fetches.iter().flatten().count().max(1) as u16;
+			let window = |links: &HashMap<SocketAddr, Link>| {
+				let window = links.get(&peer).map_or(WINDOW_FIRST, Link::most);
+				(window / sharing).max(WINDOW_LEAST)
+			};
+			// What is to be asked for now: of the things just begun,
+			// and of those whose asking is over.
+			let mut asking = Vec::new();
+			for (at, fetch) in fetches.iter_mut().enumerate() {
+				let Some(held) = fetch else {
+					continue;
+				};
+				let link = links.get(&peer).copied().unwrap_or_default();
+				if held.awaited.is_empty() && held.left == 0 && held.whole.is_none() {
+					asking.push(at);
+				} else if held.over(&link, now) {
+					let came = held.came;
+					crawl.silent += usize::from(came == 0);
+					match Sync::fell_short(&mut links, held, came) {
+						// Let go: and asked for anew, as of a peer that
+						// is the only one.
+						true => {
+							crawl.gone += 1;
+							*fetch = Some(Fetch::new(
+								peer,
+								1000 + crawl.gone as u64 * 1000 + at as u64,
+								now,
+							));
+							asking.push(at);
+						}
+						false => asking.push(at),
+					}
+				}
+			}
+			// The parts that have come.
+			while coming.front().is_some_and(|(at, ..)| *at <= micros) {
+				let (_, of, message) = coming.pop_front().expect("one that is there");
+				let Message::Part {
+					tag,
+					check,
+					length,
+					index,
+					bytes,
+					..
+				} = message
+				else {
+					panic!("not a part");
+				};
+				let Some(fetch) = fetches[of].as_mut().filter(|fetch| fetch.is_tagged(tag)) else {
+					continue;
+				};
+				let link = links.entry(peer).or_default();
+				let whole = (check, length);
+				let came = fetch.place_of(link, tag as u16, whole, index, bytes, now, u32::MAX);
+				match came {
+					Came::Round => asking.push(of),
+					Came::All => {
+						fetches[of] = None;
+						done += 1;
+					}
+					_ => {}
+				}
+			}
+			if done == count {
+				crawl.took = Some(now);
+				break;
+			}
+			asking.sort();
+			asking.dedup();
+			for at in asking {
+				let share = window(&links);
+				if let Some(fetch) = fetches[at].as_mut() {
+					let runs = fetch.round(share, now);
+					asked.push_back((micros + delay, fetch.tagged(), runs));
+					crawl.askings += 1;
+				}
+			}
+			// The peer: what it is asked for, it sends, all at once.
+			while asked.front().is_some_and(|(at, ..)| *at <= micros) {
+				let (came, tag, runs) = asked.pop_front().expect("one that is there");
+				let of = |fetch: &Option<Fetch>| {
+					fetch.as_ref().is_some_and(|fetch| fetch.is_tagged(tag))
+				};
+				let Some(of) = fetches.iter().position(of) else {
+					continue;
+				};
+				let mut outcome = Outcome::default();
+				parts_of(&mut outcome, (peer, [0; 16]), (tag, check), bytes, &runs);
+				for (_, message) in outcome.send {
+					crawl.sent += 1;
+					while leaving.front().is_some_and(|left| *left <= came) {
+						leaving.pop_front();
+					}
+					if (way.lost)(crawl.sent) || leaving.len() >= way.queue {
+						continue;
+					}
+					let bits = message.encode().len() as u64 * 8;
+					let free = leaving.back().copied().unwrap_or(0).max(came);
+					let leaves = free + bits * 1_000_000 / way.rate;
+					leaving.push_back(leaves);
+					coming.push_back((leaves + delay, of, message));
+				}
+			}
+			now += PACE;
+		}
+		crawl.link = links.get(&peer).copied().unwrap_or_default();
+		crawl
+	}
+
+	#[test]
+	fn sync_narrow_ways() {
+		// Blocks fetched over ways that are slow: one by one, as a
+		// node does that keeps up with the chain, and four at once,
+		// as one does that is behind it. All of them come, in little
+		// more than the time that their bytes take at the way's rate:
+		// nothing is asked for again that was only waiting its turn,
+		// and nothing is let go. (What came of each is printed, with
+		// --nocapture.)
+		let small: Vec<u8> = vec![7; 365 * PART_LEN];
+		let full: Vec<u8> = vec![7; 2100 * PART_LEN];
+		let none: fn(usize) -> bool = |_| false;
+		let some: fn(usize) -> bool = |sent| sent.is_multiple_of(100);
+		let way = |rate: u64, delay: u64, queue: usize, lost: fn(usize) -> bool| Narrow {
+			rate,
+			delay,
+			queue,
+			lost,
+		};
+		let ways = [
+			(
+				"satellite: 2 Mbit/s, 600 ms, 1% lost",
+				way(2_000_000, 300, 1000, some),
+				true,
+			),
+			("3G: 1 Mbit/s, 200 ms", way(1_000_000, 100, 300, none), true),
+			(
+				"EDGE: 200 kbit/s, 500 ms, 1% lost",
+				way(200_000, 250, 300, some),
+				true,
+			),
+			(
+				"EDGE, and no more than 30 wait",
+				way(200_000, 250, 30, none),
+				true,
+			),
+			("64 kbit/s, 100 ms", way(64_000, 50, 300, none), true),
+			(
+				"GPRS: 40 kbit/s, 800 ms, 1% lost",
+				way(40_000, 400, 100, some),
+				false,
+			),
+			("9.6 kbit/s, 1 s", way(9_600, 500, 50, none), false),
+		];
+		for (name, way, all) in &ways {
+			let cases = [
+				("a block of 410 KiB", &small, 1, 1),
+				("a full block", &full, 1, 1),
+				("8 blocks of 410 KiB, 4 at once", &small, 8, 4),
+			];
+			// (The slowest ways are tried with the one block: the
+			// others are hours of them.)
+			let tried = if *all { &cases[..] } else { &cases[..1] };
+			for (what, bytes, count, together) in tried {
+				let parts = count * bytes.len() / PART_LEN;
+				let ideal = (parts as u64 * 1196 * 8 * 1000) / way.rate;
+				let crawl = crawled(bytes, *count, *together, way, 2 * ideal + 60_000);
+				let took = crawl
+					.took
+					.unwrap_or_else(|| panic!("{}, {}: never", name, what));
+				println!(
+					"{:38} {:32} at best {:>6.1} s, took {:>6.1} s: {:>4}/{:<4} parts sent, {:>3} askings, \
+					{} at once at the end",
+					name,
+					what,
+					ideal as f64 / 1000.0,
+					took as f64 / 1000.0,
+					crawl.sent,
+					parts,
+					crawl.askings,
+					crawl.link.most()
+				);
+				// Within twice what the way allows at best, and a few
+				// journeys: no more than an eighth sent for nothing, or
+				// a quarter on a way of a part a second, which the
+				// first asking is far too much for.
+				let spare = if way.rate < 20_000 {
+					parts / 4
+				} else {
+					parts / 8
+				};
+				assert!(
+					took <= 2 * ideal + 10 * 2 * way.delay,
+					"{} {}: {:?}",
+					name,
+					what,
+					crawl
+				);
+				assert!(
+					crawl.sent <= parts + spare,
+					"{} {}: {:?}",
+					name,
+					what,
+					crawl
+				);
+				assert!(
+					crawl.gone == 0 && crawl.silent <= 4,
+					"{} {}: {:?}",
+					name,
+					what,
+					crawl
+				);
+				// And what is behind is fetched as fast as the way
+				// carries it: within a twentieth.
+				if *together > 1 {
+					assert!(
+						took <= ideal + ideal / 20 + 2000,
+						"{} {}: {:?}",
+						name,
+						what,
+						crawl
+					);
+				}
+			}
+		}
+	}
+
+	#[test]
+	fn sync_proofs_apart() {
+		// Where the proofs of blocks are checked apart from the chain,
+		// a block whose parts have all come waits for that: it is
+		// kept, and the chain goes on by it, when its proof is found
+		// to hold.
+		let mut net = Net::new(2);
+		let stated: Vec<Arc<Stated>> = (0..2).map(|_| Arc::new(Stated::default())).collect();
+		for (node, stated) in net.nodes.iter_mut().zip(&stated) {
+			node.chain = Chain::new(network()).proven_by(stated.clone());
+			node.chain.defer_proofs();
+		}
+		// The first makes blocks, each with the proof that holds.
+		let mut ids = Vec::new();
+		for memo in 1..=6 {
+			let chain = &mut net.nodes[0].chain;
+			let block = mined(chain, vec![reward(memo)]);
+			let id = chain.take_header(&block.header, NOW / 1000).unwrap();
+			let proof = block.header.statement.to_vec();
+			assert_eq!(chain.take_block(&id, block.body, proof.clone()), Ok(false));
+			assert_eq!(chain.verified(&id, &proof, true), Ok(true));
+			chain.changes();
+			ids.push(id);
+		}
+		net.announce(0);
+		assert!(net.settle(3));
+		let ours = &net.nodes[1];
+		assert_eq!((ours.chain.height(), ours.chain.best()), (6, ids[5]));
+		// Each was checked once, apart: the chain checked none.
+		let counts = |stated: &Stated| {
+			let count = |count: &std::sync::atomic::AtomicUsize| {
+				count.load(std::sync::atomic::Ordering::Relaxed)
+			};
+			(count(&stated.apart), count(&stated.checks))
+		};
+		assert_eq!(counts(&stated[1]), (6, 0));
+		// And each is kept, as it came, in the order of the chain.
+		let kept = |node: &Node| -> Vec<Digest> {
+			let body = |keep: &Keep| match keep {
+				Keep::Body(id, _) => Some(*id),
+				_ => None,
+			};
+			node.kept.iter().filter_map(body).collect()
+		};
+		let mut bodies = kept(ours);
+		bodies.sort_by_key(|id| ours.chain.header(id).unwrap().height);
+		assert_eq!(bodies, ids);
+		let block = net.nodes[0].chain.block(&ids[2]).unwrap();
+		assert!(ours.kept.contains(&Keep::Body(ids[2], block)));
+
+		// A peer whose blocks have proofs that do not hold: none of
+		// them is kept, the chain goes nowhere, and they are asked
+		// for again until they are spurned.
+		let mut net = Net::new(2);
+		let stated = Arc::new(Stated::default());
+		net.nodes[1].chain = Chain::new(network()).proven_by(stated.clone());
+		net.nodes[1].chain.defer_proofs();
+		for memo in 1..=2 {
+			net.grow(0, vec![reward(memo)]);
+		}
+		net.announce(0);
+		assert!(!net.settle(3));
+		let ours = &net.nodes[1];
+		assert_eq!(ours.chain.height(), 0);
+		assert!(kept(ours).is_empty());
+		let spurned = ours.sync.spurned.len();
+		assert!(counts(&stated).0 >= 2, "{:?}", counts(&stated));
+		assert!(
+			ours.sync.failed.len() + spurned > 0,
+			"{:?} {}",
+			ours.sync.failed,
+			spurned
+		);
+	}
+
+	#[test]
+	fn sync_headers_early() {
+		// The messages of one answer are each taken by a thread of
+		// its own, and those of headers whose work is done first are
+		// taken first: headers that come before their turn are kept
+		// for it, and not asked for again.
+		let mut net = Net::new(2);
+		let ids: Vec<Digest> = (1..=10)
+			.map(|memo| net.grow(0, vec![reward(memo)]))
+			.collect();
+		let headers: Vec<Header> = (ids.iter())
+			.map(|id| *net.nodes[0].chain.header(id).unwrap())
+			.collect();
+		// Told of the last: the node asks for the headers from the
+		// first.
+		let tip = Message::Tip {
+			echo: [0; 16],
+			header: headers[9],
+		};
+		let asked = answered(&mut net, 1, 0, tip);
+		assert!(matches!(asked[..], [Message::GetHeaders { from: 1, .. }]));
+		let sync = &net.nodes[1].sync;
+		assert!(sync.expects(&addr(0), 1) && sync.expects(&addr(0), 9));
+		assert!(!sync.expects(&addr(0), 65) && !sync.expects(&addr(2), 1));
+		// They come the last first.
+		let answer = |first: u32, of: &[Header]| Message::Headers {
+			echo: [0; 16],
+			from: first,
+			headers: of.to_vec(),
+		};
+		assert!(answered(&mut net, 1, 0, answer(9, &headers[8..])).is_empty());
+		assert!(answered(&mut net, 1, 0, answer(5, &headers[4..8])).is_empty());
+		assert!(net.nodes[1].chain.header(&ids[4]).is_none());
+		assert_eq!(net.nodes[1].sync.seeks[&addr(0)].early.len(), 2);
+		// What was not asked for, or is past what was, is not kept.
+		assert!(answered(&mut net, 1, 0, answer(70, &headers[4..8])).is_empty());
+		assert!(answered(&mut net, 1, 2, answer(5, &headers[4..8])).is_empty());
+		assert_eq!(net.nodes[1].sync.seeks[&addr(0)].early.len(), 2);
+		// The first comes: all ten are taken, in their order, and
+		// the blocks are asked for.
+		let asked = answered(&mut net, 1, 0, answer(1, &headers[..4]));
+		assert!(ids.iter().all(|id| net.nodes[1].chain.header(id).is_some()));
+		assert!(!net.nodes[1].sync.seeks.contains_key(&addr(0)));
+		assert!(
+			asked
+				.iter()
+				.all(|message| matches!(message, Message::GetParts { .. }))
+		);
+		assert_eq!(asked.len(), FETCHES);
+		// And no headers are asked for a second time.
+		net.now += ASK_AGAIN;
+		net.wake(1);
+		assert_eq!(sent(&net, "GET_HEADERS"), 0);
 	}
 }

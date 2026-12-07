@@ -27,19 +27,23 @@
 //!
 //!   GET_PARTS (10)    PART (11)
 //!   6  echo    16     6  echo    16
-//!  22  id      32    22  id      32
-//!  54  from     2    54  hash    32
-//!  56  count    1    86  length   4
-//!                    90  index    2
-//!                    92  bytes, 1,024 or what is left
+//!  22  id      32    22  tag      8
+//!  54  tag      8    30  check    8
+//!  62  count    1    38  length   4
+//!  63  runs     4    42  index    2
+//!      each          44  bytes, 1,152 or what is left
 //!
 //!   HAVE (12)         GET_STATE (13)
 //!   6  echo    16     6  echo    16
 //!  22  count    1    22  block   32
 //!  23  ids     32    54  piece    4
-//!      each          58  from     2
-//!                    60  count    1
+//!      each          58  tag      8
+//!                    66  count    1
+//!                    67  runs     4 each
 //! ```
+//!
+//! A run is a part's number and how many parts from it on, each in
+//! two bytes.
 //!
 //! An address is the sixteen bytes of an IPv6 address, which an IPv4 one
 //! is mapped into, and then the port.
@@ -84,11 +88,18 @@
 //! A HEADERS with none says that there are none from there.
 //!
 //! A block's transactions are more than a datagram holds, and come in
-//! parts of 1,024 bytes, the last being what is left. GET_PARTS asks
-//! for parts of those of the block of the header `id`, from the part
-//! `from` on, as many as `count`, which is no more than sixteen. Each
-//! PART says which part it is, how many bytes there are in all (a
-//! block is its body and its proof, [`crate::body::pack`]), and the
+//! parts of 1,152 bytes, the last being what is left: so that a PART
+//! is under 1,200 bytes. GET_PARTS asks for parts of those of the
+//! block of the header `id`: some runs of them, no more than sixteen
+//! runs and no more than 512 parts in all, so that whoever asks may
+//! ask for much at once where the way between the two bears it, and
+//! for just the parts that did not come where some did not
+//! ([`crate::sync`] has how much is asked for). It gives what it asks
+//! for a tag, a number of its own, and each PART that answers has
+//! that tag: so a PART need not say again, each time, the thirty-two
+//! bytes of what it is a part of. Each PART says which part it is,
+//! how many bytes there are in all (a block is its body and its
+//! proof, [`crate::body::pack`]), and the first eight bytes of the
 //! hash of them all: so that the parts are known for parts of one
 //! thing, and the whole for whole. A header itself is as it is hashed,
 //! its numbers the least byte first ([`crate::header`]).
@@ -103,8 +114,8 @@
 //! block of the header `block` ([`crate::sync`] has what the pieces
 //! are): the piece of the number `piece`, or with `ROOTS` for that,
 //! the roots that every piece is held to. A piece comes as anything
-//! does that is more than a datagram: in PARTs, from the part `from`
-//! on, as many as `count`, under the id that the piece is known by.
+//! does that is more than a datagram: in PARTs, of the runs that are
+//! asked for, with the tag that the asking gave.
 
 use crate::hash::Digest;
 use crate::header::{self, Header};
@@ -124,9 +135,20 @@ pub const MAX_PEERS: usize = 64;
 pub const MAX_HEADERS: usize = 4;
 pub const MAX_ASKED_HEADERS: u8 = 64;
 /// How many bytes a part of a block's transactions is, but the last:
-/// and the most parts that one GET_PARTS asks for.
-pub const PART_LEN: usize = 1024;
-pub const MAX_ASKED_PARTS: u8 = 16;
+/// what leaves a PART under 1,200 bytes. And the most parts that one
+/// GET_PARTS asks for, in how many runs at the most.
+pub const PART_LEN: usize = 1152;
+pub const MAX_ASKED_PARTS: u16 = 512;
+pub const MAX_RUNS: usize = 16;
+/// How many bytes of the hash of a whole thing each of its parts
+/// has: enough to know the parts of one thing from another's.
+pub const CHECK_LEN: usize = 8;
+
+/// The first bytes of a hash, as a part has them.
+pub type Check = [u8; CHECK_LEN];
+
+/// Some parts, one after another: the first's number, and how many.
+pub type Run = (u16, u16);
 /// The most bytes that a thing that comes in parts may be: as many
 /// as there are numbers for its parts. What a thing of each kind may
 /// be is for whoever asked for it to hold it to.
@@ -136,6 +158,44 @@ pub const MOST_LENGTH: u32 = 1 << 26;
 pub const ROOTS: u32 = u32::MAX;
 /// The most ids in one HAVE message.
 pub const MAX_HAVE: usize = 32;
+
+/// Puts `runs` after `bytes`, as a message has them: how many there
+/// are, and each as its first part's number and how many parts. No
+/// more of them than a message may have.
+fn put_runs(bytes: &mut Vec<u8>, runs: &[Run]) {
+	let runs = &runs[..runs.len().min(MAX_RUNS)];
+	bytes.push(runs.len() as u8);
+	for (from, count) in runs {
+		bytes.extend_from_slice(&from.to_be_bytes());
+		bytes.extend_from_slice(&count.to_be_bytes());
+	}
+}
+
+/// The eight bytes of `body` from `at` on, if they are there.
+fn eight(body: &[u8], at: usize) -> Option<[u8; 8]> {
+	body.get(at..at + 8)?.try_into().ok()
+}
+
+/// The runs that `body` has from `at` on, which is all that it has
+/// from there: one at the least and no more than a message may have,
+/// each of a part at the least, of no more parts in all than may be
+/// asked for at once, and none that goes past the last number that a
+/// part may have.
+fn runs(body: &[u8], at: usize) -> Result<Vec<Run>, Invalid> {
+	let count = usize::from(*body.get(at).ok_or(Invalid::Length)?);
+	if count == 0 || count > MAX_RUNS || body.len() != at + 1 + 4 * count {
+		return Err(Invalid::Length);
+	}
+	let two = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
+	let run = |run: usize| (two(at + 1 + 4 * run), two(at + 3 + 4 * run));
+	let runs: Vec<Run> = (0..count).map(run).collect();
+	let asked: u32 = runs.iter().map(|(_, count)| u32::from(*count)).sum();
+	let within = |(from, count): &Run| *count > 0 && from.checked_add(*count - 1).is_some();
+	match runs.iter().all(within) && asked <= u32::from(MAX_ASKED_PARTS) {
+		true => Ok(runs),
+		false => Err(Invalid::Length),
+	}
+}
 
 /// How many parts there are of `length` bytes.
 pub fn parts(length: u32) -> u32 {
@@ -223,13 +283,13 @@ pub enum Message {
 	GetParts {
 		echo: Cookie,
 		id: Digest,
-		from: u16,
-		count: u8,
+		tag: u64,
+		runs: Vec<Run>,
 	},
 	Part {
 		echo: Cookie,
-		id: Digest,
-		hash: Digest,
+		tag: u64,
+		check: Check,
 		length: u32,
 		index: u16,
 		bytes: Vec<u8>,
@@ -242,8 +302,8 @@ pub enum Message {
 		echo: Cookie,
 		block: Digest,
 		piece: u32,
-		from: u16,
-		count: u8,
+		tag: u64,
+		runs: Vec<Run>,
 	},
 }
 
@@ -409,28 +469,28 @@ impl Message {
 			Message::GetParts {
 				echo,
 				id,
-				from,
-				count,
+				tag,
+				runs,
 			} => {
 				bytes.push(GET_PARTS);
 				bytes.extend_from_slice(echo);
 				bytes.extend_from_slice(id);
-				bytes.extend_from_slice(&from.to_be_bytes());
-				bytes.push(*count);
+				bytes.extend_from_slice(&tag.to_be_bytes());
+				put_runs(&mut bytes, runs);
 			}
 			Message::Part {
 				echo,
-				id,
-				hash,
+				tag,
+				check,
 				length,
 				index,
 				bytes: part,
 			} => {
-				bytes.reserve(ID_LEN * 2 + 6 + part.len());
+				bytes.reserve(8 + CHECK_LEN + 6 + part.len());
 				bytes.push(PART);
 				bytes.extend_from_slice(echo);
-				bytes.extend_from_slice(id);
-				bytes.extend_from_slice(hash);
+				bytes.extend_from_slice(&tag.to_be_bytes());
+				bytes.extend_from_slice(check);
 				bytes.extend_from_slice(&length.to_be_bytes());
 				bytes.extend_from_slice(&index.to_be_bytes());
 				bytes.extend_from_slice(part);
@@ -449,15 +509,15 @@ impl Message {
 				echo,
 				block,
 				piece,
-				from,
-				count,
+				tag,
+				runs,
 			} => {
 				bytes.push(GET_STATE);
 				bytes.extend_from_slice(echo);
 				bytes.extend_from_slice(block);
 				bytes.extend_from_slice(&piece.to_be_bytes());
-				bytes.extend_from_slice(&from.to_be_bytes());
-				bytes.push(*count);
+				bytes.extend_from_slice(&tag.to_be_bytes());
+				put_runs(&mut bytes, runs);
 			}
 		}
 		bytes
@@ -577,54 +637,47 @@ impl Message {
 				})
 			}
 			GET_PARTS => {
-				sized(COOKIE_LEN + ID_LEN + 3)?;
-				let count = body[COOKIE_LEN + ID_LEN + 2];
-				if count == 0 || count > MAX_ASKED_PARTS {
-					return Err(Invalid::Length);
-				}
-				let from = COOKIE_LEN + ID_LEN;
+				let at = COOKIE_LEN + ID_LEN;
+				let tag = eight(body, at).ok_or(Invalid::Length)?;
 				Ok(Message::GetParts {
 					echo: cookie(0),
 					id: id(COOKIE_LEN),
-					from: u16::from_be_bytes([body[from], body[from + 1]]),
-					count,
+					tag: u64::from_be_bytes(tag),
+					runs: runs(body, at + 8)?,
 				})
 			}
 			PART => {
 				// What is before the bytes of the part: and the part is
 				// as long as its place among so many bytes says.
-				let before = COOKIE_LEN + 2 * ID_LEN + 6;
+				let before = COOKIE_LEN + 8 + CHECK_LEN + 6;
 				if body.len() <= before {
 					return Err(Invalid::Length);
 				}
-				let length = number(COOKIE_LEN + 2 * ID_LEN);
+				let length = number(COOKIE_LEN + 8 + CHECK_LEN);
 				let index = u16::from_be_bytes([body[before - 2], body[before - 1]]);
 				if length > MOST_LENGTH {
 					return Err(Invalid::Length);
 				}
 				sized(before + part_len(length, index))?;
+				let tag = eight(body, COOKIE_LEN).ok_or(Invalid::Length)?;
 				Ok(Message::Part {
 					echo: cookie(0),
-					id: id(COOKIE_LEN),
-					hash: id(COOKIE_LEN + ID_LEN),
+					tag: u64::from_be_bytes(tag),
+					check: eight(body, COOKIE_LEN + 8).ok_or(Invalid::Length)?,
 					length,
 					index,
 					bytes: body[before..].to_vec(),
 				})
 			}
 			GET_STATE => {
-				sized(COOKIE_LEN + ID_LEN + 7)?;
 				let at = COOKIE_LEN + ID_LEN;
-				let count = body[at + 6];
-				if count == 0 || count > MAX_ASKED_PARTS {
-					return Err(Invalid::Length);
-				}
+				let tag = eight(body, at + 4).ok_or(Invalid::Length)?;
 				Ok(Message::GetState {
 					echo: cookie(0),
 					block: id(COOKIE_LEN),
 					piece: u32::from_be_bytes([body[at], body[at + 1], body[at + 2], body[at + 3]]),
-					from: u16::from_be_bytes([body[at + 4], body[at + 5]]),
-					count,
+					tag: u64::from_be_bytes(tag),
+					runs: runs(body, at + 12)?,
 				})
 			}
 			HAVE => {
@@ -648,8 +701,8 @@ impl Message {
 mod test {
 	use crate::header::Header;
 	use crate::message::{
-		ADDR_LEN, Invalid, MAX_PEERS, Message, canonical, decode_addr, encode_addr, part_len,
-		parts as parts_of,
+		ADDR_LEN, Invalid, MAX_PEERS, Message, PART_LEN, canonical, decode_addr, encode_addr,
+		part_len, parts as parts_of,
 	};
 	use std::net::SocketAddr;
 
@@ -711,24 +764,24 @@ mod test {
 			Message::GetParts {
 				echo: [19; 16],
 				id: [20; 32],
-				from: 0x0102,
-				count: 16,
+				tag: 0x0102_0304_0506_0708,
+				runs: vec![(0x0102, 16), (0x0304, 496)],
 			},
 			Message::Part {
 				echo: [21; 16],
-				id: [22; 32],
-				hash: [23; 32],
+				tag: 22,
+				check: [23; 8],
 				length: 3000,
 				index: 2,
-				bytes: vec![24; 3000 - 2048],
+				bytes: vec![24; 3000 - 2304],
 			},
 			Message::Part {
 				echo: [25; 16],
-				id: [26; 32],
-				hash: [27; 32],
+				tag: u64::MAX,
+				check: [27; 8],
 				length: 3000,
 				index: 0,
-				bytes: vec![28; 1024],
+				bytes: vec![28; 1152],
 			},
 			Message::Have {
 				echo: [29; 16],
@@ -738,8 +791,8 @@ mod test {
 				echo: [32; 16],
 				block: [33; 32],
 				piece: 0x0102_0304,
-				from: 0x0506,
-				count: 16,
+				tag: 7,
+				runs: vec![(0x0506, 512)],
 			},
 		]
 	}
@@ -767,12 +820,15 @@ mod test {
 		assert_eq!(headers[22..27], [1, 2, 3, 4, 4]);
 		assert_eq!(headers[27 + 236..][..236], header(3).to_bytes());
 		let parts = messages[11].encode();
-		assert_eq!((parts.len(), parts[5]), (57, 10));
-		assert_eq!(parts[54..], [1, 2, 16]);
+		assert_eq!((parts.len(), parts[5]), (63 + 8, 10));
+		assert_eq!(parts[54..62], [1, 2, 3, 4, 5, 6, 7, 8]);
+		assert_eq!(parts[62..], [2, 1, 2, 0, 16, 3, 4, 1, 240]);
 		let part = messages[13].encode();
-		assert_eq!((part.len(), part[5]), (92 + 1024, 11));
+		assert_eq!((part.len(), part[5]), (44 + 1152, 11));
 		assert!(part.len() < 1200);
-		assert_eq!(part[86..92], [0, 0, 0x0b, 0xb8, 0, 0]);
+		assert_eq!(part[22..30], [255; 8]);
+		assert_eq!(part[30..38], [27; 8]);
+		assert_eq!(part[38..44], [0, 0, 0x0b, 0xb8, 0, 0]);
 		let names: Vec<&str> = messages[7..14].iter().map(Message::name).collect();
 		assert_eq!(
 			names,
@@ -809,19 +865,21 @@ mod test {
 		let state = messages[15].encode();
 		assert_eq!(
 			(state.len(), state[5], messages[15].name()),
-			(61, 13, "GET_STATE")
+			(71, 13, "GET_STATE")
 		);
 		assert_eq!(
 			(&state[6..22], &state[22..54]),
 			(&[32; 16][..], &[33; 32][..])
 		);
-		assert_eq!(state[54..], [1, 2, 3, 4, 5, 6, 16]);
+		assert_eq!(state[54..58], [1, 2, 3, 4]);
+		assert_eq!(state[58..66], [0, 0, 0, 0, 0, 0, 0, 7]);
+		assert_eq!(state[66..], [1, 5, 6, 2, 0]);
 		let mut none = state.clone();
-		none[60] = 0;
+		none[66] = 0;
 		assert_eq!(Message::decode(&none), Err(Invalid::Length));
-		none[60] = 17;
+		none[66] = 17;
 		assert_eq!(Message::decode(&none), Err(Invalid::Length));
-		assert_eq!(Message::decode(&state[..60]), Err(Invalid::Length));
+		assert_eq!(Message::decode(&state[..70]), Err(Invalid::Length));
 		let full = Message::Have {
 			echo: [0; 16],
 			ids: vec![[1; 32]; 40],
@@ -838,14 +896,14 @@ mod test {
 		// How many parts there are of so many bytes, and how long each
 		// is.
 		assert_eq!(
-			(parts_of(0), parts_of(1), parts_of(1024), parts_of(1025)),
+			(parts_of(0), parts_of(1), parts_of(1152), parts_of(1153)),
 			(0, 1, 1, 2)
 		);
 		assert_eq!(
 			(part_len(3000, 0), part_len(3000, 2), part_len(3000, 3)),
-			(1024, 952, 0)
+			(1152, 696, 0)
 		);
-		assert_eq!(part_len(u32::MAX, u16::MAX), 1024);
+		assert_eq!(part_len(u32::MAX, u16::MAX), 1152);
 	}
 
 	#[test]
@@ -860,10 +918,39 @@ mod test {
 		for count in [0, 65, 255] {
 			assert_eq!(with(&messages[8], 26, count), Err(Invalid::Length));
 		}
-		for count in [0, 17] {
-			assert_eq!(with(&messages[11], 56, count), Err(Invalid::Length));
+		assert!(with(&messages[8], 26, 1).is_ok());
+		// Runs: none, more than there are or than a message may have,
+		// one of no parts, more parts in all than may be asked for,
+		// and one that goes past the last number of a part.
+		let asked = |runs: Vec<(u16, u16)>| {
+			let message = Message::GetParts {
+				echo: [0; 16],
+				id: [1; 32],
+				tag: 2,
+				runs,
+			};
+			Message::decode(&message.encode()).map(|_| ())
+		};
+		assert_eq!(asked(vec![(0, 512)]), Ok(()));
+		assert_eq!(asked(vec![(7, 1); 16]), Ok(()));
+		assert_eq!(asked(vec![(65_535, 1), (65_024, 511)]), Ok(()));
+		assert_eq!(asked(vec![]), Err(Invalid::Length));
+		assert_eq!(asked(vec![(0, 0)]), Err(Invalid::Length));
+		assert_eq!(asked(vec![(0, 513)]), Err(Invalid::Length));
+		assert_eq!(asked(vec![(0, 512), (600, 1)]), Err(Invalid::Length));
+		assert_eq!(asked(vec![(65_535, 2)]), Err(Invalid::Length));
+		for count in [0, 1, 3, 17] {
+			assert_eq!(with(&messages[11], 62, count), Err(Invalid::Length));
+			assert_eq!(with(&messages[15], 66, 0), Err(Invalid::Length));
 		}
-		assert!(with(&messages[8], 26, 1).is_ok() && with(&messages[11], 56, 1).is_ok());
+		// (No more runs are written than a message may have.)
+		let many = Message::GetParts {
+			echo: [0; 16],
+			id: [1; 32],
+			tag: 2,
+			runs: vec![(7, 1); 17],
+		};
+		assert_eq!(many.encode().len(), 63 + 4 * 16);
 		// No ids, more than a message has, or other than it says.
 		for count in [0, 1, 3, 33] {
 			assert_eq!(with(&messages[14], 22, count), Err(Invalid::Length));
@@ -876,8 +963,8 @@ mod test {
 		let part = |length: u32, index: u16, len: usize| {
 			let part = Message::Part {
 				echo: [0; 16],
-				id: [1; 32],
-				hash: [2; 32],
+				tag: 1,
+				check: [2; 8],
 				length,
 				index,
 				bytes: vec![3; len],
@@ -885,15 +972,26 @@ mod test {
 			Message::decode(&part.encode()).map(|_| ())
 		};
 		assert_eq!(part(1, 0, 1), Ok(()));
-		assert_eq!(part(2_000_000, 1953, 128), Ok(()));
+		assert_eq!(part(2_000_000, 1736, 128), Ok(()));
 		assert_eq!(part(0, 0, 0), Err(Invalid::Length));
 		assert_eq!(part(5, 0, 0), Err(Invalid::Length));
 		assert_eq!(part(5, 0, 6), Err(Invalid::Length));
 		assert_eq!(part(5, 1, 1), Err(Invalid::Length));
-		assert_eq!(part(3000, 2, 1024), Err(Invalid::Length));
-		assert_eq!(part(3_048_580, 2977, 132), Ok(()));
-		assert_eq!(part(1 << 26, 65_535, 1024), Ok(()));
-		assert_eq!(part((1 << 26) + 1, 0, 1024), Err(Invalid::Length));
+		assert_eq!(part(3000, 2, 1152), Err(Invalid::Length));
+		assert_eq!(part(3_048_580, 2646, 388), Ok(()));
+		assert_eq!(part(1 << 26, 58_254, 256), Ok(()));
+		assert_eq!(part(1 << 26, 58_255, 1), Err(Invalid::Length));
+		assert_eq!(part((1 << 26) + 1, 0, 1152), Err(Invalid::Length));
+		// A part is under 1,200 bytes as it is sent, whole.
+		let whole = Message::Part {
+			echo: [0; 16],
+			tag: 1,
+			check: [2; 8],
+			length: 1 << 20,
+			index: 0,
+			bytes: vec![3; PART_LEN],
+		};
+		assert_eq!(whole.encode().len(), 1196);
 	}
 
 	#[test]

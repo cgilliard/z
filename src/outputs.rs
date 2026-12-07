@@ -235,6 +235,14 @@ impl Default for Outputs {
 	}
 }
 
+/// How a block is applied: with the signatures of its transactions
+/// taken for checked, or not; and with the tree gone through, or not.
+#[derive(Clone, Copy)]
+struct How {
+	signed: bool,
+	trees: bool,
+}
+
 /// What a block of payments came to: the registers that its logic
 /// ended with, and what was kept of the tree at the end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -565,13 +573,100 @@ impl Outputs {
 		signed: Digest,
 		transactions: &[Transaction],
 	) -> Result<Applied, Refused> {
+		let how = How {
+			signed: false,
+			trees: true,
+		};
+		self.apply_as(names, height, given, signed, transactions, how)
+	}
+
+	/// The same, of transactions whose signatures whoever gives them
+	/// has checked already ([`Transaction::signed`]): they are not
+	/// checked again. That is the long part of applying a block,
+	/// and wants nothing of the outputs: so it can be done before
+	/// they are taken.
+	pub fn apply_signed(
+		&mut self,
+		names: &mut Names,
+		height: u32,
+		given: u64,
+		signed: Digest,
+		transactions: &[Transaction],
+	) -> Result<Applied, Refused> {
+		let how = How {
+			signed: true,
+			trees: true,
+		};
+		self.apply_as(names, height, given, signed, transactions, how)
+	}
+
+	/// Whether the block of `transactions` at the height `height`,
+	/// which is given `given` to begin with, would be applied: with
+	/// what refuses it, if it would not. Nothing is changed, and the
+	/// tree of the outputs is not gone through: which is most of what
+	/// applying a block costs, and is of no use to whoever wants to
+	/// know only whether the transactions hold, as a pool does. An
+	/// output is in the tree if it is among the outputs, and so what
+	/// is found here is what applying finds. With `signed` set, the
+	/// signatures are taken for checked.
+	pub fn tried(
+		&self,
+		names: &Names,
+		height: u32,
+		given: u64,
+		transactions: &[Transaction],
+		signed: bool,
+	) -> Result<(), Refused> {
+		let how = How {
+			signed,
+			trees: false,
+		};
+		let (mut outputs, mut names) = (self.clone(), names.clone());
+		let applied = outputs.apply_as(&mut names, height, given, [0; 32], transactions, how);
+		applied.map(|_| ())
+	}
+
+	/// One step of the tree, and of what is kept of it: the leaf
+	/// `leaf` taken out at `position`, or put in there, as `what`
+	/// says. Nothing, where the tree is not gone through.
+	fn stepped(
+		&mut self,
+		kept: Kept,
+		(what, position): (u32, u64),
+		leaf: &Digest,
+		how: How,
+	) -> Result<Kept, Refused> {
+		if !how.trees {
+			return Ok(kept);
+		}
+		// The hashes beside the way are looked for once, for the
+		// step and for the tree.
+		let beside = self.beside(position);
+		let kept = kept.step(what, position, leaf, &beside)?;
+		let put = match what {
+			TAKEN => EMPTY,
+			_ => *leaf,
+		};
+		self.tree.put_beside(u128::from(position), put, &beside);
+		Ok(kept)
+	}
+
+	fn apply_as(
+		&mut self,
+		names: &mut Names,
+		height: u32,
+		given: u64,
+		signed: Digest,
+		transactions: &[Transaction],
+		how: How,
+	) -> Result<Applied, Refused> {
 		let mut registry = names.clone();
 		let mut named = names::Kept::begin(registry.root());
 		let mut after = self.clone();
 		let mut logic = Registers::begin(height, self.next, given, signed)?;
 		let mut kept = Kept::begin(self.root());
 		for transaction in transactions {
-			if !transaction.signed() {
+			if !how.signed && !transaction.signed() {
 				return Err(Refused::Unsigned);
 			}
 			let policies = transaction.policies.len();
@@ -597,8 +692,7 @@ impl Outputs {
 					record.made,
 					input.position,
 				)?;
-				kept = kept.step(TAKEN, input.position, &leaf, &after.beside(input.position))?;
-				after.tree.put(u128::from(input.position), EMPTY);
+				kept = after.stepped(kept, (TAKEN, input.position), &leaf, how)?;
 				after.set(input.position, None);
 				logic = next;
 			}
@@ -610,8 +704,7 @@ impl Outputs {
 				let record = found.filter(|record| record.commitment == spend.commitment());
 				let record = record.ok_or(Refused::NotThere)?;
 				let (next, leaf) = logic.spend(spend, &record.memo, record.made)?;
-				kept = kept.step(TAKEN, position, &leaf, &after.beside(position))?;
-				after.tree.put(u128::from(position), EMPTY);
+				kept = after.stepped(kept, (TAKEN, position), &leaf, how)?;
 				after.set(position, None);
 				logic = next;
 			}
@@ -626,8 +719,7 @@ impl Outputs {
 						logic.held(output, &policy::cover(rest))?
 					}
 				};
-				kept = kept.step(PUT, position, &leaf, &after.beside(position))?;
-				after.tree.put(u128::from(position), leaf);
+				kept = after.stepped(kept, (PUT, position), &leaf, how)?;
 				let record = Record {
 					commitment: output.commitment(),
 					memo: output.memo,
@@ -642,8 +734,7 @@ impl Outputs {
 				// What takes an output out, or puts one in: as an
 				// input does, and an output.
 				let taken = |after: &mut Self, kept: Kept, position: u64, leaf: &Digest| {
-					let kept = kept.step(TAKEN, position, leaf, &after.beside(position))?;
-					after.tree.put(u128::from(position), EMPTY);
+					let kept = after.stepped(kept, (TAKEN, position), leaf, how)?;
 					after.set(position, None);
 					Ok::<Kept, Refused>(kept)
 				};
@@ -651,8 +742,7 @@ impl Outputs {
 					Op::Commit { commit, memo } => {
 						let position = logic.next;
 						let (next, leaf) = logic.commit(commit, memo)?;
-						kept = kept.step(PUT, position, &leaf, &after.beside(position))?;
-						after.tree.put(u128::from(position), leaf);
+						kept = after.stepped(kept, (PUT, position), &leaf, how)?;
 						let record = Record {
 							commitment: *commit,
 							memo: *memo,
@@ -715,7 +805,7 @@ impl Outputs {
 		if logic.made != logic.spent {
 			return Err(Refused::Amounts);
 		}
-		debug_assert!(kept.root == after.root() && kept.tree == logic.tree);
+		debug_assert!(!how.trees || (kept.root == after.root() && kept.tree == logic.tree));
 		debug_assert!(named.root == registry.root() && named.done == logic.names);
 		*self = after;
 		*names = registry;
@@ -926,6 +1016,11 @@ mod test {
 		let mut refused = |height: u32, block: &[Transaction]| {
 			let refused = outputs.apply(height, 0, signed, block).unwrap_err();
 			assert_eq!((outputs.root(), outputs.next()), before);
+			// And it is found to be refused, for the same, without
+			// the tree's being gone through: as a pool finds it.
+			let tried = outputs.tried(&Names::default(), height, 0, block, false);
+			assert_eq!(tried, Err(refused));
+			assert_eq!((outputs.root(), outputs.next()), before);
 			refused
 		};
 		// An output spent twice, in one transaction or in two.
@@ -976,7 +1071,19 @@ mod test {
 				Refused::Amounts
 			);
 		}
-		// And after all that, the output is spent as it should be.
+		// With its signatures taken for checked, the one that was
+		// changed is not refused for them: but for what it comes to.
+		let mut changed = spending(&[(0, 600)], vec![paid(600)], 0);
+		changed.outputs[0].amount = 599;
+		let names = Names::default();
+		let tried = |block: &[Transaction], signed| outputs.tried(&names, 2, 0, block, signed);
+		assert_eq!(tried(&[changed.clone()], false), Err(Refused::Unsigned));
+		assert_eq!(tried(&[changed], true), Err(Refused::Amounts));
+		// And after all that, the output is spent as it should be:
+		// which trying finds, and leaves it there.
+		let spent = [spending(&[(0, 600)], vec![paid(600)], 0)];
+		assert_eq!(tried(&spent, false), Ok(()));
+		assert_eq!((outputs.root(), outputs.next()), before);
 		assert!(
 			outputs
 				.apply(2, 0, signed, &[spending(&[(0, 600)], vec![paid(600)], 0)])

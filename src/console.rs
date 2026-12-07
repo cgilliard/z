@@ -757,9 +757,10 @@ impl Console {
 		}
 		// Each output of the chain, tried against the root: an
 		// output says what it is paid to only by its commitment.
+		// Of a copy of them, which is of what is in mind and no
+		// more: read with the chain let go.
 		const AT_ONCE: u64 = 1 << 12;
-		let guard = chained(&self.chain);
-		let outputs = guard.chain.outputs();
+		let outputs = chained(&self.chain).chain.outputs().clone();
 		let (mut from, mut under) = (0, String::new());
 		while from < outputs.next() {
 			for (position, record) in outputs.range(from, from + AT_ONCE) {
@@ -974,10 +975,10 @@ impl Console {
 
 	fn scan(&self) -> Result<String, String> {
 		let mut wallet = purse(self.wallet()?);
-		let found = {
-			let guard = chained(&self.chain);
-			wallet.scan(&guard.chain)
-		};
+		// All that the chain has is read with the chain let go: by
+		// what was copied out of it.
+		let seen = chained(&self.chain).chain.seen(0, &[]);
+		let found = wallet.scan(&seen);
 		wallet
 			.save()
 			.map_err(|err| format!("the wallet's file could not be written: {}", err))?;

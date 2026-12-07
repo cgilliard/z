@@ -33,6 +33,7 @@ use crate::outputs::Outputs;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::policy::Spend;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// The most transactions that the pool holds.
 pub const MOST: usize = 4096;
@@ -62,8 +63,9 @@ pub enum Unwanted {
 #[derive(Default)]
 pub struct Pool {
 	/// The transactions, in the order that they came, each with its
-	/// id.
-	held: Vec<(Digest, Transaction)>,
+	/// id. (Each is held so that a copy of them all is of no more
+	/// than where they are: [`Pool::all`].)
+	held: Vec<(Digest, Arc<Transaction>)>,
 	/// The positions that they spend, by an input or by an operation
 	/// on names.
 	spent: HashSet<u64>,
@@ -81,11 +83,26 @@ pub fn fees(transactions: &[Transaction]) -> u64 {
 /// Whether `transaction` would hold in a block of the height `height`,
 /// by itself, when the outputs before that block are `outputs`: as
 /// such a block is applied, with what the transaction leaves paid out
-/// beside it.
-fn holds(
+/// beside it. This is the long part of taking a transaction, its
+/// signatures being checked by it: and can be done before the pool is
+/// had ([`Pool::take_checked`]).
+pub fn holds(
+	transaction: &Transaction,
+	state: (&Outputs, &Names),
+	height: u32,
+) -> Result<(), Refused> {
+	holds_as(transaction, state, height, false)
+}
+
+/// The same: with the signatures taken for checked, if `signed` is
+/// set. They are of the transaction alone, and nothing of the chain:
+/// a transaction that the pool holds was found to be signed when it
+/// was taken, and is so still, whatever blocks have come since.
+fn holds_as(
 	transaction: &Transaction,
 	(outputs, names): (&Outputs, &Names),
 	height: u32,
+	signed: bool,
 ) -> Result<(), Refused> {
 	let left = Transaction {
 		inputs: Vec::new(),
@@ -99,10 +116,9 @@ fn holds(
 	};
 	let mut block = vec![transaction.clone()];
 	block.extend(Some(left).filter(|left| left.outputs[0].amount > 0));
-	outputs
-		.clone()
-		.apply_with(&mut names.clone(), height, 0, [0; 32], &block)
-		.map(|_| ())
+	// Whether it holds is all that is wanted: the tree of the
+	// outputs, which a block's being applied goes through, is left.
+	outputs.tried(names, height, 0, &block, signed)
 }
 
 /// The positions that `transaction` spends ([`Transaction::spends`]).
@@ -146,7 +162,7 @@ impl Pool {
 		self.held
 			.iter()
 			.find(|(held, _)| held == id)
-			.map(|(_, transaction)| transaction)
+			.map(|(_, transaction)| &**transaction)
 	}
 
 	/// The ids of the transactions, in the order that they came: the
@@ -163,6 +179,46 @@ impl Pool {
 		transaction: Transaction,
 		state: (&Outputs, &Names),
 		height: u32,
+	) -> Result<Digest, Unwanted> {
+		self.take_held(Arc::new(transaction), state, height)
+	}
+
+	/// Takes `transaction`, which whoever gives it has found to hold
+	/// in the next block, as the outputs are ([`holds`]): it is held
+	/// here only to what the pool has.
+	pub fn take_checked(&mut self, transaction: Transaction) -> Result<Digest, Unwanted> {
+		self.take_as(Arc::new(transaction), None, true)
+	}
+
+	/// The same, of a transaction as the pool holds one.
+	fn take_held(
+		&mut self,
+		transaction: Arc<Transaction>,
+		state: (&Outputs, &Names),
+		height: u32,
+	) -> Result<Digest, Unwanted> {
+		self.take_as(transaction, Some((state, height)), false)
+	}
+
+	/// The same, of one that the pool held before, and so found to
+	/// be signed: its signatures are not checked again.
+	fn take_again(
+		&mut self,
+		transaction: Arc<Transaction>,
+		state: (&Outputs, &Names),
+		height: u32,
+	) -> Result<Digest, Unwanted> {
+		self.take_as(transaction, Some((state, height)), true)
+	}
+
+	/// Takes `transaction`: held to the rules of a block of a height,
+	/// with the outputs before it, if those are given; and with its
+	/// signatures taken for checked, if `signed` is set.
+	fn take_as(
+		&mut self,
+		transaction: Arc<Transaction>,
+		held_to: Option<((&Outputs, &Names), u32)>,
+		signed: bool,
 	) -> Result<Digest, Unwanted> {
 		if transaction.inputs.is_empty() && transaction.policies.is_empty() {
 			return Err(Unwanted::NoInput);
@@ -183,7 +239,9 @@ impl Pool {
 		if self.held.len() >= MOST {
 			return Err(Unwanted::Full);
 		}
-		holds(&transaction, state, height).map_err(Unwanted::Refused)?;
+		if let Some((state, height)) = held_to {
+			holds_as(&transaction, state, height, signed).map_err(Unwanted::Refused)?;
+		}
 		self.spent.extend(spends(&transaction));
 		self.named.extend(names_of(&transaction));
 		self.held.push((id, transaction));
@@ -221,7 +279,7 @@ impl Pool {
 				break;
 			}
 			(commits, reveals) = (commits + more.0, reveals + more.1);
-			chosen.push(transaction.clone());
+			chosen.push(Transaction::clone(transaction));
 		}
 		chosen
 	}
@@ -229,15 +287,69 @@ impl Pool {
 	/// Goes through the pool again, now that the outputs are `outputs`
 	/// and the next block is of the height `height`: a transaction
 	/// that would no longer hold is let go. How many were is given.
+	/// (Their signatures are not checked again: those are as they
+	/// were when the pool took them.)
 	pub fn settle(&mut self, state: (&Outputs, &Names), height: u32) -> usize {
 		let held = std::mem::take(&mut self.held);
 		let before = held.len();
 		self.spent.clear();
 		self.named.clear();
 		for (_, transaction) in held {
-			let _ = self.take(transaction, state, height);
+			let _ = self.take_again(transaction, state, height);
 		}
 		before - self.held.len()
+	}
+
+	/// The transactions that the pool holds, in the order that they
+	/// came: for whoever goes through them with the pool let go
+	/// ([`Settled`]).
+	pub fn all(&self) -> Vec<Arc<Transaction>> {
+		let held = self.held.iter();
+		held.map(|(_, transaction)| Arc::clone(transaction))
+			.collect()
+	}
+
+	/// Has the pool be what going through it came to ([`Settled`]):
+	/// with the transactions that it has taken since, if they hold
+	/// beside those, now that the outputs are `state` and the next
+	/// block is of the height `height`. How many were let go is given.
+	pub fn settled(&mut self, settled: Settled, state: (&Outputs, &Names), height: u32) -> usize {
+		let Settled { mut pool, of } = settled;
+		let held = std::mem::take(&mut self.held);
+		let mut all = of.len();
+		for (id, transaction) in held {
+			if !of.contains(&id) {
+				all += 1;
+				let _ = pool.take_again(transaction, state, height);
+			}
+		}
+		*self = pool;
+		all - self.held.len()
+	}
+}
+
+/// What going through a pool's transactions came to, done with the
+/// pool let go: those of them that hold still, as a pool, and which
+/// transactions were gone through.
+pub struct Settled {
+	pool: Pool,
+	of: HashSet<Digest>,
+}
+
+impl Settled {
+	/// Goes through `all`, which a pool held ([`Pool::all`]), now
+	/// that the outputs are `state` and the next block is of the
+	/// height `height`: as [`Pool::settle`] does, but of a copy.
+	pub fn of(all: Vec<Arc<Transaction>>, state: (&Outputs, &Names), height: u32) -> Self {
+		let mut settled = Self {
+			pool: Pool::new(),
+			of: HashSet::new(),
+		};
+		for transaction in all {
+			settled.of.insert(transaction.id());
+			let _ = settled.pool.take_again(transaction, state, height);
+		}
+		settled
 	}
 }
 
@@ -250,7 +362,7 @@ mod test {
 	use crate::outputs::Outputs;
 	use crate::payment::{Input, Output, Transaction, commitment};
 	use crate::policy::{self, Condition, Policy, Shown, Spend};
-	use crate::pool::{MOST, Pool, Unwanted, fees};
+	use crate::pool::{MOST, Pool, Settled, Unwanted, fees};
 	use crate::signature::Secret;
 	use std::sync::OnceLock;
 
@@ -477,6 +589,59 @@ mod test {
 			pool.take(onward.clone(), (&outputs, &Names::new()), 3),
 			Ok(onward.id())
 		);
+	}
+
+	#[test]
+	fn pool_settled_apart() {
+		// The pool gone through with the pool let go: by a copy of
+		// what it held, which comes to what going through the pool
+		// itself does. What the pool took meanwhile is taken too, if
+		// it holds beside the rest.
+		let mut outputs = outputs();
+		let none = Names::new();
+		let mut pool = Pool::new();
+		let first = spending(&[(0, 100)], vec![paid(100, 9)], 0);
+		let second = spending(&[(1, 100)], vec![paid(100, 9)], 1);
+		let third = spending(&[(2, 100)], vec![paid(100, 9)], 2);
+		for transaction in [&first, &second, &third] {
+			pool.take(transaction.clone(), (&outputs, &none), 2)
+				.unwrap();
+		}
+		// A copy of all of them is of where they are, and no more.
+		let all = pool.all();
+		assert_eq!(all.len(), 3);
+		assert!(std::ptr::eq(&*all[2], pool.get(&third.id()).unwrap()));
+		// The block: with the first, and with another transaction
+		// that spends what the second does.
+		let other = spending(&[(1, 100)], vec![paid(50, 8), paid(50, 8)], 3);
+		outputs
+			.apply(2, 0, [0; 32], &[first.clone(), other])
+			.unwrap();
+		let settled = Settled::of(all, (&outputs, &none), 3);
+		// Meanwhile the pool takes one that spends what the block
+		// made, and one that spends what the third does.
+		let onward = spending(&[(4, 100)], vec![paid(100, 7)], 4);
+		pool.take(onward.clone(), (&outputs, &none), 3).unwrap();
+		assert_eq!(pool.len(), 4);
+		assert_eq!(pool.settled(settled, (&outputs, &none), 3), 2);
+		assert_eq!(pool.ids(8), [third.id(), onward.id()]);
+		assert_eq!(pool.spent.len(), 2);
+		// As going through the pool itself comes to.
+		let mut same = Pool::new();
+		for transaction in [&third, &onward] {
+			same.take(transaction.clone(), (&outputs, &none), 3)
+				.unwrap();
+		}
+		assert_eq!((pool.ids(8), &pool.spent), (same.ids(8), &same.spent));
+		// One that was taken meanwhile and does not hold beside what
+		// is left is let go.
+		let all = pool.all();
+		let settled = Settled::of(all, (&outputs, &none), 3);
+		let mut late = Pool::new();
+		let clash = spending(&[(2, 100)], vec![paid(60, 5), paid(40, 5)], 5);
+		late.take(clash, (&outputs, &none), 3).unwrap();
+		assert_eq!(late.settled(settled, (&outputs, &none), 3), 1);
+		assert_eq!(late.ids(8), [third.id(), onward.id()]);
 	}
 
 	/// A transaction that spends the output of 100 at `position`,

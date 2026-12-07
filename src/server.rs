@@ -1,5 +1,5 @@
 use crate::body;
-use crate::chain::{self, Chain, Network, Proofs, Stored};
+use crate::chain::{self, Chain, Held, Network, Proofs, Stored, Tip, Unverified};
 use crate::chained::{Prover, Setup, Unproven};
 use crate::config::NodeConfig;
 use crate::console::{self, Console, Ended};
@@ -8,13 +8,13 @@ use crate::error::{Code, Error};
 use crate::hash::Digest;
 use crate::header::Header;
 use crate::logger::{self, Config, Logger};
-use crate::message::{self, Cookie, Id, Message};
+use crate::message::{self, Check, Cookie, Id, Message, Run};
 use crate::name::Op;
 use crate::names::Names;
 use crate::outputs::Outputs;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::peers::{self, Limits, Outcome, Peer, Peers};
-use crate::pool::{self, Pool, Unwanted};
+use crate::pool::{self, Pool, Settled, Unwanted};
 use crate::random;
 use crate::request::{self, Proved, Request, Requests};
 use crate::stats::{self, Gauges, Stats};
@@ -25,7 +25,7 @@ use crate::target::{Schedule, Target};
 use crate::time::{self, Moment};
 use crate::wallet::Wallet;
 use crate::work::{self, Params};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
 use std::net::{SocketAddr, UdpSocket};
@@ -94,8 +94,111 @@ const SWEEPS: usize = 16;
 const INPUTS_A_LEAF: usize = 15;
 const REWARD_ROOM: usize = 1024;
 
+/// How many things that were asked for in parts are kept as they were
+/// made, to be given part by part: so that a peer that asks for
+/// several blocks together has each made once.
+const SERVED: usize = 8;
+
+/// The things that were last asked for in parts, as they are sent:
+/// each by what it is known by, with the first bytes of its hash.
+/// The threads share it, and none holds it for longer than it takes
+/// to look.
+///
+/// With them, for a node that begins from a proof: the outputs and
+/// the names as they were after the blocks that were last asked
+/// about, and the parts that the names of each are given by. Those
+/// are made once for a block, and every piece is made from them.
+#[derive(Default)]
+pub(crate) struct Served {
+	wholes: Mutex<VecDeque<(Digest, Whole)>>,
+	/// (A block's are long to make, where the blocks since are of
+	/// much: one thread makes them, and another that is asked
+	/// meanwhile gives no answer, to be asked again.)
+	views: Mutex<VecDeque<(Digest, Option<View>)>>,
+	cuts: Mutex<VecDeque<(Digest, Arc<Vec<sync::Part>>)>>,
+}
+
+/// The outputs and the names as they were after a block.
+type View = Arc<(Outputs, Names)>;
+
+/// A thing as it is sent in parts: the first bytes of its hash, and
+/// its bytes.
+type Whole = (Check, Arc<Vec<u8>>);
+
+impl Served {
+	fn get(&self, id: &Digest) -> Option<Whole> {
+		let served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
+		let found = served.iter().find(|(of, _)| of == id);
+		found.map(|(_, (check, bytes))| (*check, Arc::clone(bytes)))
+	}
+
+	fn put(&self, id: Digest, bytes: Vec<u8>) -> Whole {
+		let whole = (sync::check_of(&bytes), Arc::new(bytes));
+		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
+		served.truncate(sync::STATES_SERVED.max(SERVED) - 1);
+		served.push_front((id, (whole.0, Arc::clone(&whole.1))));
+		whole
+	}
+
+	/// The outputs and the names as they were after the block
+	/// `block`: as they were kept, or as `make` makes them, which is
+	/// then kept. None, too, while another thread is making them.
+	fn view(
+		&self,
+		block: &Digest,
+		make: impl FnOnce() -> Option<(Outputs, Names)>,
+	) -> Option<View> {
+		{
+			let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+			if let Some((_, view)) = views.iter().find(|(of, _)| of == block) {
+				// Kept: or being made by another thread, with nothing
+				// to give yet.
+				return view.clone();
+			}
+			views.truncate(sync::VIEWS - 1);
+			views.push_front((*block, None));
+		}
+		// Made with nothing held.
+		let view = make().map(Arc::new);
+		let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
+		match (&view, views.iter().position(|(of, _)| of == block)) {
+			(Some(view), Some(at)) => views[at].1 = Some(Arc::clone(view)),
+			(Some(view), None) => views.push_front((*block, Some(Arc::clone(view)))),
+			// There are none to be had: it is being made no longer.
+			(None, Some(at)) => drop(views.remove(at)),
+			(None, None) => {}
+		}
+		view
+	}
+
+	/// The parts that the names after the block `block` are given
+	/// by, when those names are `names`: likewise.
+	fn cuts(&self, block: &Digest, names: &Names) -> Arc<Vec<sync::Part>> {
+		let kept = |cuts: &VecDeque<(Digest, Arc<Vec<sync::Part>>)>| {
+			let found = cuts.iter().find(|(of, _)| of == block);
+			found.map(|(_, parts)| Arc::clone(parts))
+		};
+		let found = kept(&self.cuts.lock().unwrap_or_else(PoisonError::into_inner));
+		if let Some(found) = found {
+			return found;
+		}
+		let parts = Arc::new(sync::cuts_of(names));
+		let mut cuts = self.cuts.lock().unwrap_or_else(PoisonError::into_inner);
+		cuts.truncate(sync::CUTS - 1);
+		cuts.push_front((*block, Arc::clone(&parts)));
+		parts
+	}
+}
+
 /// The chain, and what the node does about the chain's messages: which
 /// the threads of the node share, one at a time.
+///
+/// Nothing that is long is done while it is held. The work of a
+/// header is done, and the proof of a block checked, by the thread
+/// that the header or the block came to, before it takes the chain:
+/// which is then told what came of it ([`Chain::worked`],
+/// [`Chain::verified`]). And the parts of a block are given from what
+/// was read without it ([`Served`]).
 pub(crate) struct Chained {
 	pub(crate) chain: Chain,
 	pub(crate) sync: Sync,
@@ -192,6 +295,22 @@ impl Later {
 	}
 }
 
+impl Later {
+	/// Tells, once, of a proof that did not hold for being of a
+	/// program that this node has no name for: if every block's is
+	/// so, the node takes none and is to be seen to.
+	fn told_unknown(&self, held: bool, proof: &[u8]) {
+		let unknown = !held && !proof.is_empty() && !self.prover().knows(proof);
+		if unknown && !self.unknown.swap(true, Ordering::Relaxed) {
+			self.log(
+				"A block's proof is of a program that this node has no name for: the block is \
+				not taken. If no block is taken, either the names that are built in are not \
+				this build's (scripts/setup.sh), or the peers run another build",
+			);
+		}
+	}
+}
+
 impl Proofs for Later {
 	fn make(
 		&self,
@@ -245,20 +364,19 @@ impl Proofs for Later {
 		body: &[Transaction],
 		proof: &[u8],
 	) -> bool {
-		let prover = self.prover();
-		let held = prover.check(outputs, before, header, body, proof);
-		// A proof of a program that this node has no name for: told
-		// of once, since if every block's is so, the node takes none
-		// and is to be seen to.
-		let unknown = !held && !proof.is_empty() && !prover.knows(proof);
-		if unknown && !self.unknown.swap(true, Ordering::Relaxed) {
-			self.log(
-				"A block's proof is of a program that this node has no name for: the block is \
-				not taken. If no block is taken, either the names that are built in are not \
-				this build's (scripts/setup.sh), or the peers run another build",
-			);
-		}
+		let held = self.prover().check(outputs, before, header, body, proof);
+		self.told_unknown(held, proof);
 		held
+	}
+
+	fn apart(&self) -> bool {
+		true
+	}
+
+	fn verify(&self, header: &Header, proof: &[u8]) -> Option<bool> {
+		let held = Proofs::verify(self.prover(), header, proof)?;
+		self.told_unknown(held, proof);
+		Some(held)
 	}
 
 	fn ready(&self) {
@@ -688,7 +806,8 @@ fn worked(work: &Params, target: &Target, header: &Header) -> bool {
 }
 
 /// The transactions of a block of this miner's after the last of
-/// `chain`, when `body` is what the pool gives for it, in its order:
+/// `chain`, as it was copied out, so that this is done with the chain
+/// let go: when `body` is what the pool gives for it, in its order:
 /// and what the block pays the miner, whose key has the hash `to`,
 /// with where that output lies.
 ///
@@ -699,12 +818,12 @@ fn worked(work: &Params, target: &Target, header: &Header) -> bool {
 /// block is given and what the others leave: and sweeps commitments to
 /// names that are past their time, where that costs the proof nothing.
 fn filled(
-	chain: &Chain,
+	chain: &Tip,
 	mut body: Vec<Transaction>,
 	to: [u8; 32],
 	leaves: usize,
 ) -> (Vec<Transaction>, (u64, u64)) {
-	let before = chain.header(&chain.best()).copied();
+	let before = Some(*chain.last());
 	let reward = |body: &[Transaction], sweeps: &[u64]| {
 		let given = chain::subsidy(chain.height() + 1) + pool::fees(body);
 		let paid = Output {
@@ -792,8 +911,7 @@ fn filled(
 /// What is told of the inputs under policies and of the operations
 /// on names of the chain's last block: a line for each. A commit is told of with where its output lies,
 /// which whoever reveals the name is to say.
-fn names_lines(chain: &Chain) -> Vec<String> {
-	let body = chain.body(&chain.best()).unwrap_or_default();
+fn names_lines(body: &[Transaction], next: u64) -> Vec<String> {
 	// Where the block's first output lies: it made an output for each
 	// of its transactions' outputs, and for each commit.
 	let commits = |transaction: &Transaction| {
@@ -802,10 +920,10 @@ fn names_lines(chain: &Chain) -> Vec<String> {
 	};
 	let made = |transaction: &Transaction| transaction.outputs.len() + commits(transaction);
 	let all: usize = body.iter().map(made).sum();
-	let mut position = chain.outputs().next().saturating_sub(all as u64);
+	let mut position = next.saturating_sub(all as u64);
 	let short = |hash: &[u8; 32]| display::hex(&hash[..8]);
 	let mut told = Vec::new();
-	for transaction in &body {
+	for transaction in body {
 		// An input under a policy: which output, by which of the
 		// policy's leaves, and how many keys signed for it.
 		for spend in &transaction.policies {
@@ -1135,8 +1253,12 @@ impl Server {
 		// does not hold is taken out.
 		let proofs = self.proofs(main_log.share().ok());
 		let undo = self.config.max_undo_blocks;
-		let loaded = chain::load(&store, self.network(), proofs, undo)
+		let mut loaded = chain::load(&store, self.network(), proofs, undo)
 			.map_err(|err| main_log.failed(&of_store("Cannot read the chain from"), err))?;
+		// The proofs of blocks that come are checked by the threads
+		// that they come to, with the chain let go: where proofs can
+		// be checked so.
+		loaded.chain.defer_proofs();
 		if !loaded.bad.is_empty() {
 			let mut txn = store.begin();
 			let mut forgotten = Ok(());
@@ -1306,6 +1428,7 @@ impl Server {
 			stats::write(stat_log, &stat_stats, gauges, |told| main_log.log(&told));
 			Ok(())
 		})?;
+		let served = Arc::new(Served::default());
 		let link = |name: String, thread: usize| -> Result<Listener, Error> {
 			Ok(Listener {
 				name,
@@ -1321,6 +1444,7 @@ impl Server {
 				debug: self.config.debug,
 				chain: Some(Arc::clone(&chain)),
 				wallet: wallet.clone(),
+				served: Arc::clone(&served),
 			})
 		};
 		for thread in 0..self.config.threads {
@@ -1656,6 +1780,8 @@ struct Listener {
 	chain: Option<Shared>,
 	/// The wallet: none, for a node that has none.
 	wallet: Option<Purse>,
+	/// The blocks that were last asked for, as they are sent.
+	served: Arc<Served>,
 }
 
 impl Listener {
@@ -1720,28 +1846,87 @@ impl Listener {
 				return;
 			};
 			let reachable = self.peers.reachable();
-			let (outcome, begun) = {
+			// The parts of a block are given with the chain held for
+			// no longer than it takes to find where the block is.
+			// And so are the outputs as they were after a block, of
+			// which only what takes the later blocks back is copied
+			// out with the chain held.
+			let message = match message {
+				Message::GetParts { id, tag, runs, .. } => {
+					match self.parts(&shared, &reachable, from, &id, tag, &runs) {
+						Some(outcome) => {
+							return self.follow(Some(request), outcome, &reachable, now);
+						}
+						None => return,
+					}
+				}
+				Message::GetState {
+					block,
+					piece,
+					tag,
+					runs,
+					..
+				} => {
+					let asked = (&block, piece, tag, &runs[..]);
+					match self.state(&shared, &reachable, from, asked) {
+						Some(outcome) => {
+							return self.follow(Some(request), outcome, &reachable, now);
+						}
+						None => return,
+					}
+				}
+				message => message,
+			};
+			// The work of headers is done before the chain is taken.
+			let done = self.work(&shared, &from, &message);
+			let (mut outcome, begun, unverified, tip) = {
 				let mut guard = chained(&shared);
 				let Chained {
 					chain, sync, pool, ..
 				} = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
+				chain.worked(done);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
 				// What is to be kept is asked for before another
 				// thread has the chain: so that it is kept in the
 				// order that the chain came to it.
 				let begun = self.keep(&mut outcome);
-				(outcome, begun)
+				// A transaction that has come whole is held to the
+				// rules with the chain let go: by the chain's last
+				// block as it is copied out here.
+				let tip = Some(()).filter(|()| !outcome.loose.is_empty());
+				let tip = tip.map(|()| chain.tip());
+				(outcome, begun, chain.unverified(), tip)
 			};
 			self.tell_begun(begun);
-			// A transaction that came of it, and is in the pool, is
-			// told of.
-			for id in &outcome.pooled {
-				let told = format!("Transaction {} taken from {}", display::hex(&id[..8]), from);
-				self.main_log.log(&told);
-			}
+			let loose = std::mem::take(&mut outcome.loose);
 			self.follow(Some(request), outcome, &reachable, now);
+			for (transaction, peer) in loose {
+				let Some(tip) = &tip else {
+					break;
+				};
+				let state = (tip.outputs(), tip.names());
+				let held = pool::holds(&transaction, state, tip.height() + 1).is_ok();
+				let outcome = {
+					let mut guard = chained(&shared);
+					let Chained {
+						chain, sync, pool, ..
+					} = &mut *guard;
+					let checked = Some((tip.best(), held));
+					sync.loosed(chain, pool, &reachable, (transaction, peer), checked)
+				};
+				// One that is in the pool is told of.
+				for id in &outcome.pooled {
+					let id = display::hex(&id[..8]);
+					let told = format!("Transaction {} taken from {}", id, peer);
+					self.main_log.log(&told);
+				}
+				self.follow(None, outcome, &reachable, now);
+			}
+			// And the proofs of blocks that have come are checked
+			// after it is let go.
+			self.verify(&shared, unverified, &reachable, now);
 			return;
 		}
 		let outcome = self.peers.handle(from, message, now);
@@ -1803,6 +1988,159 @@ impl Listener {
 		begun
 	}
 
+	/// The work of the headers that `message` has, if it has any that
+	/// are worth it ([`Chain::unworked`]): done here, with the chain
+	/// held only to ask which they are. Some milliseconds each.
+	fn work(
+		&self,
+		shared: &Shared,
+		peer: &SocketAddr,
+		message: &Message,
+	) -> Vec<(Digest, Option<Digest>)> {
+		// Headers that were asked for come one message behind
+		// another, and each is taken by a thread of its own: those
+		// of a later message are worth their work though the header
+		// before them is not known yet.
+		let (headers, asked) = match message {
+			Message::Tip { header, .. } => (std::slice::from_ref(header), None),
+			Message::Headers { headers, from, .. } => (&headers[..], Some(*from)),
+			_ => return Vec::new(),
+		};
+		let (worth, work) = {
+			let guard = chained(shared);
+			let expected = asked.is_some_and(|first| guard.sync.expects(peer, first));
+			let worth = guard.chain.unworked(headers, expected);
+			(worth, guard.chain.network().work)
+		};
+		let done = |header: &Header| (header.id(), header.worked(&work));
+		worth.iter().map(done).collect()
+	}
+
+	/// Checks the proofs of `blocks`, which the chain has waiting for
+	/// that ([`Chain::unverified`]), and the signatures of their
+	/// transactions: each with the chain let go, and then tells the
+	/// chain what came of it, and does what follows.
+	fn verify(
+		&mut self,
+		shared: &Shared,
+		blocks: Vec<Unverified>,
+		reachable: &[(SocketAddr, Cookie)],
+		now: u64,
+	) {
+		for (id, header, body, proof) in blocks {
+			// The proof, and the signatures of the transactions: which
+			// no header is over, so that the block's own are to be
+			// seen to be those that came.
+			// A transaction that the pool holds, the same to the last
+			// byte, was found to be signed when the pool took it.
+			let ids: Vec<Digest> = body.iter().map(Transaction::id).collect();
+			let (proofs, pooled) = {
+				let guard = chained(shared);
+				let same = |(id, transaction): (&Digest, &Transaction)| {
+					guard.pool.get(id) == Some(transaction)
+				};
+				let pooled: Vec<bool> = ids.iter().zip(&body).map(same).collect();
+				(guard.chain.proofs(), pooled)
+			};
+			let held = proofs.and_then(|proofs| proofs.verify(&header, &proof));
+			let signed = || {
+				let mut all = body.iter().zip(&pooled);
+				all.all(|(transaction, pooled)| *pooled || transaction.signed())
+			};
+			let held = held.map(|held| held && signed());
+			let (outcome, begun) = {
+				let mut guard = chained(shared);
+				let Chained { chain, sync, .. } = &mut *guard;
+				self.rebase(chain);
+				self.staged(sync);
+				let held = held.unwrap_or(false);
+				let mut outcome = sync.verified(chain, reachable, (&id, &proof), held, now);
+				let begun = self.keep(&mut outcome);
+				(outcome, begun)
+			};
+			self.tell_begun(begun);
+			self.follow(None, outcome, reachable, now);
+		}
+	}
+
+	/// The parts that the peer at `from` asks for of what is known by
+	/// `id`, a block or a transaction of the pool: as messages to
+	/// send it. The bytes are those that were made for whoever asked
+	/// last, if they are kept still. If not, the chain is held for as
+	/// long as it takes to find where the block is, and it is read
+	/// and hashed with the chain let go.
+	fn parts(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		id: &Digest,
+		tag: u64,
+		runs: &[Run],
+	) -> Option<sync::Outcome> {
+		let echo = sync::echo(reachable, &from)?;
+		let (check, bytes) = match self.served.get(id) {
+			Some(served) => served,
+			None => {
+				let held = {
+					let guard = chained(shared);
+					let loose = || {
+						let transaction = guard.pool.get(id)?;
+						let bytes = body::encode(std::slice::from_ref(transaction));
+						Some(Held::Bytes(bytes))
+					};
+					guard.chain.held(id).or_else(loose)
+				};
+				let bytes = match held? {
+					Held::Bytes(bytes) => bytes,
+					Held::Kept(blocks) => blocks.block(id)?,
+				};
+				self.served.put(*id, bytes)
+			}
+		};
+		let mut outcome = sync::Outcome::default();
+		sync::parts_of(&mut outcome, (from, echo), (tag, check), &bytes, runs);
+		Some(outcome)
+	}
+
+	/// The parts that the peer at `from` asks for of the roots, or of
+	/// a piece, of the outputs and the names as they were after a
+	/// block: `asked` is the block, which piece, the tag, and the
+	/// runs. The chain is held for as long as it takes to copy out
+	/// the outputs as they are and what takes back the blocks since:
+	/// they are taken back, and the piece made, with it let go.
+	fn state(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		(block, piece, tag, runs): (&Digest, u32, u64, &[Run]),
+	) -> Option<sync::Outcome> {
+		let echo = sync::echo(reachable, &from)?;
+		let id = match piece {
+			message::ROOTS => sync::state_id(block),
+			piece => sync::piece_id(block, piece),
+		};
+		let (check, bytes) = match self.served.get(&id) {
+			Some(served) => served,
+			None => {
+				let unwound = || chained(shared).chain.unwound(block);
+				let view = self.served.view(block, || Some(unwound()?.view()))?;
+				let bytes = match sync::names_wanted(piece) {
+					false => sync::outputs_piece(&view.0, piece)?,
+					true => {
+						let parts = self.served.cuts(block, &view.1);
+						sync::named_piece(&view, &parts, piece)?
+					}
+				};
+				self.served.put(id, bytes)
+			}
+		};
+		let mut outcome = sync::Outcome::default();
+		sync::parts_of(&mut outcome, (from, echo), (tag, check), &bytes, runs);
+		Some(outcome)
+	}
+
 	fn follow(
 		&mut self,
 		mut request: Option<&mut Request>,
@@ -1827,24 +2165,40 @@ impl Listener {
 		let Some(shared) = self.chain.clone() else {
 			return;
 		};
-		let (send, height, id, named) = {
+		// The chain is held for as long as it takes to copy out what
+		// is wanted of it: the block is read, and the pool gone
+		// through, with it let go.
+		let (send, tip, last, pooled) = {
 			let mut guard = chained(&shared);
 			let Chained {
 				chain, sync, pool, ..
 			} = &mut *guard;
-			// The pool is gone through again: what the chain's blocks
-			// spend is spent.
-			pool.settle((chain.outputs(), chain.names()), chain.height() + 1);
-			(
-				sync.announce(chain, reachable, now),
-				chain.height(),
-				chain.best(),
-				names_lines(chain),
-			)
+			let send = sync.announce(chain, reachable, now);
+			(send, chain.tip(), chain.held(&chain.best()), pool.all())
 		};
 		for (to, message) in &send {
 			self.send(*to, message);
 		}
+		let (height, id) = (tip.height(), tip.best());
+		// The pool is gone through again: what the chain's blocks
+		// spend is spent. If the chain is at another block when that
+		// is done, it is done again for that one, by whoever saw it
+		// get there.
+		if !pooled.is_empty() {
+			let settled = Settled::of(pooled, (tip.outputs(), tip.names()), height + 1);
+			let mut guard = chained(&shared);
+			let Chained { chain, pool, .. } = &mut *guard;
+			if chain.best() == id {
+				pool.settled(settled, (chain.outputs(), chain.names()), height + 1);
+			}
+		}
+		let last = last.and_then(|held| match held {
+			Held::Bytes(bytes) => Some(bytes),
+			Held::Kept(blocks) => blocks.block(&id),
+		});
+		let body = last.and_then(|bytes| body::unpack(&bytes));
+		let body = body.map(|(body, _)| body).unwrap_or_default();
+		let named = names_lines(&body, tip.outputs().next());
 		let height = display::commas(u64::from(height));
 		let told = format!(
 			"Chain is at height {}: block {}",
@@ -1866,10 +2220,17 @@ impl Listener {
 			return;
 		};
 		let mut wallet = purse(&wallet);
-		let changed = {
+		// The chain is held for as long as it takes to copy out what
+		// the wallet is to go through: and the wallet goes through
+		// it, reading the blocks, with the chain let go.
+		let ((height, trail), sent) = (wallet.trail(), wallet.sent());
+		let (seen, pooled) = {
 			let guard = chained(&shared);
-			wallet.follow(&guard.chain, &|id| guard.pool.get(id).is_some())
+			let waits = |id: &Digest| guard.pool.get(id).is_some();
+			let pooled: HashSet<Digest> = sent.into_iter().filter(waits).collect();
+			(guard.chain.seen(height, &trail), pooled)
 		};
+		let changed = wallet.follow(&seen, &|id| pooled.contains(id));
 		let kept = match changed {
 			true => wallet.save(),
 			false => Ok(()),
@@ -1901,13 +2262,25 @@ impl Listener {
 			under => format!("{} ({} under policies)", spends, under),
 		};
 		let reachable = self.peers.reachable();
+		// It is held to the rules of the next block with the chain
+		// let go, by the chain's last block as it is copied out: and
+		// the pool takes it so, if the chain is there still.
+		let tip = chained(&shared).chain.tip();
+		let state = (tip.outputs(), tip.names());
+		let held = pool::holds(&transaction, state, tip.height() + 1);
 		let (taken, send) = {
 			let mut guard = chained(&shared);
 			let Chained {
 				chain, sync, pool, ..
 			} = &mut *guard;
-			let state = (chain.outputs(), chain.names());
-			let taken = pool.take(transaction, state, chain.height() + 1);
+			let taken = match (chain.best() == tip.best(), held) {
+				(true, Ok(())) => pool.take_checked(transaction),
+				(true, Err(refused)) => Err(Unwanted::Refused(refused)),
+				(false, _) => {
+					let state = (chain.outputs(), chain.names());
+					pool.take(transaction, state, chain.height() + 1)
+				}
+			};
 			let send = match &taken {
 				Ok(id) => sync.have(&[*id], &reachable, None),
 				Err(_) => Vec::new(),
@@ -2105,31 +2478,43 @@ impl Listener {
 				(None, Some(wallet)) => purse(wallet).address(),
 				(None, None) => *self.peers.id(),
 			};
-			let made = {
+			// The chain is held for as long as it takes to copy out
+			// its last block, with what the pool has for the next:
+			// the block is made with it let go.
+			let (tip, body, was) = {
 				let mut guard = chained(&shared);
 				self.rebase(&mut guard.chain);
-				let chain = &guard.chain;
 				// The transactions of the pool, as far as a block of
-				// this miner's has room: and one that pays out what a
-				// block is given, with what those leave.
+				// this miner's has room.
 				let inputs = INPUTS_A_LEAF.saturating_mul(leaves);
 				let body = guard.pool.chosen(inputs, body::MOST - REWARD_ROOM);
-				let (body, pays) = filled(chain, body, to, leaves);
-				let before = chain.header(&chain.best()).copied();
-				let block = chain.build(body, time::now() / 1000, [0; 32]).ok();
-				let target = chain.target_after(&chain.best());
+				let chain = &guard.chain;
+				(chain.tip(), body, chain.held(&chain.best()))
+			};
+			let made = {
+				// With them, one that pays out what a block is given,
+				// and what those leave.
+				let (body, pays) = filled(&tip, body, to, leaves);
+				// (They are the pool's, whose signatures were checked
+				// when it took them, and the miner's own, which has
+				// none.)
+				let block = tip.build_signed(body, time::now() / 1000, [0; 32]).ok();
 				// What the proof is made from, if there is to be one:
 				// the outputs as they are, the header before, and the
-				// proof that the block before has.
-				let was = chain.proof(&chain.best());
-				let proofs = chain
+				// proof that the block before has, read from where
+				// that block is.
+				let was = was.and_then(|held| match held {
+					Held::Bytes(bytes) => Some(bytes),
+					Held::Kept(blocks) => blocks.block(&tip.best()),
+				});
+				let was = was.and_then(|bytes| body::unpack(&bytes));
+				let was = was
+					.map(|(_, proof)| proof)
+					.filter(|proof| !proof.is_empty());
+				let proofs = tip
 					.proofs()
-					.map(|proofs| (proofs, chain.outputs().clone(), chain.names().clone(), was));
-				let work = chain.network().work;
-				block
-					.zip(target)
-					.zip(before)
-					.map(|((block, target), before)| (block, target, work, before, proofs, pays))
+					.map(|proofs| (proofs, tip.outputs().clone(), tip.names().clone(), was));
+				block.map(|block| (block, tip.target(), tip.work(), *tip.last(), proofs, pays))
 			};
 			let Some((mut block, target, work, before, proofs, pays)) = made else {
 				// A block that cannot be made is one whose transactions
@@ -2203,14 +2588,29 @@ impl Listener {
 				continue;
 			};
 			let now = time::now();
+			// The proof is checked, where it is this thread's to
+			// check, before the chain is taken: and the header's work
+			// was done in finding it.
+			let proofs = chained(&shared).chain.proofs();
+			let held = proofs.and_then(|proofs| proofs.verify(&block.header, &proof));
+			if held == Some(false) {
+				self.main_log
+					.log("A block that was mined has a proof that does not hold");
+				continue;
+			}
+			// And its header's work is done again, as any header's
+			// is that is given to the chain: before it is given.
+			let worked = (block.header.id(), block.header.worked(&work));
 			let taken = {
 				let chain = &mut chained(&shared).chain;
+				chain.worked(vec![worked]);
 				let header = chain.take_header(&block.header, now / 1000);
 				let taken = header.and_then(|id| {
-					Ok((
-						id,
-						chain.take_block(&id, block.body.clone(), proof.clone())?,
-					))
+					let moved = chain.take_block(&id, block.body.clone(), proof.clone())?;
+					match chain.awaits(&id) {
+						true => Ok((id, chain.verified(&id, &proof, true)?)),
+						false => Ok((id, moved)),
+					}
 				});
 				// The block is to be kept, and then what it did to the
 				// state: asked for while the chain is had, so that
@@ -2318,14 +2718,47 @@ impl Listener {
 	/// what is to be done every so often.
 	fn keep_time(mut self) {
 		let started = Instant::now();
+		// The second that is next to be ticked for, counted from when
+		// the node began: one that was missed, the work having taken
+		// too long, is passed over.
+		let mut second = 0;
 		loop {
-			self.tick(time::now());
-			// The next second from when the node began: one that was
-			// missed, the work having taken too long, is passed over.
-			let seconds = started.elapsed().as_secs() + 1;
-			let next = started + Duration::from_secs(seconds);
+			let elapsed = started.elapsed();
+			match elapsed.as_secs() >= second {
+				true => {
+					self.tick(time::now());
+					second = started.elapsed().as_secs() + 1;
+				}
+				// Between one second and the next, only what is being
+				// asked for is looked at: so that parts which did not
+				// come are asked for again in a fraction of a second.
+				false => self.pace(time::now()),
+			}
+			let paces = started.elapsed().as_millis() as u64 / sync::PACE + 1;
+			let next = started + Duration::from_millis(paces * sync::PACE);
 			thread::sleep(next.saturating_duration_since(Instant::now()));
 		}
+	}
+
+	/// Looks at what is being asked of the peers, at the time `now`:
+	/// what is waited for no longer is asked for again
+	/// ([`sync::Sync::pace`]).
+	fn pace(&mut self, now: u64) {
+		let Some(shared) = self.chain.clone() else {
+			return;
+		};
+		let reachable = self.peers.reachable();
+		let (outcome, begun) = {
+			let mut guard = chained(&shared);
+			let Chained { chain, sync, .. } = &mut *guard;
+			self.rebase(chain);
+			self.staged(sync);
+			let mut outcome = sync.pace(chain, &reachable, now);
+			let begun = self.keep(&mut outcome);
+			(outcome, begun)
+		};
+		self.tell_begun(begun);
+		self.follow(None, outcome, &reachable, now);
 	}
 
 	/// Does what is to be done every so often, at the time `now`. All of
@@ -2406,9 +2839,12 @@ mod test {
 	use crate::display;
 	use crate::error::{Code, Error};
 	use crate::hash::Digest;
+	use crate::header::Header;
 	use crate::logger::Config;
 	use crate::message::Message;
 	use crate::name::{Name, Op, Record};
+	use crate::names::Names;
+	use crate::outputs::Outputs;
 	use crate::payment::{Input, MEMO, Output, Transaction, commitment};
 	use crate::peers::{self, Outcome, Peer, Peers};
 	use crate::policy::{Condition, Policy, Shown, Spend};
@@ -2819,6 +3255,7 @@ mod test {
 			chain: None,
 			debug: false,
 			wallet: None,
+			served: Arc::default(),
 		};
 		let hello = Message::Hello {
 			id: [9; 32],
@@ -2997,6 +3434,7 @@ mod test {
 			chain: None,
 			debug: false,
 			wallet: None,
+			served: Arc::default(),
 		};
 		(listener, queue)
 	}
@@ -3582,6 +4020,7 @@ mod test {
 			chain: None,
 			debug: false,
 			wallet: None,
+			served: Arc::default(),
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let mut datagram = [0u8; 100];
@@ -3627,6 +4066,7 @@ mod test {
 			chain: None,
 			debug: false,
 			wallet: None,
+			served: Arc::default(),
 		};
 		let mut datagram = [0u8; 100];
 		let mut received = |peer: &UdpSocket| {
@@ -4963,27 +5403,27 @@ mod test {
 		// Until neither is past its time, nothing is swept: though a
 		// block has an operation on names.
 		while chain.height() < 288 {
-			let (body, _) = filled(&chain, Vec::new(), to, 4);
+			let (body, _) = filled(&chain.tip(), Vec::new(), to, 4);
 			assert_eq!((body.len(), swept(&body)), (1, Vec::new()));
 			grow(&mut chain, body);
 		}
 		let named = spending(3, 4, vec![commit(3)]);
-		let (body, _) = filled(&chain, vec![named.clone()], to, 4);
+		let (body, _) = filled(&chain.tip(), vec![named.clone()], to, 4);
 		assert_eq!((body.len(), swept(&body)), (2, Vec::new()));
-		let (body, _) = filled(&chain, Vec::new(), to, 4);
+		let (body, _) = filled(&chain.tip(), Vec::new(), to, 4);
 		grow(&mut chain, body);
 		// The block of the height 290 may sweep the first. A block
 		// that is one leaf without it does not: it would be two.
 		assert_eq!(chain.height(), 289);
 		let next = chain.outputs().next();
-		let (body, pays) = filled(&chain, Vec::new(), to, 4);
+		let (body, pays) = filled(&chain.tip(), Vec::new(), to, 4);
 		assert_eq!((body.len(), swept(&body)), (1, Vec::new()));
 		assert_eq!(pays, (chain::subsidy(290), next));
 		// A block that has an operation on names is two leaves, and
 		// is the same two with the sweep: so it has it. What the
 		// miner is paid lies after the commitment that the block
 		// makes.
-		let (body, pays) = filled(&chain, vec![named.clone()], to, 4);
+		let (body, pays) = filled(&chain.tip(), vec![named.clone()], to, 4);
 		assert_eq!((body[0].clone(), swept(&body)), (named, vec![1]));
 		assert_eq!(pays, (chain::subsidy(290) + chain::subsidy(3), next + 1));
 		grow(&mut chain, body);
@@ -4996,21 +5436,21 @@ mod test {
 		// are last: and the one that is swept now is the second.
 		let (first, second) = (spending(4, 5, vec![commit(4)]), spending(5, 6, Vec::new()));
 		let pooled = vec![first.clone(), second.clone()];
-		let (body, _) = filled(&chain, pooled, to, 4);
+		let (body, _) = filled(&chain.tip(), pooled, to, 4);
 		assert_eq!(body[..2], [second.clone(), first]);
 		assert_eq!(swept(&body), [3]);
 		assert!(chain.build(body, time::now() / 1000, [0; 32]).is_ok());
 		// One that a transaction of the pool sweeps is not swept by
 		// the miner too.
 		let sweeper = spending(4, 5, vec![Op::Sweep { position: 3 }]);
-		let (body, _) = filled(&chain, vec![second, sweeper.clone()], to, 4);
+		let (body, _) = filled(&chain.tip(), vec![second, sweeper.clone()], to, 4);
 		assert_eq!((body[1].clone(), swept(&body)), (sweeper, Vec::new()));
 		assert!(chain.build(body, time::now() / 1000, [0; 32]).is_ok());
 		// No more of the pool's than whoever proves says there is
 		// room for.
 		stamped.room.store(1, Ordering::Relaxed);
 		let pooled = vec![spending(5, 6, Vec::new()), spending(6, 7, Vec::new())];
-		let (body, _) = filled(&chain, pooled.clone(), to, 4);
+		let (body, _) = filled(&chain.tip(), pooled.clone(), to, 4);
 		assert_eq!((body.len(), &body[0]), (2, &pooled[0]));
 	}
 
@@ -5525,6 +5965,7 @@ mod test {
 			chain: Some(Arc::clone(&shared)),
 			debug: false,
 			wallet: None,
+			served: Arc::default(),
 		};
 		// What stands for a node: a socket of this machine.
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -5583,9 +6024,586 @@ mod test {
 		let asked = received();
 		let id = block.header.id();
 		assert!(
-			matches!(asked, Message::GetParts { echo: [5, ..], id: of, from: 0, .. } if of == id)
+			matches!(&asked, Message::GetParts { echo: [5, ..], id: of, runs, .. } if *of == id && runs[0].0 == 0)
 		);
 		assert_eq!(request.sent[0].kind, Some("GET_PARTS"));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// Proofs that cost what a chain's do, and are of nothing: so many
+	/// bytes, made in so long and checked in so long, by the header and
+	/// the proof alone, as the chain's are. For a node to be tried under
+	/// the load of blocks without a prover.
+	struct Padded {
+		size: usize,
+		makes: Duration,
+		checks: Duration,
+	}
+
+	impl Proofs for Padded {
+		fn make(
+			&self,
+			_: &Outputs,
+			_: &Names,
+			before: &Header,
+			_: &[Transaction],
+			_: Option<&[u8]>,
+		) -> Option<Vec<u8>> {
+			sleep(self.makes);
+			let mut bytes = vec![0u8; self.size];
+			for (at, byte) in bytes.iter_mut().enumerate().skip(32) {
+				*byte = (at as u32).wrapping_mul(before.height + 7) as u8;
+			}
+			let hash = crate::blake3::hash(&bytes[32..]);
+			bytes[..32].copy_from_slice(&hash);
+			Some(bytes)
+		}
+
+		fn check(
+			&self,
+			_: &Outputs,
+			_: &Header,
+			header: &Header,
+			_: &[Transaction],
+			proof: &[u8],
+		) -> bool {
+			Proofs::verify(self, header, proof) == Some(true)
+		}
+
+		fn apart(&self) -> bool {
+			true
+		}
+
+		fn verify(&self, _: &Header, proof: &[u8]) -> Option<bool> {
+			let began = Instant::now();
+			let whole = proof.len() == self.size && self.size > 32;
+			let held = whole && crate::blake3::hash(&proof[32..])[..] == proof[..32];
+			// The time that a chain's proof takes to check, spent as
+			// that is: at work.
+			let mut spun = [0u8; 32];
+			while began.elapsed() < self.checks {
+				spun = crate::blake3::hash(&spun);
+			}
+			Some(held)
+		}
+	}
+
+	/// A peer of a node, for the trying of it: a socket that says what
+	/// a peer says, and times what the node answers.
+	struct Probe {
+		socket: UdpSocket,
+		node: SocketAddr,
+		/// The last cookie that the node gave it: the echo of what it
+		/// sends.
+		theirs: [u8; 16],
+		/// The transactions that the node has told it of, the last of
+		/// them last.
+		told: Vec<Digest>,
+	}
+
+	impl Probe {
+		/// Makes itself known to the node at `node`, as a node of the
+		/// id `id`: with how long the node took to answer its HELLO,
+		/// and its GET_PEERS. None, if the node answered neither in a
+		/// second.
+		fn meet(node: SocketAddr, id: [u8; 32]) -> Option<(Self, Duration, Duration)> {
+			let socket = UdpSocket::bind("127.0.0.1:0").ok()?;
+			let mut probe = Self {
+				socket,
+				node,
+				theirs: [0; 16],
+				told: Vec::new(),
+			};
+			let hello = Message::Hello {
+				id,
+				cookie: [1; 16],
+			};
+			let greeted = probe.ask(&hello, &|message| {
+				matches!(message, Message::HelloAck { .. })
+			})?;
+			let asks = Message::GetPeers {
+				id,
+				echo: probe.theirs,
+				cookie: [2; 16],
+			};
+			let peers = probe.ask(&asks, &|message| matches!(message, Message::Peers { .. }))?;
+			Some((probe, greeted, peers))
+		}
+
+		/// Sends `message`, and waits for an answer that `wanted` says
+		/// is one, for a second: how long it took to come. What else
+		/// the node says meanwhile is taken note of.
+		fn ask(
+			&mut self,
+			message: &Message,
+			wanted: &dyn Fn(&Message) -> bool,
+		) -> Option<Duration> {
+			let began = Instant::now();
+			self.socket.send_to(&message.encode(), self.node).ok()?;
+			let mut datagram = [0u8; 2048];
+			loop {
+				let left = Duration::from_secs(1).checked_sub(began.elapsed())?;
+				let left = left.max(Duration::from_millis(1));
+				self.socket.set_read_timeout(Some(left)).ok()?;
+				let Ok((len, from)) = self.socket.recv_from(&mut datagram) else {
+					continue;
+				};
+				let Ok(answer) = Message::decode(&datagram[..len]) else {
+					continue;
+				};
+				if from != self.node {
+					continue;
+				}
+				match &answer {
+					Message::HelloAck { cookie, .. } | Message::Pong { cookie, .. } => {
+						self.theirs = *cookie;
+					}
+					Message::Ping { cookie, .. } => {
+						let pong = Message::Pong {
+							echo: *cookie,
+							cookie: [3; 16],
+						};
+						let _ = self.socket.send_to(&pong.encode(), self.node);
+					}
+					Message::Have { ids, .. } => {
+						self.told.extend(ids);
+						let over = self.told.len().saturating_sub(64);
+						self.told.drain(..over);
+					}
+					_ => {}
+				}
+				if wanted(&answer) {
+					return Some(began.elapsed());
+				}
+			}
+		}
+	}
+
+	/// The time of day that a line of a log begins with, in
+	/// milliseconds.
+	fn stamped(line: &str) -> Option<u64> {
+		let time = line.get(12..24)?;
+		let mut parts = time.split(':').map(|part| part.parse::<u64>().ok());
+		let (hours, minutes) = (parts.next()??, parts.next()??);
+		let (seconds, millis) = (parts.next()??, parts.next()??);
+		Some(((hours * 60 + minutes) * 60 + seconds) * 1000 + millis)
+	}
+
+	/// The middle, the ninety-ninth of a hundred, and the most of
+	/// `times`, in milliseconds: as it is told.
+	fn spread(times: &mut [f64]) -> String {
+		if times.is_empty() {
+			return String::from("none");
+		}
+		times.sort_by(|a, b| a.total_cmp(b));
+		let at = |part: usize| times[(times.len() * part / 100).min(times.len() - 1)];
+		format!(
+			"middle {:7.2} ms, 99th {:8.2} ms, most {:8.2} ms",
+			at(50),
+			at(99),
+			at(100)
+		)
+	}
+
+	#[test]
+	#[ignore = "slow: half a minute of the load that a public node bears"]
+	fn server_load() {
+		// A node under the load of a public one: fifty transactions a
+		// second from a peer, a block every two seconds or so with a
+		// proof of the size of a chain's, which costs as much to
+		// check, and some peers that ask what peers ask and time the
+		// answers. What comes of it is printed (--nocapture): and it
+		// is held to bounds that are wide, so that a node that has
+		// come to do badly under load is found out, and a busy
+		// machine is not taken for one.
+		//
+		//   cargo test --release --lib -- --ignored --nocapture server_load
+		const RATE: u64 = 50;
+		const SECONDS: u64 = 20;
+		const PROBES: usize = 6;
+		let dir = fresh("server_load");
+		let network = network(time::now() / 1000);
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let node = |name: &str, seeds: &[SocketAddr], mine: bool| {
+			let dir = dir.join(name);
+			fs::create_dir_all(&dir).unwrap();
+			let mut config = local();
+			(config.peers, config.no_mine) = (seeds.to_vec(), !mine);
+			config.mine_to = Some(key.hash());
+			// As a node runs: with the threads that it has by
+			// itself, and room for the peers that try it.
+			config.threads = NodeConfig::default().threads;
+			(config.max_peers_per_host, config.max_peers_per_network) = (16, 64);
+			let mut server = Server::new(config, dir.clone(), dir);
+			server.network = Some(network);
+			server.proofs = Some(Arc::new(Padded {
+				size: 400 << 10,
+				makes: Duration::from_secs(2),
+				checks: Duration::from_millis(30),
+			}));
+			let opened = server.open().unwrap();
+			let addr = opened.listener.local_addr().unwrap();
+			let (stopped, peers) = server.run(opened).unwrap();
+			(server, Running { stopped, peers }, addr)
+		};
+		// The source: it mines, a block every two seconds, and is
+		// given the transactions.
+		let (source, _sourcing, from) = node("source", &[], true);
+		let shared = source.chain().unwrap();
+		assert!(wait_long(|| height(&source) >= 1));
+		let submit = source.console().unwrap().submit.unwrap();
+		// What the first block paid, made into an output for each
+		// transaction that is to come: sixteen to a key, which signs
+		// so many times.
+		let count = (RATE * SECONDS) as usize;
+		let keys: Vec<Secret> = (0..count.div_ceil(16))
+			.map(|at| {
+				Secret::new(
+					&[(at % 251) as u8 + 1, (at / 251) as u8, 9, 9]
+						.repeat(8)
+						.try_into()
+						.unwrap(),
+					PLAIN,
+				)
+			})
+			.collect();
+		let given = chain::subsidy(1);
+		let each = given / count as u64;
+		let outputs: Vec<Output> = (0..count)
+			.map(|at| Output {
+				key: keys[at / 16].public().hash(),
+				amount: each,
+				memo: [0; MEMO],
+			})
+			.collect();
+		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &outputs);
+		let fan = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position: 0,
+				signature: secret.sign(0, &id),
+			}],
+			outputs,
+			..Transaction::default()
+		};
+		assert_eq!(submit(fan.clone()), Ok(id));
+		assert!(wait_long(|| chained(&shared).pool.is_empty()));
+		// Where those outputs lie: the transaction is the first of
+		// its block.
+		let first = {
+			let guard = chained(&shared);
+			let chain = &guard.chain;
+			let has = |height: &u32| {
+				let body = chain.at(*height).and_then(|block| chain.body(&block));
+				body.is_some_and(|body| body.first() == Some(&fan))
+			};
+			let height = (1..=chain.height())
+				.find(has)
+				.expect("the block that has it");
+			chain.next_before(height).unwrap()
+		};
+		let spends: Vec<Transaction> = (0..count)
+			.map(|at| {
+				let (secret, position) = (&keys[at / 16], first + at as u64);
+				let outputs = vec![Output {
+					key: [3; 32],
+					amount: each,
+					memo: [(at % 256) as u8; MEMO],
+				}];
+				let spent = [(commitment(&secret.public().hash(), each), position)];
+				let id = Transaction::id_of(&spent, &outputs);
+				Transaction {
+					inputs: vec![Input {
+						key: secret.public(),
+						amount: each,
+						position,
+						signature: secret.sign(at as u32 % 16, &id),
+					}],
+					outputs,
+					..Transaction::default()
+				}
+			})
+			.collect();
+		// The node that is tried: it follows the source.
+		let (tried, _trying, at) = node("tried", &[from], false);
+		assert!(wait_long(
+			|| height(&tried) == height(&source) && height(&tried) >= 2
+		));
+		let (early, state) = (block_at(&source, 1).unwrap(), block_at(&source, 2).unwrap());
+		let began = (height(&source), Instant::now());
+
+		// The peers that try it: each asks one thing every twentieth
+		// of a second, of the kinds in turn, and meets the node anew
+		// every second, as a node does that has just heard of it.
+		let probing = |number: usize| {
+			thread::spawn(move || {
+				let mut times: Vec<(&'static str, Option<Duration>)> = Vec::new();
+				let id = [number as u8 + 100; 32];
+				let Some((mut probe, greeted, peers)) = Probe::meet(at, id) else {
+					return vec![("HELLO", None)];
+				};
+				times.extend([("HELLO", Some(greeted)), ("GET_PEERS", Some(peers))]);
+				let until = Instant::now() + Duration::from_secs(SECONDS);
+				let mut turn = 0u64;
+				while Instant::now() < until {
+					let asked = Instant::now();
+					let (echo, tag) = (probe.theirs, turn + 1);
+					let parted = move |message: &Message| matches!(message, Message::Part { tag: of, .. } if *of == tag);
+					let runs = vec![(0, 8)];
+					match turn % 5 {
+						0 => {
+							let ping = Message::Ping {
+								cookie: [4; 16],
+								echo,
+							};
+							let ponged =
+								|message: &Message| matches!(message, Message::Pong { .. });
+							times.push(("PING", probe.ask(&ping, &ponged)));
+						}
+						1 => {
+							let asks = Message::GetHeaders {
+								echo,
+								from: 1,
+								count: 4,
+							};
+							let headed =
+								|message: &Message| matches!(message, Message::Headers { .. });
+							times.push(("GET_HEADERS", probe.ask(&asks, &headed)));
+						}
+						2 => {
+							let asks = Message::GetParts {
+								echo,
+								id: early,
+								tag,
+								runs,
+							};
+							times.push(("GET_PARTS, of a block", probe.ask(&asks, &parted)));
+						}
+						3 => {
+							let asks = Message::GetState {
+								echo,
+								block: state,
+								piece: crate::message::ROOTS,
+								tag,
+								runs,
+							};
+							times.push(("GET_STATE", probe.ask(&asks, &parted)));
+						}
+						_ => {
+							// The transaction that it was last told of:
+							// which the node has, unless a block has
+							// had it since.
+							if let Some(id) = probe.told.pop() {
+								let asks = Message::GetParts {
+									echo,
+									id,
+									tag,
+									runs,
+								};
+								times.push((
+									"GET_PARTS, of a transaction",
+									probe.ask(&asks, &parted),
+								));
+							}
+						}
+					}
+					if turn % 20 == 19 {
+						let met = Probe::meet(at, [(turn % 200) as u8 + 1; 32]);
+						times.push(("HELLO", met.as_ref().map(|met| met.1)));
+						times.push(("GET_PEERS", met.as_ref().map(|met| met.2)));
+					}
+					turn += 1;
+					sleep(Duration::from_millis(50).saturating_sub(asked.elapsed()));
+				}
+				times
+			})
+		};
+		let probes: Vec<_> = (0..PROBES).map(probing).collect();
+
+		// The transactions: one every fiftieth of a second, given to
+		// the source, which tells the node that is tried.
+		let flood = Instant::now();
+		let mut refused = 0;
+		for (number, spend) in spends.iter().enumerate() {
+			let due = flood + Duration::from_millis(number as u64 * 1000 / RATE);
+			sleep(due.saturating_duration_since(Instant::now()));
+			refused += usize::from(submit(spend.clone()).is_err());
+		}
+		let flooded = flood.elapsed();
+		let times: Vec<(&'static str, Option<Duration>)> = probes
+			.into_iter()
+			.flat_map(|probe| probe.join().unwrap())
+			.collect();
+		// And a while for what is on its way to come.
+		let ids: Vec<Digest> = spends.iter().map(Transaction::id).collect();
+		let reached = |server: &Server| {
+			let shared = server.chain().unwrap();
+			let guard = chained(&shared);
+			let chain = &guard.chain;
+			let mut had: std::collections::HashSet<Digest> =
+				guard.pool.ids(usize::MAX).into_iter().collect();
+			for height in began.0..=chain.height() {
+				let body = chain.at(height).and_then(|block| chain.body(&block));
+				had.extend(body.unwrap_or_default().iter().map(Transaction::id));
+			}
+			ids.iter().filter(|id| had.contains(*id)).count()
+		};
+		wait_long(|| reached(&tried) == count && height(&tried) == height(&source));
+		chained(&shared).mining = false;
+		sleep(Duration::from_millis(500));
+		let (came, blocks) = (reached(&tried), height(&source) - began.0);
+
+		// What the logs say: when the source took each transaction
+		// and the node that is tried did, and when the one mined each
+		// block and the other came to it.
+		let log = |name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap();
+		let (sourced, tried_log) = (log("source"), log("tried"));
+		let after = |text: &str, mark: &str| -> std::collections::HashMap<String, u64> {
+			let found = text.lines().filter_map(|line| {
+				let rest = line.split_once(mark)?.1;
+				let word = rest.split([' ', ':', ',']).next()?;
+				Some((String::from(word), stamped(line)?))
+			});
+			found.collect()
+		};
+		let between = |from: &std::collections::HashMap<String, u64>,
+		               to: &std::collections::HashMap<String, u64>|
+		 -> Vec<f64> {
+			let took = |(what, at): (&String, &u64)| Some(to.get(what)?.saturating_sub(*at) as f64);
+			from.iter().filter_map(took).collect()
+		};
+		let short = |id: &Digest| display::hex(&id[..8]);
+		let wanted: std::collections::HashSet<String> = ids.iter().map(short).collect();
+		let mut given_at = after(&sourced, "] Transaction ");
+		given_at.retain(|id, _| wanted.contains(id));
+		let mut relayed = between(&given_at, &after(&tried_log, "] Transaction "));
+		// (Of the blocks that were mined under the load: those
+		// before it, the node had to come to from nothing.)
+		let mut mined_at = after(&sourced, "] Mined block ");
+		mined_at.retain(|height, _| height.parse().is_ok_and(|height: u32| height > began.0));
+		let mut followed = between(&mined_at, &after(&tried_log, "] Chain is at height "));
+		// And what the node that is tried says of its own requests:
+		// how long it was about each, by its kind.
+		let requests = fs::read_to_string(dir.join("tried").join("request.log")).unwrap();
+		let mut about: std::collections::BTreeMap<String, Vec<f64>> = Default::default();
+		for line in requests.lines() {
+			let mut words = line.get(26..).unwrap_or_default().split(' ');
+			let (kind, micros) = (
+				words.nth(1),
+				line.rsplit(' ').find(|word| word.ends_with("us")),
+			);
+			let micros = micros.and_then(|word| {
+				word.trim_end_matches("us")
+					.replace(',', "")
+					.parse::<f64>()
+					.ok()
+			});
+			if let (Some(kind), Some(micros)) = (kind, micros) {
+				about
+					.entry(String::from(kind))
+					.or_default()
+					.push(micros / 1000.0);
+			}
+		}
+
+		println!();
+		println!(
+			"A node under load: {} transactions a second for {} s, with {} peers asking",
+			RATE, SECONDS, PROBES
+		);
+		println!(
+			"  given to the source in {:.1} s ({} refused there)",
+			flooded.as_secs_f64(),
+			refused
+		);
+		println!(
+			"  transactions that the node has, in its pool or a block: {} of {}",
+			came, count
+		);
+		println!(
+			"  from the source's taking one to the node's: {} ({} timed)",
+			spread(&mut relayed),
+			relayed.len()
+		);
+		println!("  blocks mined meanwhile: {}", blocks);
+		println!(
+			"  from a block's being mined to the node's being at it: {}",
+			spread(&mut followed)
+		);
+		println!("  what the peers that asked had to wait:");
+		let mut kinds: Vec<&str> = times.iter().map(|(kind, _)| *kind).collect();
+		kinds.sort();
+		kinds.dedup();
+		let (mut asked, mut answered, mut worst) = (0, 0, 0.0f64);
+		for kind in kinds {
+			let of = times.iter().filter(|(of, _)| *of == kind);
+			let all = of.clone().count();
+			let mut took: Vec<f64> = of
+				.filter_map(|(_, took)| Some(took.as_ref()?.as_secs_f64() * 1000.0))
+				.collect();
+			println!(
+				"    {:28} {:5} asked, {:5} answered: {}",
+				kind,
+				all,
+				took.len(),
+				spread(&mut took)
+			);
+			// (A transaction that a block has had is in the pool no
+			// longer, and is not given: that is no answer wanting.)
+			if !kind.ends_with("transaction") {
+				asked += all;
+				answered += took.len();
+				let at = (took.len() * 99 / 100).min(took.len().saturating_sub(1));
+				worst = worst.max(took.get(at).copied().unwrap_or_default());
+			}
+		}
+		println!("  how long the node was about each request, as it says:");
+		for (kind, took) in &mut about {
+			println!("    {:28} {:6}: {}", kind, took.len(), spread(took));
+		}
+		println!();
+
+		// The bounds: wide of what a node does that does well.
+		assert_eq!(refused, 0, "the source refused transactions");
+		assert!(
+			flooded < Duration::from_secs(SECONDS + 5),
+			"the source was slow to take them"
+		);
+		assert!(
+			came * 100 >= count * 99,
+			"{} of {} came to the node",
+			came,
+			count
+		);
+		assert_eq!(
+			height(&tried),
+			height(&source),
+			"the node is not at the source's last block"
+		);
+		assert!(blocks >= (SECONDS / 4) as u32, "{} blocks", blocks);
+		let ninety_ninth = |times: &[f64]| times[(times.len() * 99 / 100).min(times.len() - 1)];
+		assert!(
+			relayed.len() * 10 >= count * 9,
+			"{} transactions timed",
+			relayed.len()
+		);
+		assert!(
+			ninety_ninth(&relayed) < 500.0,
+			"transactions were long in coming"
+		);
+		assert!(
+			!followed.is_empty() && ninety_ninth(&followed) < 750.0,
+			"blocks were long in coming"
+		);
+		assert!(
+			answered * 100 >= asked * 95,
+			"{} of {} answered",
+			answered,
+			asked
+		);
+		assert!(worst < 250.0, "an answer took {} ms", worst);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

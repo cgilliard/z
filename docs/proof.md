@@ -1959,7 +1959,8 @@ TIP, the last header of a node's chain; GET_HEADERS and HEADERS, the
 headers of that chain from a height, sixty-four to a request and
 four to a datagram; GET_PARTS and PART, a block's transactions in
 parts of 1,024 bytes, sixteen to a request, each part saying the
-hash and the length of the whole.
+hash and the length of the whole. (How parts are asked for is other
+now: "How a block is fetched", below.)
 
 What a node does about them ([`sync`](../src/sync.rs)) reads no
 clock and no socket, as the peers do not. A node that is told of a
@@ -2606,6 +2607,32 @@ Run as two processes, with the names built in: a node that does not
 mine had its prover 54 ms after it was ready, at 64 MB, and
 was at 69 MB with two blocks taken; the node that mined proved them
 as before. Neither data directory has a `setup`.
+
+**What a node that only follows has in mind.** With the names built
+in, a node that did not mine rested at some 78 MB once each of its
+threads had checked a block. Where that was, by the regions of the
+process and by what allocated them:
+
+| | |
+|---|---|
+| 32 MB | the work's cache, as a table to prove from |
+| 16 MB | the work's cache itself: every header's work is checked by it |
+| 13 MB | what the allocator keeps for each thread that has checked a block's proof, some 2 MB a thread: it is used again for the next, and does not grow past that |
+| 7 MB | the text as a table to prove from, and the circuits of a block |
+| 8 MB | the program itself, and the rest |
+
+The first and the fourth are a prover's, and to check a proof wants
+neither: the names, and the nodes that check a step, are all. So a
+prover that is made from names has **no circuits of a block until
+it first proves**, or is first asked how much a block's proof holds,
+which a miner does and nothing else
+([`Prover::circuits`](../src/chained.rs)). A node that only follows
+never makes them.
+
+Run as two processes: a node that did not mine was at 25 MB when it
+started (37 MB at the most, while the cache was made) and at 36 MB
+with nine blocks taken, five of its threads having checked one. The
+node that mined proved its blocks as before.
 
 Still as it was: the commitment to a node's program is made again
 with every proof, a second or two of the twenty-five or so that a
@@ -3561,6 +3588,352 @@ What is not there:
   keys: fifteen states. And a key that signs transactions and
   states both may use for the one a one-time key that the other
   wants later.
+
+### How a block is fetched
+
+A block is its transactions and the chain's proof: some 410 KiB
+where the transactions are few, since the proof is nearly all of it,
+and up to some 3 MB where they are as many as may be. It comes in
+parts, each a datagram, asked for of one peer. The peer keeps
+nothing of who asks: it sends what it is asked for, at once.
+
+As it was first built, a part was 1,024 bytes under 92 of heading,
+sixteen were asked for at a time, and the next sixteen when those
+had all come. Two nodes on one machine showed nothing wrong with
+that: a block was taken 22 ms after it was mined, in twenty-six
+askings. But each asking is a journey there and back, so a block
+that is full is some 180 of them: a minute and a half by a
+satellite, whatever the link carries. And a part that was lost held
+the block for two seconds, after which the sixteen were sent again.
+
+**How much is asked for at once is set by what comes**, and is kept
+for each peer ([`sync`](../src/sync.rs)):
+
+- It begins at 64 parts, and is twice as much after each asking
+  that came whole, up to 512.
+- After an asking that lost more than one part in thirty-two, it is
+  what came of that asking: and from then on it is raised by a
+  sixteenth each time, above what the way was seen to bear, and not
+  doubled.
+- An asking that lost less is held to have come whole. A way that
+  loses a part now and then whatever is sent, as one by a satellite
+  does, is not one that bears less: to halve for every loss, as a
+  connection does that takes each for a sign of crowding, would
+  leave such a way asked for little, for ever.
+- What is known of a peer is kept from block to block. Blocks and
+  pieces of the outputs that are asked of one peer together share
+  what is asked of it at once.
+
+**What did not come is asked for again alone**, as runs of parts in
+the next asking, with what has not been asked for after it. A peer
+sends the parts in their order: so when the last of an asking has
+come, the others are lost or a moment behind, and are waited for 20
+ms. Where the last has not come, the asking is over when nothing
+has come for twice the time that the peer takes to answer (between a
+tenth of a second and four seconds), which is measured for each
+peer, from an asking to its first part. An asking that nothing at
+all comes of is waited on for two seconds, as before, and says
+nothing of the way. A node looks at what it is asking for a hundred
+times a second.
+
+**The messages** ([`message`](../src/message.rs)). GET_PARTS and
+GET_STATE ask for up to sixteen runs of parts, 512 parts in all,
+and give what they ask for a tag, a number of the asker's own. A
+PART has that tag in the stead of the thirty-two bytes of what it
+is a part of, and the first eight bytes of the whole's hash in the
+stead of all of it: 44 bytes of heading where there were 92, so a
+part is 1,152 bytes in a datagram of 1,196.
+
+Tried over ways that are made up, a full block of 2,400 parts:
+
+| the way | askings | how long |
+|---|---|---|
+| nothing lost, a tenth of a second there and back | 7 from a peer's first block, 5 after | 0.7 s, 0.5 s |
+| by a satellite: 0.6 s there and back, one part in a hundred lost | 8 | 4.9 s (as it was: more than 100 s) |
+| lets a hundred parts through of each asking | 25 | what is asked for comes to 100 and stays within 6 of it; 94 parts sent for nothing, one in twenty-five |
+| one part in ten lost (300 parts) | 8 | all of it comes, 33 parts sent again, asked for by 26 at a time at the end |
+
+Run as two processes on one machine, ten blocks of some 364 parts:
+the first in three askings (64, 128, 171), the second in two, and
+each after it in one, taken 23 to 43 ms after it was mined, as
+before. What is sent is 3.8% more than the block, where it was 9%.
+(In another run, with other provers busy on the machine, an asking
+for 365 parts at once lost 162 of them, the datagrams coming faster
+than they were read: what was asked for at once came down to what
+had come, and the block was taken a third of a second after it was
+mined. That is what the setting by what comes is for: a machine's
+own buffers are a way that bears only so much, too.)
+
+**Over a way that is slow**, the same was tried with the way's rate
+in it: each datagram taking as long as its bits take, one behind
+another, and those that find too many waiting let fall. One block at
+a time went well from the first. Four at once, as a node asks that
+is behind, did not, below a megabit or so: at 200 kbit/s eight
+blocks took nine times what their bytes take, with nine times the
+parts sent, and at 64 kbit/s they never came. A block's parts wait
+behind the other three blocks' on such a way, for longer than
+anything was waited for: so they were asked for again, which put
+more behind them, and after three such askings the block was let go
+with all that had come of it. Three things were wrong, and are other
+now:
+
+- **While anything comes of a peer, nothing of that peer is
+  overdue.** What an asking waits for, before any of it has come, is
+  counted from the last thing that came of the peer, whatever it was
+  a part of.
+- **An asking is known for answered when a later one is.** A peer
+  answers in the order that it is asked. Each asking has a number,
+  which is in the tag that its parts carry: so when a part comes of
+  an asking that was made after this one, this one has had all that
+  it is to have, and what has not come of it is asked for again at
+  once, with no clock in it. The number also keeps a part that
+  answers an earlier asking from being taken for the first of a
+  later one, when the peer's time to answer is measured.
+- **No more is asked for at once than comes in four seconds**, at
+  the rate that parts are seen to come at. On a way of 64 kbit/s
+  that is 24 parts and not 512: what the peer sends at once does not
+  hold up, for a minute, whatever else it has to say, among which is
+  that it is still there.
+
+With those, over ways that are made up:
+
+| the way | a block of 410 KiB | a full block | 8 blocks of 410 KiB, 4 at once |
+|---|---|---|---|
+| at best, by the rate alone: 2 Mbit/s | 1.7 s | 10 s | 14 s |
+| satellite: 2 Mbit/s, 0.6 s there and back, 1% lost | 4.2 s | 15 s | 16 s |
+| 3G: 1 Mbit/s, 0.2 s | 4.1 s (3.5 at best) | 23 s (20) | 28 s (28) |
+| EDGE: 200 kbit/s, 0.5 s, 1% lost | 20 s (17.5) | 115 s (100) | 140 s (140) |
+| the same, with no more than 30 datagrams waiting | 33 s | 186 s | 140 s |
+| 64 kbit/s, 0.1 s | 56 s (55) | 323 s (314) | 437 s (437) |
+| GPRS: 40 kbit/s, 0.8 s, 1% lost | 103 s (87) | 617 s (502) | |
+| 9.6 kbit/s, 1 s | 404 s (364) | | |
+
+So whether a node on a slow way keeps up is a matter of the way's
+rate against the chain's, and no longer of how blocks are asked for.
+A block comes every 600 s. One of 410 KiB takes 404 s of them at
+9.6 kbit/s: such a node keeps up with blocks that are nearly empty,
+with two thirds of its way taken. A full block, some 2.5
+MB as it is sent, wants 34 kbit/s the whole time: a way of 40 kbit/s
+falls behind (617 s to a block), and one of 64 kbit/s keeps up with
+half its time to spare. A node that begins from the chain's proof
+has the 144 blocks after it to fetch besides, 59 MB where they are
+nearly empty: four minutes by the satellite, three quarters of an
+hour at 200 kbit/s, two hours and more at 64 kbit/s.
+
+What is not there:
+
+- **Headers are asked for sixty-four at a time**, and the next
+  sixty-four when those have come: a hundred a second by a
+  satellite, so eight minutes for a year of them. They are 12 MB a
+  year, and checking each one's work is as long again.
+- **A peer does not space what it sends.** An asking for 512 parts
+  is 512 datagrams one behind another, and what holds them on the
+  way is found by losing some.
+- **The buffer that datagrams wait in to be read** is the system's,
+  as it gives it: some 200 KB. It is not asked to be more, which is
+  the system's own call.
+- **One peer for a block.** A block is not fetched from several at
+  once.
+- **Nothing of this was tried over a real way that loses**, which
+  wants the system's leave to make one: only over ways made up in
+  the tests, and between processes of one machine.
+
+### Nothing long with the chain held
+
+The chain, what is being asked of the peers, and the pool are one
+thing that the node's threads share, one at a time. The store is not
+like that: it is written by one thread and read by any number, each
+from the store as some commit left it, and a read waits for no
+write. But what a thread does about a message it does with the chain
+held, and while it is held every other thread that has a message of
+the chain waits: and a thread that waits is not reading the socket.
+
+Measured on three nodes of one machine, some of what was done so was
+long: the work of a header, 7 ms, and so 30 to 190 ms for a message
+of four headers with the others queued behind it; the proof of a
+block, checked when its last part came, 13 to 60 ms; a block read
+and hashed again for each asking where several were asked for
+together. A node fetching four blocks at once had thirty-one parts
+wait more than 5 ms, over a second in all, and lost datagrams
+meanwhile, there being nobody to read them.
+
+Those are done now by the thread that the message came to, before it
+takes the chain, or after it has let it go:
+
+- **A header's work.** Which headers of a message are worth it is
+  asked of the chain (not known, after a known one, with a claim
+  that meets the target: two hashes). The work is done, and the
+  chain is told what it came to as the headers are given.
+- **A block's proof.** It is checked against what the header
+  states, and against nothing of the chain as it is. A block whose
+  parts have come is had and waits: the chain does not go over to
+  it, or past it, and it is neither kept nor given to others, until
+  the thread that had its last part has checked the proof and told
+  the chain. A miner checks its own block's proof so, before it
+  gives the block.
+- **The parts of a block.** They are given from the block as it was
+  read for whoever asked last, of the last eight: found with the
+  chain held for no longer than it takes to say where the block is,
+  and read from the store without it.
+
+The threads take the messages of one answer in whatever order they
+come to them, and now the first to be done is not the first that
+came: a message of four headers whose work is quick to refuse, or is
+done sooner, is taken before the one before it. So headers that were
+asked for and come before their turn are kept for their turn, where
+they were let fall and asked for again two seconds on: and their
+work is done meanwhile, though the header before them is not known
+yet. And a node that is to begin from a proof begins as soon as the
+outputs are kept, not at the next second.
+
+Run as three processes, with other provers busy on the machine: of
+the follower's parts and the late node's, none waited: the only
+messages that took more than 5 ms were those whose own work or proof
+it was, eighteen in all. The late node asked once for its ten
+headers, and had begun from the proof one second after it started.
+
+The rest of what was done with the chain held and was not short by
+its nature was then measured, by having every taking of the chain
+say how long it was held for, and each was moved out the same way:
+by copying out what is wanted, which is little, and doing the work
+on the copy.
+
+| | held, before | now |
+|---|---|---|
+| a miner makes the block that it is to mine | 19 ms, and 78 at the most | under 1 ms |
+| a miner gives the block that it mined | 15 ms, 46 at the most | 2.4 ms, 8 at the most |
+| a transaction is taken into the pool | 5 ms | under 1 ms |
+| the wallet follows the chain | 1.6 ms, more with every output it has | under 1 ms |
+| a piece of the outputs is made for a node that begins from a proof | 11 ms, and 69 once | under 1 ms |
+
+- **The block that a miner is to mine** is made from the chain's
+  last block as it is copied out ([`Tip`](../src/chain.rs)): its
+  header, the outputs and the names, of which a copy is of what is
+  in mind and no more. What the pool has is chosen, the prover is
+  asked how much of it a proof holds, the block is made, and the
+  proof of the block before is read, all with the chain let go.
+  And its own header's work is told to the chain as any header's
+  is.
+- **The signatures of a block's transactions** are checked with its
+  proof, by the thread that the block came to: they were checked
+  when the block was applied, which is with the chain held, and a
+  full block has some two thousand of them. A transaction that
+  comes of a peer, or from the prompt, is held to the rules of the
+  next block against the last block as it is copied out, and the
+  pool takes one that held with no more than a look at what it has:
+  unless the chain has gone on meanwhile.
+- **The pool is gone through**, when the chain has another last
+  block, on a copy of what it held, which is of where the
+  transactions are and no more. The pool is then made what that
+  came to, with whatever it took meanwhile.
+- **The wallet follows** what is copied out for it
+  ([`Seen`](../src/chain.rs)): the ids of the chain's blocks from
+  the first that the wallet remembers, where each block is to be
+  had from that it has not gone through, and the outputs and the
+  names. It reads the blocks, and every output where it must, with
+  the chain let go. So do the prompt's `scan` and `policy`.
+- **The outputs as they were after a block** are come to by taking
+  back the blocks since, on a copy, with what takes each back
+  copied out with it: and the piece that is asked for is made from
+  that. They are kept for the next asking with the blocks that
+  were last asked for, apart from the chain.
+
+What is done with the chain held still:
+
+- **A block is applied**: the outputs that it spends are taken out
+  and those that it makes put in, with the hashes of the tree
+  above them. Some 110 microseconds a transaction, under load
+  (below): 7 ms for a block of sixty, and so a fifth of a second
+  for a full block of two thousand, which is too long, and is to
+  be done on a copy with the chain let go.
+- **The parts of a block are put together and hashed** when the
+  last comes: 1.6 ms, and 9 at the most.
+- **What is copied out** when the chain has another last block: 4
+  ms once, of which most is the block itself.
+
+And datagrams are still lost where they come faster than they are
+read, as a whole block's do at once on a machine whose cores are all
+busy: the threads that read the socket are those that do the work.
+
+### A node under load
+
+A public node is to bear some twenty transactions a second, and more
+in bursts, with the blocks coming and its peers asking what peers
+ask. There is a test of it, which is left out of the tests that are
+run at every change, as the slow ones are:
+
+    cargo test --release --lib -- --ignored --nocapture server_load
+
+Two nodes are run, on this machine. One mines, a block every two
+seconds or so, and is given **fifty transactions a second for twenty
+seconds**: more than its blocks hold, which are of sixty, so that
+its pool grows as a public node's does when more comes than is
+mined. The other is the node that is tried. It follows the first, so
+every transaction comes to it as one does from a peer (HAVE,
+GET_PARTS, PART) and every block likewise. The blocks have proofs
+that are of nothing, and cost what a chain's cost: 400 KiB, which
+is some 350 datagrams, and 30 ms to check. And six sockets are its
+peers: each asks it one thing every twentieth of a second, a PING,
+GET_HEADERS, GET_PARTS of a block, GET_STATE, or GET_PARTS of a
+transaction that it was just told of, and every second makes itself
+known anew with a HELLO and a GET_PEERS, as a node does that has
+just heard of it. Each times its answers.
+
+What is printed is how long a transaction took from the one node's
+pool to the other's, how long a block took from being mined to
+being the node's last, what each peer had to wait for each kind of
+answer, and how long the node says it was about each kind of
+request. And the test holds the node to bounds that are wide of
+those: 99 of 100 transactions there in half a second, blocks in
+three quarters of one, answers in a quarter, 95 of 100 askings
+answered, and no transaction lost.
+
+The first time it was run, it found the node wanting:
+
+| | as it was | now |
+|---|---|---|
+| a transaction, from the one pool to the other: 99 of 100 within | 307 ms | 2 ms |
+| a block, from mined to the node's last | 880 ms, and 1,170 as the pool grew | 51 ms, 59 at the most |
+| GET_HEADERS answered: 99 of 100 within | 92 ms | 3 ms |
+| GET_STATE answered: 99 of 100 within | 495 ms | under 1 ms |
+| a block of sixty applied, with the chain held | 97 ms | 7 ms |
+| the pool gone through after a block | 1 s, for 600 held | 13 ms, for 500 |
+
+All of it was of four things:
+
+- **The hashes of the tree were read from the store one at a time,
+  twice.** A step of the tree wants the 41 hashes beside the way up
+  from a leaf, and putting the leaf looked for the same 41 again;
+  and of a tree with a few thousand leaves, most of those are of
+  empty parts, which the store was asked for every time and had to
+  go through its own trie to find wanting. Some 17 microseconds
+  each, so 1.4 ms a leaf. Now the hashes are looked for once a step
+  ([`Tree::put_beside`](../src/tree.rs)), and what reads the store
+  keeps each hash that it has read, or found not to be there
+  ([`Stored`](../src/chain.rs)): what one commit left is never
+  other than it was, so that is kept for as long as the reader is,
+  which is until the next commit. No more than 32,768 of them, some
+  three megabytes.
+- **The pool went through the tree for every transaction**, when it
+  took one and again for each that it held when a block came, to
+  find whether it held: 1.5 ms each. Whether a transaction holds is
+  a matter of the outputs and the rules, and the tree says nothing
+  more of it ([`Outputs::tried`](../src/outputs.rs)): 25
+  microseconds each.
+- **Signatures were checked again that had been checked.** Those of
+  every transaction in the pool, each time a block came; those of a
+  block's transactions that the pool had already, to the last byte;
+  and those of the miner's own block as it made it.
+- **The outputs as they were after a block were made by every
+  thread that was asked at once**, each at as much cost as the
+  first. Now one makes them, and another that is asked meanwhile
+  gives no answer and is asked again, as it is when a datagram is
+  lost.
+
+What it leaves to be looked at: a block's being applied with the
+chain held, above; and that the transactions are given at an even
+fifty a second, where what comes of many peers comes unevenly and
+is told of by each.
 
 ## 13. The order to build in
 

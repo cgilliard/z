@@ -227,6 +227,20 @@ impl Tree {
 	/// Puts `leaf` at `place`, in the stead of what was there: an empty
 	/// one takes a leaf out.
 	pub fn put(&mut self, place: u128, leaf: Digest) {
+		self.put_as(place, leaf, None);
+	}
+
+	/// The same, where `beside` are the hashes beside the way up from
+	/// `place` as the tree has them now ([`Tree::beside`]): which
+	/// whoever puts the leaf had to have, and which are not looked
+	/// for again. Where the tree is over a store, looking for them is
+	/// most of what putting a leaf costs.
+	pub fn put_beside(&mut self, place: u128, leaf: Digest, beside: &[Digest]) {
+		assert!(beside.len() == self.height, "the hashes of another tree");
+		self.put_as(place, leaf, Some(beside));
+	}
+
+	fn put_as(&mut self, place: u128, leaf: Digest, beside: Option<&[Digest]>) {
 		assert!(self.has(place), "a place that the tree has not");
 		let mut below = leaf;
 		for level in 0..=self.height {
@@ -242,7 +256,10 @@ impl Tree {
 				false => self.parts.insert((level, at), (below, self.stamp)),
 			};
 			if level < self.height {
-				let other = self.part(level, at ^ 1);
+				let other = match beside {
+					Some(beside) => beside[level],
+					None => self.part(level, at ^ 1),
+				};
 				below = match at & 1 {
 					0 => node(self.domain, &below, &other),
 					_ => node(self.domain, &other, &below),
@@ -446,6 +463,38 @@ mod test {
 	impl Nodes for Under {
 		fn node(&self, level: usize, place: u128) -> Option<Digest> {
 			self.0.get(&(level, place)).copied()
+		}
+	}
+
+	#[test]
+	fn tree_put_beside() {
+		// A leaf put with the hashes beside its way, which were had
+		// already, is put as any is: in a tree that is all in mind,
+		// and in one that is over another.
+		let mut whole = Tree::new(41, Domain::Outputs);
+		for place in [0u128, 5, 6, 1 << 30] {
+			whole.put(place, [place as u8 + 1; 32]);
+		}
+		let under = Arc::new(Under(whole.parts().collect()));
+		let mut over = Tree::over(41, Domain::Outputs, under);
+		let mut given = (whole.clone(), over.clone());
+		for (place, leaf) in [
+			(9u128, [9; 32]),
+			(5, EMPTY),
+			(6, [7; 32]),
+			(1 << 40, [8; 32]),
+		] {
+			whole.put(place, leaf);
+			over.put(place, leaf);
+			for tree in [&mut given.0, &mut given.1] {
+				let beside = tree.beside(place);
+				tree.put_beside(place, leaf, &beside);
+			}
+			assert_eq!(given.0.root(), whole.root());
+			assert_eq!(given.1.root(), whole.root());
+			assert_eq!(given.0.beside(place), whole.beside(place));
+			assert_eq!(given.1.beside(place), over.beside(place));
+			assert_eq!(given.1.in_mind(), over.in_mind());
 		}
 	}
 

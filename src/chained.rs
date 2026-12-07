@@ -69,6 +69,7 @@ use crate::payments::public;
 use crate::proven::{self, LEVEL};
 use crate::reach::Reach;
 use crate::work::Params;
+use std::sync::OnceLock;
 
 /// How many levels the set of a chain's programs has: room for
 /// thirty-two.
@@ -259,8 +260,18 @@ struct Sized {
 }
 
 /// Who makes the proofs of a chain, and checks them.
+///
+/// To check one wants the names and the nodes, and nothing of a
+/// block's circuits. Those are some forty megabytes, most of it the
+/// work's cache and the text as tables to prove from: so a prover
+/// that is made from names has none of them until it first proves,
+/// or is first asked how much a block's proof holds
+/// ([`Prover::circuits`]). A node that only follows never has them.
 pub struct Prover {
-	pub circuits: Circuits,
+	/// The circuits of a block, once they are wanted: and the work
+	/// that they are made for.
+	circuits: OnceLock<Circuits>,
+	work: Params,
 	pub nodes: Nodes,
 	template: Commitment,
 	sizes: Vec<Sized>,
@@ -295,7 +306,18 @@ impl Prover {
 		};
 		let sizes = SIZES.iter().zip(names).map(sized).collect();
 		let nodes = Nodes::new(template, 19, 16, SET);
-		Some(Self::of(Circuits::new(work), template, nodes, sizes))
+		Some(Self::of(work, None, template, nodes, sizes))
+	}
+
+	/// The circuits of a block: made when they are first asked for,
+	/// if the prover was made without them.
+	pub fn circuits(&self) -> &Circuits {
+		self.circuits.get_or_init(|| Circuits::new(&self.work))
+	}
+
+	/// Whether the circuits of a block are made.
+	pub fn compiled(&self) -> bool {
+		self.circuits.get().is_some()
 	}
 
 	/// The names of its programs, as a setup has them ([`Setup`]).
@@ -327,18 +349,27 @@ impl Prover {
 			}
 		};
 		let sizes: Vec<Sized> = sizes.iter().map(known).collect();
-		Self::of(circuits, template, nodes, sizes)
+		Self::of(work, Some(circuits), template, nodes, sizes)
 	}
 
-	/// A prover whose sizes of leaf are known by `sizes`.
-	fn of(circuits: Circuits, template: Commitment, nodes: Nodes, sizes: Vec<Sized>) -> Self {
+	/// A prover whose sizes of leaf are known by `sizes`: with the
+	/// circuits of a block for the work `work`, if they are made
+	/// already.
+	fn of(
+		work: &Params,
+		circuits: Option<Circuits>,
+		template: Commitment,
+		nodes: Nodes,
+		sizes: Vec<Sized>,
+	) -> Self {
 		let names: Vec<Digest> = sizes
 			.iter()
 			.flat_map(|sized| sized.wrap.into_iter().chain([sized.step]))
 			.collect();
 		Self {
 			set: Set::new(SET, &names),
-			circuits,
+			circuits: circuits.map_or_else(OnceLock::new, OnceLock::from),
+			work: *work,
 			nodes,
 			template,
 			shapes: sizes.iter().map(|sized| sized.size).collect(),
@@ -365,7 +396,7 @@ impl Prover {
 		// The block's leaves: one, at the least size that it fits, or
 		// one for each run of its items.
 		let began = std::time::Instant::now();
-		let leaves = leaf::leaves(&self.circuits, &self.shapes, state, before, transactions);
+		let leaves = leaf::leaves(self.circuits(), &self.shapes, state, before, transactions);
 		let mut leaves = leaves.map_err(Unproven::from)?;
 		timed.push(("the block's runs", began.elapsed()));
 		// The chain's proof takes each in: and so comes to where the
@@ -381,7 +412,7 @@ impl Prover {
 			timed.push(("the block's rows", began.elapsed()));
 			let began = std::time::Instant::now();
 			let proof = leaf::prove(
-				&self.circuits,
+				self.circuits(),
 				&self.template,
 				&sized.size,
 				&leaf,
@@ -395,7 +426,7 @@ impl Prover {
 			// it was.
 			let began = std::time::Instant::now();
 			let stated = public(&said);
-			let stated = self.circuits.stated(&sized.size, &stated);
+			let stated = self.circuits().stated(&sized.size, &stated);
 			let kind = Circuits::kind(&self.template, &stated, sized.programs);
 			let (made, named) = match chained.as_ref().or(was) {
 				None => {
@@ -510,6 +541,17 @@ impl Proofs for Prover {
 		Chained::from_bytes(proof).is_some_and(|chained| self.verify(&chained, &header.statement))
 	}
 
+	// A chain's proof is checked against what a header states, and
+	// against nothing else.
+	fn apart(&self) -> bool {
+		true
+	}
+
+	fn verify(&self, header: &Header, proof: &[u8]) -> Option<bool> {
+		let chained = Chained::from_bytes(proof);
+		Some(chained.is_some_and(|chained| Prover::verify(self, &chained, &header.statement)))
+	}
+
 	fn room(
 		&self,
 		outputs: &Outputs,
@@ -520,7 +562,7 @@ impl Proofs for Prover {
 		most: usize,
 	) -> Option<usize> {
 		let chain = (outputs, names, before);
-		leaf::room(&self.circuits, &self.shapes, chain, pooled, last, most).ok()
+		leaf::room(self.circuits(), &self.shapes, chain, pooled, last, most).ok()
 	}
 
 	fn plan(
@@ -531,7 +573,7 @@ impl Proofs for Prover {
 		body: &[Transaction],
 	) -> Option<Vec<usize>> {
 		let chain = (outputs, names, before);
-		leaf::planned(&self.circuits, &self.shapes, chain, body).ok()
+		leaf::planned(self.circuits(), &self.shapes, chain, body).ok()
 	}
 }
 
@@ -694,6 +736,12 @@ mod test {
 		// size of part has a step, and no wrap.
 		let prover = Prover::kept(&work(), &names).unwrap();
 		assert_eq!(prover.names(), names);
+		// It has nothing of a block's circuits, which checking a
+		// proof does not want: they are made when they are asked for.
+		assert!(!prover.compiled());
+		assert!(!prover.knows(b"no proof") && !prover.compiled());
+		assert_eq!(prover.circuits().work, work());
+		assert!(prover.compiled());
 		let named = [
 			[2; 32], [3; 32], [5; 32], [6; 32], [8; 32], [9; 32], [10; 32],
 		];
@@ -823,6 +871,8 @@ mod test {
 		for (chained, header) in &proofs {
 			assert!(kept.verify(chained, &header.statement));
 		}
+		// And has made nothing of a block's circuits to do it.
+		assert!(!kept.compiled() && prover.compiled());
 		// One whose names are not its programs' finds that out with
 		// the first proof that it makes.
 		let mut wrong = prover.names();

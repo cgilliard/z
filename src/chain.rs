@@ -266,6 +266,235 @@ pub trait Proofs: Send + Sync {
 		body: &[Transaction],
 		proof: &[u8],
 	) -> bool;
+	/// Whether a proof is checked by the header and the proof alone,
+	/// with nothing of the chain as it is ([`Proofs::verify`]). Where
+	/// it is, whoever takes a block may check its proof before the
+	/// chain has it, with no other kept waiting on the chain the
+	/// while ([`Chain::defer_proofs`]).
+	fn apart(&self) -> bool {
+		false
+	}
+	/// Whether `proof` is one, of the block of the header `header`:
+	/// by those two alone, if proofs are checked so.
+	fn verify(&self, _header: &Header, _proof: &[u8]) -> Option<bool> {
+		None
+	}
+}
+
+/// The chain at its last block, copied out: all that making the block
+/// after it wants, so that one is made with the chain let go. A copy
+/// of the outputs and of the names is of what is in mind and no more,
+/// which is little where the rest is under ([`Outputs`]).
+#[derive(Clone)]
+pub struct Tip {
+	network: Network,
+	id: Digest,
+	header: Header,
+	/// The middle one of the times of the last headers: after which
+	/// the time of the next is to be.
+	middle: u64,
+	outputs: Outputs,
+	names: Names,
+	proofs: Option<Arc<dyn Proofs>>,
+}
+
+impl Tip {
+	/// The id of the last block, its header, and its height.
+	pub fn best(&self) -> Digest {
+		self.id
+	}
+
+	pub fn last(&self) -> &Header {
+		&self.header
+	}
+
+	pub fn height(&self) -> u32 {
+		self.header.height
+	}
+
+	/// The outputs and the names after the last block.
+	pub fn outputs(&self) -> &Outputs {
+		&self.outputs
+	}
+
+	pub fn names(&self) -> &Names {
+		&self.names
+	}
+
+	pub fn proofs(&self) -> Option<Arc<dyn Proofs>> {
+		self.proofs.clone()
+	}
+
+	/// What the work of the chain goes by, and the target of a header
+	/// after the last.
+	pub fn work(&self) -> Params {
+		self.network.work
+	}
+
+	pub fn target(&self) -> Target {
+		let (network, last) = (&self.network, &self.header);
+		network
+			.schedule
+			.after(network.began, last.height, last.time)
+	}
+
+	/// A block of `transactions` after the last block, with the
+	/// miner's bytes `aux`: all of it but its work. Its time is
+	/// `time`, or the first that a header there may have, if that is
+	/// later.
+	pub fn build(
+		&self,
+		transactions: Vec<Transaction>,
+		time: u64,
+		aux: Digest,
+	) -> Result<Block, Invalid> {
+		self.build_as(transactions, time, aux, false)
+	}
+
+	/// The same, of transactions whose signatures were checked
+	/// already: as those of a pool were, when it took them.
+	pub fn build_signed(
+		&self,
+		transactions: Vec<Transaction>,
+		time: u64,
+		aux: Digest,
+	) -> Result<Block, Invalid> {
+		self.build_as(transactions, time, aux, true)
+	}
+
+	fn build_as(
+		&self,
+		transactions: Vec<Transaction>,
+		time: u64,
+		aux: Digest,
+		signed: bool,
+	) -> Result<Block, Invalid> {
+		let (before, height) = (self.id, self.header.height + 1);
+		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
+		let given = subsidy(height);
+		let done = match signed {
+			true => outputs.apply_signed(&mut names, height, given, [0; 32], &transactions),
+			false => outputs.apply_with(&mut names, height, given, [0; 32], &transactions),
+		};
+		let done = done.map_err(Invalid::Refused)?;
+		let named = names.root();
+		let header = Header {
+			before,
+			height,
+			time: time.max(self.middle + 1),
+			body: body_of(&done.logic.spends, &done.logic.makes),
+			state: state_of(&outputs.root(), &named),
+			statement: [0; 32],
+			aux,
+			mix: [0; 32],
+			nonce: [0; 32],
+		};
+		let mut header = header;
+		header.statement = reached(&header, &outputs, &named).hash();
+		Ok(Block {
+			header,
+			body: transactions,
+		})
+	}
+}
+
+/// A block that waits for its proof to be checked: its header's id,
+/// its header, its transactions, and its proof.
+pub type Unverified = (Digest, Header, Vec<Transaction>, Vec<u8>);
+
+/// The outputs and the names as they are after the chain's last
+/// block, with what takes back each block after some block of it:
+/// copied out, to come to the outputs and the names as they were
+/// after that block with the chain let go.
+pub struct Unwound {
+	outputs: Outputs,
+	names: Names,
+	after: Vec<Applied>,
+}
+
+impl Unwound {
+	/// The outputs and the names as they were after that block: each
+	/// block after it taken back, the last first.
+	pub fn view(mut self) -> (Outputs, Names) {
+		for applied in self.after.iter().rev() {
+			self.outputs.undo(&applied.taken, applied.next);
+			self.names.undo(&applied.named);
+		}
+		(self.outputs, self.names)
+	}
+}
+
+/// As much of the chain as a wallet goes by, to come to where the
+/// chain is: copied out, so that the wallet follows with the chain let
+/// go. The ids of the blocks of the chain from some height on; where
+/// each block is to be had from, of those that the wallet has not
+/// gone through; and the outputs and the names as they are, which a
+/// copy of is little ([`Outputs`]).
+pub struct Seen {
+	best: Digest,
+	height: u32,
+	/// The height of the first block that is here, and each from it:
+	/// its id, the next position as it was before it, and its block.
+	first: u32,
+	blocks: Vec<(Digest, Option<u64>, Option<Held>)>,
+	outputs: Outputs,
+	names: Names,
+}
+
+impl Seen {
+	pub fn best(&self) -> Digest {
+		self.best
+	}
+
+	pub fn height(&self) -> u32 {
+		self.height
+	}
+
+	fn block(&self, height: u32) -> Option<&(Digest, Option<u64>, Option<Held>)> {
+		self.blocks.get(height.checked_sub(self.first)? as usize)
+	}
+
+	/// The id of the block of the chain at the height `height`, if
+	/// that is one of those that are here.
+	pub fn at(&self, height: u32) -> Option<Digest> {
+		self.block(height).map(|(id, ..)| *id)
+	}
+
+	/// The next position as it was before the block at `height`.
+	pub fn next_before(&self, height: u32) -> Option<u64> {
+		self.block(height).and_then(|(_, next, _)| *next)
+	}
+
+	/// The transactions of the block of the header `id`: read from
+	/// where the block is, which waits on nothing of the chain.
+	pub fn body(&self, id: &Digest) -> Option<Vec<Transaction>> {
+		let (_, _, held) = self.blocks.iter().find(|(of, ..)| of == id)?;
+		let (body, _) = match held.as_ref()? {
+			Held::Bytes(bytes) => body::unpack(bytes)?,
+			Held::Kept(blocks) => body::unpack(&blocks.block(id)?)?,
+		};
+		Some(body)
+	}
+
+	pub fn outputs(&self) -> &Outputs {
+		&self.outputs
+	}
+
+	pub fn names(&self) -> &Names {
+		&self.names
+	}
+}
+
+/// The most headers whose work, done before they are given to the
+/// chain, is kept for when they are.
+const WORKED_MOST: usize = 1024;
+
+/// Where the block of a header is to be had from, as it is sent and
+/// kept: its bytes, made of what is in mind, or what reads them from
+/// where they are kept, which waits on nothing of the chain.
+pub enum Held {
+	Bytes(Vec<u8>),
+	Kept(Arc<dyn Blocks>),
 }
 
 /// What the names had at each place that a block put a record at,
@@ -362,6 +591,15 @@ pub struct Chain {
 	/// The headers whose transactions were forgotten, for not holding,
 	/// since that was last asked.
 	forgotten: Vec<Digest>,
+	/// The work of headers that was done before they were given to
+	/// the chain, by whoever gives them: what each one's came to, by
+	/// the header's id ([`Chain::worked`]).
+	worked: HashMap<Digest, Option<Digest>>,
+	/// Whether the proof of a block is checked by whoever gives the
+	/// block, and not by the chain when the block is applied: and the
+	/// blocks that are had and wait for that ([`Chain::defer_proofs`]).
+	defers: bool,
+	unverified: Vec<Digest>,
 	/// What became of the state, each time that the chain went from
 	/// one block to another, since that was last asked: and how many
 	/// times it has, which each is numbered by.
@@ -444,6 +682,9 @@ impl Chain {
 			outputs: Outputs::new().marked(),
 			names: Names::new().marked(),
 			forgotten: Vec::new(),
+			worked: HashMap::new(),
+			defers: false,
+			unverified: Vec::new(),
 			changes: Vec::new(),
 			seq: 0,
 			anew: 0,
@@ -502,6 +743,123 @@ impl Chain {
 			return Some(body::pack(body, &known.proof));
 		}
 		self.blocks.as_ref().filter(|_| known.kept)?.block(id)
+	}
+
+	/// Where the block of the header `id` is to be had from, as
+	/// [`Chain::block`] gives it: for whoever would not keep the chain
+	/// waiting while it is read. Nothing, too, for a block whose
+	/// proof is not checked yet.
+	pub fn held(&self, id: &Digest) -> Option<Held> {
+		let known = self.known.get(id)?;
+		if self.awaits(id) {
+			return None;
+		}
+		if let Some(body) = &known.body {
+			return Some(Held::Bytes(body::pack(body, &known.proof)));
+		}
+		let kept = self.blocks.as_ref().filter(|_| known.kept)?;
+		Some(Held::Kept(Arc::clone(kept)))
+	}
+
+	/// Has the proofs of blocks be checked by whoever gives the
+	/// blocks, before the chain goes on by them, if proofs can be
+	/// checked so ([`Proofs::apart`]). A block that is given is then
+	/// had, and waits ([`Chain::unverified`]): the chain does not go
+	/// over to it, or past it, until it is told that the proof holds
+	/// ([`Chain::verified`]). So the checking of a proof, which is
+	/// long, keeps nobody waiting on the chain.
+	pub fn defer_proofs(&mut self) {
+		self.defers = self.proofs.as_ref().is_some_and(|proofs| proofs.apart());
+	}
+
+	/// Whether the block of the header `id` is had and waits for its
+	/// proof to be checked.
+	pub fn awaits(&self, id: &Digest) -> bool {
+		let waits = |known: &Known| known.body.is_some() && !known.checked;
+		self.defers && !self.trusting && self.known.get(id).is_some_and(waits)
+	}
+
+	/// The blocks that wait for their proofs to be checked, since
+	/// this was last asked: each with its header and its proof, and
+	/// its transactions, whose signatures are to be checked with it.
+	pub fn unverified(&mut self) -> Vec<Unverified> {
+		let waiting = std::mem::take(&mut self.unverified);
+		let block = |id: &Digest| {
+			let known = self.known.get(id).filter(|_| self.awaits(id))?;
+			Some((*id, known.header, known.body.clone()?, known.proof.clone()))
+		};
+		waiting.iter().filter_map(block).collect()
+	}
+
+	/// The proof `proof` of the block of the header `id` was checked,
+	/// and its transactions' signatures: and they hold, or do not.
+	/// If it is the proof that the block has.
+	/// A block whose proof holds is gone over to as any block that
+	/// is taken, and whether the chain is then at another block is
+	/// given. One whose proof does not hold is forgotten.
+	pub fn verified(&mut self, id: &Digest, proof: &[u8], held: bool) -> Result<bool, Invalid> {
+		let known = self.known.get_mut(id).ok_or(Invalid::NoHeader)?;
+		if known.body.is_none() || known.proof != proof || known.checked {
+			return Ok(false);
+		}
+		if !held {
+			(known.body, known.proof, known.kept) = (None, Vec::new(), false);
+			self.held.remove(id);
+			self.forgotten.push(*id);
+			return Err(Invalid::Proof);
+		}
+		known.checked = true;
+		self.advance(id)
+	}
+
+	/// Of `headers`, those whose work is worth doing before they are
+	/// given to the chain: each is not known, comes after a header
+	/// that is known or that is one of these before it, and claims a
+	/// result that meets its target, which is two hashes to see.
+	///
+	/// With `expected` set, they are headers that were asked for, of
+	/// a peer, and are on their way one message behind another: one
+	/// whose header before is not known is then worth it too, that
+	/// header being in a message that has not been taken yet.
+	pub fn unworked(&self, headers: &[Header], expected: bool) -> Vec<Header> {
+		let mut worth: Vec<Header> = Vec::new();
+		for header in headers {
+			if self.known.contains_key(&header.id()) {
+				continue;
+			}
+			if expected && !self.known.contains_key(&header.before) {
+				worth.push(*header);
+				continue;
+			}
+			let among = worth.iter().rev();
+			let among = among.map(|before| (before.id(), before.height, before.time));
+			let among = among.clone().find(|(id, ..)| *id == header.before);
+			let known = self.known.get(&header.before);
+			let known = known.map(|known| (header.before, known.header.height, known.header.time));
+			let Some((_, height, time)) = known.or(among) else {
+				continue;
+			};
+			let network = &self.network;
+			let target = network.schedule.after(network.began, height, time);
+			let claimed = work::claimed(&header.work(), &header.nonce, &header.mix);
+			if target.met(&claimed) {
+				worth.push(*header);
+			}
+		}
+		worth
+	}
+
+	/// The work of some headers, done before they are given to the
+	/// chain: what each one's came to ([`Header::worked`]), by the
+	/// header's id. It is used for those headers when they are taken,
+	/// in the stead of doing it then: which may be some messages
+	/// later, for headers that came before their turn. No more is
+	/// kept of it than a few askings' worth.
+	pub fn worked(&mut self, done: Vec<(Digest, Option<Digest>)>) {
+		if self.worked.len() + done.len() > WORKED_MOST {
+			self.worked.clear();
+		}
+		self.worked.extend(done);
 	}
 
 	/// The id of the last block of the chain that is kept to.
@@ -713,17 +1071,22 @@ impl Chain {
 	/// block after that one taken back: a copy, which is of what is in
 	/// mind and no more.
 	pub fn view_at(&self, id: &Digest) -> Option<(Outputs, Names)> {
+		self.unwound(id).map(Unwound::view)
+	}
+
+	/// What those are made from, copied out: so that the blocks are
+	/// taken back with the chain let go ([`Unwound::view`]).
+	pub fn unwound(&self, id: &Digest) -> Option<Unwound> {
 		let height = self.known.get(id)?.header.height;
 		let above = height.checked_sub(self.base())? as usize;
 		if self.at(height) != Some(*id) {
 			return None;
 		}
-		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
-		for applied in self.applied[above..].iter().rev() {
-			outputs.undo(&applied.taken, applied.next);
-			names.undo(&applied.named);
-		}
-		Some((outputs, names))
+		Some(Unwound {
+			outputs: self.outputs.clone(),
+			names: self.names.clone(),
+			after: self.applied[above..].to_vec(),
+		})
 	}
 
 	/// Those outputs as bytes ([`Outputs::to_bytes`]).
@@ -886,9 +1249,11 @@ impl Chain {
 		let (Some((body, proof)), Some(before)) = (block, before) else {
 			return Err(Invalid::Proof);
 		};
-		let held = match self.trusting {
-			true => !proof.is_empty(),
-			false => proofs.check(&outputs, &before.header, header, &body, &proof),
+		let held = match (self.trusting, self.defers && known.checked) {
+			(true, _) => !proof.is_empty(),
+			// Checked already, by whoever gave the block.
+			(false, true) => true,
+			(false, false) => proofs.check(&outputs, &before.header, header, &body, &proof),
 		};
 		if !held {
 			return Err(Invalid::Proof);
@@ -1030,6 +1395,8 @@ impl Chain {
 		if self.known.contains_key(&id) {
 			return Ok(id);
 		}
+		// Its work, if that was done before it was given.
+		let done = self.worked.remove(&id);
 		let before = self.known.get(&header.before).ok_or(Invalid::Orphan)?;
 		if before.header.height.checked_add(1) != Some(header.height) {
 			return Err(Invalid::Height);
@@ -1050,7 +1417,8 @@ impl Chain {
 			if !target.met(&claimed) {
 				return Err(Invalid::Target);
 			}
-			if header.worked(&network.work) != Some(claimed) {
+			let worked = done.unwrap_or_else(|| header.worked(&network.work));
+			if worked != Some(claimed) {
 				return Err(Invalid::Work);
 			}
 		}
@@ -1079,6 +1447,9 @@ impl Chain {
 	/// it: all of whose transactions are had. Nothing, if those of
 	/// `id` or of a block before it are not.
 	fn way(&self, id: &Digest) -> Option<Vec<Digest>> {
+		// A block whose proof waits to be checked by whoever gave it
+		// is not gone over to, nor past.
+		let ready = |id: &Digest| self.known[id].had() && !self.awaits(id);
 		// Onward from it, to the most work.
 		let (mut most, mut onward) = (*id, vec![*id]);
 		while let Some(at) = onward.pop() {
@@ -1086,14 +1457,14 @@ impl Chain {
 				most = at;
 			}
 			let after = self.after.get(&at).into_iter().flatten();
-			onward.extend(after.filter(|after| self.known[*after].had()));
+			onward.extend(after.filter(|after| ready(after)));
 		}
 		// And back from there, to the chain.
 		let mut way = Vec::new();
 		let mut at = most;
 		while !self.kept(&at) {
 			let known = &self.known[&at];
-			known.had().then_some(())?;
+			ready(&at).then_some(())?;
 			way.push(at);
 			at = known.header.before;
 		}
@@ -1138,9 +1509,13 @@ impl Chain {
 		let operations = body.iter().flat_map(|transaction| &transaction.operations);
 		let named = self.names.before(operations);
 		let given = subsidy(header.height);
-		let done = self
-			.outputs
-			.apply_with(&mut self.names, header.height, given, [0; 32], body);
+		// The signatures of a block that whoever gave it has checked,
+		// with its proof, are not checked again.
+		let (outputs, names) = (&mut self.outputs, &mut self.names);
+		let done = match self.defers && known.checked {
+			true => outputs.apply_signed(names, header.height, given, [0; 32], body),
+			false => outputs.apply_with(names, header.height, given, [0; 32], body),
+		};
 		let done = done.map_err(Invalid::Refused)?;
 		// What it spends and makes, and what it leaves, are to be what
 		// the header says: or it is taken back.
@@ -1234,6 +1609,12 @@ impl Chain {
 		}
 		(known.body, known.proof) = (Some(body), proof);
 		self.held.insert(*id);
+		// Where proofs are checked by whoever gives the block, the
+		// block waits for that.
+		if self.awaits(id) {
+			self.unverified.push(*id);
+			return Ok(false);
+		}
 		self.advance(id)
 	}
 
@@ -1355,29 +1736,53 @@ impl Chain {
 		time: u64,
 		aux: Digest,
 	) -> Result<Block, Invalid> {
-		let (before, height) = (self.best(), self.height() + 1);
-		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
-		let given = subsidy(height);
-		let done = outputs.apply_with(&mut names, height, given, [0; 32], &transactions);
-		let done = done.map_err(Invalid::Refused)?;
-		let named = names.root();
-		let header = Header {
-			before,
-			height,
-			time: time.max(self.middle(&before) + 1),
-			body: body_of(&done.logic.spends, &done.logic.makes),
-			state: state_of(&outputs.root(), &named),
-			statement: [0; 32],
-			aux,
-			mix: [0; 32],
-			nonce: [0; 32],
+		self.tip().build(transactions, time, aux)
+	}
+
+	/// As much of the chain as a wallet goes by ([`Seen`]), when the
+	/// wallet has gone through the blocks `trail`, the last of them
+	/// at the height `height`. The ids of the chain's blocks are
+	/// given from the first height of those: and the blocks
+	/// themselves from where the chain leaves what the wallet went
+	/// through, which are those that the wallet is to go through.
+	pub fn seen(&self, height: u32, trail: &[Digest]) -> Seen {
+		let ours = self.height();
+		let first = height.saturating_sub(trail.len().saturating_sub(1) as u32);
+		let first = first.min(ours);
+		// The last block that the wallet went through and that is of
+		// the chain: none, if the two have no block in common here.
+		let common = (trail.iter().rev().enumerate()).find_map(|(back, id)| {
+			let at = height.checked_sub(back as u32)?;
+			(self.at(at) == Some(*id)).then_some(at)
+		});
+		let block = |at: u32| {
+			let id = self.at(at)?;
+			let wanted = common.is_some_and(|common| at > common);
+			let held = Some(()).filter(|()| wanted).and_then(|()| self.held(&id));
+			Some((id, self.next_before(at), held))
 		};
-		let mut header = header;
-		header.statement = reached(&header, &outputs, &named).hash();
-		Ok(Block {
-			header,
-			body: transactions,
-		})
+		Seen {
+			best: self.best(),
+			height: ours,
+			first,
+			blocks: (first..=ours).map_while(block).collect(),
+			outputs: self.outputs.clone(),
+			names: self.names.clone(),
+		}
+	}
+
+	/// The chain at its last block, copied out ([`Tip`]).
+	pub fn tip(&self) -> Tip {
+		let id = self.best();
+		Tip {
+			network: self.network,
+			id,
+			header: self.known[&id].header,
+			middle: self.middle(&id),
+			outputs: self.outputs.clone(),
+			names: self.names.clone(),
+			proofs: self.proofs.clone(),
+		}
 	}
 
 	/// Does the work of `header`, whose header before is known, with
@@ -1889,7 +2294,18 @@ pub struct Stored {
 	tables: [String; 5],
 	/// And those that a state that is coming piece by piece is in.
 	coming: [String; 5],
+	/// The hashes of the trees that were read, or found not to be
+	/// there: by which tree, level and place. What one commit left
+	/// is never other than it was, so what was read once is not read
+	/// again: and the same hashes are wanted over and over, those
+	/// near the top of a tree by every step of it.
+	parts: Mutex<HashMap<(bool, u8, u128), Option<Digest>>>,
 }
+
+/// How many hashes of the trees a reader of the store keeps in mind,
+/// at the most: some three megabytes. With so many, it lets them all
+/// go.
+const PARTS_KEPT: usize = 1 << 15;
 
 /// What a store has of a state that is coming piece by piece
 /// ([`save_piece`]), as one commit left it: which is read as the
@@ -1911,7 +2327,35 @@ impl Stored {
 			store,
 			tables: state_tables(tables.state),
 			coming: state_tables(tables.coming),
+			parts: Mutex::default(),
 		})
+	}
+
+	/// The hash at `key` of a tree in the tables `of`, which `read`
+	/// reads: from mind, if it was read before. (Of the tables of the
+	/// state alone: those of one that is coming are read as they are.)
+	fn part_kept(
+		&self,
+		of: &[String; 5],
+		key: (bool, u8, u128),
+		read: impl FnOnce() -> Option<Digest>,
+	) -> Option<Digest> {
+		if !std::ptr::eq(of, &self.tables) {
+			return read();
+		}
+		let kept = || self.parts.lock().unwrap_or_else(PoisonError::into_inner);
+		if let Some(hash) = kept().get(&key) {
+			return *hash;
+		}
+		// Read with nothing held: two that want it at once both read
+		// it.
+		let hash = read();
+		let mut parts = kept();
+		if parts.len() >= PARTS_KEPT {
+			parts.clear();
+		}
+		parts.insert(key, hash);
+		hash
 	}
 
 	/// What it has of a state that is coming.
@@ -1939,11 +2383,13 @@ impl Stored {
 	}
 
 	fn node_in(&self, of: &[String; 5], level: usize, place: u64) -> Option<Digest> {
-		let kept = self.get(&of[1], &node_key(level as u8, place))?;
-		Some(
-			kept.try_into()
-				.unwrap_or_else(|_| unread(&Code::StoreCorrupt.into())),
-		)
+		self.part_kept(of, (false, level as u8, u128::from(place)), || {
+			let kept = self.get(&of[1], &node_key(level as u8, place))?;
+			Some(
+				kept.try_into()
+					.unwrap_or_else(|_| unread(&Code::StoreCorrupt.into())),
+			)
+		})
 	}
 
 	fn records_in(
@@ -2029,11 +2475,13 @@ impl Stored {
 	}
 
 	fn part_in(&self, of: &[String; 5], level: usize, place: u128) -> Option<Digest> {
-		let kept = self.get(&of[3], &part_key(level as u8, place))?;
-		Some(
-			kept.try_into()
-				.unwrap_or_else(|_| unread(&Code::StoreCorrupt.into())),
-		)
+		self.part_kept(of, (true, level as u8, place), || {
+			let kept = self.get(&of[3], &part_key(level as u8, place))?;
+			Some(
+				kept.try_into()
+					.unwrap_or_else(|_| unread(&Code::StoreCorrupt.into())),
+			)
+		})
 	}
 
 	fn names_in(
@@ -2275,6 +2723,50 @@ pub(crate) mod test {
 	use std::sync::{Arc, Mutex, OnceLock};
 
 	const BEGAN: u64 = 1_000_000;
+
+	/// Proofs for the tests that are checked by the header and the
+	/// proof alone, as the chain's are: a block's is what its header
+	/// states. Each check is counted: those that the chain makes, and
+	/// those that are made apart from it.
+	#[derive(Default)]
+	pub(crate) struct Stated {
+		pub(crate) checks: AtomicUsize,
+		pub(crate) apart: AtomicUsize,
+	}
+
+	impl Proofs for Stated {
+		fn make(
+			&self,
+			_: &Outputs,
+			_: &Names,
+			_: &Header,
+			_: &[Transaction],
+			_: Option<&[u8]>,
+		) -> Option<Vec<u8>> {
+			None
+		}
+
+		fn check(
+			&self,
+			_: &Outputs,
+			_: &Header,
+			header: &Header,
+			_: &[Transaction],
+			proof: &[u8],
+		) -> bool {
+			self.checks.fetch_add(1, Ordering::Relaxed);
+			proof == header.statement
+		}
+
+		fn apart(&self) -> bool {
+			true
+		}
+
+		fn verify(&self, header: &Header, proof: &[u8]) -> Option<bool> {
+			self.apart.fetch_add(1, Ordering::Relaxed);
+			Some(proof == header.statement)
+		}
+	}
 
 	/// Proofs for the tests, which are quick: a block's is a hash of
 	/// what it is a proof of, and whoever checks one counts that it
@@ -4438,5 +4930,164 @@ pub(crate) mod test {
 		assert_eq!(ours.forgotten(), [second.header.id()]);
 		assert!(ours.forgotten().is_empty());
 		assert_eq!(ours.height(), 1);
+	}
+
+	#[test]
+	fn chain_work_done_before() {
+		// The work of a header may be done before the header is given
+		// to the chain: the chain is told what it came to, and does
+		// not do it again.
+		let mut theirs = Chain::new(network());
+		let blocks: Vec<Block> = (1..=4u8)
+			.map(|memo| {
+				let block = mined(&theirs, vec![reward(1500 * COIN, memo)]);
+				assert_eq!(taken(&mut theirs, &block), Ok(true));
+				block
+			})
+			.collect();
+		let headers: Vec<Header> = blocks.iter().map(|block| block.header).collect();
+		let work = network().work;
+		let mut chain = Chain::new(network());
+		// Which are worth it: those that are not known, each after
+		// one that is known or that is before it among them.
+		assert_eq!(chain.unworked(&headers, false), headers);
+		assert_eq!(chain.unworked(&headers[1..], false), []);
+		assert_eq!(
+			chain.unworked(&[headers[0], headers[2]], false),
+			[headers[0]]
+		);
+		chain.take_header(&headers[0], headers[0].time).unwrap();
+		assert_eq!(chain.unworked(&headers, false), headers[1..]);
+		// And not one whose claim does not meet its target: which is
+		// seen without the work.
+		let mut unmet = headers[1];
+		unmet.mix = [0xff; 32];
+		let other = chain.unworked(&[unmet], false);
+		assert!(other.is_empty() || other[0].worked(&work).is_none());
+		// What the work came to, as it is told, is what is gone by:
+		// that it came to nothing, or to another thing than the
+		// header claims, though the header's work is done.
+		let id = headers[1].id();
+		chain.worked(vec![(id, None)]);
+		let refused = chain.take_header(&headers[1], headers[1].time);
+		assert_eq!(refused, Err(Invalid::Work));
+		chain.worked(vec![(id, Some([7; 32]))]);
+		let refused = chain.take_header(&headers[1], headers[1].time);
+		assert_eq!(refused, Err(Invalid::Work));
+		// It is used once: the header is then held to its own work.
+		assert_eq!(chain.take_header(&headers[1], headers[1].time), Ok(id));
+		// As it truly came to: taken. What is told of a header is
+		// kept until that header is given, which may be after others:
+		// and what is told of it again is what is gone by.
+		let done = |header: &Header| (header.id(), header.worked(&work));
+		chain.worked(vec![done(&headers[2]), (headers[3].id(), None)]);
+		chain.worked(Vec::new());
+		assert_eq!(
+			chain.take_header(&headers[2], headers[2].time),
+			Ok(headers[2].id())
+		);
+		chain.worked(vec![done(&headers[3])]);
+		assert_eq!(
+			chain.take_header(&headers[3], headers[3].time),
+			Ok(headers[3].id())
+		);
+		// Headers that were asked for, and are on their way: those
+		// whose header before is not known yet are worth it too.
+		let chain = Chain::new(network());
+		assert_eq!(chain.unworked(&headers[2..], false), []);
+		assert_eq!(chain.unworked(&headers[2..], true), headers[2..]);
+	}
+
+	#[test]
+	fn chain_proofs_apart() {
+		// Proofs that are checked by whoever gives the blocks: a
+		// block that is given waits, and the chain goes on by it when
+		// it is told that the proof holds.
+		let mut theirs = Chain::new(network());
+		let blocks: Vec<Block> = (1..=5u8)
+			.map(|memo| {
+				let block = mined(&theirs, vec![reward(1500 * COIN, memo)]);
+				assert_eq!(taken(&mut theirs, &block), Ok(true));
+				block
+			})
+			.collect();
+		let stated = Arc::new(Stated::default());
+		let mut chain = Chain::new(network()).proven_by(stated.clone());
+		// Until it is asked for, the chain checks them as ever.
+		let proof = |block: &Block| block.header.statement.to_vec();
+		let give = |chain: &mut Chain, block: &Block, proof: Vec<u8>| {
+			let id = chain.take_header(&block.header, block.header.time).unwrap();
+			chain.take_block(&id, block.body.clone(), proof)
+		};
+		assert_eq!(give(&mut chain, &blocks[0], proof(&blocks[0])), Ok(true));
+		assert_eq!(
+			(chain.height(), stated.checks.load(Ordering::Relaxed)),
+			(1, 1)
+		);
+		chain.defer_proofs();
+		let ids: Vec<Digest> = blocks.iter().map(|block| block.header.id()).collect();
+		// Given: had, and waiting. The chain is where it was, and
+		// the block is not to be had of it by others.
+		assert_eq!(give(&mut chain, &blocks[1], proof(&blocks[1])), Ok(false));
+		assert!(chain.has(&ids[1]) && chain.awaits(&ids[1]) && !chain.awaits(&ids[0]));
+		assert_eq!(chain.height(), 1);
+		assert!(chain.held(&ids[1]).is_none() && chain.held(&ids[0]).is_some());
+		assert!(chain.wanted(8, &HashSet::new()).is_empty());
+		// It is told of, once, with its header and its proof.
+		let waiting = chain.unverified();
+		let body = blocks[1].body.clone();
+		assert_eq!(
+			waiting,
+			[(ids[1], blocks[1].header, body, proof(&blocks[1]))]
+		);
+		assert_eq!(chain.unverified(), []);
+		// The next comes, and is told to hold first: the chain does
+		// not go past the one that waits.
+		assert_eq!(give(&mut chain, &blocks[2], proof(&blocks[2])), Ok(false));
+		assert_eq!(chain.verified(&ids[2], &proof(&blocks[2]), true), Ok(false));
+		assert_eq!(chain.height(), 1);
+		// A proof that is not the one that the block has says
+		// nothing of it.
+		assert_eq!(chain.verified(&ids[1], &[1, 2, 3], true), Ok(false));
+		assert!(chain.awaits(&ids[1]));
+		// It holds: the chain goes on by both.
+		assert_eq!(chain.verified(&ids[1], &proof(&blocks[1]), true), Ok(true));
+		assert_eq!((chain.height(), chain.best()), (3, ids[2]));
+		assert!(!chain.awaits(&ids[1]) && chain.held(&ids[1]).is_some());
+		// Told again, it is nothing: and the chain checked none of
+		// them itself.
+		assert_eq!(chain.verified(&ids[1], &proof(&blocks[1]), true), Ok(false));
+		assert_eq!(stated.checks.load(Ordering::Relaxed), 1);
+		// One whose proof does not hold is forgotten, and told of: it
+		// is wanted again, as a block is that did not hold.
+		assert_eq!(give(&mut chain, &blocks[3], vec![9; 32]), Ok(false));
+		assert_eq!(chain.unverified().len(), 1);
+		assert_eq!(
+			chain.verified(&ids[3], &[9; 32], false),
+			Err(Invalid::Proof)
+		);
+		assert!(!chain.has(&ids[3]) && !chain.awaits(&ids[3]));
+		assert_eq!((chain.height(), chain.forgotten()), (3, vec![ids[3]]));
+		chain
+			.take_header(&blocks[4].header, blocks[4].header.time)
+			.unwrap();
+		assert_eq!(chain.wanted(8, &HashSet::new()), [ids[3], ids[4]]);
+		// Given again, with the proof that holds.
+		assert_eq!(give(&mut chain, &blocks[3], proof(&blocks[3])), Ok(false));
+		assert_eq!(chain.verified(&ids[3], &proof(&blocks[3]), true), Ok(true));
+		assert_eq!(chain.height(), 4);
+		// With proofs that the chain is to check itself, nothing
+		// waits: asking changes nothing.
+		let stamped = Stamped::new(true);
+		let mut chain = Chain::new(network()).proven_by(stamped);
+		chain.defer_proofs();
+		let id = chain
+			.take_header(&blocks[0].header, blocks[0].header.time)
+			.unwrap();
+		assert_eq!(
+			chain.take_block(&id, blocks[0].body.clone(), vec![1]).err(),
+			Some(Invalid::Proof)
+		);
+		assert!(!chain.awaits(&id) && chain.unverified().is_empty());
 	}
 }
