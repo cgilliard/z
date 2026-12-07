@@ -296,9 +296,132 @@ pub struct Tip {
 	outputs: Outputs,
 	names: Names,
 	proofs: Option<Arc<dyn Proofs>>,
+	/// How many times the chain's state had changed when this was
+	/// copied, and how many times it had been set over a store: by
+	/// which the chain knows whether its state is still this one.
+	seq: u64,
+	rebased: u64,
+}
+
+/// A block applied ahead of the chain: to a copy of the state as it
+/// was after the block before it ([`Tip::ahead`]), with the chain let
+/// go. It is all that the chain's applying the block would come to:
+/// the state after, what takes the block back, and what is to be
+/// kept of the change. The chain takes it for its own when it comes
+/// to the block, if its state is still the one that was copied
+/// ([`Chain::ahead`]).
+pub struct Ahead {
+	id: Digest,
+	before: Digest,
+	seq: u64,
+	rebased: u64,
+	outputs: Outputs,
+	names: Names,
+	undo: Undo,
+	pieces: Pieces,
+}
+
+/// What of the state is other than it was after a change, as it is
+/// kept ([`Change`]): the outputs and the names, and the hashes of
+/// their trees on the ways up from them.
+struct Pieces {
+	records: Vec<(u64, Option<Record>)>,
+	nodes: Vec<((u8, u64), Option<Digest>)>,
+	named: Named,
+	naming: Vec<((u8, u128), Option<Digest>)>,
+}
+
+impl Pieces {
+	/// Those of the state `outputs` and `names`, in which the
+	/// outputs at `positions` and the names at `places` may be other
+	/// than they were.
+	fn of(outputs: &Outputs, names: &Names, positions: &[u64], places: &[u128]) -> Self {
+		// The names, and each part of their tree that is on the way
+		// up from one of them.
+		let named: Named = places
+			.iter()
+			.map(|place| (*place, names.at(*place)))
+			.collect();
+		let levels = 0..=name::HEIGHT;
+		let ways = places
+			.iter()
+			.flat_map(|place| levels.clone().map(move |level| (level, *place)));
+		let parts: BTreeSet<(usize, u128)> = ways
+			.map(|(level, place)| (level, place.checked_shr(level as u32).unwrap_or(0)))
+			.collect();
+		let part = |(level, at): (usize, u128)| ((level as u8, at), names.node(level, at));
+		let naming = parts.into_iter().map(part).collect();
+		let record = |position: &u64| (*position, outputs.record(*position));
+		let records: Vec<_> = positions.iter().map(record).collect();
+		// Each part of the tree that is on the way up from one of
+		// them.
+		let levels = 0..=outputs::HEIGHT;
+		let ways = positions
+			.iter()
+			.flat_map(|position| levels.clone().map(move |level| (level, *position)));
+		let spots: BTreeSet<(usize, u64)> = ways
+			.map(|(level, position)| (level, position.checked_shr(level as u32).unwrap_or(0)))
+			.collect();
+		let node = |(level, at): (usize, u64)| ((level as u8, at), outputs.node(level, at));
+		Self {
+			records,
+			nodes: spots.into_iter().map(node).collect(),
+			named,
+			naming,
+		}
+	}
 }
 
 impl Tip {
+	/// Applies the block of the header `header`, whose transactions
+	/// are `body`, to a copy of the state: if it is the block after
+	/// this one, and holds. It is for a block whose proof was
+	/// checked, and the signatures of its transactions, by whoever
+	/// asks: they are not checked here, as they are not by the chain
+	/// for such a block. Going through the tree for a full block is
+	/// long, and this is how it is done with the chain let go.
+	///
+	/// Nothing, of a block that does not hold: the chain finds that
+	/// for itself, and says why.
+	pub fn ahead(&self, header: &Header, body: &[Transaction]) -> Option<Ahead> {
+		if header.before != self.id || header.height != self.header.height + 1 {
+			return None;
+		}
+		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
+		let next = outputs.next();
+		outputs.stamp(self.seq + 1);
+		names.stamp(self.seq + 1);
+		let spent = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
+		let record = |position: u64| outputs.record(position).map(|record| (position, record));
+		let taken: Vec<(u64, Record)> = body.iter().flat_map(spent).filter_map(record).collect();
+		let operations = body.iter().flat_map(|transaction| &transaction.operations);
+		let named = names.before(operations);
+		let given = subsidy(header.height);
+		let done = outputs.apply_signed(&mut names, header.height, given, [0; 32], body);
+		let done = done.ok()?;
+		let root = names.root();
+		let holds = body_of(&done.logic.spends, &done.logic.makes) == header.body
+			&& state_of(&outputs.root(), &root) == header.state
+			&& reached(header, &outputs, &root).hash() == header.statement;
+		if !holds {
+			return None;
+		}
+		let spent = taken.iter().map(|(position, _)| *position);
+		let positions: Vec<u64> = spent.chain(next..outputs.next()).collect();
+		let places: Vec<u128> = named.iter().map(|(place, _)| *place).collect();
+		let pieces = Pieces::of(&outputs, &names, &positions, &places);
+		Some(Ahead {
+			id: header.id(),
+			before: self.id,
+			seq: self.seq,
+			rebased: self.rebased,
+			outputs,
+			names,
+			undo: (taken, next, named),
+			pieces,
+		})
+	}
+
 	/// The id of the last block, its header, and its height.
 	pub fn best(&self) -> Digest {
 		self.id
@@ -501,6 +624,11 @@ pub enum Held {
 /// before it: by which the block is taken back.
 pub type Named = Vec<(u128, Option<name::Record>)>;
 
+/// What a state is set over: where the outputs are read from that
+/// are not in mind, and the names, and the number of the last change
+/// that it has all up to.
+type Over = (Arc<dyn Under>, Arc<dyn names::Under>, u64);
+
 /// What takes a block back: the outputs that it spent, the next
 /// position before it, and what the names had before it.
 pub type Undo = (Vec<(u64, Record)>, u64, Named);
@@ -609,6 +737,16 @@ pub struct Chain {
 	/// anew: what a store had of the state before that is not what
 	/// the outputs are over.
 	anew: u64,
+	/// What the state was last set over, and up to which change that
+	/// has it: and how many times it has been set over anything.
+	over: Option<Over>,
+	rebased: u64,
+	/// A block that was applied ahead, if one was given and the
+	/// chain has not come to its block yet ([`Chain::ahead`]).
+	ahead: Option<Ahead>,
+	/// How many such the chain has taken for its own.
+	#[cfg(test)]
+	adopted: usize,
 	/// The blocks that are not in mind, where there is a store that
 	/// has them: and the headers whose blocks are in mind, and are
 	/// not yet known to be in it.
@@ -688,6 +826,11 @@ impl Chain {
 			changes: Vec::new(),
 			seq: 0,
 			anew: 0,
+			over: None,
+			rebased: 0,
+			ahead: None,
+			#[cfg(test)]
+			adopted: 0,
 			blocks: None,
 			held: HashSet::new(),
 			proofs: None,
@@ -798,6 +941,9 @@ impl Chain {
 	/// is taken, and whether the chain is then at another block is
 	/// given. One whose proof does not hold is forgotten.
 	pub fn verified(&mut self, id: &Digest, proof: &[u8], held: bool) -> Result<bool, Invalid> {
+		// A block that was applied ahead is for now, if it is for
+		// anything: it is not kept past this.
+		let ahead = self.ahead.take();
 		let known = self.known.get_mut(id).ok_or(Invalid::NoHeader)?;
 		if known.body.is_none() || known.proof != proof || known.checked {
 			return Ok(false);
@@ -809,7 +955,10 @@ impl Chain {
 			return Err(Invalid::Proof);
 		}
 		known.checked = true;
-		self.advance(id)
+		self.ahead = ahead;
+		let moved = self.advance(id);
+		self.ahead = None;
+		moved
 	}
 
 	/// Of `headers`, those whose work is worth doing before they are
@@ -936,33 +1085,13 @@ impl Chain {
 	/// names at `places` may be other than they were: with what takes
 	/// the last block back, if it was applied.
 	fn changed(&mut self, from: Digest, positions: &[u64], places: &[u128], undo: Option<Undo>) {
-		// The names, and each part of their tree that is on the way
-		// up from one of them.
-		let named: Named = places
-			.iter()
-			.map(|place| (*place, self.names.at(*place)))
-			.collect();
-		let levels = 0..=name::HEIGHT;
-		let ways = places
-			.iter()
-			.flat_map(|place| levels.clone().map(move |level| (level, *place)));
-		let parts: BTreeSet<(usize, u128)> = ways
-			.map(|(level, place)| (level, place.checked_shr(level as u32).unwrap_or(0)))
-			.collect();
-		let part = |(level, at): (usize, u128)| ((level as u8, at), self.names.node(level, at));
-		let naming = parts.into_iter().map(part).collect();
-		let record = |position: &u64| (*position, self.outputs.record(*position));
-		let records: Vec<_> = positions.iter().map(record).collect();
-		// Each part of the tree that is on the way up from one of
-		// them.
-		let levels = 0..=outputs::HEIGHT;
-		let ways = positions
-			.iter()
-			.flat_map(|position| levels.clone().map(move |level| (level, *position)));
-		let spots: BTreeSet<(usize, u64)> = ways
-			.map(|(level, position)| (level, position.checked_shr(level as u32).unwrap_or(0)))
-			.collect();
-		let node = |(level, at): (usize, u64)| ((level as u8, at), self.outputs.node(level, at));
+		let pieces = Pieces::of(&self.outputs, &self.names, positions, places);
+		self.noted(from, pieces, undo);
+	}
+
+	/// The same, with what of the state is other than it was found
+	/// already.
+	fn noted(&mut self, from: Digest, pieces: Pieces, undo: Option<Undo>) {
 		self.seq += 1;
 		let change = Change {
 			seq: self.seq,
@@ -974,10 +1103,10 @@ impl Chain {
 			staged: false,
 			begun: self.begun,
 			base: self.base(),
-			records,
-			nodes: spots.into_iter().map(node).collect(),
-			named,
-			naming,
+			records: pieces.records,
+			nodes: pieces.nodes,
+			named: pieces.named,
+			naming: pieces.naming,
 			undo,
 		};
 		self.changes.push(change);
@@ -1128,8 +1257,10 @@ impl Chain {
 		// A store that has not yet the state as it was begun anew has
 		// one that is not this chain's.
 		if seq >= self.anew {
-			self.outputs.rebase(state.0, seq);
-			self.names.rebase(state.1, seq);
+			self.outputs.rebase(Arc::clone(&state.0), seq);
+			self.names.rebase(Arc::clone(&state.1), seq);
+			self.over = Some((state.0, state.1, seq));
+			self.rebased += 1;
 		}
 		let kept: Vec<Digest> = self
 			.held
@@ -1476,6 +1607,12 @@ impl Chain {
 	/// block of the chain that is kept to, and whose transactions are
 	/// had.
 	fn apply(&mut self, id: &Digest) -> Result<(), Invalid> {
+		// One that was applied ahead, to the state as it is: there is
+		// nothing to go through.
+		if let Some(ahead) = self.ahead_of(id) {
+			self.adopt(ahead);
+			return Ok(());
+		}
 		// The block, from mind or from the store: one that the store
 		// has and that is no block is as one that does not hold.
 		let (body, proof) = self.read(id).ok_or(Invalid::Malformed)?;
@@ -1782,7 +1919,71 @@ impl Chain {
 			outputs: self.outputs.clone(),
 			names: self.names.clone(),
 			proofs: self.proofs.clone(),
+			seq: self.seq,
+			rebased: self.rebased,
 		}
+	}
+
+	/// Gives the chain a block that was applied ahead
+	/// ([`Tip::ahead`]). When the chain next applies a block, and it
+	/// is that one, whose proof and signatures were checked, and the
+	/// state is the one that was copied, with no change to it since,
+	/// the state is made what that came to, and nothing is gone
+	/// through with the chain held. If not, it is let go, and the
+	/// block is applied as any is.
+	pub fn ahead(&mut self, ahead: Ahead) {
+		self.ahead = Some(ahead);
+	}
+
+	/// How many blocks that were applied ahead the chain has taken
+	/// for its own.
+	#[cfg(test)]
+	pub(crate) fn adopted(&self) -> usize {
+		self.adopted
+	}
+
+	/// The block that was applied ahead, if it is the block of the
+	/// header `id` and is what applying that block now would come
+	/// to: it is given up either way.
+	fn ahead_of(&mut self, id: &Digest) -> Option<Ahead> {
+		let ahead = self.ahead.take()?;
+		let checked = self.defers && self.known.get(id).is_some_and(|known| known.checked);
+		let same = ahead.before == self.best() && ahead.seq == self.seq;
+		(ahead.id == *id && checked && same).then_some(ahead)
+	}
+
+	/// Makes the state what a block that was applied ahead came to.
+	fn adopt(&mut self, ahead: Ahead) {
+		let Ahead {
+			id,
+			rebased,
+			mut outputs,
+			mut names,
+			undo: (taken, next, named),
+			pieces,
+			..
+		} = ahead;
+		// The chain was set over a store since the copy was made:
+		// which what came of the copy is over then too. It has all
+		// that the chain had, and more in mind, none of it put after
+		// the change that the store has all up to.
+		if let (Some((under, naming, upto)), true) = (&self.over, rebased != self.rebased) {
+			outputs.rebase(Arc::clone(under), *upto);
+			names.rebase(Arc::clone(naming), *upto);
+		}
+		#[cfg(test)]
+		{
+			self.adopted += 1;
+		}
+		let from = self.best();
+		(self.outputs, self.names) = (outputs, names);
+		self.applied.push(Applied {
+			id,
+			taken: taken.clone(),
+			next,
+			named: named.clone(),
+		});
+		self.noted(from, pieces, Some((taken, next, named)));
 	}
 
 	/// Does the work of `header`, whose header before is known, with
@@ -2356,6 +2557,13 @@ impl Stored {
 		}
 		parts.insert(key, hash);
 		hash
+	}
+
+	/// Writes the file of the store to `to`
+	/// ([`Snapshot::copy_file`]).
+	#[cfg(test)]
+	pub fn copy_file(&self, to: &std::path::Path) -> Result<(), Error> {
+		self.store.copy_file(to)
 	}
 
 	/// What it has of a state that is coming.
@@ -4996,6 +5204,147 @@ pub(crate) mod test {
 		let chain = Chain::new(network());
 		assert_eq!(chain.unworked(&headers[2..], false), []);
 		assert_eq!(chain.unworked(&headers[2..], true), headers[2..]);
+	}
+
+	#[test]
+	fn chain_ahead() {
+		// A block applied ahead, to a copy of the state, with the
+		// chain let go: the chain takes what that came to for its
+		// own, and is then as one that applied the block itself.
+		let given = 1500 * COIN;
+		let mut theirs = Chain::new(network());
+		let grow = |theirs: &mut Chain, transactions: Vec<Transaction>| {
+			let block = mined(theirs, transactions);
+			assert_eq!(taken(theirs, &block), Ok(true));
+			block
+		};
+		let mut blocks: Vec<Block> = (1..=3)
+			.map(|memo| grow(&mut theirs, vec![reward(given, memo)]))
+			.collect();
+		let spend = spending(&[(1, given)], vec![paid(given, 9)], 0);
+		blocks.push(grow(&mut theirs, vec![spend, reward(given, 4)]));
+		// Two blocks after the fourth: the one that comes first, and
+		// another, with one after it, which are then more work.
+		let other = mined(&theirs, vec![reward(given, 50)]);
+		blocks.extend((5..=6).map(|memo| grow(&mut theirs, vec![reward(given, memo)])));
+		let proven = || {
+			let mut chain = Chain::new(network()).proven_by(Arc::new(Stated::default()));
+			chain.defer_proofs();
+			chain
+		};
+		// One chain is given each block applied ahead, and one
+		// applies them itself: to hold the first to.
+		let (mut ours, mut plain) = (proven(), proven());
+		let proof = |block: &Block| block.header.statement.to_vec();
+		let give = |chain: &mut Chain, block: &Block| {
+			let id = chain.take_header(&block.header, block.header.time).unwrap();
+			assert_eq!(
+				chain.take_block(&id, block.body.clone(), proof(block)),
+				Ok(false)
+			);
+			id
+		};
+		let same = |ours: &Chain, plain: &Chain| {
+			assert_eq!((ours.best(), ours.height()), (plain.best(), plain.height()));
+			let (had, have) = (ours.outputs(), plain.outputs());
+			assert_eq!((had.root(), had.next()), (have.root(), have.next()));
+			assert_eq!(ours.names().root(), plain.names().root());
+			for position in 0..have.next() + 1 {
+				assert_eq!(had.record(position), have.record(position));
+				assert_eq!(had.beside(position), have.beside(position));
+			}
+			// What is to be kept of each change, and what takes each
+			// block back, and what is in mind.
+			assert_eq!(ours.changes, plain.changes);
+			assert_eq!(ours.applied, plain.applied);
+			assert_eq!((ours.seq, ours.in_mind()), (plain.seq, plain.in_mind()));
+		};
+		let ahead = |chain: &mut Chain, block: &Block| {
+			let ahead = chain.tip().ahead(&block.header, &block.body);
+			chain.ahead(ahead.expect("a block that holds"));
+		};
+		for (at, block) in blocks[..3].iter().enumerate() {
+			let id = give(&mut ours, block);
+			give(&mut plain, block);
+			ahead(&mut ours, block);
+			assert_eq!(ours.verified(&id, &proof(block), true), Ok(true));
+			assert_eq!(plain.verified(&id, &proof(block), true), Ok(true));
+			assert_eq!((ours.adopted, plain.adopted), (at + 1, 0));
+			same(&ours, &plain);
+		}
+		// Nothing comes of a block that is not the one after, nor of
+		// one whose transactions are not what its header says.
+		let tip = ours.tip();
+		assert!(tip.ahead(&blocks[4].header, &blocks[4].body).is_none());
+		assert!(tip.ahead(&blocks[2].header, &blocks[2].body).is_none());
+		assert!(tip.ahead(&blocks[3].header, &blocks[2].body).is_none());
+		// The chain is set over a store after the copy is made, and
+		// before what came of the copy is given: that is set over
+		// the store too, and has in mind what the block did and no
+		// more. (The block spends an output that the store has.)
+		let (mut store, dir) = store("chain_ahead");
+		let mut seq = 0;
+		let all: Vec<&Block> = blocks[..3].iter().collect();
+		let stored = kept(&mut store, &mut ours, &all, &mut seq);
+		plain.changes();
+		let fourth = &blocks[3];
+		let made = ours.tip().ahead(&fourth.header, &fourth.body).unwrap();
+		for chain in [&mut ours, &mut plain] {
+			chain.rebase((stored.clone(), stored.clone()), stored.clone(), seq);
+			assert_eq!(chain.in_mind(), (0, 0));
+		}
+		let id = give(&mut ours, fourth);
+		give(&mut plain, fourth);
+		ours.ahead(made);
+		assert_eq!(ours.verified(&id, &proof(fourth), true), Ok(true));
+		assert_eq!(plain.verified(&id, &proof(fourth), true), Ok(true));
+		assert_eq!((ours.adopted, ours.outputs().record(1)), (4, None));
+		same(&ours, &plain);
+		// What came of a copy is of no use once the state has changed
+		// since, though it has come back to the same block: the other
+		// fifth block is applied, and then taken back for the two
+		// that are more work. The chain applies the fifth itself.
+		let stale = ours
+			.tip()
+			.ahead(&blocks[4].header, &blocks[4].body)
+			.unwrap();
+		let id = give(&mut ours, &other);
+		give(&mut plain, &other);
+		ahead(&mut ours, &other);
+		assert_eq!(ours.verified(&id, &proof(&other), true), Ok(true));
+		assert_eq!(plain.verified(&id, &proof(&other), true), Ok(true));
+		assert_eq!(ours.adopted, 5);
+		same(&ours, &plain);
+		for (block, moved) in [(&blocks[4], false), (&blocks[5], true)] {
+			let id = give(&mut ours, block);
+			give(&mut plain, block);
+			assert_eq!(plain.verified(&id, &proof(block), true), Ok(moved));
+			if moved {
+				ours.ahead(stale);
+				assert_eq!(ours.verified(&id, &proof(block), true), Ok(true));
+				break;
+			}
+			assert_eq!(ours.verified(&id, &proof(block), true), Ok(false));
+		}
+		assert_eq!((ours.adopted, ours.height()), (5, 6));
+		assert!(ours.ahead.is_none());
+		same(&ours, &plain);
+		// And a chain that checks the proofs of its blocks itself
+		// takes nothing for its own: it has not been told that the
+		// signatures hold.
+		let mut checks = Chain::new(network()).proven_by(Arc::new(Stated::default()));
+		let first = &blocks[0];
+		let made = checks.tip().ahead(&first.header, &first.body).unwrap();
+		checks.ahead(made);
+		let id = checks
+			.take_header(&first.header, first.header.time)
+			.unwrap();
+		assert_eq!(
+			checks.take_block(&id, first.body.clone(), proof(first)),
+			Ok(true)
+		);
+		assert_eq!((checks.adopted, checks.height()), (0, 1));
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]

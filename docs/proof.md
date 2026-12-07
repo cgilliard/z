@@ -3838,14 +3838,39 @@ on the copy.
   that. They are kept for the next asking with the blocks that
   were last asked for, apart from the chain.
 
+- **A block is applied to a copy** of the outputs and the names as
+  they are after the block before it ([`Tip::ahead`](../src/chain.rs)),
+  by the thread that checked its proof and its signatures, or by
+  the miner that made it: the outputs that it spends taken out and
+  those that it makes put in, with the hashes of the tree above
+  them, what takes the block back, and what is to be kept of the
+  change. Some 110 microseconds a transaction: 7 ms for a block of
+  sixty, and so a fifth of a second for a full block of two
+  thousand. The chain is then given what that came to, and when it
+  comes to the block it takes it for its own: if the block is the
+  one that was applied, its proof and signatures are checked, and
+  the state is the one that was copied, which it knows by the
+  number of the last change. With the chain held, the follower in
+  the test of a node under load (below) was 7 ms about a block of
+  sixty and is now 0.1 to 0.5, and the miner 40 microseconds.
+
+  If the chain was set over the store between the copy and the
+  giving, what came of the copy is set over the store too: it has
+  all that the chain had and more in mind, none of it put after
+  the change that the store has all up to. If the state has
+  changed at all, what came of the copy is let go, and the chain
+  applies the block itself, as it does a block that is not the one
+  after its last: one of another chain, or the second of two that
+  wait at once, as when a node is catching up.
+
 What is done with the chain held still:
 
-- **A block is applied**: the outputs that it spends are taken out
-  and those that it makes put in, with the hashes of the tree
-  above them. Some 110 microseconds a transaction, under load
-  (below): 7 ms for a block of sixty, and so a fifth of a second
-  for a full block of two thousand, which is too long, and is to
-  be done on a copy with the chain let go.
+- **A block that is not the one after the last is applied**, as
+  above: when the chain goes over to another, or a node that is
+  behind has several at once.
+- **A block is put together to be kept**, from its transactions
+  and its proof, when its proof is found to hold: the whole of it
+  is written out again as it came.
 - **The parts of a block are put together and hashed** when the
   last comes: 1.6 ms, and 9 at the most.
 - **What is copied out** when the chain has another last block: 4
@@ -3896,7 +3921,7 @@ The first time it was run, it found the node wanting:
 | a block, from mined to the node's last | 880 ms, and 1,170 as the pool grew | 51 ms, 59 at the most |
 | GET_HEADERS answered: 99 of 100 within | 92 ms | 3 ms |
 | GET_STATE answered: 99 of 100 within | 495 ms | under 1 ms |
-| a block of sixty applied, with the chain held | 97 ms | 7 ms |
+| a block of sixty applied, with the chain held | 97 ms | 7 ms, and then 0.3 ms: it is applied to a copy |
 | the pool gone through after a block | 1 s, for 600 held | 13 ms, for 500 |
 
 All of it was of four things:
@@ -3930,10 +3955,10 @@ All of it was of four things:
   gives no answer and is asked again, as it is when a datagram is
   lost.
 
-What it leaves to be looked at: a block's being applied with the
-chain held, above; and that the transactions are given at an even
-fifty a second, where what comes of many peers comes unevenly and
-is told of by each.
+What it leaves to be looked at: that the transactions are given at
+an even fifty a second, by one peer, where what comes of many peers
+comes unevenly and is told of by each; and that its blocks are of
+sixty transactions, where a full one has two thousand.
 
 ## 13. The order to build in
 

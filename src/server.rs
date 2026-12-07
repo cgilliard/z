@@ -2034,13 +2034,18 @@ impl Listener {
 			// A transaction that the pool holds, the same to the last
 			// byte, was found to be signed when the pool took it.
 			let ids: Vec<Digest> = body.iter().map(Transaction::id).collect();
-			let (proofs, pooled) = {
-				let guard = chained(shared);
+			let (proofs, pooled, tip) = {
+				let mut guard = chained(shared);
+				self.rebase(&mut guard.chain);
 				let same = |(id, transaction): (&Digest, &Transaction)| {
 					guard.pool.get(id) == Some(transaction)
 				};
 				let pooled: Vec<bool> = ids.iter().zip(&body).map(same).collect();
-				(guard.chain.proofs(), pooled)
+				// The chain's last block, copied out, if this is the
+				// block after it.
+				let chain = &guard.chain;
+				let after = header.before == chain.best();
+				(chain.proofs(), pooled, after.then(|| chain.tip()))
 			};
 			let held = proofs.and_then(|proofs| proofs.verify(&header, &proof));
 			let signed = || {
@@ -2048,11 +2053,22 @@ impl Listener {
 				all.all(|(transaction, pooled)| *pooled || transaction.signed())
 			};
 			let held = held.map(|held| held && signed());
+			// And the block is applied, to that copy: the tree gone
+			// through for every output that it spends and makes,
+			// which for a full block is long. The chain takes what
+			// that comes to for its own, if it is still where it
+			// was: or applies the block itself, as it does one that
+			// is not the block after its last.
+			let tip = tip.filter(|_| held == Some(true));
+			let ahead = tip.and_then(|tip| tip.ahead(&header, &body));
 			let (outcome, begun) = {
 				let mut guard = chained(shared);
 				let Chained { chain, sync, .. } = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
+				if let Some(ahead) = ahead {
+					chain.ahead(ahead);
+				}
 				let held = held.unwrap_or(false);
 				let mut outcome = sync.verified(chain, reachable, (&id, &proof), held, now);
 				let begun = self.keep(&mut outcome);
@@ -2601,12 +2617,30 @@ impl Listener {
 			// And its header's work is done again, as any header's
 			// is that is given to the chain: before it is given.
 			let worked = (block.header.id(), block.header.worked(&work));
+			// And the block is applied to a copy of the chain's
+			// state, where its proof was checked here: for the chain
+			// to take for its own, if it is still at the block
+			// before. What is to be given and kept is copied out
+			// before the chain is taken, too.
+			let ahead = Some(()).filter(|()| held == Some(true)).and_then(|()| {
+				let tip = {
+					let mut guard = chained(&shared);
+					self.rebase(&mut guard.chain);
+					guard.chain.tip()
+				};
+				tip.ahead(&block.header, &block.body)
+			});
+			let (body, given) = (block.body.clone(), proof.clone());
+			let packed = body::pack(&block.body, &proof);
 			let taken = {
 				let chain = &mut chained(&shared).chain;
+				if let Some(ahead) = ahead {
+					chain.ahead(ahead);
+				}
 				chain.worked(vec![worked]);
 				let header = chain.take_header(&block.header, now / 1000);
 				let taken = header.and_then(|id| {
-					let moved = chain.take_block(&id, block.body.clone(), proof.clone())?;
+					let moved = chain.take_block(&id, body, given)?;
 					match chain.awaits(&id) {
 						true => Ok((id, chain.verified(&id, &proof, true)?)),
 						false => Ok((id, moved)),
@@ -2618,8 +2652,7 @@ impl Listener {
 				// them.
 				if let Ok((id, _)) = &taken {
 					self.updates.keep(Keep::Header(block.header));
-					self.updates
-						.keep(Keep::Body(*id, body::pack(&block.body, &proof)));
+					self.updates.keep(Keep::Body(*id, packed));
 				}
 				for change in chain.changes() {
 					self.updates.keep(Keep::State(change));
@@ -2851,8 +2884,8 @@ mod test {
 	use crate::pool::{Pool, Unwanted};
 	use crate::request::{self, Request};
 	use crate::server::{
-		Chained, Listener, MainLog, Server, Update, came, chained, coloured, filled, painted,
-		purse, start, store_full_line, updates, worked, write,
+		Chained, Listener, MainLog, Server, Shared, Update, came, chained, coloured, filled,
+		painted, purse, start, store_full_line, updates, worked, write,
 	};
 	use crate::signature::{PLAIN, Secret};
 	use crate::stats::Stats;
@@ -4504,6 +4537,16 @@ mod test {
 		chained(&server.chain().unwrap()).chain.height()
 	}
 
+	/// Copies the store of `server`, which runs, to the file `to`:
+	/// whether it did. The node has the file to itself, and where
+	/// the system holds every other to that, no other can read it:
+	/// so it is copied by the file as the node has it open. Nothing,
+	/// of a store that was not yet written to.
+	fn copied(server: &Server, to: &Path) -> Option<()> {
+		let (stored, _) = server.updates.get()?.pieces()?;
+		stored.copy_file(to).ok()
+	}
+
 	fn block_at(server: &Server, height: u32) -> Option<[u8; 32]> {
 		chained(&server.chain().unwrap()).chain.at(height)
 	}
@@ -4582,10 +4625,10 @@ mod test {
 			let guard = chained(&shared);
 			(guard.chain.outputs().root(), guard.chain.outputs().next())
 		};
-		for name in ["miner", "follower"] {
+		for (name, server) in [("miner", &miner), ("follower", &follower)] {
 			let copy = dir.join(format!("{}.copy", name));
 			let read = || {
-				fs::copy(dir.join(name).join(crate::server::STORE_FILE), &copy).ok()?;
+				copied(server, &copy)?;
 				let mut store = Store::open(&copy).ok()?;
 				let mut txn = store.begin();
 				for at in 1..=last {
@@ -4805,6 +4848,109 @@ mod test {
 		));
 		assert_eq!(height(&doubter), 0);
 		chained(&miner.chain().unwrap()).mining = false;
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_chain_ahead() {
+		// Where the proofs of blocks are checked apart from the
+		// chain, a block is applied to a copy of the chain's state
+		// with the chain let go, and the chain takes what came of
+		// that for its own: a miner's own blocks, and those that come
+		// to a node that follows. The two are then at the same state,
+		// as they are where each chain applies its blocks itself.
+		let dir = fresh("server_chain_ahead");
+		let network = network(time::now() / 1000);
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let node = |name: &str, seeds: &[SocketAddr], mine: bool| {
+			let dir = dir.join(name);
+			fs::create_dir_all(&dir).unwrap();
+			let mut config = local();
+			(config.peers, config.no_mine) = (seeds.to_vec(), !mine);
+			config.mine_to = Some(key.hash());
+			let mut server = Server::new(config, dir.clone(), dir);
+			server.network = Some(network);
+			server.proofs = Some(Arc::new(Padded {
+				size: 64,
+				makes: Duration::ZERO,
+				checks: Duration::ZERO,
+			}));
+			let opened = server.open().unwrap();
+			let addr = opened.listener.local_addr().unwrap();
+			let (stopped, peers) = server.run(opened).unwrap();
+			(server, Running { stopped, peers }, addr)
+		};
+		let (miner, _mining, addr) = node("miner", &[], true);
+		let mining = miner.chain().unwrap();
+		assert!(wait_long(|| height(&miner) >= 2));
+		chained(&mining).mining = false;
+		let (follower, _following, _) = node("follower", &[addr], false);
+		let following = follower.chain().unwrap();
+		assert!(wait_long(|| height(&follower) == height(&miner)));
+		// A block that spends: the first block's reward.
+		let given = chain::subsidy(1);
+		let outputs = vec![Output {
+			key: [3; 32],
+			amount: given,
+			memo: [4; MEMO],
+		}];
+		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &outputs);
+		let spend = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position: 0,
+				signature: secret.sign(0, &id),
+			}],
+			outputs,
+			..Transaction::default()
+		};
+		assert_eq!(give(&miner, &spend), Ok(id));
+		let before = height(&miner);
+		chained(&mining).mining = true;
+		assert!(wait_long(|| height(&miner) > before));
+		chained(&mining).mining = false;
+		assert!(wait_long(|| height(&follower) == height(&miner)));
+		let block = block_at(&follower, before + 1).unwrap();
+		assert_eq!(chained(&following).chain.body(&block).unwrap()[0], spend);
+		// Every block of the miner's was applied so, and the last of
+		// the follower's at the least: those that it began with may
+		// have come more than one at once.
+		let state = |shared: &Shared| {
+			let guard = chained(shared);
+			let chain = &guard.chain;
+			let outputs = chain.outputs();
+			let had = (outputs.root(), outputs.next(), outputs.record(0));
+			(chain.adopted(), chain.height(), chain.best(), had)
+		};
+		let (mined, followed) = (state(&mining), state(&following));
+		assert_eq!((mined.0, mined.3.2), (mined.1 as usize, None));
+		assert!(followed.0 >= 1, "{}", followed.0);
+		assert_eq!(
+			(followed.1, followed.2, followed.3),
+			(mined.1, mined.2, mined.3)
+		);
+		// And what the stores have is that state: a node that starts
+		// from either is there.
+		for (name, server) in [("miner", &miner), ("follower", &follower)] {
+			let copy = dir.join(format!("{}.copy", name));
+			let read = || {
+				copied(server, &copy)?;
+				let store = Store::open(&copy).ok()?;
+				let proofs: Arc<dyn Proofs> = Arc::new(Padded {
+					size: 64,
+					makes: Duration::ZERO,
+					checks: Duration::ZERO,
+				});
+				let loaded = chain::load(&store, network, Some(proofs), chain::UNDO).ok()?;
+				let (chain, outputs) = (&loaded.chain, loaded.chain.outputs());
+				let had = (outputs.root(), outputs.next(), outputs.record(0));
+				Some((chain.height(), chain.best(), had))
+			};
+			let ours = (mined.1, mined.2, mined.3);
+			assert!(wait_long(|| read() == Some(ours)), "{}: {:?}", name, read());
+		}
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -5044,7 +5190,7 @@ mod test {
 		let at = height(&server);
 		let best = block_at(&server, at);
 		let copy = dir.join("copy");
-		fs::copy(dir.join(crate::server::STORE_FILE), &copy).unwrap();
+		copied(&server, &copy).unwrap();
 		let store = Store::open(&copy).unwrap();
 		let loaded = chain::load(&store, network, None, chain::UNDO).unwrap();
 		assert_eq!(
@@ -5578,7 +5724,7 @@ mod test {
 		);
 		let copy = dir.join("copy");
 		let read = || {
-			fs::copy(dir.join(crate::server::STORE_FILE), &copy).ok()?;
+			copied(&server, &copy)?;
 			let store = Store::open(&copy).ok()?;
 			let loaded = chain::load(&store, network, None, chain::UNDO).ok()?;
 			Some((
@@ -5664,7 +5810,7 @@ mod test {
 		// own open.)
 		let copy = dir.join("copy");
 		let read = || {
-			fs::copy(dir.join("follower").join(crate::server::STORE_FILE), &copy).ok()?;
+			copied(&follower, &copy)?;
 			let store = Store::open(&copy).ok()?;
 			let loaded =
 				chain::load(&store, network, Some(Stamped::new(true)), chain::UNDO).ok()?;
@@ -5835,7 +5981,7 @@ mod test {
 		assert_eq!(named(&follower), named(&miner));
 		let copy = dir.join("copy");
 		let read = || {
-			fs::copy(dir.join("follower").join(crate::server::STORE_FILE), &copy).ok()?;
+			copied(&follower, &copy)?;
 			let store = Store::open(&copy).ok()?;
 			let loaded =
 				chain::load(&store, network, Some(Stamped::new(true)), chain::UNDO).ok()?;

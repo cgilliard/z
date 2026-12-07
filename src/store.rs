@@ -424,6 +424,21 @@ impl Cells for Snapshot {
 }
 
 impl Snapshot {
+	/// Writes the file of the store to `to`, all of it as it is now,
+	/// read by the file as the store has it open. A store has its
+	/// file to itself, and where the system holds every other to that
+	/// (Windows), no other can so much as read it: so a test that
+	/// looks at what a node's store has, while the node runs, has it
+	/// copied by this.
+	#[cfg(test)]
+	pub fn copy_file(&self, to: &Path) -> Result<(), Error> {
+		let file = &self.shared.file;
+		let mut bytes = vec![0u8; file.metadata()?.len() as usize];
+		file.read_exact_at(&mut bytes, 0)?;
+		fs::write(to, bytes)?;
+		Ok(())
+	}
+
 	/// The meta of the commit that this is a snapshot of.
 	pub fn meta(&self) -> &Meta {
 		&self.meta
