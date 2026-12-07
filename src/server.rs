@@ -6165,11 +6165,11 @@ mod test {
 				loaded.chain.names().record(&alice.name),
 			))
 		};
-		assert!(
-			wait_long(|| read() == Some((at, Some(alice)))),
-			"{:?}",
-			read()
-		);
+		// Of the node's height, which is `at` or more: the miner may
+		// have made another block, or more, before it was told to stop.
+		let stored = || read() == Some((height(&server), Some(alice)));
+		assert!(wait_long(stored), "{:?} at {}", read(), height(&server));
+		assert!(height(&server) >= at);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
