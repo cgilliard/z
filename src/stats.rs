@@ -47,7 +47,9 @@ const COLUMNS: [(&str, usize); 6] = [
 pub struct Stats {
 	/// The datagrams that were received.
 	packets: AtomicU64,
-	/// The requests that were done with.
+	/// The requests that were done with: datagrams, but for the parts of
+	/// what the node is fetching, a thing that came whole of them being
+	/// one ([`crate::request`]).
 	requests: AtomicU64,
 	/// How long those requests took in all, in microseconds.
 	latency: AtomicU64,

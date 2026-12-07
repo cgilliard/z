@@ -1860,9 +1860,16 @@ impl Listener {
 		let mut request = Request::new(self.thread, from, len);
 		self.take(&mut request, &datagram[..len]);
 		request.done();
+		// A part of what the node is fetching is a datagram and no
+		// more: the request is the thing that it is a part of, which is
+		// counted and logged when its last part comes.
+		if !request.counts() {
+			return Ok(());
+		}
 		// The bytes are copied only where the log is to have them, and
-		// after the time that the request took is taken.
-		if self.requests.is_verbose() {
+		// after the time that the request took is taken: of a datagram
+		// that is the request, and not of the last part of one.
+		if self.requests.is_verbose() && !request.part {
 			request.data = Some(datagram[..len].to_vec());
 		}
 		// Counted whether or not there is room for it to be logged.
@@ -1895,6 +1902,9 @@ impl Listener {
 				self.log_debug(|| format!("{} from {} not heard", message.name(), from));
 				return;
 			};
+			// A part, heard, is of what the node is fetching, or of what
+			// it was and is no longer.
+			request.part = matches!(message, Message::Part { .. });
 			let reachable = self.peers.reachable();
 			// The parts of a block are given with the chain held for
 			// no longer than it takes to find where the block is.
@@ -1961,6 +1971,7 @@ impl Listener {
 			};
 			self.tell_begun(begun);
 			let loose = std::mem::take(&mut outcome.loose);
+			request.whole = outcome.whole.take();
 			self.follow(Some(request), outcome, &reachable, now);
 			for (transaction, peer) in loose {
 				let Some(tip) = &tip else {
@@ -4915,6 +4926,26 @@ mod test {
 		};
 		assert!(wait_long(|| held() == Some(text.clone().into_bytes())));
 		assert!(wait_long(|| voted(&follower) == Some(hash)));
+		// The file is one request, of its parts, which are not: they
+		// are counted as packets only, and have no line (the same as
+		// decides whether a request is counted).
+		let parts = text.len().div_ceil(message::PART_LEN);
+		let line = format!(
+			" FILE {} ({} parts) -> ",
+			display::commas(text.len() as u64),
+			parts
+		);
+		let logged = || requests(&dir.join("follower"));
+		assert!(
+			wait_long(|| logged().iter().any(|l| l.contains(&line))),
+			"{:?}",
+			logged()
+		);
+		assert!(
+			!logged().iter().any(|l| l.contains(" PART ")),
+			"{:?}",
+			logged()
+		);
 		// And kept in its store.
 		chained(&miner.chain().unwrap()).mining = false;
 		let copy = dir.join("follower.copy");

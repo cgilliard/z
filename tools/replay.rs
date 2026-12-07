@@ -1103,6 +1103,9 @@ mod test {
 			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO many -> none 1us thread=0",
 			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 -> none 1us thread=0",
 			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 HELLO 70 -> none 1us thread=0 data=xyz",
+			// Something that the node fetched, which came whole of
+			// parts that the log has no line for: no datagram to send.
+			"[2026-10-17 19:49:31:471] 10.0.0.7:3737 BLOCK 437,492 (366 parts) -> none 41us thread=2",
 		] {
 			assert_eq!(event(line), None, "{}", line);
 		}

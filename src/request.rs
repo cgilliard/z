@@ -2,7 +2,12 @@
 //! socket to when all that it called for is done, and the log of them.
 //!
 //! The thread that takes a datagram makes a `Request` for it and notes on
-//! it what the datagram was and what was done about it. When it is done
+//! it what the datagram was and what was done about it. A part of what
+//! the node is fetching (a block, a transaction, a piece of the state, a
+//! consensus file: each many datagrams) is no request: it is the thing
+//! that is the request, logged and counted as one when its last part
+//! comes, with what it came to. The parts are counted as datagrams only
+//! ([`crate::stats`]). When it is done
 //! with, the request is handed to the one thread that writes the request
 //! log, a line to a request, so that the threads that listen never wait
 //! for the disk. They do not wait for that thread either: no more than a
@@ -38,6 +43,17 @@ pub struct Sent {
 	pub bytes: usize,
 }
 
+/// A thing that the node was fetching, which came whole by the part that
+/// a request was.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Whole {
+	/// What it is: `BLOCK`, `TRANSACTION`, `STATE` or `FILE`.
+	pub kind: &'static str,
+	/// How many bytes it is in all, and how many parts it came in.
+	pub bytes: usize,
+	pub parts: usize,
+}
+
 /// One datagram that came in, and what was done about it.
 #[derive(Clone, Debug)]
 pub struct Request {
@@ -55,6 +71,10 @@ pub struct Request {
 	pub sent: [Sent; 2],
 	/// Whether it showed the node that sent it to be at its address.
 	pub proved: Option<Proved>,
+	/// Whether it is a part of something that the node is fetching, and
+	/// what came whole by it, if anything did.
+	pub part: bool,
+	pub whole: Option<Whole>,
 	/// When it was taken off the socket.
 	started: Instant,
 	/// How long it was from then until it was done with.
@@ -75,6 +95,8 @@ impl Request {
 			kind: Err(Invalid::Short),
 			sent: [Sent::default(); 2],
 			proved: None,
+			part: false,
+			whole: None,
 			started: Instant::now(),
 			elapsed: Duration::ZERO,
 			data: None,
@@ -101,6 +123,13 @@ impl Request {
 		self.elapsed = self.started.elapsed();
 	}
 
+	/// Whether it is a request, to be counted and logged as one: which a
+	/// part of what the node is fetching is not, but for the part by
+	/// which the thing came whole.
+	pub fn counts(&self) -> bool {
+		!self.part || self.whole.is_some()
+	}
+
 	/// The line of the request log for this request: where it came from,
 	/// what it was and its length, what was sent on account of it and the
 	/// length of that, how long it took in microseconds, and the thread.
@@ -112,6 +141,14 @@ impl Request {
 	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3
 	/// ```
 	///
+	/// Where something that the node was fetching came whole, the line is
+	/// of it: its kind, its length and how many parts it came in, and the
+	/// time that its last part took, the checking of it with it.
+	///
+	/// ```text
+	/// 10.0.0.7:3737 BLOCK 437,492 (366 parts) -> none 41,207us thread=2
+	/// ```
+	///
 	/// Where the request has the bytes of the datagram, they are the
 	/// last thing on the line, in hexadecimal:
 	///
@@ -119,9 +156,14 @@ impl Request {
 	/// 10.0.0.7:3737 invalid(too short) 5 -> none 1us thread=3 data=68656c6c6f
 	/// ```
 	pub fn line(&self) -> String {
-		let kind = match &self.kind {
-			Ok(kind) => String::from(*kind),
-			Err(why) => format!("invalid({})", why),
+		let kind = match (&self.whole, &self.kind) {
+			(Some(whole), _) => {
+				let parts = display::commas(whole.parts as u64);
+				let bytes = display::commas(whole.bytes as u64);
+				format!("{} {} ({} parts)", whole.kind, bytes, parts)
+			}
+			(None, Ok(kind)) => format!("{} {}", kind, display::commas(self.len as u64)),
+			(None, Err(why)) => format!("invalid({}) {}", why, display::commas(self.len as u64)),
 		};
 		let sent = self.sent.iter().filter_map(|sent| {
 			let bytes = display::commas(sent.bytes as u64);
@@ -145,10 +187,9 @@ impl Request {
 			Some(data) => format!(" data={}", display::hex(data)),
 		};
 		format!(
-			"{} {} {} -> {} {}us thread={}{}{}",
+			"{} {} -> {} {}us thread={}{}{}",
 			self.from,
 			kind,
-			display::commas(self.len as u64),
 			reply,
 			display::commas(self.elapsed.as_micros() as u64),
 			self.thread,
@@ -406,7 +447,7 @@ fn not_logged(count: u64) -> String {
 mod test {
 	use crate::logger::{Config, Logger};
 	use crate::message::Invalid;
-	use crate::request::{Full, Proved, Request, Writer, channel};
+	use crate::request::{Full, Proved, Request, Whole, Writer, channel};
 	use std::net::SocketAddr;
 	use std::path::Path;
 	use std::time::{Duration, Instant};
@@ -499,6 +540,32 @@ mod test {
 		);
 		r.kind = Err(Invalid::Version(2));
 		assert!(r.line().contains(" invalid(version 2 is not known) 5 "));
+	}
+
+	#[test]
+	fn request_whole() {
+		// A request that is not a part counts.
+		let r = request(0);
+		assert!(r.counts());
+		// A part does not, unless something came whole by it: and the
+		// line is then of that, with no word of the part.
+		let mut r = request(1);
+		r.kind = Ok("PART");
+		r.len = 1196;
+		r.part = true;
+		assert!(!r.counts());
+		r.whole = Some(Whole {
+			kind: "BLOCK",
+			bytes: 437_492,
+			parts: 366,
+		});
+		r.replied("TIP", 258);
+		r.elapsed = Duration::from_micros(41_207);
+		assert!(r.counts());
+		assert_eq!(
+			r.line(),
+			"10.0.0.7:3737 BLOCK 437,492 (366 parts) -> TIP 258 41,207us thread=1"
+		);
 	}
 
 	#[test]

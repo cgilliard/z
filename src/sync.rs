@@ -177,6 +177,7 @@ use crate::names::{self, Names};
 use crate::outputs::{self, Outputs, Record, Under};
 use crate::payment::Transaction;
 use crate::pool::Pool;
+use crate::request::Whole;
 use crate::tree;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
@@ -661,6 +662,19 @@ pub struct Outcome {
 	/// The consensus files that have come whole, each the file of the
 	/// hash that it was asked for by.
 	pub files: Vec<(Digest, Vec<u8>)>,
+	/// What came whole by the part that the message was, if anything
+	/// did: whether or not it held.
+	pub whole: Option<Whole>,
+}
+
+/// What came whole, for the request log: of the kind `kind`, the bytes
+/// `bytes`, in `parts` parts.
+fn whole_of(kind: &'static str, bytes: &[u8], parts: usize) -> Whole {
+	Whole {
+		kind,
+		bytes: bytes.len(),
+		parts,
+	}
 }
 
 /// The headers that are being asked of a peer.
@@ -1791,7 +1805,9 @@ impl Sync {
 		let fetch = self.states.remove(&id).expect("a fetch that was found");
 		self.pieces.remove(&id);
 		self.asking.remove(&piece);
+		let parts = fetch.parts.len();
 		let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+		outcome.whole = Some(whole_of("STATE", &bytes, parts));
 		let held = check_of(&bytes) == check;
 		let Some(quick) = self.quick_to.as_mut() else {
 			return;
@@ -2333,7 +2349,9 @@ impl Sync {
 		// All of it: which is to be the bytes of that hash, and the
 		// transactions of the block.
 		let fetch = self.fetches.remove(&id).expect("a fetch that was found");
+		let parts = fetch.parts.len();
 		let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+		outcome.whole = Some(whole_of("BLOCK", &bytes, parts));
 		let held = check_of(&bytes) == check;
 		let was = chain.best();
 		let taken = held.then(|| chain.take_packed(&id, &bytes));
@@ -2422,7 +2440,9 @@ impl Sync {
 			Came::Round => self.ask_loose(peers, &id, now, outcome),
 			Came::All => {
 				let fetch = self.loose.remove(&id).expect("a fetch that was found");
+				let parts = fetch.parts.len();
 				let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+				outcome.whole = Some(whole_of("TRANSACTION", &bytes, parts));
 				// The bytes of that hash: and one transaction, of that
 				// id.
 				let held = check_of(&bytes) == check;
@@ -2471,7 +2491,9 @@ impl Sync {
 			Came::Round => self.ask_file(peers, &hash, now, outcome),
 			Came::All => {
 				let fetch = self.files.remove(&hash).expect("a fetch that was found");
+				let parts = fetch.parts.len();
 				let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+				outcome.whole = Some(whole_of("FILE", &bytes, parts));
 				if consensus::file_hash(&bytes) == hash {
 					outcome.files.push((hash, bytes));
 				}
