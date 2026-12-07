@@ -769,7 +769,9 @@ impl Peers {
 			| Message::GetParts { .. }
 			| Message::GetState { .. }
 			| Message::Part { .. }
-			| Message::Have { .. } => {}
+			| Message::Have { .. }
+			| Message::GetLeaves { .. }
+			| Message::Leaves { .. } => {}
 		}
 		outcome
 	}

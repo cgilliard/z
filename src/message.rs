@@ -40,6 +40,11 @@
 //!      each          58  tag      8
 //!                    66  count    1
 //!                    67  runs     4 each
+//!
+//!   GET_LEAVES (14)   LEAVES (15)
+//!   6  echo    16     6  echo    16
+//!  22  id      32    22  id      32
+//!                    54  leaves 512
 //! ```
 //!
 //! A run is a part's number and how many parts from it on, each in
@@ -117,7 +122,13 @@
 //! the roots that every piece is held to. A piece comes as anything
 //! does that is more than a datagram: in PARTs, of the runs that are
 //! asked for, with the tag that the asking gave.
+//!
+//! GET_LEAVES asks for the leaves that the miner's bytes of the header
+//! `id` are the root of, which are in no block and of no rule of the
+//! chain ([`crate::auxiliary`]): they come in LEAVES, all sixteen, one
+//! after another. A node that has none for it does not answer.
 
+use crate::auxiliary::{self, Leaves};
 use crate::hash::Digest;
 use crate::header::{self, Header};
 use std::fmt;
@@ -198,6 +209,25 @@ fn runs(body: &[u8], at: usize) -> Result<Vec<Run>, Invalid> {
 	}
 }
 
+/// Puts a PART after the head that `bytes` have: its kind, and all
+/// that it says.
+fn put_part(
+	bytes: &mut Vec<u8>,
+	echo: &Cookie,
+	(tag, check): (u64, &Check),
+	(length, index): (u32, u16),
+	part: &[u8],
+) {
+	bytes.reserve(1 + COOKIE_LEN + 8 + CHECK_LEN + 6 + part.len());
+	bytes.push(PART);
+	bytes.extend_from_slice(echo);
+	bytes.extend_from_slice(&tag.to_be_bytes());
+	bytes.extend_from_slice(check);
+	bytes.extend_from_slice(&length.to_be_bytes());
+	bytes.extend_from_slice(&index.to_be_bytes());
+	bytes.extend_from_slice(part);
+}
+
 /// How many parts there are of `length` bytes.
 pub fn parts(length: u32) -> u32 {
 	length.div_ceil(PART_LEN as u32)
@@ -238,6 +268,8 @@ const GET_PARTS: u8 = 10;
 const PART: u8 = 11;
 const HAVE: u8 = 12;
 const GET_STATE: u8 = 13;
+const GET_LEAVES: u8 = 14;
+const LEAVES: u8 = 15;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -305,6 +337,16 @@ pub enum Message {
 		piece: u32,
 		tag: u64,
 		runs: Vec<Run>,
+	},
+	GetLeaves {
+		echo: Cookie,
+		id: Digest,
+	},
+	Leaves {
+		echo: Cookie,
+		id: Digest,
+		/// (Boxed: they are more than all else that a message has.)
+		leaves: Box<Leaves>,
 	},
 }
 
@@ -378,6 +420,8 @@ impl Message {
 			Message::Part { .. } => "PART",
 			Message::Have { .. } => "HAVE",
 			Message::GetState { .. } => "GET_STATE",
+			Message::GetLeaves { .. } => "GET_LEAVES",
+			Message::Leaves { .. } => "LEAVES",
 		}
 	}
 
@@ -390,9 +434,30 @@ impl Message {
 			| Message::GetParts { echo, .. }
 			| Message::Part { echo, .. }
 			| Message::Have { echo, .. }
-			| Message::GetState { echo, .. } => Some(echo),
+			| Message::GetState { echo, .. }
+			| Message::GetLeaves { echo, .. }
+			| Message::Leaves { echo, .. } => Some(echo),
 			_ => None,
 		}
+	}
+
+	/// The PART of the index `index` of a thing of `length` bytes, whose
+	/// bytes are `part`, as it is sent: written into `bytes`, which are
+	/// cleared first. It is what [`Message::encode`] makes of such a
+	/// PART, made with no message: for whoever sends many parts of one
+	/// thing, which are then copied once each, and into the one
+	/// buffer.
+	pub fn part_into(
+		bytes: &mut Vec<u8>,
+		echo: &Cookie,
+		(tag, check): (u64, &Check),
+		(length, index): (u32, u16),
+		part: &[u8],
+	) {
+		bytes.clear();
+		bytes.extend_from_slice(&MAGIC);
+		bytes.push(VERSION);
+		put_part(bytes, echo, (tag, check), (length, index), part);
 	}
 
 	/// The message as it is sent. No more than the first `MAX_PEERS`
@@ -486,16 +551,7 @@ impl Message {
 				length,
 				index,
 				bytes: part,
-			} => {
-				bytes.reserve(8 + CHECK_LEN + 6 + part.len());
-				bytes.push(PART);
-				bytes.extend_from_slice(echo);
-				bytes.extend_from_slice(&tag.to_be_bytes());
-				bytes.extend_from_slice(check);
-				bytes.extend_from_slice(&length.to_be_bytes());
-				bytes.extend_from_slice(&index.to_be_bytes());
-				bytes.extend_from_slice(part);
-			}
+			} => put_part(&mut bytes, echo, (*tag, check), (*length, *index), part),
 			Message::Have { echo, ids } => {
 				let ids = &ids[..ids.len().min(MAX_HAVE)];
 				bytes.reserve(ids.len() * ID_LEN);
@@ -519,6 +575,20 @@ impl Message {
 				bytes.extend_from_slice(&piece.to_be_bytes());
 				bytes.extend_from_slice(&tag.to_be_bytes());
 				put_runs(&mut bytes, runs);
+			}
+			Message::GetLeaves { echo, id } => {
+				bytes.push(GET_LEAVES);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+			}
+			Message::Leaves { echo, id, leaves } => {
+				bytes.reserve(auxiliary::BYTES);
+				bytes.push(LEAVES);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				for leaf in leaves.iter() {
+					bytes.extend_from_slice(leaf);
+				}
 			}
 		}
 		bytes
@@ -693,6 +763,22 @@ impl Message {
 					ids: ids.collect(),
 				})
 			}
+			GET_LEAVES => {
+				sized(COOKIE_LEN + ID_LEN)?;
+				Ok(Message::GetLeaves {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+				})
+			}
+			LEAVES => {
+				sized(COOKIE_LEN + ID_LEN + auxiliary::BYTES)?;
+				let leaves = auxiliary::from_bytes(&body[COOKIE_LEN + ID_LEN..]);
+				Ok(Message::Leaves {
+					echo: cookie(0),
+					id: id(COOKIE_LEN),
+					leaves: Box::new(leaves.ok_or(Invalid::Length)?),
+				})
+			}
 			kind => Err(Invalid::Kind(kind)),
 		}
 	}
@@ -795,6 +881,15 @@ mod test {
 				tag: 7,
 				runs: vec![(0x0506, 512)],
 			},
+			Message::GetLeaves {
+				echo: [34; 16],
+				id: [35; 32],
+			},
+			Message::Leaves {
+				echo: [36; 16],
+				id: [37; 32],
+				leaves: Box::new(std::array::from_fn(|at| [38 + at as u8; 32])),
+			},
 		]
 	}
 
@@ -881,6 +976,29 @@ mod test {
 		none[66] = 17;
 		assert_eq!(Message::decode(&none), Err(Invalid::Length));
 		assert_eq!(Message::decode(&state[..70]), Err(Invalid::Length));
+		// GET_LEAVES: the block; and LEAVES, its sixteen leaves after.
+		let asked = messages[16].encode();
+		assert_eq!(
+			(asked.len(), asked[5], messages[16].name()),
+			(54, 14, "GET_LEAVES")
+		);
+		assert_eq!(
+			(&asked[6..22], &asked[22..]),
+			(&[34; 16][..], &[35; 32][..])
+		);
+		let leaves = messages[17].encode();
+		assert_eq!(
+			(leaves.len(), leaves[5], messages[17].name()),
+			(566, 15, "LEAVES")
+		);
+		assert_eq!(
+			(&leaves[6..22], &leaves[22..54]),
+			(&[36; 16][..], &[37; 32][..])
+		);
+		assert_eq!(
+			(&leaves[54..86], &leaves[534..]),
+			(&[38; 32][..], &[53; 32][..])
+		);
 		let full = Message::Have {
 			echo: [0; 16],
 			ids: vec![[1; 32]; 40],
@@ -993,6 +1111,31 @@ mod test {
 			bytes: vec![3; PART_LEN],
 		};
 		assert_eq!(whole.encode().len(), 1196);
+	}
+
+	#[test]
+	fn message_part_into() {
+		// A PART written into a buffer is the PART message, as it is
+		// sent: whatever the buffer had before. (The last part of a
+		// thing of 365 whole parts and 412 bytes more.)
+		let part = Message::Part {
+			echo: [3; 16],
+			tag: 0x0102_0304_0506_0708,
+			check: [9; 8],
+			length: 420_892,
+			index: 365,
+			bytes: vec![7; 412],
+		};
+		let mut bytes = vec![1; 2000];
+		Message::part_into(
+			&mut bytes,
+			&[3; 16],
+			(0x0102_0304_0506_0708, &[9; 8]),
+			(420_892, 365),
+			&[7; 412],
+		);
+		assert_eq!(bytes, part.encode());
+		assert_eq!(Message::decode(&bytes), Ok(part));
 	}
 
 	#[test]
@@ -1112,7 +1255,7 @@ mod test {
 		assert_eq!(Message::decode(b"hello there"), Err(Invalid::Magic));
 		assert_eq!(Message::decode(b"TABM\x02\x01"), Err(Invalid::Version(2)));
 		assert_eq!(Message::decode(b"TABM\x01\x00"), Err(Invalid::Kind(0)));
-		assert_eq!(Message::decode(b"TABM\x01\x0e"), Err(Invalid::Kind(14)));
+		assert_eq!(Message::decode(b"TABM\x01\x10"), Err(Invalid::Kind(16)));
 
 		// Each kind, a byte short and a byte long.
 		for message in all() {
@@ -1201,9 +1344,9 @@ mod test {
 			// that a message has.
 			if round % 4 != 0 && len >= 6 {
 				bytes[..5].copy_from_slice(b"TABM\x01");
-				bytes[5] = seed[2] % 14;
+				bytes[5] = seed[2] % 16;
 				let lens = [
-					70, 70, 38, 23, 41, 1175, 258, 27, 263, 971, 57, 600, 1116, 55, 1047,
+					70, 70, 38, 23, 41, 1175, 258, 27, 263, 971, 57, 600, 1116, 55, 1047, 54, 566,
 				];
 				bytes.truncate(lens[seed[3] as usize % lens.len()].min(len));
 				if bytes[5] == 4 && bytes.len() > 22 {

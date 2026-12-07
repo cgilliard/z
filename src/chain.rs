@@ -36,7 +36,9 @@
 //! the two part, and the other's applied: and if one of those does not
 //! hold, all is put back as it was.
 
+use crate::auxiliary::{self, Leaves};
 use crate::body::{self, Body};
+use crate::consensus;
 use crate::error::{Code, Error};
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::{self, Header};
@@ -252,6 +254,13 @@ pub trait Blocks: Send + Sync {
 	fn block(&self, id: &Digest) -> Option<Vec<u8>>;
 	/// Whether there is one.
 	fn has(&self, id: &Digest) -> bool;
+	/// The leaves that its header's miner's bytes are the root of, if
+	/// they were kept ([`crate::auxiliary`]).
+	fn leaves(&self, id: &Digest) -> Option<Leaves>;
+	/// The consensus file of the hash `hash`, if it was kept, and
+	/// whether it was ([`crate::consensus`]).
+	fn consensus_file(&self, hash: &Digest) -> Option<Vec<u8>>;
+	fn has_consensus_file(&self, hash: &Digest) -> bool;
 }
 
 /// Whoever makes the proofs of blocks, and checks them: each for the
@@ -939,6 +948,23 @@ impl Chain {
 		}
 		let kept = self.blocks.as_ref().filter(|_| known.kept)?;
 		Some(Held::Kept(Arc::clone(kept)))
+	}
+
+	/// The leaves that the header `id`'s miner's bytes are the root
+	/// of, if the store has them ([`crate::auxiliary`]).
+	pub fn leaves(&self, id: &Digest) -> Option<Leaves> {
+		self.blocks.as_ref()?.leaves(id)
+	}
+
+	/// The consensus file of the hash `hash`, if the store has it, and
+	/// whether it has ([`crate::consensus`]).
+	pub fn consensus_file(&self, hash: &Digest) -> Option<Vec<u8>> {
+		self.blocks.as_ref()?.consensus_file(hash)
+	}
+
+	pub fn has_consensus_file(&self, hash: &Digest) -> bool {
+		let blocks = self.blocks.as_ref();
+		blocks.is_some_and(|blocks| blocks.has_consensus_file(hash))
 	}
 
 	/// Has the proofs of blocks be checked by whoever gives the
@@ -2060,7 +2086,7 @@ pub fn save_encoded(txn: &mut Txn, id: &Digest, bytes: &[u8]) -> Result<(), Erro
 /// store.
 pub fn forget_body(txn: &mut Txn, id: &Digest) -> Result<(), Error> {
 	txn.delete(BODIES_TABLE, id)?;
-	Ok(())
+	auxiliary::forget(txn, id)
 }
 
 /// How many blocks can be taken back, unless a chain is told another
@@ -2773,6 +2799,23 @@ impl Blocks for Stored {
 		let length = table.value_len(id).unwrap_or_else(|err| unread(&err));
 		length.is_some()
 	}
+
+	fn leaves(&self, id: &Digest) -> Option<Leaves> {
+		self.get(auxiliary::TABLE, id)
+			.as_deref()
+			.and_then(auxiliary::from_bytes)
+	}
+
+	fn consensus_file(&self, hash: &Digest) -> Option<Vec<u8>> {
+		self.get(consensus::TABLE, hash)
+	}
+
+	fn has_consensus_file(&self, hash: &Digest) -> bool {
+		let table = self.store.table(consensus::TABLE);
+		let table = table.unwrap_or_else(|err| unread(&err));
+		let length = table.value_len(hash).unwrap_or_else(|err| unread(&err));
+		length.is_some()
+	}
 }
 
 /// Which block a state that was kept is after, and what takes back
@@ -3062,7 +3105,7 @@ pub(crate) mod test {
 
 	/// A network for the tests: work that is quick, and a target that
 	/// one result in eight meets.
-	fn network() -> Network {
+	pub(crate) fn network() -> Network {
 		Network {
 			began: BEGAN,
 			named: [0xaa; 32],
@@ -3154,6 +3197,17 @@ pub(crate) mod test {
 	/// Grows `chain` by a block of `transactions`: its id.
 	fn grown(chain: &mut Chain, transactions: Vec<Transaction>) -> Digest {
 		let block = mined(chain, transactions);
+		assert_eq!(taken(chain, &block), Ok(true));
+		block.header.id()
+	}
+
+	/// Grows `chain` by a block that pays what a block is given, with
+	/// the miner's bytes `aux`: its id.
+	pub(crate) fn grown_with(chain: &mut Chain, aux: Digest) -> Digest {
+		let height = chain.height() + 1;
+		let transactions = vec![reward(subsidy(height), height as u8)];
+		let mut block = chain.build(transactions, due(height), aux).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 10_000));
 		assert_eq!(taken(chain, &block), Ok(true));
 		block.header.id()
 	}

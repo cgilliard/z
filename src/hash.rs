@@ -167,6 +167,12 @@ pub enum Domain {
 	/// What the keys of a channel sign: the channel and the outputs,
 	/// numbered by the state.
 	Rebind = 53,
+	/// A node of the tree of the leaves that a header's miner's bytes
+	/// are the root of, by the nodes' convention ([`crate::auxiliary`]).
+	Aux = 54,
+	/// What a consensus file is known by, and voted for by
+	/// ([`crate::consensus`]).
+	Consensus = 55,
 }
 
 impl Domain {

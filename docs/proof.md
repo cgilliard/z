@@ -4089,6 +4089,151 @@ The settings that a node writes as it starts no longer have the two.
 To start a network anew, every node is built with what is to be the
 new network's, and starts from an empty data path.
 
+### The miner's bytes are a tree of sixteen leaves
+
+A header's 32 bytes `aux` are its miner's own
+([`auxiliary`](../src/auxiliary.rs)). Its work is done over them, so
+nobody but its miner could have made them other than they are; but
+no rule of the chain reads them, and nor does the proof, which takes
+them in only as the header's `rest` is hashed, to do the work of the
+header before: it never opens that hash. A block holds whatever its
+bytes are. So a node that goes by the chain alone, as one that pays by
+files does, need never look at them, and nothing that is built on
+them can make a block other than valid.
+
+What is built over the chain reads them, by the nodes' convention, as
+the root of sixteen leaves of 32 bytes each: a node of the tree the
+hash of the two under it, in a domain of its own (`Aux`), four levels
+up. A miner with nothing to say leaves every leaf zero, and its bytes
+are then zero, not the root of sixteen zeros: a header says at a
+glance that it has no leaves. One leaf is shown to be a header's by
+the header and the four hashes beside its way up (`path`, `shown`):
+236 bytes and 128. What each leaf says is for what reads it: the
+first use is a vote for the consensus file that the onion routing
+goes by, counted over a window of blocks.
+
+The leaves are in no block, and a block is not other for them: they
+come apart from it. A node asks a peer for those of a block with
+GET_LEAVES (54 bytes), which LEAVES answers (566 bytes: the block's
+id and the sixteen leaves), and a node that has none for it does not
+answer. Like every message of the chain, each is heard only with the
+echo of a cookie that the node gave, so a node is not made to send
+leaves to an address that did not ask. Leaves are taken only from a
+peer that they were asked of, and only if they are the root that the
+header has; a peer that sends others is told of in the main log.
+
+Each second, a node looks at the last 144 blocks of the chain that it
+keeps to (a day of them), and asks for the leaves of those whose
+headers say they have some and that it has not: the newest first, no
+more than eight at a time, each of the next peer in turn, again of
+another after two seconds, and no more than sixteen times in all. A
+block's leaves may be had by its miner alone, or by nobody, its miner
+having gone, and the node does not ask for ever. It keeps those it
+takes in the store, under the block's id, for as long as it keeps the
+block, and gives them to whoever asks; it has in mind only those of
+the window.
+
+A node's own leaves are those of every block that its miner makes.
+They are set at the prompt, a leaf at a time (`leaf INDEX VALUE`, or
+`leaf INDEX none`), kept in the store, and are what they were when
+the node starts again; `leaves` says what they are, and `leaves
+HEIGHT` what a block's are, or that its bytes are zero, or that they
+are the root of leaves that the node has not. A block that the node
+mines with leaves has them kept with it at once, so its peers can
+have them of it from the first.
+
+Each second a node asks for the leaves of the blocks that votes are
+counted over (below): the last 144, and the window that decided what
+is in force, which ends at the last boundary. That is up to 287
+blocks back, and 143 KiB of leaves at the most.
+
+### The consensus file
+
+The relays that the network's messages go by are listed in a file
+that the miners vote for ([`consensus`](../src/consensus.rs)). As
+with the leaves it is voted in, nothing of it is a rule of the chain:
+a block is valid whatever it votes for, and a node that goes by the
+chain alone never counts a vote.
+
+A file is text, a directive to a line, `#` a comment. The first
+directive is the mode: `mode init`, in which there are no relays and
+the seeds stand in for them, or `mode onion`, with `relay ID
+HOST:PORT` lines after it: a relay's id, the hash of its key as 64
+digits, and where it is, an IPv4 address or a name, and a port. An
+onion file lists 3 to 8,192 relays, none twice, each serving in any
+role, in the order of their ids. A directive that is not known is
+passed over, so a later node may be told more than this one. A file
+is 1 MiB at the most, and is known and voted for by its hash, BLAKE3
+in a domain of its own (`Consensus`).
+
+A miner votes by setting leaf 0 to a file's hash. A block whose
+miner's bytes are zero, or whose leaf 0 is, votes for nothing; one
+whose leaves are not had has a vote that is not known.
+
+| constant | what | value |
+|---|---|---|
+| `WINDOW` | blocks that votes are counted over | 144, a day |
+| `EPOCH` | the file in force changes only at heights that are multiples of this | 144 |
+| `GRACE` | blocks from a boundary for which the old file stands beside the new | 6 |
+| `SWITCH` | blocks from a boundary after which the new file is preferred | 2 |
+| `MOST` | the most bytes a file may be | 1 MiB |
+
+At each boundary the window that ends there decides. If more than
+half its blocks (73 of 144) voted, for whatever file, the file in
+force is the most voted of those that are had and are files, a tie
+going to the one voted for last. Otherwise, or if no file voted for
+is one, nothing is in force and the network is in init mode. So it is
+those who make most of the blocks who say which relays there are, and
+a few blocks of somebody else's while nobody votes say nothing. A
+vote for a file of `mode init` is a vote like any other. Before the
+first boundary nothing is decided.
+
+A node that lacks a file that could be in force, or the votes of
+blocks that could change the count, does not decide: it keeps to what
+it went by, asks for what it lacks, and says so in its main log
+("Consensus not known: ..."). Deciding without them would have it go
+by another file than the rest do, or none, for as long as a peer
+cared to keep them back. When what is in force changes, it says so
+("Consensus at block 288: onion mode, by the file ... of 120 votes,
+with 40 relays"), and the one before stands beside it from the
+boundary for `GRACE` blocks, the new one preferred from `SWITCH`
+blocks on: not every node has the deciding block at the same moment.
+
+A node holds the files voted for in the deciding window and in the
+window that runs, the one in force, the one before it while a change
+lasts, and the one it votes for itself: in its store, not in mind,
+so that many votes for many files cost disk and not memory. It gives
+them to peers that ask with GET_PARTS, by the file's hash, as it
+gives a block, and lets go of the rest. Each second it asks for the
+most voted file that it does not have, of one peer, the next peer in
+turn the next time: a file comes in parts as a block does, and is
+taken only if it is the file of that hash. What came and is no file
+is held all the same while it is voted for, so it is not asked for
+again and again.
+
+At the prompt, `vote FILE` reads a file, holds it if it is one, and
+sets leaf 0 to its hash; `vote none` clears it. `consensus` says what
+is in force and since which boundary, the file before while a change
+lasts, what is lacking if anything is, and the votes of the last 144
+blocks: each file voted for, its votes, the last block that voted for
+it, and whether it is had and is a file.
+
+### Seeds
+
+A node makes itself known, as it starts, to the seeds that are built
+in ([`genesis`](../src/genesis.rs), `SEEDS`):
+`tabernacle1.root.sx:3737` and `tabernacle2.root.sx:3737`. They are
+names, looked up by a thread of their own as the node starts, so that
+nothing waits on the name service; each IPv4 address that a name is
+is tried as a peer of the configuration is. A name that cannot be
+looked up is told of once in the main log and looked up again every
+minute until it can be. `--seed HOST:PORT` adds a seed, and may be
+given many times; `--no-seeds` leaves out those that are built in,
+as a node of a network of one's own, or of the tests, is to. The
+crate's own tests build with no seeds, as they build with quick work.
+The settings that a node writes as it starts have `seeds` and
+`no_seeds`.
+
 ## 13. The order to build in
 
 Each step is a module with tests of its own, and nothing depends on a

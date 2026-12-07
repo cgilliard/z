@@ -162,8 +162,10 @@
 //! piece of the names ([`NAMED`]) is the names under one of the
 //! parts, and is held to that part's hash.
 
+use crate::auxiliary::Leaves;
 use crate::body;
 use crate::chain::{Chain, Change, Invalid, Piece};
+use crate::consensus;
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::Header;
 use crate::message::{
@@ -628,6 +630,16 @@ pub enum Keep {
 	/// What was kept of outputs that were coming is to be kept no
 	/// longer: others are to come.
 	Unstage,
+	/// The leaves that the miner's bytes of a header are the root of,
+	/// which were taken ([`crate::auxiliary`]): kept with its block.
+	Leaves(Digest, Leaves),
+	/// The node's own leaves, which were set: those of each block that
+	/// its miner makes.
+	OwnLeaves(Leaves),
+	/// A consensus file, which came or was given, by its hash
+	/// ([`crate::consensus`]); and one that is to be kept no longer.
+	File(Digest, Vec<u8>),
+	Unfile(Digest),
 }
 
 /// What is to be done about a message, or now that time has gone by.
@@ -646,6 +658,9 @@ pub struct Outcome {
 	/// with the chain let go, before the pool has them
 	/// ([`Sync::loosed`]).
 	pub loose: Vec<(Transaction, SocketAddr)>,
+	/// The consensus files that have come whole, each the file of the
+	/// hash that it was asked for by.
+	pub files: Vec<(Digest, Vec<u8>)>,
 }
 
 /// The headers that are being asked of a peer.
@@ -1059,6 +1074,10 @@ pub struct Sync {
 	/// The transactions that are being asked for, and those that wait
 	/// to be, each with the peer that told of it.
 	loose: HashMap<Digest, Fetch>,
+	/// The consensus files that are being asked for, by their hashes:
+	/// and which peer is asked next.
+	files: HashMap<Digest, Fetch>,
+	file_turn: usize,
 	waiting: VecDeque<(Digest, SocketAddr)>,
 	/// The transactions that were asked for or told of by this node,
 	/// which are not asked for again: and the order that they came
@@ -1357,6 +1376,55 @@ impl Sync {
 			runs,
 		};
 		outcome.send.push((peer, message));
+	}
+
+	/// The same, of the consensus file `hash`.
+	fn ask_file(
+		&mut self,
+		peers: &[(SocketAddr, Cookie)],
+		hash: &Digest,
+		now: u64,
+		outcome: &mut Outcome,
+	) {
+		let Some(peer) = self.files.get(hash).map(|fetch| fetch.peer) else {
+			return;
+		};
+		let window = self.share(&peer);
+		let asked = echo(peers, &peer).zip(self.files.get_mut(hash));
+		let Some((echo, fetch)) = asked else {
+			self.files.remove(hash);
+			return;
+		};
+		let runs = fetch.round(window, now);
+		let message = Message::GetParts {
+			echo,
+			id: *hash,
+			tag: fetch.tagged(),
+			runs,
+		};
+		outcome.send.push((peer, message));
+	}
+
+	/// Asks for the consensus file of the hash `hash`, if it is not
+	/// being asked for: of the next of `peers` in turn. One that does
+	/// not come of that peer is asked for no longer: whoever wants it
+	/// asks again, and the next peer is asked.
+	pub fn fetch_file(
+		&mut self,
+		peers: &[(SocketAddr, Cookie)],
+		hash: &Digest,
+		now: u64,
+	) -> Outcome {
+		let mut outcome = Outcome::default();
+		if peers.is_empty() || self.files.contains_key(hash) {
+			return outcome;
+		}
+		self.file_turn = self.file_turn.wrapping_add(1);
+		let peer = peers[self.file_turn % peers.len()].0;
+		let tag = self.tag();
+		self.files.insert(*hash, Fetch::new(peer, tag, now));
+		self.ask_file(peers, hash, now, &mut outcome);
+		outcome
 	}
 
 	/// Notes that the transaction `id` was asked for, or told of: so
@@ -2096,7 +2164,11 @@ impl Sync {
 					fetches.iter().find(tagged).map(|(id, _)| *id)
 				};
 				let (state, loose, block) = (of(&self.states), of(&self.loose), of(&self.fetches));
-				if let Some(id) = state {
+				let file = of(&self.files);
+				if let Some(hash) = file {
+					let whole = (hash, check, length, tag as u16);
+					self.file_part(peers, from, whole, index, bytes, now, &mut outcome);
+				} else if let Some(id) = state {
 					let whole = (id, check, length, tag as u16);
 					self.state_part(chain, peers, from, whole, index, bytes, now, &mut outcome);
 				} else if let Some(id) = loose {
@@ -2369,6 +2441,44 @@ impl Sync {
 		self.pursue_loose(peers, now, outcome);
 	}
 
+	/// Takes the part `index` of the consensus file `whole.0`, likewise:
+	/// which, when all of it has come and it is the file of that hash,
+	/// is told of, to be held.
+	#[allow(clippy::too_many_arguments)]
+	fn file_part(
+		&mut self,
+		peers: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		whole: (Digest, Check, u32, u16),
+		index: u16,
+		bytes: Vec<u8>,
+		now: u64,
+		outcome: &mut Outcome,
+	) {
+		let (hash, check, length, round) = whole;
+		let Some(fetch) = self.files.get_mut(&hash) else {
+			return;
+		};
+		let link = self.links.entry(from).or_default();
+		let most = consensus::MOST as u32;
+		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
+		let unknown = fetch.whole.is_none();
+		match came {
+			// One that is more than a file may be is asked for no
+			// longer.
+			Came::Nothing if unknown => drop(self.files.remove(&hash)),
+			Came::Nothing | Came::More => {}
+			Came::Round => self.ask_file(peers, &hash, now, outcome),
+			Came::All => {
+				let fetch = self.files.remove(&hash).expect("a fetch that was found");
+				let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+				if consensus::file_hash(&bytes) == hash {
+					outcome.files.push((hash, bytes));
+				}
+			}
+		}
+	}
+
 	/// Takes `transaction` into the pool, which came whole of the
 	/// peer `from`: and tells the other peers of it, if it is taken.
 	///
@@ -2558,6 +2668,15 @@ impl Sync {
 			match Self::fell_short(&mut self.links, fetch, came) {
 				true => drop(self.loose.remove(&id)),
 				false => self.ask_loose(peers, &id, now, outcome),
+			}
+		}
+		// And consensus files, likewise: one that does not come of a
+		// peer is asked of the next when it is next wanted.
+		for (hash, _, came) in self.overdue(&self.files, now) {
+			let fetch = self.files.get_mut(&hash).expect("a fetch that was found");
+			match Self::fell_short(&mut self.links, fetch, came) {
+				true => drop(self.files.remove(&hash)),
+				false => self.ask_file(peers, &hash, now, outcome),
 			}
 		}
 		// And the outputs that a node is to begin from. Roots that do

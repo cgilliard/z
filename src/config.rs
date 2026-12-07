@@ -10,6 +10,7 @@
 //! wrote it (`Usage`), and is no error of the node.
 
 use crate::display;
+use crate::genesis;
 use crate::platform;
 use std::ffi::OsString;
 use std::fmt;
@@ -177,6 +178,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 	Some(match flag {
 		"--listener" => "an IPv4 address and a port, as 0.0.0.0:3737",
 		"--peer" => "the IPv4 address and the port of a node, as 10.0.0.7:3737",
+		"--seed" => "the name of a node and a port, as seed.example.org:3737",
 		"--threads" => "a whole number from 1 to 1,024",
 		"--request-log-queue"
 		| "--max-live-peers"
@@ -239,6 +241,12 @@ pub struct NodeConfig {
 	/// The UDP addresses of nodes that this one makes itself known to when
 	/// it starts, and learns of other nodes from.
 	pub peers: Vec<SocketAddr>,
+	/// The names of nodes, each with a port, that are looked up when
+	/// the node starts and made known to as `peers` are: besides the
+	/// seeds that are built in ([`crate::genesis::SEEDS`]), unless
+	/// `no_seeds` is set.
+	pub seeds: Vec<String>,
+	pub no_seeds: bool,
 	/// Milliseconds since a peer was last seen after which it is forgotten:
 	/// tried no more, and taken out of the store; 0 is never.
 	pub peer_max_age: u64,
@@ -336,6 +344,8 @@ impl Default for NodeConfig {
 			listener: DEFAULT_LISTENER,
 			threads: default_threads(),
 			peers: Vec::new(),
+			seeds: Vec::new(),
+			no_seeds: false,
 			peer_max_age: DEFAULT_PEER_MAX_AGE,
 			peer_store_interval: DEFAULT_PEER_STORE_INTERVAL,
 			max_live_peers: DEFAULT_MAX_LIVE_PEERS,
@@ -363,6 +373,22 @@ impl Default for NodeConfig {
 /// The value that follows the flag `name`.
 fn value(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<OsString, Usage> {
 	args.next().ok_or(Usage::MissingValue(name))
+}
+
+/// The seed that follows the flag `name`: a name, or an address, and
+/// a port, which is looked up when the node starts.
+fn seed(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<String, Usage> {
+	let v = value(args, name)?;
+	let host = |host: &str| {
+		let named = |byte: u8| byte.is_ascii_alphanumeric() || byte == b'.' || byte == b'-';
+		!host.is_empty() && host.len() <= 253 && host.bytes().all(named)
+	};
+	let parts = v.to_str().and_then(|s| s.rsplit_once(':'));
+	let port = |port: &str| port.parse::<u16>().is_ok_and(|port| port != 0);
+	match parts.filter(|(name, number)| host(name) && port(number)) {
+		Some(_) => Ok(v.to_string_lossy().into_owned()),
+		None => Err(invalid(name, &v)),
+	}
 }
 
 /// The path that follows the flag `name`.
@@ -563,6 +589,8 @@ impl NodeConfig {
 				Some("--threads") => config.threads = count(a, "--threads", 1, MAX_THREADS)?,
 				// Each one that is given is one more.
 				Some("--peer") => config.peers.push(node_addr(a, "--peer")?),
+				Some("--seed") => config.seeds.push(seed(a, "--seed")?),
+				Some("--no-seeds") => config.no_seeds = true,
 				Some("--peer-max-age") => config.peer_max_age = number(a, "--peer-max-age")?,
 				Some("--peer-store-interval") => {
 					config.peer_store_interval = number(a, "--peer-store-interval")?
@@ -612,6 +640,17 @@ impl NodeConfig {
 			}
 		}
 		Ok(named)
+	}
+
+	/// The seeds that the node makes itself known to, by name: those
+	/// that are built in, unless it is told not to, and those it was
+	/// given.
+	pub fn all_seeds(&self) -> Vec<String> {
+		let built_in = genesis::seeds().iter().filter(|_| !self.no_seeds);
+		built_in
+			.map(|seed| seed.to_string())
+			.chain(self.seeds.iter().cloned())
+			.collect()
 	}
 
 	/// Where the main log is written: where the command line says, or else
@@ -794,6 +833,8 @@ Networking options:
   --listener <addr:port>          UDP address to listen on, an IPv4 one [default: {listener}]
   --threads <n>                   Threads that listen [default: one per core, {threads} here]
   --peer <addr:port>              Node to make this one known to; may be given many times
+  --seed <host:port>              Name of a node to make this one known to; may be given many times
+  --no-seeds                      Make this node known to none of the seeds built in
   --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: {peer_age}]
   --peer-store-interval <ms>      Write peers to the store this often at the most [default: {store_interval}]
   --max-live-peers <n>            Most peers at once [default: {live}]
@@ -1385,6 +1426,42 @@ mod test {
 	}
 
 	#[test]
+	fn config_seeds() {
+		// A seed is a name, or an address, and a port: there may be
+		// many, besides those that are built in, which are none in the
+		// tests.
+		let given = parse(&["--seed", "seed.example.org:3737", "--seed", "10.0.0.1:1"]).unwrap();
+		let seeds = [
+			String::from("seed.example.org:3737"),
+			String::from("10.0.0.1:1"),
+		];
+		assert_eq!((given.all_seeds(), given.no_seeds), (seeds.to_vec(), false));
+		let none = parse(&["--seed", "seed.example.org:3737", "--no-seeds"]).unwrap();
+		assert_eq!(
+			(none.all_seeds(), none.no_seeds),
+			(seeds[..1].to_vec(), true)
+		);
+		for wrong in [
+			"seed.example.org",
+			":3737",
+			"seed.example.org:0",
+			"[::1]:3737",
+			"a b:1",
+			"a:x",
+		] {
+			let r = parse(&["--seed", wrong]);
+			assert!(
+				matches!(r, Err(Usage::InvalidValue("--seed", ref v)) if v == wrong),
+				"{}",
+				wrong
+			);
+		}
+		assert_eq!(NodeConfig::default().all_seeds(), Vec::<String>::new());
+		let built_in = ["tabernacle1.root.sx:3737", "tabernacle2.root.sx:3737"];
+		assert_eq!(crate::genesis::SEEDS, built_in);
+	}
+
+	#[test]
 	fn help_message() {
 		let s = help();
 		let lines: Vec<&str> = s.lines().collect();
@@ -1397,85 +1474,87 @@ mod test {
 		);
 		assert_eq!(lines[20], "Networking options:");
 		assert!(lines[23].starts_with("  --peer <addr:port> "));
+		assert!(lines[24].starts_with("  --seed <host:port> "));
+		assert!(lines[25].starts_with("  --no-seeds "));
 		assert_eq!(
-			lines[24],
+			lines[26],
 			"  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: 24 hr]"
 		);
 		assert_eq!(
-			lines[26],
+			lines[28],
 			"  --max-live-peers <n>            Most peers at once [default: 256]"
 		);
 		assert_eq!(
-			lines[27],
+			lines[29],
 			"  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: 16]"
 		);
 		assert_eq!(
-			lines[28],
+			lines[30],
 			"  --max-stored-peers <n>          Most peers remembered in the store [default: 4,096]"
 		);
 		assert_eq!(
-			lines[29],
+			lines[31],
 			"  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: 1,024]"
 		);
 		assert_eq!(
-			lines[30],
+			lines[32],
 			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
 		);
 		assert_eq!(
-			lines[31],
+			lines[33],
 			"  --max-peers-per-network <n>     Most peers at once in one /16 network [default: 8]"
 		);
-		assert_eq!(lines[32], "");
-		assert_eq!(lines[33], "Debugging options:");
+		assert_eq!(lines[34], "");
+		assert_eq!(lines[35], "Debugging options:");
 		assert_eq!(
-			lines[34],
+			lines[36],
 			"  --debug                         Log each datagram to the main log and to stderr"
 		);
 		assert_eq!(
-			lines[35],
+			lines[37],
 			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
 		);
-		assert_eq!(lines[36], "");
-		assert_eq!(lines[37], "General node configuration options:");
-		assert!(lines[38].starts_with("  --data-path <dir> "));
-		assert!(lines[39].starts_with("  --no-mine "));
-		assert!(lines[40].starts_with("  --mine-to <hex> "));
+		assert_eq!(lines[38], "");
+		assert_eq!(lines[39], "General node configuration options:");
+		assert!(lines[40].starts_with("  --data-path <dir> "));
+		assert!(lines[41].starts_with("  --no-mine "));
+		assert!(lines[42].starts_with("  --mine-to <hex> "));
 		assert_eq!(
-			lines[41],
+			lines[43],
 			"  --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]"
 		);
 		assert_eq!(
-			lines[42],
+			lines[44],
 			"  --no-proofs                     Take blocks without their proofs, and mine without proving"
 		);
 		assert_eq!(
-			lines[43],
+			lines[45],
 			"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
 		);
 		assert_eq!(
-			lines[44],
+			lines[46],
 			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 1,008]"
 		);
 		assert_eq!(
-			lines[45],
+			lines[47],
 			"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
 		);
 		assert_eq!(
-			lines[46],
+			lines[48],
 			"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
 		);
 		assert_eq!(
-			lines[47],
+			lines[49],
 			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
 		);
 		assert_eq!(
-			lines[48],
+			lines[50],
 			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
 		);
-		assert!(lines[49].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 51);
+		assert!(lines[51].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 53);
 		assert_eq!(
-			lines[25],
+			lines[27],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
 		);
 		assert_eq!(
@@ -1505,12 +1584,13 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 37);
+		assert_eq!(flags.len(), 39);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
 			let r = match flag[1] {
 				"<addr:port>" => parse(&[name, "127.0.0.1:1"]),
+				"<host:port>" => parse(&[name, "seed.example.org:3737"]),
 				"<hex>" => parse(&[name, &"0".repeat(64)]),
 				value if value.starts_with('<') => parse(&[name, "1"]),
 				_ => parse(&[name]),

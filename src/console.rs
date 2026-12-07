@@ -19,7 +19,9 @@
 //! terminal gives it: there is no recalling of what was typed before,
 //! and no finishing of a word, yet.
 
+use crate::auxiliary::{self, LEAVES, Leaves};
 use crate::chain::COIN;
+use crate::consensus;
 use crate::display;
 use crate::hash::Digest;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
@@ -45,6 +47,15 @@ Commands:
   output POSITION   The output at a position, if it is there to be spent
   name NAME         What a name is registered as
   mine [on|off]     Whether the node mines: or have it mine, or stop
+  leaves [HEIGHT]   The leaves that the node's blocks are made with, or those of the block at
+                    HEIGHT: what a header's miner's bytes are the root of, which the chain does
+                    not read, but what is built over it may
+  leaf INDEX VALUE  Make the node's blocks with leaf INDEX (0 to 15) set to VALUE (64 digits),
+                    or to nothing with 'none'
+  consensus         The consensus file in force, which the miners vote for in their blocks'
+                    leaves: and the votes of the last blocks
+  vote FILE         Have the node's blocks vote for the consensus file FILE, which it then holds
+                    and gives to its peers: or for none, with 'none'
   address           What the wallet is paid to now: the hash of its current key
   balance           What the wallet has to spend, and what it has sent that is in no block yet
   outputs           Each output of the wallet's: where it lies, its amount, and what became of it
@@ -241,6 +252,12 @@ impl Console {
 			("mine", []) => Ok(self.mine(None)),
 			("mine", ["on"]) => Ok(self.mine(Some(true))),
 			("mine", ["off"]) => Ok(self.mine(Some(false))),
+			("leaves", []) => Ok(self.leaves()),
+			("leaves", [height]) => self.leaves_of(height),
+			("leaf", [index, value]) => self.leaf(index, value),
+			("consensus", []) => Ok(self.consensus()),
+			("vote", ["none"]) => Ok(self.vote_none()),
+			("vote", [file]) => self.vote(file),
 			("address", []) => self.address(),
 			("balance", []) => self.balance(),
 			("outputs", []) => self.outputs(),
@@ -1151,6 +1168,195 @@ impl Console {
 			false => String::from("The node does not mine.\n"),
 		}
 	}
+
+	fn leaves(&self) -> String {
+		let own = *chained(&self.chain).aux.own();
+		match own == auxiliary::NONE {
+			true => String::from(
+				"The node's blocks are made with no leaves: their miner's bytes are zero.\n",
+			),
+			false => {
+				let root = short(&auxiliary::root(&own));
+				let told = format!(
+					"The node's blocks are made with these leaves, the root {}:\n",
+					root
+				);
+				told + &leaves_lines(&own)
+			}
+		}
+	}
+
+	fn leaves_of(&self, height: &str) -> Result<String, String> {
+		let guard = chained(&self.chain);
+		let chain = &guard.chain;
+		let number = height.replace(',', "").parse::<u32>();
+		let number = number.map_err(|_| format!("'{}' is no height", height))?;
+		let Some(id) = chain.at(number) else {
+			let last = display::commas(u64::from(chain.height()));
+			return Err(format!("no block at that height: the last is {}", last));
+		};
+		let header = chain
+			.header(&id)
+			.ok_or("that block's header is not known")?;
+		let block = format!("Block {}", display::commas(u64::from(number)));
+		if header.aux == [0; 32] {
+			return Ok(format!(
+				"{}'s miner's bytes are zero: it has no leaves.\n",
+				block
+			));
+		}
+		Ok(match guard.aux.of(chain, &id) {
+			Some(leaves) => {
+				let told = format!(
+					"{}'s miner's bytes are the root {} of:\n",
+					block,
+					short(&header.aux)
+				);
+				told + &leaves_lines(&leaves)
+			}
+			None => format!(
+				"{}'s miner's bytes are {}: the leaves they are the root of are not had.\n",
+				block,
+				short(&header.aux)
+			),
+		})
+	}
+
+	fn leaf(&self, index: &str, value: &str) -> Result<String, String> {
+		let index = index.parse::<usize>().ok().filter(|index| *index < LEAVES);
+		let index = index.ok_or_else(|| format!("a leaf is 0 to {}", LEAVES - 1))?;
+		let value = match value {
+			"none" => [0; 32],
+			value => hash_of(value)
+				.ok_or_else(|| format!("'{}' is not sixty-four digits, nor 'none'", value))?,
+		};
+		let root = chained(&self.chain).aux.set(index, value);
+		Ok(match root == [0; 32] {
+			true => String::from(
+				"The node's blocks are made with no leaves now: their miner's bytes are zero.\n",
+			),
+			false => format!(
+				"The node's blocks are made with leaf {} so now: the root {}.\n",
+				index,
+				short(&root)
+			),
+		})
+	}
+}
+
+impl Console {
+	fn consensus(&self) -> String {
+		let guard = chained(&self.chain);
+		let consensus = &guard.consensus;
+		let height = guard.chain.height();
+		let (current, at) = consensus.current();
+		let at = display::commas(u64::from(at));
+		let mut told = match (&current.winner, &current.file) {
+			(Some((hash, votes)), Some(file)) => format!(
+				"In force:  {} mode, by the file {} of {} votes, with {}: decided at block {}\n",
+				file.mode,
+				short(hash),
+				display::commas(u64::from(*votes)),
+				counted(file.relays.len(), "relay", "relays"),
+				at
+			),
+			_ => format!(
+				"In force:  init mode, with no file: decided at block {}\n",
+				at
+			),
+		};
+		if let Some((hash, from, preferred)) = consensus.before(height) {
+			let file = hash.map_or(String::from("init mode"), |hash| {
+				format!("the file {}", short(hash))
+			});
+			let until = display::commas(u64::from(from + consensus::GRACE - 1));
+			let now = if preferred {
+				"the new one preferred now"
+			} else {
+				"the new one not yet preferred"
+			};
+			told += &format!(
+				"Before:    {} stands until block {}, {}\n",
+				file, until, now
+			);
+		}
+		let (running, _, lacking) = consensus.votes();
+		if let Some((files, missing)) = lacking {
+			told += &format!(
+				"Not known: {} and the votes of {} are wanted\n",
+				counted(files.len(), "file", "files"),
+				counted(*missing as usize, "block", "blocks")
+			);
+		}
+		told += &format!(
+			"Votes:     {} of the last {} voted",
+			display::commas(u64::from(running.cast())),
+			counted(running.blocks as usize, "block", "blocks")
+		);
+		told += &match running.missing.len() {
+			0 => String::from("\n"),
+			missing => format!(
+				", and the votes of {} are not known\n",
+				counted(missing, "block", "blocks")
+			),
+		};
+		for (hash, votes, last) in &running.counts {
+			let held = match consensus.file(&guard.chain, hash) {
+				Some(bytes) => match consensus::File::parse(&bytes) {
+					Ok(file) => format!("{} mode", file.mode),
+					Err(invalid) => format!("no file: {}", invalid),
+				},
+				None => String::from("not had"),
+			};
+			told += &format!(
+				"           {}: {}, the last at block {}: {}\n",
+				short(hash),
+				counted(*votes as usize, "vote", "votes"),
+				display::commas(u64::from(*last)),
+				held
+			);
+		}
+		let own = guard.aux.own()[consensus::VOTE];
+		told += &match own == [0; 32] {
+			true => String::from("This node: votes for no file\n"),
+			false => format!("This node: votes for {}\n", display::hex(&own)),
+		};
+		told + &format!(
+			"Held:      {}\n",
+			counted(consensus.held(), "file", "files")
+		)
+	}
+
+	fn vote(&self, path: &str) -> Result<String, String> {
+		let bytes =
+			std::fs::read(path).map_err(|err| format!("'{}' cannot be read: {}", path, err))?;
+		let mut guard = chained(&self.chain);
+		let held = guard.consensus.hold(bytes);
+		let (hash, file) =
+			held.map_err(|invalid| format!("'{}' is no consensus file: {}", path, invalid))?;
+		guard.aux.set(consensus::VOTE, hash);
+		Ok(format!(
+			"The node's blocks vote for {} now: {} mode, with {}\n",
+			display::hex(&hash),
+			file.mode,
+			counted(file.relays.len(), "relay", "relays")
+		))
+	}
+
+	fn vote_none(&self) -> String {
+		chained(&self.chain).aux.set(consensus::VOTE, [0; 32]);
+		String::from("The node's blocks vote for no consensus file now\n")
+	}
+}
+
+/// Each leaf of `leaves` that is not zero, a line each, with its place.
+fn leaves_lines(leaves: &Leaves) -> String {
+	let set = leaves
+		.iter()
+		.enumerate()
+		.filter(|(_, leaf)| **leaf != [0; 32]);
+	set.map(|(index, leaf)| format!("  {:>2}: {}\n", index, display::hex(leaf)))
+		.collect()
 }
 
 /// Why the wallet does not make a payment, as it is said.
@@ -1436,8 +1642,10 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 
 #[cfg(test)]
 mod test {
+	use crate::auxiliary::{self, Aux};
 	use crate::chain::test::Stamped;
 	use crate::chain::{COIN, Chain, Network, Proofs, subsidy};
+	use crate::consensus;
 	use crate::console::{Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, prompt};
 	use crate::display;
 	use crate::message::Message;
@@ -1492,6 +1700,8 @@ mod test {
 			sync: Sync::new(),
 			pool: Pool::new(),
 			mining: true,
+			aux: crate::auxiliary::Aux::new(crate::auxiliary::NONE),
+			consensus: crate::consensus::Consensus::new(Vec::new()),
 		};
 		Console {
 			chain: Arc::new(Mutex::new(chained)),
@@ -1525,7 +1735,10 @@ mod test {
 			..Transaction::default()
 		});
 		let time = BEGAN + 600 * u64::from(height);
-		let mut block = chain.build(body, time, [0; 32]).unwrap();
+		// With the node's own leaves, as its miner makes a block.
+		let own = *guard.aux.own();
+		let chain = &mut guard.chain;
+		let mut block = chain.build(body, time, auxiliary::root(&own)).unwrap();
 		assert!(chain.mine(&mut block.header, 0, 1 << 20));
 		let id = chain.take_header(&block.header, NOW / 1000).unwrap();
 		let before = *chain.header(&block.header.before).unwrap();
@@ -1534,6 +1747,7 @@ mod test {
 		let proof = proofs.make(outputs, names, &before, &block.body, None);
 		assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
 		chain.changes();
+		guard.aux.mined(&id, &own);
 	}
 
 	fn said(console: &Console, line: &str) -> String {
@@ -1590,6 +1804,8 @@ mod test {
 			"output",
 			"name",
 			"mine maybe",
+			"leaf 1",
+			"vote",
 			"quit now",
 		] {
 			let command = line.split(' ').next().unwrap();
@@ -1599,7 +1815,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 28);
+		assert_eq!(commands.len(), 32);
 		assert!(commands.contains(&"send-file") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
@@ -1614,6 +1830,142 @@ mod test {
 			said(&console, "Commands:"),
 			"no command 'Commands:': see 'help'\n"
 		);
+	}
+
+	#[test]
+	fn console_vote() {
+		// The node's blocks vote for a consensus file, which it then
+		// holds: and what is in force, and the votes, are told of.
+		let key = Secret::new(&[5; 32], PLAIN);
+		let console = console(&key);
+		let dir = crate::testing::scratch("console_vote");
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let relay = |at: u8| format!("relay {} 10.0.0.{}:3737\n", display::hex(&[at; 32]), at);
+		let text = format!("mode onion\n{}{}{}", relay(1), relay(2), relay(3));
+		let path = dir.join("consensus.txt");
+		std::fs::write(&path, &text).unwrap();
+		let hash = consensus::file_hash(text.as_bytes());
+		let told = said(&console, &format!("vote {}", path.display()));
+		let voted = format!(
+			"The node's blocks vote for {} now: onion mode, with 3 relays\n",
+			display::hex(&hash)
+		);
+		assert_eq!(told, voted);
+		assert_eq!(chained(&console.chain).aux.own()[consensus::VOTE], hash);
+		// Three blocks that vote for it, counted as a node counts them
+		// each second.
+		for _ in 0..3 {
+			grow(&console, &key, Vec::new());
+		}
+		{
+			let mut guard = chained(&console.chain);
+			let Chained {
+				chain,
+				aux,
+				consensus,
+				..
+			} = &mut *guard;
+			consensus.look(chain, aux);
+		}
+		let short = display::hex(&hash[..8]);
+		let status = [
+			String::from("In force:  init mode, with no file: decided at block 0\n"),
+			String::from("Votes:     3 of the last 3 blocks voted\n"),
+			format!(
+				"           {}: 3 votes, the last at block 3: onion mode\n",
+				short
+			),
+			format!("This node: votes for {}\n", display::hex(&hash)),
+			String::from("Held:      1 file\n"),
+		];
+		assert_eq!(said(&console, "consensus"), status.concat());
+		// What is no file is not voted for, nor what is not there.
+		let wrong = dir.join("wrong.txt");
+		std::fs::write(&wrong, "relay x y\n").unwrap();
+		let told = said(&console, &format!("vote {}", wrong.display()));
+		let no_file =
+			"is no consensus file: the first directive is to be 'mode init' or 'mode onion'\n";
+		assert!(told.ends_with(no_file), "{}", told);
+		let missing = dir.join("missing.txt");
+		let told = said(&console, &format!("vote {}", missing.display()));
+		assert!(
+			told.starts_with(&format!("'{}' cannot be read: ", missing.display())),
+			"{}",
+			told
+		);
+		assert_eq!(chained(&console.chain).aux.own()[consensus::VOTE], hash);
+		// And none.
+		let none = "The node's blocks vote for no consensus file now\n";
+		assert_eq!(said(&console, "vote none"), none);
+		assert_eq!(chained(&console.chain).aux.own()[consensus::VOTE], [0; 32]);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn console_leaves() {
+		// The leaves that the node's blocks are made with: none, and
+		// then some, set leaf by leaf. And those of a block.
+		let key = Secret::new(&[5; 32], PLAIN);
+		let console = console(&key);
+		let none = "The node's blocks are made with no leaves: their miner's bytes are zero.\n";
+		assert_eq!(said(&console, "leaves"), none);
+		grow(&console, &key, Vec::new());
+		let zero = "Block 1's miner's bytes are zero: it has no leaves.\n";
+		assert_eq!(said(&console, "leaves 1"), zero);
+		let (three, fifteen) = ([0xab; 32], [0x01; 32]);
+		let mut set = auxiliary::NONE;
+		set[3] = three;
+		let root = display::hex(&auxiliary::root(&set)[..8]);
+		let told = format!(
+			"The node's blocks are made with leaf 3 so now: the root {}.\n",
+			root
+		);
+		assert_eq!(
+			said(&console, &format!("leaf 3 {}", display::hex(&three))),
+			told
+		);
+		set[15] = fifteen;
+		said(&console, &format!("leaf 15 {}", display::hex(&fifteen)));
+		let root = display::hex(&auxiliary::root(&set)[..8]);
+		let lines = format!(
+			"   3: {}\n  15: {}\n",
+			display::hex(&three),
+			display::hex(&fifteen)
+		);
+		let made = format!(
+			"The node's blocks are made with these leaves, the root {}:\n",
+			root
+		);
+		assert_eq!(said(&console, "leaves"), made.clone() + &lines);
+		// A block made with them has them.
+		grow(&console, &key, Vec::new());
+		let of = format!("Block 2's miner's bytes are the root {} of:\n", root);
+		assert_eq!(said(&console, "leaves 2"), of + &lines);
+		// One whose leaves are not had says what its bytes are: as a
+		// node's that started again, with no store, would.
+		chained(&console.chain).aux = Aux::new(set);
+		let unhad = format!(
+			"Block 2's miner's bytes are {}: the leaves they are the root of are not had.\n",
+			root
+		);
+		assert_eq!(said(&console, "leaves 2"), unhad);
+		// Set back to none, one leaf at a time.
+		said(&console, "leaf 3 none");
+		let none_now =
+			"The node's blocks are made with no leaves now: their miner's bytes are zero.\n";
+		assert_eq!(said(&console, "leaf 15 none"), none_now);
+		assert_eq!(said(&console, "leaves"), none);
+		// What is not a leaf, or not a value.
+		for (line, told) in [
+			("leaf 16 none", "a leaf is 0 to 15\n"),
+			("leaf x none", "a leaf is 0 to 15\n"),
+			("leaf 0 abc", "'abc' is not sixty-four digits, nor 'none'\n"),
+			("leaves x", "'x' is no height\n"),
+			("leaves 9", "no block at that height: the last is 2\n"),
+		] {
+			assert_eq!(said(&console, line), told, "{}", line);
+		}
 	}
 
 	#[test]

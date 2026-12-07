@@ -10,6 +10,7 @@
 pub mod alg;
 pub mod argument;
 pub mod ask;
+pub mod auxiliary;
 pub mod blake3;
 pub mod block;
 pub mod body;
@@ -22,6 +23,7 @@ pub mod code;
 pub mod commit;
 pub mod compression;
 pub mod config;
+pub mod consensus;
 pub mod console;
 pub mod display;
 pub mod error;

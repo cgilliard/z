@@ -59,6 +59,22 @@ pub const WORK: Params = match cfg!(test) {
 	},
 };
 
+/// The nodes that a node of the network makes itself known to when it
+/// starts, unless it is told not to: by name, looked up as it starts.
+/// They are where a new node first hears of others, and they stand in
+/// for relays while no consensus file lists any
+/// ([`crate::consensus`]).
+pub const SEEDS: [&str; 2] = ["tabernacle1.root.sx:3737", "tabernacle2.root.sx:3737"];
+
+/// The seeds that a node uses: none, where this crate is built for its
+/// own tests, whose nodes are to hear of nobody but each other.
+pub fn seeds() -> &'static [&'static str] {
+	match cfg!(test) {
+		false => &SEEDS,
+		true => &[],
+	}
+}
+
 /// The network: from all of the above, with a block every ten minutes
 /// and a target that is never more than the first.
 pub fn network() -> Network {

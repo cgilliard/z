@@ -1,7 +1,9 @@
+use crate::auxiliary::{self, Aux, Leaves, Refused};
 use crate::body::{self, Body};
 use crate::chain::{self, Chain, Held, Named, Network, Proofs, Stored, Tip, Unverified};
 use crate::chained::{Prover, Setup, Unproven};
 use crate::config::NodeConfig;
+use crate::consensus::{self, Consensus};
 use crate::console::{self, Console, Ended};
 use crate::display;
 use crate::error::{Code, Error};
@@ -29,7 +31,7 @@ use crate::work::{self, Params};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -187,6 +189,12 @@ pub(crate) struct Chained {
 	pub(crate) pool: Pool,
 	/// Whether the miner is to go on.
 	pub(crate) mining: bool,
+	/// The leaves that headers' miner's bytes are the root of: the
+	/// node's own, and those of the last blocks.
+	pub(crate) aux: Aux,
+	/// The consensus files that the miners vote for in their leaves,
+	/// and which is in force.
+	pub(crate) consensus: Consensus,
 }
 
 /// The chain as the threads share it.
@@ -538,6 +546,54 @@ fn start(
 		let _ = stopped.send(ended);
 	})?;
 	Ok(())
+}
+
+/// How long a seed that cannot be looked up is waited for before it is
+/// looked up again.
+const SEED_AGAIN: Duration = Duration::from_secs(60);
+
+/// The IPv4 addresses that `name`, a name or an address with a port,
+/// is: or why there are none.
+fn resolved(name: &str) -> Result<Vec<SocketAddr>, String> {
+	let addrs = name.to_socket_addrs().map_err(|err| err.to_string())?;
+	let mut v4: Vec<SocketAddr> = addrs.filter(SocketAddr::is_ipv4).collect();
+	v4.dedup();
+	match v4.is_empty() {
+		true => Err(String::from("it has no IPv4 address")),
+		false => Ok(v4),
+	}
+}
+
+/// Looks up the seeds `names`, and has `peers` try what each is, as it
+/// does the peers of the configuration: telling `log` of each. One
+/// that cannot be looked up is looked up again every minute, until it
+/// is: and told of the first time only.
+fn look_up(mut names: Vec<String>, peers: &Peers, log: &mut MainLog) {
+	let mut failed = HashSet::new();
+	loop {
+		names.retain(|name| match resolved(name) {
+			Ok(addrs) => {
+				peers.seed(&addrs);
+				let at: Vec<String> = addrs.iter().map(SocketAddr::to_string).collect();
+				log.log(&format!("Seed {} is at {}", name, at.join(", ")));
+				false
+			}
+			Err(why) => {
+				if failed.insert(name.clone()) {
+					let told = format!(
+						"Seed {} cannot be looked up, and is looked up again every minute: {}",
+						name, why
+					);
+					log.log(&told);
+				}
+				true
+			}
+		});
+		if names.is_empty() {
+			return;
+		}
+		thread::sleep(SEED_AGAIN);
+	}
 }
 
 /// What a thread that listens asks the thread that writes to put in the
@@ -1295,6 +1351,20 @@ impl Server {
 		};
 		let _ = self.wallet.set(wallet.clone());
 		let (listener, peers) = (Arc::new(listener), Arc::new(peers));
+		// The leaves that the node's miner gives its blocks, and the
+		// consensus files that it holds.
+		let held = consensus::load_held(&store).map_err(|err| {
+			main.share().map_or_else(
+				|log| log,
+				|mut log| log.failed("Cannot read the store", err),
+			)
+		})?;
+		let own = auxiliary::load_own(&store).map_err(|err| {
+			main.share().map_or_else(
+				|log| log,
+				|mut log| log.failed("Cannot read the store", err),
+			)
+		})?;
 		// A node that is far behind the chain begins from its proof,
 		// some blocks under the best header.
 		let mut sync = Sync::new();
@@ -1313,6 +1383,8 @@ impl Server {
 			sync,
 			pool: Pool::new(),
 			mining: !self.config.no_mine,
+			aux: Aux::new(own),
+			consensus: Consensus::new(held),
 		}));
 		// The first to run is the one that is kept.
 		let _ = self.chain.set(Arc::clone(&chain));
@@ -1439,6 +1511,14 @@ impl Server {
 				Ok(())
 			})?;
 		}
+		// The seeds are looked up by a thread of their own: a name may
+		// take its time, and nothing waits for it.
+		let names = self.config.all_seeds();
+		if !names.is_empty() {
+			let (seeded, mut told) = (Arc::clone(&peers), log()?);
+			let thread = thread::Builder::new().name(String::from("seeds"));
+			thread.spawn(move || look_up(names, &seeded, &mut told))?;
+		}
 		log()?.log_all("Server is ready!");
 		Ok((results, peers))
 	}
@@ -1458,6 +1538,10 @@ impl Server {
 		let max_size = |bytes: u64| match bytes {
 			0 => String::from("none"),
 			bytes => display::size(bytes),
+		};
+		let seeds = match c.all_seeds() {
+			seeds if seeds.is_empty() => String::from("none"),
+			seeds => seeds.join(", "),
 		};
 		let peers: Vec<String> = c.peers.iter().map(SocketAddr::to_string).collect();
 		let peers = match peers.len() {
@@ -1484,6 +1568,8 @@ impl Server {
 			("listener", c.listener.to_string()),
 			("threads", display::commas(c.threads as u64)),
 			("peers", peers),
+			("seeds", seeds),
+			("no_seeds", c.no_seeds.to_string()),
 			// Those that the store has from the last time the node ran.
 			("known_peers", display::commas(known as u64)),
 			("peer_max_age", max_age(c.peer_max_age)),
@@ -1683,6 +1769,10 @@ fn write(
 					chain::unstage(&mut txn)?;
 					sweeping = true;
 				}
+				Keep::Leaves(id, leaves) => auxiliary::save(&mut txn, &id, &leaves)?,
+				Keep::OwnLeaves(leaves) => auxiliary::save_own(&mut txn, &leaves)?,
+				Keep::File(hash, bytes) => consensus::save(&mut txn, &hash, &bytes)?,
+				Keep::Unfile(hash) => consensus::forget(&mut txn, &hash)?,
 			}
 		}
 		txn.commit()?;
@@ -1813,12 +1903,8 @@ impl Listener {
 			// out with the chain held.
 			let message = match message {
 				Message::GetParts { id, tag, runs, .. } => {
-					match self.parts(&shared, &reachable, from, &id, tag, &runs) {
-						Some(outcome) => {
-							return self.follow(Some(request), outcome, &reachable, now);
-						}
-						None => return,
-					}
+					self.parts(&shared, &reachable, from, (&id, tag, &runs), request);
+					return;
 				}
 				Message::GetState {
 					block,
@@ -1828,12 +1914,18 @@ impl Listener {
 					..
 				} => {
 					let asked = (&block, piece, tag, &runs[..]);
-					match self.state(&shared, &reachable, from, asked) {
-						Some(outcome) => {
-							return self.follow(Some(request), outcome, &reachable, now);
-						}
-						None => return,
-					}
+					self.state(&shared, &reachable, from, asked, request);
+					return;
+				}
+				// And the leaves of a block are given, and taken, by
+				// themselves: the chain holds to nothing of them.
+				Message::GetLeaves { id, .. } => {
+					self.give_leaves(&shared, &reachable, from, &id, request);
+					return;
+				}
+				Message::Leaves { id, leaves, .. } => {
+					self.take_leaves(&shared, from, &id, &leaves);
+					return;
 				}
 				message => message,
 			};
@@ -1842,12 +1934,20 @@ impl Listener {
 			let (mut outcome, begun, unverified, tip) = {
 				let mut guard = chained(&shared);
 				let Chained {
-					chain, sync, pool, ..
+					chain,
+					sync,
+					pool,
+					consensus,
+					..
 				} = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
 				chain.worked(done);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
+				// A consensus file that came whole is held.
+				for (hash, bytes) in outcome.files.drain(..) {
+					consensus.came(&hash, bytes);
+				}
 				// What is to be kept is asked for before another
 				// thread has the chain: so that it is kept in the
 				// order that the chain came to it.
@@ -2037,10 +2137,9 @@ impl Listener {
 		shared: &Shared,
 		reachable: &[(SocketAddr, Cookie)],
 		from: SocketAddr,
-		id: &Digest,
-		tag: u64,
-		runs: &[Run],
-	) -> Option<sync::Outcome> {
+		(id, tag, runs): (&Digest, u64, &[Run]),
+		request: &mut Request,
+	) -> Option<()> {
 		let echo = sync::echo(reachable, &from)?;
 		let (check, bytes) = match self.served.get(id) {
 			Some(served) => served,
@@ -2052,7 +2151,9 @@ impl Listener {
 						let bytes = body::encode(std::slice::from_ref(transaction));
 						Some(Held::Bytes(bytes))
 					};
-					guard.chain.held(id).or_else(loose)
+					// Or a consensus file, by its hash.
+					let file = || guard.consensus.file(&guard.chain, id).map(Held::Bytes);
+					guard.chain.held(id).or_else(loose).or_else(file)
 				};
 				let bytes = match held? {
 					Held::Bytes(bytes) => bytes,
@@ -2061,9 +2162,47 @@ impl Listener {
 				self.served.put(*id, bytes)
 			}
 		};
-		let mut outcome = sync::Outcome::default();
-		sync::parts_of(&mut outcome, (from, echo), (tag, check), &bytes, runs);
-		Some(outcome)
+		self.send_parts((from, echo), (tag, check), &bytes, runs, request);
+		Some(())
+	}
+
+	/// Sends the peer at `to`, whose echo is `echo`, the parts of
+	/// `bytes` that `runs` ask for, each a PART of the tag `tag` and
+	/// the check `check`. Each is written into the one buffer, from
+	/// the bytes as they are, and sent from there: a block is hundreds
+	/// of them, and none is made a message first. What is sent is
+	/// noted on `request`.
+	fn send_parts(
+		&mut self,
+		(to, echo): (SocketAddr, Cookie),
+		(tag, check): (u64, Check),
+		bytes: &[u8],
+		runs: &[Run],
+		request: &mut Request,
+	) {
+		let length = bytes.len() as u32;
+		let mut datagram = Vec::with_capacity(message::PART_LEN + 64);
+		for (first, count) in runs {
+			for index in *first..first.saturating_add(*count) {
+				let part = message::part_len(length, index);
+				if part == 0 {
+					break;
+				}
+				let at = usize::from(index) * message::PART_LEN;
+				let of = &bytes[at..at + part];
+				Message::part_into(&mut datagram, &echo, (tag, &check), (length, index), of);
+				match self.socket.send_to(&datagram, to) {
+					Ok(sent) => {
+						self.log_debug(|| format!("PART to {}", to));
+						request.replied("PART", sent);
+					}
+					Err(err) => {
+						self.stats.send_error();
+						self.log_debug(|| format!("PART to {} not sent: {}", to, err));
+					}
+				}
+			}
+		}
 	}
 
 	/// The parts that the peer at `from` asks for of the roots, or of
@@ -2078,7 +2217,8 @@ impl Listener {
 		reachable: &[(SocketAddr, Cookie)],
 		from: SocketAddr,
 		(block, piece, tag, runs): (&Digest, u32, u64, &[Run]),
-	) -> Option<sync::Outcome> {
+		request: &mut Request,
+	) -> Option<()> {
 		let echo = sync::echo(reachable, &from)?;
 		let id = match piece {
 			message::ROOTS => sync::state_id(block),
@@ -2099,9 +2239,64 @@ impl Listener {
 				self.served.put(id, bytes)
 			}
 		};
-		let mut outcome = sync::Outcome::default();
-		sync::parts_of(&mut outcome, (from, echo), (tag, check), &bytes, runs);
-		Some(outcome)
+		self.send_parts((from, echo), (tag, check), &bytes, runs, request);
+		Some(())
+	}
+
+	/// Sends the peer at `from` the leaves of the block of the header
+	/// `id`, if the node has them: noted on `request`.
+	fn give_leaves(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		id: &Digest,
+		request: &mut Request,
+	) -> Option<()> {
+		let echo = sync::echo(reachable, &from)?;
+		let leaves = {
+			let mut guard = chained(shared);
+			self.rebase(&mut guard.chain);
+			guard.aux.of(&guard.chain, id)?
+		};
+		let leaves = Message::Leaves {
+			echo,
+			id: *id,
+			leaves: Box::new(leaves),
+		};
+		let sent = self.send(from, &leaves)?;
+		request.replied(leaves.name(), sent);
+		Some(())
+	}
+
+	/// Takes `leaves`, which the peer at `from` sent as those of the
+	/// block of the header `id`: if they were asked of it, and are
+	/// those that the header has the root of. They are then kept.
+	fn take_leaves(&mut self, shared: &Shared, from: SocketAddr, id: &Digest, leaves: &Leaves) {
+		let came = {
+			let mut guard = chained(shared);
+			let Chained { chain, aux, .. } = &mut *guard;
+			self.rebase(chain);
+			let came = aux.came(chain, &from, id, leaves);
+			if came.is_ok() {
+				self.updates.keep(Keep::Leaves(*id, *leaves));
+			}
+			came
+		};
+		let block = display::hex(&id[..8]);
+		match came {
+			Ok(()) => self.log_debug(|| format!("Leaves of block {} taken from {}", block, from)),
+			Err(Refused::Unasked) => {
+				self.log_debug(|| format!("Leaves of block {} from {}: not asked for", block, from))
+			}
+			Err(Refused::Wrong) => {
+				let told = format!(
+					"Leaves of block {} from {} are not its header's",
+					block, from
+				);
+				self.main_log.log(&told);
+			}
+		}
 	}
 
 	fn follow(
@@ -2452,7 +2647,7 @@ impl Listener {
 			// The chain is held for as long as it takes to copy out
 			// its last block, with what the pool has for the next:
 			// the block is made with it let go.
-			let (tip, body, was) = {
+			let (tip, body, was, own) = {
 				let mut guard = chained(&shared);
 				self.rebase(&mut guard.chain);
 				// The transactions of the pool, as far as a block of
@@ -2460,7 +2655,8 @@ impl Listener {
 				let inputs = INPUTS_A_LEAF.saturating_mul(leaves);
 				let body = guard.pool.chosen(inputs, body::MOST - REWARD_ROOM);
 				let chain = &guard.chain;
-				(chain.tip(), body, chain.held(&chain.best()))
+				let own = *guard.aux.own();
+				(chain.tip(), body, chain.held(&chain.best()), own)
 			};
 			let made = {
 				// With them, one that pays out what a block is given,
@@ -2469,7 +2665,9 @@ impl Listener {
 				// (They are the pool's, whose signatures were checked
 				// when it took them, and the miner's own, which has
 				// none.)
-				let block = tip.build_signed(body, time::now() / 1000, [0; 32]).ok();
+				// Its miner's bytes are the root of the node's leaves.
+				let aux = auxiliary::root(&own);
+				let block = tip.build_signed(body, time::now() / 1000, aux).ok();
 				// What the proof is made from, if there is to be one:
 				// the outputs as they are, the header before, and the
 				// proof that the block before has, read from where
@@ -2592,7 +2790,8 @@ impl Listener {
 			let packed = body::pack(&body, &proof);
 			let given = proof.clone();
 			let taken = {
-				let chain = &mut chained(&shared).chain;
+				let mut guard = chained(&shared);
+				let Chained { chain, aux, .. } = &mut *guard;
 				if let Some(ahead) = ahead {
 					chain.ahead(ahead);
 				}
@@ -2612,6 +2811,10 @@ impl Listener {
 				if let Ok((id, _)) = &taken {
 					self.updates.keep(Keep::Header(block.header));
 					self.updates.keep(Keep::Body(*id, packed));
+					// With the leaves it was made with, if it has any.
+					if let Some(leaves) = aux.mined(id, &own) {
+						self.updates.keep(Keep::Leaves(*id, leaves));
+					}
 				}
 				for change in chain.changes() {
 					self.updates.keep(Keep::State(change));
@@ -2794,19 +2997,51 @@ impl Listener {
 		// blocks that are wanted are asked for.
 		if let Some(shared) = self.chain.clone() {
 			let reachable = self.peers.reachable();
-			let (outcome, begun) = {
+			let (outcome, begun, leaves) = {
 				let mut guard = chained(&shared);
 				let Chained {
-					chain, sync, pool, ..
+					chain,
+					sync,
+					pool,
+					aux,
+					consensus,
+					..
 				} = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
 				let mut outcome = sync.tick(chain, pool, &reachable, now);
 				let begun = self.keep(&mut outcome);
-				(outcome, begun)
+				// The leaves of the last blocks that the node has not
+				// are asked for; and its own, if they were set, kept.
+				let leaves = aux.wanted(chain, &reachable, now);
+				if let Some(own) = aux.unsaved() {
+					self.updates.keep(Keep::OwnLeaves(own));
+				}
+				// The votes are followed: the files that came are kept,
+				// those voted for no longer let go, and one that is
+				// wanted asked for.
+				let looked = consensus.look(chain, aux);
+				for (hash, bytes) in looked.keep {
+					self.updates.keep(Keep::File(hash, bytes));
+				}
+				for hash in looked.drop {
+					self.updates.keep(Keep::Unfile(hash));
+				}
+				if let Some(hash) = looked.wanted {
+					let asked = sync.fetch_file(&reachable, &hash, now);
+					outcome.send.extend(asked.send);
+				}
+				(outcome, begun, (leaves, looked.said))
 			};
 			self.tell_begun(begun);
 			self.follow(None, outcome, &reachable, now);
+			let (leaves, said) = leaves;
+			for (to, message) in &leaves {
+				self.send(*to, message);
+			}
+			for told in &said {
+				self.main_log.log(told);
+			}
 		}
 		// What else is to be done every so often goes here.
 	}
@@ -2823,17 +3058,19 @@ impl Listener {
 
 #[cfg(test)]
 mod test {
+	use crate::auxiliary;
 	use crate::body::{self, Body};
 	use crate::chain::test::Stamped;
 	use crate::chain::{self, COIN, Chain, Network, Proofs};
 	use crate::config::NodeConfig;
+	use crate::consensus;
 	use crate::console;
 	use crate::display;
 	use crate::error::{Code, Error};
 	use crate::hash::Digest;
 	use crate::header::Header;
 	use crate::logger::Config;
-	use crate::message::Message;
+	use crate::message::{self, Message};
 	use crate::name::{Name, Op, Record};
 	use crate::names::Names;
 	use crate::outputs::Outputs;
@@ -2975,12 +3212,12 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 39);
+		assert_eq!(lines.len(), 41);
 		// The chain that the store has is told of: none yet. And the
 		// wallet, which is made, there being none: with where it is
 		// kept, and what that file is to whoever has it.
 		assert!(
-			lines[37].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
+			lines[39].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
 			"{}",
 			s
 		);
@@ -2989,7 +3226,7 @@ mod test {
 			"] Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
 			wallet.display()
 		);
-		assert!(lines[38].ends_with(&made), "{}", s);
+		assert!(lines[40].ends_with(&made), "{}", s);
 		assert!(wallet.is_file() && opened.wallet.is_some());
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
@@ -3009,7 +3246,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[36], "-".repeat(100));
+		assert_eq!(lines[38], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -3026,6 +3263,7 @@ mod test {
 			let name = match flag.trim_end_matches(',') {
 				"help" | "version" | "debug" | "verbose-request-log" | "no-proofs" => continue,
 				"peer" => String::from("peers"),
+				"seed" => String::from("seeds"),
 				flag => flag.replace('-', "_"),
 			};
 			let row = format!("] {}:", name);
@@ -3067,6 +3305,8 @@ mod test {
 		assert!(!s.contains("] no_proofs:"));
 		assert!(has(String::from("] threads:               3")));
 		assert!(has(String::from("] peers:                 none")));
+		assert!(has(String::from("] seeds:                 none")));
+		assert!(has(String::from("] no_seeds:              false")));
 		assert!(has(String::from("] known_peers:           0")));
 		assert!(has(String::from("] peer_max_age:          24 hr")));
 		assert!(has(String::from("] peer_store_interval:   1 min")));
@@ -3691,10 +3931,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[27].contains("] no_mine: "), "{}", s);
+		assert!(lines[29].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:             '{}'", table.display());
-		assert!(lines[29].ends_with(&table), "{}", s);
+		assert!(lines[31].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -3702,30 +3942,30 @@ mod test {
 			"{}",
 			s
 		);
-		assert!(lines[30].ends_with("] sync_point:            144"), "{}", s);
+		assert!(lines[32].ends_with("] sync_point:            144"), "{}", s);
 		assert!(
-			lines[31].ends_with("] sync_behind:           1,008"),
+			lines[33].ends_with("] sync_behind:           1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[32].ends_with("] max_undo_blocks:       1,008"),
+			lines[34].ends_with("] max_undo_blocks:       1,008"),
 			"{}",
 			s
 		);
-		assert!(lines[33].ends_with("] max_block_leaves:      4"), "{}", s);
+		assert!(lines[35].ends_with("] max_block_leaves:      4"), "{}", s);
 		assert!(
-			lines[34].ends_with("] no_prompt:             false"),
+			lines[36].ends_with("] no_prompt:             false"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[35].ends_with("] no_wallet:             true"),
+			lines[37].ends_with("] no_wallet:             true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[36..39], all);
+		assert_eq!(lines[38..41], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -3745,7 +3985,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[39], "-".repeat(100));
+		assert_eq!(lines[41], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -4628,6 +4868,169 @@ mod test {
 			};
 			let ours = (0, last, block_at(&miner, last).unwrap(), outputs(&miner));
 			assert!(wait_long(|| read() == Some(ours)), "{}: {:?}", name, read());
+		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_consensus() {
+		// A miner votes for a consensus file, which it holds: a node
+		// that follows counts the votes, asks the miner for the file,
+		// which is some parts long, and holds it too.
+		let dir = fresh("server_consensus");
+		let network = network(time::now() / 1000);
+		let (miner, _mining, addr) = chain_node(&dir.join("miner"), &[], network, true);
+		let relay = |at: u32| {
+			let id = consensus::file_hash(&at.to_le_bytes());
+			format!("relay {} relay{}.example.org:3737\n", display::hex(&id), at)
+		};
+		let relays: String = (0..40).map(relay).collect();
+		let text = format!("# the relays\nmode onion\n{}", relays);
+		assert!(text.len() > 2 * message::PART_LEN);
+		let path = dir.join("consensus.txt");
+		fs::write(&path, &text).unwrap();
+		let hash = consensus::file_hash(text.as_bytes());
+		let told = miner
+			.console()
+			.unwrap()
+			.run(&format!("vote {}", path.display()));
+		assert!(
+			matches!(&told, console::Reply::Said(said) if said.contains("with 40 relays")),
+			"{:?}",
+			told
+		);
+		let voted = |server: &Server| {
+			let shared = server.chain().unwrap();
+			let guard = chained(&shared);
+			let (running, _, _) = guard.consensus.votes();
+			running.counts.first().map(|counted| counted.0)
+		};
+		assert!(wait_long(|| voted(&miner) == Some(hash)));
+		let (follower, following, _) = chain_node(&dir.join("follower"), &[addr], network, false);
+		assert!(wait_long(|| following.peers.len() == 1));
+		let held = || {
+			let shared = follower.chain().unwrap();
+			let guard = chained(&shared);
+			guard.consensus.file(&guard.chain, &hash)
+		};
+		assert!(wait_long(|| held() == Some(text.clone().into_bytes())));
+		assert!(wait_long(|| voted(&follower) == Some(hash)));
+		// And kept in its store.
+		chained(&miner.chain().unwrap()).mining = false;
+		let copy = dir.join("follower.copy");
+		let read = || {
+			copied(&follower, &copy)?;
+			let store = Store::open(&copy).ok()?;
+			consensus::load_held(&store).ok()
+		};
+		assert!(wait_long(|| read() == Some(vec![hash])), "{:?}", read());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_seeds() {
+		// A node that is given a seed by name looks it up, and makes
+		// itself known to what it is.
+		let dir = fresh("server_seeds");
+		let (_seed, _seeding, addr) = node(&dir.join("seed"), &[]);
+		let new = dir.join("new");
+		fs::create_dir_all(&new).unwrap();
+		let mut config = local();
+		config.seeds = vec![format!("localhost:{}", addr.port())];
+		let mut server = Server::new(config, new.clone(), new.clone());
+		let opened = server.open().unwrap();
+		let (_stopped, peers) = server.run(opened).unwrap();
+		assert!(wait(|| peers.len() == 1));
+		let log = fs::read_to_string(new.join("main.log")).unwrap();
+		let told = format!(
+			"] Seed localhost:{} is at 127.0.0.1:{}",
+			addr.port(),
+			addr.port()
+		);
+		assert!(log.contains(&told), "{}", log);
+		let setting = format!("] seeds:                 localhost:{}", addr.port());
+		assert!(log.contains(&setting), "{}", log);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_aux_leaves() {
+		// A miner makes its blocks with the leaves that are set at its
+		// prompt: their miner's bytes are the root of them. A node that
+		// follows asks it for them, and has them, and tells of them at
+		// its own prompt. And the miner's own are kept, for when it
+		// starts again.
+		let dir = fresh("server_aux_leaves");
+		let network = network(time::now() / 1000);
+		let (miner, _mining, addr) = chain_node(&dir.join("miner"), &[], network, true);
+		assert!(wait_long(|| height(&miner) >= 2));
+		let value = [0xab; 32];
+		let console = miner.console().unwrap();
+		console.run(&format!("leaf 3 {}", display::hex(&value)));
+		let mut set = auxiliary::NONE;
+		set[3] = value;
+		let root = auxiliary::root(&set);
+		// The first block that has them.
+		let with = |server: &Server| {
+			let shared = server.chain().unwrap();
+			let guard = chained(&shared);
+			let chain = &guard.chain;
+			(1..=chain.height()).find_map(|at| {
+				let id = chain.at(at)?;
+				(chain.header(&id)?.aux == root).then_some((at, id))
+			})
+		};
+		assert!(wait_long(|| with(&miner).is_some()));
+		let (at, id) = with(&miner).unwrap();
+		let first = block_at(&miner, 1).unwrap();
+		let aux_of = |id: &Digest| {
+			chained(&miner.chain().unwrap())
+				.chain
+				.header(id)
+				.unwrap()
+				.aux
+		};
+		assert_eq!(aux_of(&first), [0; 32]);
+		let (follower, following, _) = chain_node(&dir.join("follower"), &[addr], network, false);
+		assert!(wait_long(|| following.peers.len() == 1));
+		let had = || {
+			let shared = follower.chain().unwrap();
+			let guard = chained(&shared);
+			guard.aux.of(&guard.chain, &id)
+		};
+		assert!(wait_long(|| had() == Some(set)));
+		let told = follower.console().unwrap().run(&format!("leaves {}", at));
+		let lines = format!("   3: {}\n", display::hex(&value));
+		assert!(
+			matches!(&told, console::Reply::Said(said) if said.ends_with(&lines)),
+			"{:?}",
+			told
+		);
+		// Kept by both: the follower with the block, and the miner its
+		// own too.
+		chained(&miner.chain().unwrap()).mining = false;
+		for (name, server) in [("miner", &miner), ("follower", &follower)] {
+			let copy = dir.join(format!("{}.copy", name));
+			let read = || {
+				copied(server, &copy)?;
+				let store = Store::open(&copy).ok()?;
+				let leaves = store.table(auxiliary::TABLE).ok()?.get(&id).ok()??;
+				Some((
+					auxiliary::from_bytes(&leaves)?,
+					auxiliary::load_own(&store).ok()?,
+				))
+			};
+			let own = if name == "miner" {
+				set
+			} else {
+				auxiliary::NONE
+			};
+			assert!(
+				wait_long(|| read() == Some((set, own))),
+				"{}: {:?}",
+				name,
+				read()
+			);
 		}
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -6095,6 +6498,8 @@ mod test {
 			sync: Sync::new(),
 			pool: Pool::new(),
 			mining: false,
+			aux: crate::auxiliary::Aux::new(crate::auxiliary::NONE),
+			consensus: crate::consensus::Consensus::new(Vec::new()),
 		}));
 		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);

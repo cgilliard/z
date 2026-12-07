@@ -308,7 +308,9 @@ fn cookie_of(message: &Message) -> Option<Cookie> {
 		| Message::GetParts { .. }
 		| Message::GetState { .. }
 		| Message::Part { .. }
-		| Message::Have { .. } => None,
+		| Message::Have { .. }
+		| Message::GetLeaves { .. }
+		| Message::Leaves { .. } => None,
 	}
 }
 
@@ -326,7 +328,9 @@ fn echo_of(message: &Message) -> Option<Cookie> {
 		| Message::GetParts { echo, .. }
 		| Message::GetState { echo, .. }
 		| Message::Part { echo, .. }
-		| Message::Have { echo, .. } => Some(*echo),
+		| Message::Have { echo, .. }
+		| Message::GetLeaves { echo, .. }
+		| Message::Leaves { echo, .. } => Some(*echo),
 		Message::Hello { .. } => None,
 	}
 }
@@ -421,6 +425,8 @@ impl Sender {
 				tag,
 				runs,
 			},
+			Message::GetLeaves { id, .. } => Message::GetLeaves { echo, id },
+			Message::Leaves { id, leaves, .. } => Message::Leaves { echo, id, leaves },
 		}
 	}
 
@@ -526,7 +532,9 @@ fn places(message: &Message) -> (Option<usize>, Option<usize>) {
 		| Message::GetParts { .. }
 		| Message::GetState { .. }
 		| Message::Part { .. }
-		| Message::Have { .. } => (Some(6), None),
+		| Message::Have { .. }
+		| Message::GetLeaves { .. }
+		| Message::Leaves { .. } => (Some(6), None),
 	}
 }
 
