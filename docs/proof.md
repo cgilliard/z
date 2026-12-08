@@ -3307,7 +3307,7 @@ that it does not have is stopped by the system.
 | `output POSITION` | the output there, if it is unspent: its amount, the block that made it, its commitment, its bytes |
 | `name NAME` | what a name is registered as: its owner and its value |
 | `mine [on\|off]` | whether the node mines: or has it mine, or stop |
-| `address` | the wallet's address: what a wallet that pays it online is given (its id, of its seed) |
+| `address` | the wallet's address, `tab1…`: what a wallet that pays it online is given (its id, of its seed) |
 | `key` | a key of the wallet's for a name to be given to: its hash and its memo, as 104 digits, for `name-give` at the wallet that has the name. Another each time |
 | `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked) |
 | `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block |
@@ -3322,9 +3322,11 @@ that it does not have is stopped by the system.
 | `seed` | the wallet's phrase, its 12 words: asked for with its password, if it has one |
 | `password` | gives the wallet a password, changes it, or takes it away: the one it has asked for first |
 | `relays` | the nodes that the wallet is reached at, and whether each has it (`status` says how many) |
-| `pay AMOUNT ADDRESS [FEE]` | pays a wallet online, by its address: a slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online") |
+| `pay AMOUNT TO [FEE]` | pays a wallet online: TO is its address (`tab1…`), `@name`, or `label@name`. A slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online") |
+| `subnames` | the names under names that the wallet gave, and those that it is reached by |
+| `subname set LABEL@NAME ADDRESS`, `subname drop LABEL@NAME` | gives a name under a name of the wallet's to the wallet of ADDRESS, or stops giving it, or being reached by it |
 | `names` | each name that the wallet has to do with: its own, with what it stands for; one that it has committed to, with where the commitment lies and until which block it may be revealed; one that is another's now |
-| `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: sixty-four digits, or `-` (or nothing) for the wallet's address |
+| `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: an address (`tab1…`), sixty-four digits, or `-` (or nothing) for the wallet's address |
 | `name-reveal NAME [FEE]` | takes a name that the wallet committed to, once a block has the commitment |
 | `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE` (the wallet's address, if nothing is said), under another key of the wallet's |
 | `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, a key and its memo: what another wallet's `key` gives. The name stands for what it stood for, till its new owner says otherwise |
@@ -4505,6 +4507,15 @@ each payment, as for one by file. The chain's own signatures stay
 those of hashes alone ([`signature`](../src/signature.rs)): ML-DSA
 signs only what wallets say to each other, which is no block's.
 
+**Its address** ([`address`](../src/address.rs)). The id is written in
+bech32m (BIP 350) after the letters `tab`: `tab1` and 58 characters
+more, of an alphabet of 32 that leaves out what is easily taken for
+something else, the last six a check that finds any four characters
+written wrongly. There is no version and no other prefix. It is written
+in small letters; one written all in capitals is read the same. The
+prompt, the log and the consensus file write and read wallets so; a
+name's value is written so too, and read as an address or as 64 digits.
+
 **An announcement.** To be reached, a wallet makes a key to seal to,
 ML-KEM-768 ([`mlkem`](../src/mlkem.rs)), and announces it: its key that
 signs, the key to seal to, a number that only rises (the time, in
@@ -4581,6 +4592,41 @@ on the side that is paid, `Payment 911dc1ff received: 3 to this
 wallet`, unverified until a block has it; and on both, when a block
 has it.
 
+**Paying a name.** `pay AMOUNT TO [FEE]` takes, for TO, an address
+(`tab1…`); a name of the chain, `@name`, which is paid at the address
+that its record says it stands for (none if it is not registered, or
+stands for nothing); or a name under a name, `label@name` (below). The
+row of the payment in `txs` says whom it was to: `to @shop (tab1…)`.
+
+**Names under names** ([`subname`](../src/subname.rs)). The chain keeps
+a few names a block. The wallet that a name stands for gives out names
+under it, `label@name`, as many as it likes, and the chain knows
+nothing of them: `subname set pay@shop tab1…` signs a certificate,
+with the wallet's key that signs (the key whose id `@shop` stands
+for), that `pay@shop` is the wallet of that address, of a number that
+only rises and a time a week ahead; and sends it to that wallet, sealed
+as a slate is, of a kind of its own. It is signed again each day while
+the name stands for the wallet, and sent again until it is passed on;
+`subname drop pay@shop` stops that, and what was given holds as long as
+it does. The wallet given it checks it against the chain (it names
+this wallet, holds, and is signed by the key the name stands for),
+holds it, and is reached by it: at the nodes of the name's point, the
+hash of the label and the name, as it is reached at those of its id,
+where it says it is there with its announcement and the certificate
+after it. A node holds that as the announcement of the point if the
+certificate holds and is signed by the key the name stands for on its
+chain; a later certificate takes the place of an earlier one, of
+whatever wallet, and one that runs out is let go. Whoever pays
+`pay@shop` asks for the point's announcement, checks the same, and
+seals the slate to the holder's key, for the point, which the node
+passes it on by; the answer is the holder's, signed by it. A wallet is
+reached by five names under names at the most (`--max-names`);
+`subnames` says what it gave, and what it holds. A certificate ends
+when it runs out, when a later one is given, or when the name stands
+for another address: there is no other taking back. (A key that signs
+for a name in the place of the wallet's own, as the reference has, is
+not here yet.)
+
 Announcements and sealed messages are more than a datagram, and are
 fetched as a consensus file is: with GET_PARTS, by their hash or id,
 and held to it when they have come whole. The messages that carry the
@@ -4597,8 +4643,8 @@ them can follow ([`onion`](../src/onion.rs), [`way`](../src/way.rs),
 [`routed`](../src/routed.rs)), as the reference does.
 
 **A relay** is a node run with `--relay` and a wallet: the file lists
-it as `relay ID HOST:PORT`, ID being its wallet's id (`address` at its
-prompt), and it signs with its wallet's key that signs. A file of onion
+it as `relay ID HOST:PORT`, ID being its wallet's address (`tab1…`,
+`address` at its prompt), and it signs with its wallet's key that signs. A file of onion
 mode lists three relays at the least. The relays of the file in force
 are peers of every node, as the seeds are, and what goes along a way
 goes from one peer to the next.

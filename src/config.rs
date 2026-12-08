@@ -195,7 +195,8 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-peers-per-network"
 		| "--max-undo-blocks"
 		| "--max-block-leaves"
-		| "--max-sessions" => "a whole number from 1 to 1,048,576",
+		| "--max-sessions"
+		| "--max-names" => "a whole number from 1 to 1,048,576",
 		"--max-outbound-peers"
 		| "--max-stored-peers"
 		| "--max-unconfirmed-peers"
@@ -340,6 +341,9 @@ pub struct NodeConfig {
 	/// most.
 	pub relay: bool,
 	pub max_sessions: usize,
+	/// How many names under names the wallet is reached by, at the most
+	/// ([`crate::subname`]).
+	pub max_names: usize,
 	/// Whether the wallet is to be made again from its phrase, which is
 	/// asked for at the terminal ([`crate::phrase`]): there being none.
 	pub restore: bool,
@@ -399,6 +403,7 @@ impl Default for NodeConfig {
 			max_tx_size: DEFAULT_MAX_TX_SIZE,
 			relay: false,
 			max_sessions: relay::DEFAULT_MOST,
+			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			restore: false,
 			password_file: None,
 			no_prompt: false,
@@ -675,6 +680,7 @@ impl NodeConfig {
 				Some("--max-sessions") => {
 					config.max_sessions = count(a, "--max-sessions", 1, MAX_COUNT)?
 				}
+				Some("--max-names") => config.max_names = count(a, "--max-names", 1, MAX_COUNT)?,
 				Some("--debug") => config.debug = true,
 				Some("--help" | "-h") => return Err(Usage::Help),
 				Some("--version" | "-V") => return Err(Usage::Version),
@@ -846,6 +852,7 @@ pub fn help() -> String {
 	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
 	let tx_size = display::size(DEFAULT_MAX_TX_SIZE as u64);
 	let sessions = display::commas(relay::DEFAULT_MOST as u64);
+	let names = crate::subname::DEFAULT_MAX_NAMES;
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
 	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
@@ -911,6 +918,7 @@ General node configuration options:
   --password-file <file>          The wallet's password: the first line of this file
   --relay                         Stand between wallets: hold their sessions, pass on what they seal
   --max-sessions <n>              With --relay: most wallets held a session for [default: {sessions}]
+  --max-names <n>                 Most names under names the wallet is reached by [default: {names}]
   --help, -h                      Print this message and exit
   --version, -V                   Print the version and exit
 "
@@ -1621,8 +1629,12 @@ mod test {
 			lines[54],
 			"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
 		);
-		assert!(lines[55].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 57);
+		assert_eq!(
+			lines[55],
+			"  --max-names <n>                 Most names under names the wallet is reached by [default: 5]"
+		);
+		assert!(lines[56].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 58);
 		assert_eq!(
 			lines[27],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1654,7 +1666,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 43);
+		assert_eq!(flags.len(), 44);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');

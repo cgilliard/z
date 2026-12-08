@@ -188,6 +188,9 @@ pub enum Domain {
 	Phrase = 61,
 	Seed = 62,
 	Password = 63,
+	/// A name under a name, `label@name`: what it is reached by, as a
+	/// wallet is by its id ([`crate::subname`]).
+	Subname = 64,
 }
 
 impl Domain {

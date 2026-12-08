@@ -78,6 +78,9 @@ const ANSWER: u8 = 1;
 /// What a message says: a slate, of a payment being made
 /// ([`crate::slate`]).
 pub const KIND_SLATE: u8 = 1;
+/// Or a certificate of a name under a name, for the wallet it names
+/// ([`crate::subname`]).
+pub const KIND_NAME: u8 = 2;
 
 /// What an announcement is signed under, and an answer.
 const CTX_ANNOUNCE: &[u8] = b"tab announce";
@@ -232,11 +235,25 @@ pub fn seal(
 	body: &[u8],
 	chance: &[u8; 32],
 ) -> Option<Vec<u8>> {
+	seal_for(to, &to.id(), reply, kind, body, chance)
+}
+
+/// The same, for `id`: the wallet's own, or a name under a name that the
+/// wallet is reached by ([`crate::subname::point`]), which the node it is
+/// given to passes it on by, and the wallet opens it as.
+pub fn seal_for(
+	to: &Announced<'_>,
+	id: &Digest,
+	reply: &[u8],
+	kind: u8,
+	body: &[u8],
+	chance: &[u8; 32],
+) -> Option<Vec<u8>> {
 	if body.len() > MAX_BODY || reply.len() != mlkem::EK_LEN {
 		return None;
 	}
 	let (secret, ct) = mlkem::encapsulate_with(to.kyber(), chance)?;
-	let id = to.id();
+	let id = *id;
 	let mut inner = Vec::with_capacity(mlkem::EK_LEN + 1 + body.len());
 	inner.extend_from_slice(reply);
 	inner.push(kind);

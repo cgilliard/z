@@ -7,6 +7,7 @@
 // speed of whoever makes proofs. Each says so where it is.
 #![deny(unsafe_code)]
 
+pub mod address;
 pub mod aead;
 pub mod alg;
 pub mod argument;
@@ -74,6 +75,7 @@ pub mod signed;
 pub mod slate;
 pub mod stats;
 pub mod store;
+pub mod subname;
 pub mod sumcheck;
 pub mod switch;
 pub mod sync;

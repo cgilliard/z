@@ -19,6 +19,7 @@
 //! terminal gives it: there is no recalling of what was typed before,
 //! and no finishing of a word, yet.
 
+use crate::address;
 use crate::auxiliary::{self, LEAVES, Leaves};
 use crate::chain::COIN;
 use crate::consensus;
@@ -30,8 +31,9 @@ use crate::peers::Peers;
 use crate::pool;
 use crate::server::{Purse, Shared, Submit, chained, purse};
 use crate::slate::Slate;
+use crate::subname;
 use crate::terminal::Prompt;
-use crate::wallet::{Fee, Kind, Row, Stage, State, Unable, Wallet};
+use crate::wallet::{Fee, Given, Kind, Payee, Row, Stage, State, Unable, Wallet};
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -57,7 +59,7 @@ Commands:
                     holds it and gives it to its peers
   consensus         The consensus file in force, which the miners vote for with leaf 0 of their
                     blocks' leaves: and the votes of the last blocks
-  address           The wallet's address: what a wallet that pays it online is given
+  address           The wallet's address (tab1…): what a wallet that pays it online is given
   key               A key of the wallet's for a name to be given to: its hash and its memo, for
                     'name-give' at the wallet that has the name. Another each time
   balance           What the wallet has to spend, and what it has sent that is in no block yet
@@ -86,11 +88,18 @@ Commands:
   seed              The wallet's phrase, its 12 words: asked for with its password, if it has one
   password          Give the wallet a password, or change it, or take it away
   relays            The nodes that the wallet is reached at, and whether each has it
-  pay AMOUNT ADDRESS [FEE]
-                    Pay AMOUNT coins online to the wallet of ADDRESS (64 digits): a slate goes to it
-                    through the nodes it is reached at, and its answer back. What comes of it
-                    is told here as it comes
+  pay AMOUNT TO [FEE]
+                    Pay AMOUNT coins online to TO: a wallet's address (tab1…), or @NAME, a name
+                    on the chain, paid at the address it stands for. A slate goes to the wallet
+                    through the nodes it is reached at, and its answer back. What comes of it is
+                    told here as it comes
   names             The names that the wallet has, and those that it has committed to
+  subnames          The names under names (label@name) that the wallet gave, and those it is
+                    reached by
+  subname set LABEL@NAME ADDRESS | subname drop LABEL@NAME
+                    Give LABEL@NAME, a name under a name that stands for this wallet, to the
+                    wallet of ADDRESS: it is then reached, and paid, by it. The certificate holds a
+                    week, and is signed again each day. Or stop giving it, or being reached by it
   name-commit NAME [VALUE [FEE]]
                     Begin to take a name: commit to it, which says nothing of what name it is.
                     VALUE is what the name is to stand for: 64 digits, or - for the wallet's
@@ -350,6 +359,9 @@ impl Console {
 			("pay", [amount, to]) => self.pay(amount, to, None),
 			("pay", [amount, to, fee]) => self.pay(amount, to, Some(fee)),
 			("names", []) => self.names(),
+			("subnames", []) => self.subnames(),
+			("subname", ["set", full, to]) => self.subname_set(full, to),
+			("subname", ["drop", full]) => self.subname_drop(full),
 			("name-commit", [name]) => self.name_commit(name, None, None),
 			("name-commit", [name, value]) => self.name_commit(name, Some(value), None),
 			("name-commit", [name, value, fee]) => self.name_commit(name, Some(value), Some(fee)),
@@ -433,7 +445,7 @@ impl Console {
 			let has = nodes
 				.iter()
 				.filter(|node| {
-					let point = online.points().get(node);
+					let point = online.point(node, &online.id());
 					point.is_some_and(|point| point.held == online.seq())
 				})
 				.count();
@@ -524,7 +536,7 @@ impl Console {
 		self.wallet()?;
 		let guard = chained(&self.chain);
 		let online = guard.online.as_ref().ok_or("the node has no wallet")?;
-		Ok(format!("{}\n", display::hex(&online.id())))
+		Ok(format!("{}\n", address::encode(&online.id())))
 	}
 
 	/// The hash of the wallet's current key: which is another once
@@ -694,7 +706,7 @@ impl Console {
 		}
 		let mut told = String::new();
 		for node in nodes {
-			let state = match online.points().get(&node) {
+			let state = match online.point(&node, &online.id()) {
 				Some(point) if point.held == online.seq() => "has it",
 				Some(point) if point.answered => "is told of it again",
 				_ => "is being told of it",
@@ -707,8 +719,8 @@ impl Console {
 	fn pay(&self, sum: &str, to: &str, fee: Option<&str>) -> Result<String, String> {
 		let wallet = self.wallet()?;
 		let (paid, fee) = (Self::amount_of(sum)?, self.fee(fee)?);
-		let none = || format!("'{}' is no wallet's address: sixty-four digits", to);
-		let to = hash_of(to).ok_or_else(none)?;
+		let payee = self.payee(to)?;
+		let to = payee.id;
 		// The wallet first, and then the chain: as wherever both are
 		// taken.
 		let slate = purse(wallet).begin(paid, fee).map_err(unable)?;
@@ -724,7 +736,7 @@ impl Console {
 			}
 			let now = (self.now)();
 			match guard.online.as_mut() {
-				Some(online) => online.pay(to, slate, nodes, now),
+				Some(online) => online.pay((to, payee.label.is_some()), slate, nodes, now),
 				None => Err(String::from("the node has no wallet online")),
 			}
 		};
@@ -732,14 +744,56 @@ impl Console {
 			purse(wallet).abandon(&slate.id);
 			return Err(why);
 		}
+		purse(wallet).paying(&slate.id, payee);
 		Ok(format!(
-			"Payment {} begun: {} to wallet {}, leaving {}. It goes to that wallet through the \
-			 nodes it is reached at, and what comes of it is told here\n",
+			"Payment {} begun: {} to {}, leaving {}. It goes to that wallet through the nodes it \
+			 is reached at, and what comes of it is told here\n",
 			display::hex(&slate.id[..4]),
 			coins(paid),
-			short(&to),
+			payee_said(&payee),
 			coins(slate.fee)
 		))
+	}
+
+	/// Whom `to` says to pay: an address (`tab1…`), a name registered on
+	/// the chain (`@name`), whose record says the address, or a name under
+	/// a name (`label@name`), whose holder is found where it is reached
+	/// ([`crate::subname`]).
+	fn payee(&self, to: &str) -> Result<Payee, String> {
+		if !to.starts_with('@') && to.contains('@') {
+			let none = || format!("'{}' is no name under a name: label@name", to);
+			let (label, name) = subname::split(to).ok_or_else(none)?;
+			let record = self.record(&name);
+			let record = record.ok_or_else(|| format!("'@{}' is not registered", name))?;
+			if record.value == [0; 32] {
+				return Err(format!("'@{}' says no address", name));
+			}
+			return Ok(Payee {
+				id: subname::point(&label, &name),
+				name: Some(name),
+				label: Some(label),
+			});
+		}
+		if let Some(name) = to.strip_prefix('@') {
+			let name = name_of(name)?;
+			let record = self.record(&name);
+			let record = record.ok_or_else(|| format!("'@{}' is not registered", name))?;
+			if record.value == [0; 32] {
+				return Err(format!("'@{}' says no address", name));
+			}
+			return Ok(Payee {
+				id: record.value,
+				name: Some(name),
+				label: None,
+			});
+		}
+		let none = || format!("'{}' is no address (tab1…) and no @name", to);
+		let id = address::decode(to).ok_or_else(none)?;
+		Ok(Payee {
+			id,
+			name: None,
+			label: None,
+		})
 	}
 
 	/// The row of the wallet's list that `said` is.
@@ -916,6 +970,132 @@ impl Console {
 		chained(&self.chain).chain.names().record(name)
 	}
 
+	fn subnames(&self) -> Result<String, String> {
+		let wallet = purse(self.wallet()?);
+		let now = (self.now)() / 1000;
+		let days = |expires: u64| expires.saturating_sub(now).div_ceil(86_400);
+		let mut told = String::new();
+		for given in wallet.given_names().values() {
+			let state = match given.given {
+				true => "given",
+				false => "not passed on yet",
+			};
+			told += &format!(
+				"{}@{}: given to {}, {}: holds {} more days\n",
+				given.label,
+				given.name,
+				address::short(&given.holder),
+				state,
+				days(given.expires)
+			);
+		}
+		for held in wallet.held_names().values() {
+			let Some(cert) = subname::read(&held.cert, now) else {
+				continue;
+			};
+			told += &format!(
+				"{}@{}: this wallet's, given by {}: holds {} more days\n",
+				cert.label,
+				cert.name,
+				address::short(&cert.by),
+				days(held.expires)
+			);
+		}
+		if told.is_empty() {
+			told = String::from("The wallet has given no names under names, and holds none.\n");
+		}
+		Ok(told)
+	}
+
+	fn subname_set(&self, full: &str, to: &str) -> Result<String, String> {
+		let none = || format!("'{}' is no name under a name: label@name", full);
+		let (label, name) = subname::split(full).ok_or_else(none)?;
+		let none = || format!("'{}' is no address (tab1…)", to);
+		let holder = address::decode(to).ok_or_else(none)?;
+		// The wallet first, and then the chain: as wherever both are
+		// taken.
+		let mut wallet = purse(self.wallet()?);
+		let mut guard = chained(&self.chain);
+		let own = guard.online.as_ref().map(|online| online.id());
+		let own = own.ok_or("the node has no wallet online")?;
+		let value = guard.chain.names().record(&name).map(|record| record.value);
+		if value != Some(own) {
+			return Err(format!(
+				"'@{}' does not stand for this wallet's address: it gives no names under it",
+				name
+			));
+		}
+		let now = (self.now)();
+		let seconds = now / 1000;
+		let point = subname::point(&label, &name);
+		let seq = (wallet.given_names().get(&point))
+			.map_or(0, |given| given.seq + 1)
+			.max(seconds);
+		let expires = seconds + subname::HOLDS;
+		let cert = subname::certify(&wallet.identity(), (&label, &name), &holder, (seq, expires));
+		let given = Given {
+			label,
+			name,
+			holder,
+			seq,
+			expires,
+			given: false,
+		};
+		wallet.give_name(point, given).map_err(unable)?;
+		guard.naming.insert(point, now);
+		let reachable = self.peers.reachable();
+		let not_now = crate::server::give_cert(
+			&mut wallet,
+			&mut guard,
+			&reachable,
+			(point, given),
+			cert,
+			now,
+		);
+		let sent = match (holder == own, not_now) {
+			(true, _) => String::from("this wallet is reached by it"),
+			(false, None) => {
+				String::from("it is sent to that wallet, and what comes of it is told")
+			}
+			(false, Some(why)) => why,
+		};
+		Ok(format!(
+			"Name {}@{} given to {}: the certificate holds a week, and is signed again each day: {}\n",
+			label,
+			name,
+			address::short(&holder),
+			sent
+		))
+	}
+
+	fn subname_drop(&self, full: &str) -> Result<String, String> {
+		let none = || format!("'{}' is no name under a name: label@name", full);
+		let (label, name) = subname::split(full).ok_or_else(none)?;
+		let point = subname::point(&label, &name);
+		let mut wallet = purse(self.wallet()?);
+		let mut told = String::new();
+		if let Some(given) = wallet.stop_giving(&point) {
+			told += &format!(
+				"{}@{} is signed again no more: what was given holds as long as it does, a week at the most\n",
+				given.label, given.name
+			);
+		}
+		if wallet.let_go_name(&point) {
+			let mut guard = chained(&self.chain);
+			if let Some(online) = guard.online.as_mut() {
+				online.let_go(&point);
+			}
+			told += &format!("{}@{}: this wallet is reached by it no more\n", label, name);
+		}
+		match told.is_empty() {
+			true => Err(format!(
+				"'{}@{}' is no name that this wallet gave, or holds",
+				label, name
+			)),
+			false => Ok(told),
+		}
+	}
+
 	fn names(&self) -> Result<String, String> {
 		// The wallet first, and then the chain: as wherever both
 		// are taken.
@@ -939,7 +1119,7 @@ impl Console {
 						format!(
 							"this wallet's, under its key {}: stands for {}{}",
 							key,
-							short(&record.value),
+							address::short(&record.value),
 							paid
 						)
 					}
@@ -1062,14 +1242,14 @@ impl Console {
 			(None, Some(key)) => format!(
 				"The name '{}' is to stand for {}, under this wallet's key {}\n",
 				name,
-				short(&becomes.value),
+				address::short(&becomes.value),
 				key
 			),
 			_ => format!(
 				"The name '{}' is given to the key {}, and is to stand for {}\n",
 				name,
 				short(&becomes.owner),
-				short(&becomes.value)
+				address::short(&becomes.value)
 			),
 		};
 		Ok(first + &line)
@@ -1279,7 +1459,7 @@ impl Console {
 		};
 		let mut told = format!("Name '{}':\n", name);
 		told += &format!("  owner {}\n", display::hex(&record.owner));
-		told += &format!("  value {}\n", display::hex(&record.value));
+		told += &format!("  value {}\n", address::encode(&record.value));
 		if record.memo.iter().any(|byte| *byte != 0) {
 			told += &format!("  bytes {}\n", display::hex(&record.memo));
 		}
@@ -1571,11 +1751,22 @@ fn value_of(text: Option<&str>) -> Result<Option<Digest>, String> {
 		None | Some("-") => Ok(None),
 		Some(text) => {
 			let none = format!(
-				"'{}' is no value: sixty-four digits, or - for a key of this wallet's",
+				"'{}' is no value: an address (tab1…), sixty-four digits, or - for this wallet's address",
 				text
 			);
-			hash_of(text).map(Some).ok_or(none)
+			address::id_of(text).map(Some).ok_or(none)
 		}
+	}
+}
+
+/// Whom a payment was to, as it is told of: the name it was paid by, if
+/// any, and the address cut short.
+pub(crate) fn payee_said(to: &Payee) -> String {
+	let at = address::short(&to.id);
+	match (to.label, to.name) {
+		(Some(label), Some(name)) => format!("{}@{} ({})", label, name, at),
+		(None, Some(name)) => format!("@{} ({})", name, at),
+		_ => at,
 	}
 }
 
@@ -1612,16 +1803,23 @@ fn row_line(row: &Row, pooled: bool, whole: bool) -> String {
 	let of = row
 		.of
 		.map_or_else(String::new, |of| format!(" (of row {})", of));
+	let to = row
+		.to
+		.map_or_else(String::new, |to| format!(", to {}", payee_said(&to)));
 	let mut told = format!(
-		"{:>4}  {:<8} {:>16}  fee {:<12} {}{}\n",
+		"{:>4}  {:<8} {:>16}  fee {:<12} {}{}{}\n",
 		row.number,
 		kind,
 		coins(row.amount),
 		coins(row.fee),
 		stage,
-		of
+		of,
+		to
 	);
 	if whole {
+		if let Some(to) = row.to {
+			told += &format!("      to {}\n", address::encode(&to.id));
+		}
 		if let Some(slate) = row.slate {
 			told += &format!("      slate {}\n", display::hex(&slate));
 		}
@@ -1861,6 +2059,7 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 
 #[cfg(test)]
 mod test {
+	use crate::address;
 	use crate::auxiliary::{self, Aux};
 	use crate::chain::test::Stamped;
 	use crate::chain::{COIN, Chain, Network, Proofs, subsidy};
@@ -1931,6 +2130,8 @@ mod test {
 			relay_key: None,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
+			max_names: crate::subname::DEFAULT_MAX_NAMES,
+			naming: std::collections::HashMap::new(),
 		};
 		Console {
 			chain: Arc::new(Mutex::new(chained)),
@@ -2044,7 +2245,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 36);
+		assert_eq!(commands.len(), 38);
 		assert!(commands.contains(&"send") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
@@ -2071,7 +2272,7 @@ mod test {
 		let dir = crate::testing::scratch("console_leaf_file");
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
-		let relay = |at: u8| format!("relay {} 10.0.0.{}:3737\n", display::hex(&[at; 32]), at);
+		let relay = |at: u8| format!("relay {} 10.0.0.{}:3737\n", address::encode(&[at; 32]), at);
 		let text = format!("mode onion\n{}{}{}", relay(1), relay(2), relay(3));
 		let path = dir.join("consensus.txt");
 		std::fs::write(&path, &text).unwrap();
@@ -2412,7 +2613,7 @@ mod test {
 		let told = said(&console, "name alice");
 		assert!(told.starts_with("Name 'alice':\n"), "{}", told);
 		assert!(told.contains(&format!("  owner {}\n", display::hex(&owner))));
-		assert!(told.contains(&format!("  value {}\n", "03".repeat(32))));
+		assert!(told.contains(&format!("  value {}\n", address::encode(&[3; 32]))));
 		assert!(!told.contains("bytes"));
 		assert!(said(&console, "name Alice").starts_with("'Alice' is no name: "));
 		// And the block that did both: what it spent, made and
@@ -2752,8 +2953,16 @@ mod test {
 		let bad_fee = said(&console, &format!("send 1 -1 {}", nowhere));
 		assert_eq!(bad_fee, "'-1' is no fee: coins in all, or N/unit\n");
 		let told = said(&console, "pay 1 abab");
-		assert_eq!(told, "'abab' is no wallet's address: sixty-four digits\n");
-		let id = "cd".repeat(32);
+		assert_eq!(told, "'abab' is no address (tab1…) and no @name\n");
+		let told = said(&console, &format!("pay 1 {}", "cd".repeat(32)));
+		assert!(
+			told.ends_with("is no address (tab1…) and no @name\n"),
+			"{}",
+			told
+		);
+		let told = said(&console, "pay 1 @nobody");
+		assert_eq!(told, "'@nobody' is not registered\n");
+		let id = address::encode(&[0xcd; 32]);
 		let told = said(&console, &format!("pay 5900 {}", id));
 		assert_eq!(told, "the wallet has 5,899.5 to spend\n");
 		// A node with no wallet online pays nobody online, and the
@@ -3007,7 +3216,7 @@ mod test {
 		);
 		let told = said(&first, "name-commit alice x");
 		assert!(
-			told.starts_with("'x' is no value: sixty-four digits"),
+			told.starts_with("'x' is no value: an address (tab1…), sixty-four digits"),
 			"{}",
 			told
 		);
@@ -3089,10 +3298,41 @@ mod test {
 		assert_eq!(record.value, purse(&wallet).online_id());
 		let listed = format!(
 			"alice: this wallet's, under its key 1: stands for {}, this wallet's address\n",
-			display::hex(&record.value[..8])
+			address::short(&record.value)
 		);
 		assert_eq!(said(&first, "names"), listed);
 		assert_eq!(said(&other, "names"), "The wallet has no names.\n");
+		// Paid by its name: at the address it stands for, which is as far
+		// as a node with no wallet online goes.
+		let told = said(&other, "pay 1 @alice");
+		assert_eq!(told, "the node has no wallet online\n");
+		assert_eq!(said(&other, "pay 1 @bob"), "'@bob' is not registered\n");
+		assert!(said(&other, "pay 1 @Alice").starts_with("'Alice' is no name"));
+		// And a name under it: found where it is reached, which is as far
+		// as a node with no wallet online goes.
+		assert_eq!(
+			said(&other, "pay 1 pay@alice"),
+			"the node has no wallet online\n"
+		);
+		assert_eq!(said(&other, "pay 1 pay@bob"), "'@bob' is not registered\n");
+		let told = said(&other, "pay 1 pay@Alice");
+		assert_eq!(told, "'pay@Alice' is no name under a name: label@name\n");
+		// Names under names, at the prompt: none given or held, and none
+		// given by a wallet that is not online.
+		let none = "The wallet has given no names under names, and holds none.\n";
+		assert_eq!(said(&first, "subnames"), none);
+		let to = address::encode(&[9; 32]);
+		let told = said(&first, &format!("subname set pay@alice {}", to));
+		assert_eq!(told, "the node has no wallet online\n");
+		let told = said(&first, &format!("subname set alice {}", to));
+		assert_eq!(told, "'alice' is no name under a name: label@name\n");
+		let told = said(&first, "subname set pay@alice nobody");
+		assert_eq!(told, "'nobody' is no address (tab1…)\n");
+		let told = said(&first, "subname drop pay@alice");
+		assert_eq!(
+			told,
+			"'pay@alice' is no name that this wallet gave, or holds\n"
+		);
 		let told = said(&first, "name-commit alice");
 		assert_eq!(told, "the name 'alice' is registered already\n");
 		let told = said(&first, "name-reveal alice");
@@ -3130,11 +3370,16 @@ mod test {
 		assert!(purse(&wallet).key_of(&updated.owner).is_some());
 		let seven = display::hex(&[7; 32]);
 		let told = said(&first, &format!("name-update alice {} 0.25", seven));
-		assert!(told.starts_with("The name 'alice' is to stand for 0707070707070707, under"));
+		let stands = format!(
+			"The name 'alice' is to stand for {}, under",
+			address::short(&[7; 32])
+		);
+		assert!(told.starts_with(&stands), "{}", told);
 		assert!(told.ends_with(", leaves 0.25\n"), "{}", told);
 		mine(&first, &pays, &both);
 		let told = said(&first, "name alice");
-		assert!(told.contains(&format!("  value {}\n", seven)), "{}", told);
+		let value = address::encode(&[7; 32]);
+		assert!(told.contains(&format!("  value {}\n", value)), "{}", told);
 
 		// Given to the other node's wallet: to a key that it gives out
 		// for that, another each time.
@@ -3151,7 +3396,7 @@ mod test {
 		let given = format!(
 			"The name 'alice' is given to the key {}, and is to stand for {}\n",
 			display::hex(&to[..8]),
-			&seven[..16]
+			address::short(&[7; 32])
 		);
 		assert!(told.starts_with(&given), "{}", told);
 		mine(&first, &pays, &both);
@@ -3166,7 +3411,7 @@ mod test {
 		let listed = format!(
 			"alice: this wallet's, under its key {}: stands for {}\n",
 			key,
-			&seven[..16]
+			address::short(&[7; 32])
 		);
 		assert_eq!(said(&other, "names"), listed);
 		// That key is given out no more.

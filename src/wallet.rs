@@ -152,9 +152,10 @@ const _: () = assert!(TRAIL >= UNDO);
 /// keys were found again); its keys, by number; the blocks it went
 /// through, by height; its outputs, by position; the payments begun, by
 /// slate; the names, by name; what it answered, by key; what it is
-/// sending, by id; its list, by row; and the commitments to names that
-/// it found and knows no name of, by position. Numbers that are keys are
-/// the greatest byte first, so that they are in their order.
+/// sending, by id; its list, by row; the commitments to names that it
+/// found and knows no name of, by position; and the names under names
+/// that it gave, and that it holds, by their points. Numbers that are
+/// keys are the greatest byte first, so that they are in their order.
 const ONE: &str = "wallet";
 const KEYS: &str = "keys";
 const TRAIL_OF: &str = "trail";
@@ -165,8 +166,10 @@ const ANSWERED: &str = "answered";
 const SENDING: &str = "sending";
 const ROWS: &str = "rows";
 const UNNAMED: &str = "unnamed";
-const TABLES: [&str; 10] = [
-	ONE, KEYS, TRAIL_OF, OUTPUTS, BEGUN, NAMES, ANSWERED, SENDING, ROWS, UNNAMED,
+const GIVEN: &str = "given";
+const HELD: &str = "held";
+const TABLES: [&str; 12] = [
+	ONE, KEYS, TRAIL_OF, OUTPUTS, BEGUN, NAMES, ANSWERED, SENDING, ROWS, UNNAMED, GIVEN, HELD,
 ];
 
 /// What the wallet's store holds, or is to: each table's keys and their
@@ -452,6 +455,29 @@ impl Named {
 	}
 }
 
+/// A name under a name that the wallet gave ([`crate::subname`]): which,
+/// to whom, and the number and the time (in seconds) of the last
+/// certificate of it that the wallet signed; and whether that one was
+/// passed on to the wallet it names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Given {
+	pub label: Name,
+	pub name: Name,
+	pub holder: Digest,
+	pub seq: u64,
+	pub expires: u64,
+	pub given: bool,
+}
+
+/// A certificate of a name under a name that the wallet holds: its
+/// number, the time it holds until (in seconds), and the certificate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Held {
+	pub seq: u64,
+	pub expires: u64,
+	pub cert: Vec<u8>,
+}
+
 /// Why the wallet does not make a payment.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unable {
@@ -597,6 +623,16 @@ pub enum Stage {
 	Orphaned,
 }
 
+/// Whom a payment that the wallet began online was to: the id of the
+/// wallet paid (its address, [`crate::address`]), and the name that it
+/// was paid by, if it was paid by one: `@name`, or `label@name`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Payee {
+	pub id: Digest,
+	pub name: Option<Name>,
+	pub label: Option<Name>,
+}
+
 /// A row of the wallet's list: what the wallet did, or was paid, with
 /// a number that stays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -615,6 +651,8 @@ pub struct Row {
 	/// Of what takes another's place: that one's row.
 	pub of: Option<u32>,
 	pub stage: Stage,
+	/// Of a payment begun online: whom it was to.
+	pub to: Option<Payee>,
 }
 
 /// What a transaction that the wallet signs is to be kept as.
@@ -697,6 +735,10 @@ pub struct Wallet {
 	/// yet: by the key that each is to be paid to, with its amount and
 	/// the height that the wallet had come to when it answered.
 	answered: BTreeMap<u32, (u64, u32)>,
+	/// The names under names that it gave, and the certificates of those
+	/// that it holds: by their points.
+	given: BTreeMap<Digest, Given>,
+	held: BTreeMap<Digest, Held>,
 	/// The wallet's transactions that are in no block yet, by their
 	/// ids ([`Sending`]).
 	sending: BTreeMap<Digest, Sending>,
@@ -745,6 +787,15 @@ fn row_bytes(bytes: &mut Vec<u8>, row: &Row) {
 	};
 	bytes.push(stage);
 	bytes.extend(number.to_le_bytes());
+	// Whom it was to: the id, and the name and label it was paid by,
+	// nothing being none.
+	bytes.push(u8::from(row.to.is_some()));
+	if let Some(to) = row.to {
+		bytes.extend(to.id);
+		for name in [to.name, to.label] {
+			bytes.extend(name.map_or([0; 32], |name| *name.bytes()));
+		}
+	}
 }
 
 /// A key as the wallet's file has it: what all may know of it; which of
@@ -825,6 +876,22 @@ fn read_row(left: &mut &[u8]) -> Option<Row> {
 		5 => Stage::Orphaned,
 		_ => return None,
 	};
+	let to = match take(left)? {
+		[0] => None,
+		[1] => {
+			let id = take(left)?;
+			let name = |left: &mut &[u8]| -> Option<Option<Name>> {
+				let bytes: [u8; 32] = take(left)?;
+				match bytes == [0; 32] {
+					true => Some(None),
+					false => Name::from_bytes(&bytes).map(Some),
+				}
+			};
+			let (name, label) = (name(left)?, name(left)?);
+			Some(Payee { id, name, label })
+		}
+		_ => return None,
+	};
 	Some(Row {
 		number,
 		kind,
@@ -835,6 +902,7 @@ fn read_row(left: &mut &[u8]) -> Option<Row> {
 		key,
 		of,
 		stage,
+		to,
 	})
 }
 
@@ -869,6 +937,8 @@ impl Wallet {
 			begun: BTreeMap::new(),
 			names: BTreeMap::new(),
 			answered: BTreeMap::new(),
+			given: BTreeMap::new(),
+			held: BTreeMap::new(),
 			sending: BTreeMap::new(),
 			rows: Vec::new(),
 			replaced: None,
@@ -1572,8 +1642,31 @@ impl Wallet {
 			key: None,
 			of: None,
 			stage,
+			to: None,
 		});
 		number
+	}
+
+	/// The payment of the slate `id`, begun online, was answered by the
+	/// wallet `holder`: which, of one to a name under a name, is the
+	/// wallet that the name was found to be.
+	pub fn answered_by(&mut self, id: &[u8; 16], holder: Digest) {
+		let Some(number) = self.row_of_slate(id) else {
+			return;
+		};
+		if let Some(to) = self.rows[number as usize - 1].to.as_mut() {
+			to.id = holder;
+			let _ = self.save();
+		}
+	}
+
+	/// The payment of the slate `id`, begun online, was to `to`: as its
+	/// row says from then on.
+	pub fn paying(&mut self, id: &[u8; 16], to: Payee) {
+		if let Some(number) = self.row_of_slate(id) {
+			self.rows[number as usize - 1].to = Some(to);
+			let _ = self.save();
+		}
 	}
 
 	/// What the wallet did and was paid, a row each, the first first.
@@ -2424,6 +2517,67 @@ impl Wallet {
 		)
 	}
 
+	/// Has the wallet have given the name under a name of the point
+	/// `point`, as `given` says: in the place of what it gave of it
+	/// before. Kept.
+	pub fn give_name(&mut self, point: Digest, given: Given) -> Result<(), Unable> {
+		let was = self.given.insert(point, given);
+		if self.save().is_err() {
+			match was {
+				Some(was) => self.given.insert(point, was),
+				None => self.given.remove(&point),
+			};
+			return Err(Unable::Unkept);
+		}
+		Ok(())
+	}
+
+	/// The names under names that the wallet gave, by their points.
+	pub fn given_names(&self) -> &BTreeMap<Digest, Given> {
+		&self.given
+	}
+
+	/// The wallet gives the name under a name of the point `point` no
+	/// more: what it gave of it, if it gave it. Kept.
+	pub fn stop_giving(&mut self, point: &Digest) -> Option<Given> {
+		let was = self.given.remove(point)?;
+		let _ = self.save();
+		Some(was)
+	}
+
+	/// Has the wallet hold the certificate `cert` of the name under a name
+	/// of the point `point`, of the number `seq`, that holds until
+	/// `expires`: in the place of an earlier one of it, or as another,
+	/// while it holds fewer than `most`. Whether it is held. Kept.
+	pub fn hold_name(&mut self, point: Digest, held: Held, most: usize) -> bool {
+		let later = match self.held.get(&point) {
+			Some(was) => was.seq < held.seq,
+			None => self.held.len() < most,
+		};
+		if !later {
+			return false;
+		}
+		self.held.insert(point, held);
+		let _ = self.save();
+		true
+	}
+
+	/// The certificates of names under names that the wallet holds, by
+	/// their points.
+	pub fn held_names(&self) -> &BTreeMap<Digest, Held> {
+		&self.held
+	}
+
+	/// The wallet holds the name under a name of the point `point` no
+	/// more: whether it held it. Kept.
+	pub fn let_go_name(&mut self, point: &Digest) -> bool {
+		let was = self.held.remove(point).is_some();
+		if was {
+			let _ = self.save();
+		}
+		was
+	}
+
 	/// Has a commitment that the wallet found, and knew no name of, be
 	/// the commitment to `name`, if it is.
 	fn named_again(&mut self, name: &Name) {
@@ -2609,6 +2763,22 @@ impl Wallet {
 			let value = [&made.to_le_bytes()[..], &key.to_le_bytes()[..], commit].concat();
 			put(UNNAMED, &position.to_be_bytes(), value);
 		}
+		// What it gave: the label and the name, the holder, the number,
+		// the time, and whether it was passed on. What it holds: the
+		// number, the time and the certificate.
+		for (point, given) in &self.given {
+			let mut value = [&given.label.bytes()[..], given.name.bytes(), &given.holder].concat();
+			value.extend(given.seq.to_le_bytes());
+			value.extend(given.expires.to_le_bytes());
+			value.push(u8::from(given.given));
+			put(GIVEN, point, value);
+		}
+		for (point, held) in &self.held {
+			let mut value = held.seq.to_le_bytes().to_vec();
+			value.extend(held.expires.to_le_bytes());
+			value.extend(&held.cert);
+			put(HELD, point, value);
+		}
 		for (id, sending) in &self.sending {
 			let mut value = sending.paid.to_le_bytes().to_vec();
 			value.extend(sending.back.to_le_bytes());
@@ -2761,6 +2931,35 @@ impl Wallet {
 			}
 			wallet.answered.insert(key, (amount, at));
 		}
+		for (point, value) in of(GIVEN) {
+			let point = point.try_into().ok()?;
+			let mut left = value;
+			let (label, name) = (take(&mut left)?, take(&mut left)?);
+			let holder = take(&mut left)?;
+			let seq = u64::from_le_bytes(take(&mut left)?);
+			let expires = u64::from_le_bytes(take(&mut left)?);
+			let [given] = take(&mut left)?;
+			if given > 1 || !left.is_empty() {
+				return None;
+			}
+			let given = Given {
+				label: Name::from_bytes(&label)?,
+				name: Name::from_bytes(&name)?,
+				holder,
+				seq,
+				expires,
+				given: given == 1,
+			};
+			wallet.given.insert(point, given);
+		}
+		for (point, value) in of(HELD) {
+			let point = point.try_into().ok()?;
+			let mut left = value;
+			let seq = u64::from_le_bytes(take(&mut left)?);
+			let expires = u64::from_le_bytes(take(&mut left)?);
+			let cert = left.to_vec();
+			wallet.held.insert(point, Held { seq, expires, cert });
+		}
 		for (position, value) in of(UNNAMED) {
 			let position = u64::from_be_bytes(position.try_into().ok()?);
 			let mut left = value;
@@ -2820,6 +3019,8 @@ impl Wallet {
 			begun: BTreeMap::new(),
 			names: BTreeMap::new(),
 			answered: BTreeMap::new(),
+			given: BTreeMap::new(),
+			held: BTreeMap::new(),
 			sending: BTreeMap::new(),
 			rows: Vec::new(),
 			replaced: None,
@@ -3760,6 +3961,51 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_subnames() {
+		// The names under names that the wallet gave, and the certificates
+		// of those that it holds: kept, a later certificate in the place
+		// of an earlier, and no more held than it may hold.
+		let mut wallet = Wallet::new([5; 16]);
+		let (pay, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		let given = super::Given {
+			label: pay,
+			name: shop,
+			holder: [7; 32],
+			seq: 3,
+			expires: 900,
+			given: false,
+		};
+		wallet.give_name([1; 32], given).unwrap();
+		let again = super::Given {
+			given: true,
+			..given
+		};
+		wallet.give_name([1; 32], again).unwrap();
+		assert_eq!(wallet.given_names()[&[1; 32]], again);
+		let held = |seq: u64| super::Held {
+			seq,
+			expires: 800,
+			cert: vec![seq as u8; 10],
+		};
+		assert!(wallet.hold_name([2; 32], held(5), 2));
+		assert!(!wallet.hold_name([2; 32], held(5), 2));
+		assert!(wallet.hold_name([2; 32], held(6), 2));
+		assert!(wallet.hold_name([3; 32], held(1), 2));
+		assert!(!wallet.hold_name([4; 32], held(1), 2));
+		assert_eq!(wallet.held_names()[&[2; 32]], held(6));
+		let read = Wallet::from_records(&wallet.records()).unwrap();
+		assert_eq!(read.given_names(), wallet.given_names());
+		assert_eq!(read.held_names(), wallet.held_names());
+		// Given no more, and held no more.
+		assert_eq!(wallet.stop_giving(&[1; 32]), Some(again));
+		assert!(wallet.let_go_name(&[2; 32]) && !wallet.let_go_name(&[2; 32]));
+		assert_eq!(
+			(wallet.given_names().len(), wallet.held_names().len()),
+			(0, 1)
+		);
+	}
+
+	#[test]
 	fn wallet_coming() {
 		// What is coming and what is leaving, before a block has it: a
 		// slate that the wallet answered is unverified, until a block
@@ -3791,6 +4037,17 @@ mod test {
 		assert_eq!(read.balance(), payer.balance());
 		let read = Wallet::from_records(&paid.records()).unwrap();
 		assert_eq!(read.balance(), paid.balance());
+		// Whom it was to, as its row says: kept as the rest is.
+		let to = super::Payee {
+			id: [9; 32],
+			name: Name::new("bob"),
+			label: Name::new("pay"),
+		};
+		payer.paying(&slate.id, to);
+		let row = payer.rows().iter().find(|row| row.slate == Some(slate.id));
+		assert_eq!(row.and_then(|row| row.to), Some(to));
+		let read = Wallet::from_records(&payer.records()).unwrap();
+		assert_eq!(read.rows(), payer.rows());
 		// The block that has it settles both, and each is told of once.
 		grow(&mut chain, &[8; 32], 0, vec![payment.clone()]);
 		payer.follow(&chain);

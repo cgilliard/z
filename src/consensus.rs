@@ -14,7 +14,8 @@
 //! The first directive is the mode: `mode init`, in which there are no
 //! relays and the seeds stand in for them, or `mode onion`, in which
 //! the relays that it lists carry the traffic. A relay is listed as
-//! `relay ID HOST:PORT`: its id, the hash of its key as 64 digits, and
+//! `relay ID HOST:PORT`: its id, the address of its wallet (`tab1…`,
+//! [`crate::address`]), whose key it relays by, and
 //! where it is, an IPv4 address or a name to look up, and a port. An
 //! onion file lists from [`MIN_RELAYS`] to [`MAX_RELAYS`], none twice;
 //! every relay serves in any role. A directive that is not known is
@@ -64,7 +65,6 @@
 
 use crate::auxiliary::{self, Aux};
 use crate::chain::Chain;
-use crate::console::hash_of;
 use crate::display;
 use crate::error::Error;
 use crate::hash::{Digest, Domain, hash_in};
@@ -241,7 +241,7 @@ impl fmt::Display for Invalid {
 			}
 			Invalid::Mode(line) => write!(f, "line {}: the mode is init or onion", line),
 			Invalid::Relay(line) => write!(f, "line {}: a relay is 'relay ID HOST:PORT'", line),
-			Invalid::Id(line) => write!(f, "line {}: a relay's id is 64 digits", line),
+			Invalid::Id(line) => write!(f, "line {}: a relay's id is an address, tab1…", line),
 			Invalid::Address(line) => write!(f, "line {}: a relay's address is HOST:PORT", line),
 			Invalid::Twice(line) => write!(f, "line {}: that relay is listed already", line),
 			Invalid::TooMany => {
@@ -303,7 +303,7 @@ impl File {
 			let (Some(id), Some(addr), None) = (words.next(), words.next(), words.next()) else {
 				return Err(Invalid::Relay(number));
 			};
-			let id = hash_of(id).ok_or(Invalid::Id(number))?;
+			let id = crate::address::decode(id).ok_or(Invalid::Id(number))?;
 			if !address(addr) {
 				return Err(Invalid::Address(number));
 			}
@@ -768,7 +768,7 @@ mod test {
 	}
 
 	fn relay_id(at: u8) -> String {
-		display::hex(&[at; 32])
+		crate::address::encode(&[at; 32])
 	}
 
 	fn onion() -> String {
@@ -889,7 +889,7 @@ mod test {
 		let relay = |at: u32| {
 			format!(
 				"relay {} a:1\n",
-				display::hex(&file_hash(&at.to_le_bytes()))
+				crate::address::encode(&file_hash(&at.to_le_bytes()))
 			)
 		};
 		let most: String = (0..MAX_RELAYS as u32).map(relay).collect();

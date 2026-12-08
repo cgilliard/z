@@ -13,7 +13,7 @@ use crate::header::Header;
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Check, Cookie, Id, Message, Run};
 use crate::mldsa;
-use crate::name::Op;
+use crate::name::{Name, Op};
 use crate::names::Names;
 use crate::online::{Event, Online, Out};
 use crate::outputs::Outputs;
@@ -22,19 +22,20 @@ use crate::peers::{self, Limits, Outcome, Peer, Peers};
 use crate::phrase;
 use crate::pool::{self, Pool, Settled, Unwanted};
 use crate::random;
-use crate::relay::{Act, Notice, Relay};
+use crate::relay::{Act, Notice, Relay, Values};
 use crate::request::{self, Proved, Request, Requests};
 use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 use crate::sealed;
 use crate::slate::Slate;
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
+use crate::subname;
 use crate::sync::{self, Keep, Object, Sync};
 use crate::table::{self, Table};
 use crate::target::Target;
 use crate::terminal;
 use crate::time::{self, Moment};
-use crate::wallet::{self, Ask, Wallet};
+use crate::wallet::{self, Ask, Given, Wallet};
 use crate::way::{self, Purpose};
 use crate::work::{self, Params};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -228,6 +229,11 @@ pub(crate) struct Chained {
 	/// to be told of, in onion mode, and that it has not said it took
 	/// ([`Publishing`]): by their ids.
 	pub(crate) publishing: HashMap<Digest, Publishing>,
+	/// How many names under names the wallet is reached by, at the most;
+	/// and when each name that it gave and that was not passed on was last
+	/// given ([`crate::subname`]), by its point.
+	pub(crate) max_names: usize,
+	pub(crate) naming: HashMap<Digest, u64>,
 }
 
 /// A transaction of the wallet's, given along a way to a relay to be
@@ -410,6 +416,9 @@ struct Through<'a> {
 	routed: &'a mut Routed,
 	relay_key: &'a Option<mldsa::SecretKey>,
 	relays: &'a [Listed],
+	/// What each name stands for on the chain: for the relay, to check
+	/// the certificates of names under names ([`crate::subname`]).
+	values: Values<'a>,
 }
 
 /// The message that carries `sent` to the neighbour it is for: none, if
@@ -471,6 +480,7 @@ fn said(
 		routed,
 		relay_key,
 		relays,
+		values,
 	} = through;
 	let onion = |addr: &SocketAddr| relays.iter().find(|relay| relay.1 == *addr).copied();
 	let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
@@ -483,8 +493,13 @@ fn said(
 	let (mut send, mut events) = (Vec::new(), Vec::new());
 	let (mut direct, mut queue, mut acts) = (outs, moved, acts);
 	if let Some(online) = online.as_mut() {
-		let (outs, moved, more) =
-			routed.wallet(online, std::mem::take(&mut direct), &onion, &mut ctx, now);
+		let (outs, moved, more) = routed.wallet(
+			online,
+			std::mem::take(&mut direct),
+			(&onion, values),
+			&mut ctx,
+			now,
+		);
 		(direct, events) = (outs, more);
 		queue.extend(moved);
 	}
@@ -514,15 +529,20 @@ fn said(
 			Moved::Send(sent) => send.extend(stepped(reachable, sent)),
 			Moved::Point(way, said) => {
 				if let Some(relay) = relay.as_mut() {
-					let (moved, more) = routed.at_point(relay, way, &said, now);
+					let (moved, more) = routed.at_point(relay, way, &said, values, now);
 					queue.extend(moved);
 					acts.extend(more);
 				}
 			}
 			Moved::Wallet(purpose, point, said) => {
 				if let Some(online) = online.as_mut() {
-					let (outs, moved, more) =
-						routed.from_point(online, (purpose, point, &said), &onion, &mut ctx, now);
+					let (outs, moved, more) = routed.from_point(
+						online,
+						(purpose, point, &said),
+						(&onion, values),
+						&mut ctx,
+						now,
+					);
 					direct.extend(outs);
 					queue.extend(moved);
 					events.extend(more);
@@ -531,6 +551,52 @@ fn said(
 		}
 	}
 	(send, events)
+}
+
+/// Gives the certificate `cert` of the name under a name of `point` to
+/// the wallet it names, as `given` says: held at once, if that is this
+/// wallet; or sent to it, as a payment is ([`Online::give`]). What is
+/// told of it.
+pub(crate) fn give_cert(
+	wallet: &mut Wallet,
+	guard: &mut Chained,
+	reachable: &[(SocketAddr, Cookie)],
+	(point, given): (Digest, Given),
+	cert: Vec<u8>,
+	now: u64,
+) -> Option<String> {
+	let own = guard.online.as_ref().map(Online::id)?;
+	if given.holder == own {
+		let held = wallet::Held {
+			seq: given.seq,
+			expires: given.expires,
+			cert: cert.clone(),
+		};
+		wallet.hold_name(point, held, guard.max_names);
+		let _ = wallet.give_name(
+			point,
+			Given {
+				given: true,
+				..given
+			},
+		);
+		guard.online.as_mut()?.hold(point, cert);
+		return None;
+	}
+	let mut nodes = guard.reached_at(&given.holder);
+	if !guard.by_ways() {
+		nodes.retain(|node| reachable.iter().any(|(at, _)| at == node));
+	}
+	let sent = guard.online.as_mut()?.give(given.holder, cert, nodes, now);
+	sent.err().map(|why| {
+		format!(
+			"Name {}@{} is not given to wallet {} now, and is given again later: {}",
+			given.label,
+			given.name,
+			crate::address::short(&given.holder),
+			why
+		)
+	})
 }
 
 /// What a payment by slate is known by, as it is told of: the first
@@ -636,12 +702,15 @@ fn carried(
 fn came_whole(
 	(relay, online): (&mut Option<Relay>, &mut Option<Online>),
 	(object, hash, bytes, from): (Object, Digest, Vec<u8>, SocketAddr),
+	values: Values,
 	now: u64,
 ) -> (Vec<Out>, Vec<Act>, Vec<Event>) {
 	let (mut outs, mut acts, mut events) = (Vec::new(), Vec::new(), Vec::new());
 	if let Some(online) = online {
 		let (out, event) = match object {
-			Object::Announce => online.announcement(from, &hash, &bytes, now, &mut chance),
+			Object::Announce => {
+				online.announcement(from, (&hash, &bytes), values, now, &mut chance)
+			}
 			Object::Sealed => online.sealed(from, &hash, &bytes, now),
 			Object::File | Object::Step => (Vec::new(), Vec::new()),
 		};
@@ -650,7 +719,7 @@ fn came_whole(
 	}
 	if let Some(relay) = relay {
 		match object {
-			Object::Announce => drop(relay.announced(from, &hash, bytes, now)),
+			Object::Announce => drop(relay.announced(from, &hash, bytes, values, now)),
 			Object::Sealed => acts.extend(relay.came(from, &hash, bytes, now)),
 			Object::File | Object::Step => {}
 		}
@@ -1458,7 +1527,7 @@ fn names_lines(body: &Body, next: u64, before: &Named) -> Vec<String> {
 			record.name,
 			what,
 			short(&record.owner),
-			short(&record.value)
+			crate::address::short(&record.value)
 		));
 	}
 	told
@@ -1970,9 +2039,14 @@ impl Server {
 		}
 		// The wallet is online, with a key that signs of its seed; and
 		// the node holds sessions for wallets, if it is a relay.
+		// It is reached by the names under names that it holds, too.
 		let online = wallet.as_ref().and_then(|wallet| {
-			let identity = purse(wallet).identity();
-			Online::new(identity, time::now(), &mut chance)
+			let wallet = purse(wallet);
+			let mut online = Online::new(wallet.identity(), time::now(), &mut chance)?;
+			for (point, held) in wallet.held_names() {
+				online.hold(*point, held.cert.clone());
+			}
+			Some(online)
 		});
 		let relay = self
 			.config
@@ -2002,6 +2076,8 @@ impl Server {
 			relay_key,
 			resolved: HashMap::new(),
 			publishing: HashMap::new(),
+			max_names: self.config.max_names,
+			naming: HashMap::new(),
 		}));
 		// What the wallet sent that no block has yet is in the pool
 		// again, as it was signed: the pool is not kept from one run to
@@ -2202,6 +2278,7 @@ impl Server {
 			("no_seeds", c.no_seeds.to_string()),
 			("relay", c.relay.to_string()),
 			("max_sessions", display::commas(c.max_sessions as u64)),
+			("max_names", display::commas(c.max_names as u64)),
 			// Those that the store has from the last time the node ran.
 			("known_peers", display::commas(known as u64)),
 			("peer_max_age", max_age(c.peer_max_age)),
@@ -2639,11 +2716,14 @@ impl Listener {
 						}
 						continue;
 					}
-					let (out, act, more) = came_whole((relay, online), came, now);
+					let values =
+						|name: &Name| chain.names().record(name).map(|record| record.value);
+					let (out, act, more) = came_whole((relay, online), came, &values, now);
 					outs.extend(out);
 					acts.extend(act);
 					events.extend(more);
 				}
+				let values = |name: &Name| chain.names().record(name).map(|record| record.value);
 				let through = Through {
 					sync,
 					relay,
@@ -2651,6 +2731,7 @@ impl Listener {
 					routed,
 					relay_key,
 					relays: &relays,
+					values: &values,
 				};
 				let (said, more) = said(through, &reachable, (outs, acts), moved, now);
 				events.extend(more);
@@ -3059,6 +3140,7 @@ impl Listener {
 			let mut guard = chained(shared);
 			let relays = guard.onion_relays();
 			let Chained {
+				chain,
 				relay,
 				online,
 				sync,
@@ -3137,6 +3219,7 @@ impl Listener {
 				}
 				_ => {}
 			}
+			let values = |name: &Name| chain.names().record(name).map(|record| record.value);
 			let through = Through {
 				sync,
 				relay,
@@ -3144,6 +3227,7 @@ impl Listener {
 				routed,
 				relay_key,
 				relays: &relays,
+				values: &values,
 			};
 			let (send, more) = said(through, reachable, (outs, acts), Vec::new(), now);
 			events.extend(more);
@@ -3175,6 +3259,7 @@ impl Listener {
 			let mut guard = chained(shared);
 			let relays = guard.onion_relays();
 			let Chained {
+				chain,
 				relay,
 				online,
 				sync,
@@ -3214,6 +3299,7 @@ impl Listener {
 				}
 				_ => {}
 			}
+			let values = |name: &Name| chain.names().record(name).map(|record| record.value);
 			let through = Through {
 				sync,
 				relay,
@@ -3221,6 +3307,7 @@ impl Listener {
 				routed,
 				relay_key,
 				relays: &relays,
+				values: &values,
 			};
 			let (mut send, events) = said(through, reachable, (Vec::new(), Vec::new()), moved, now);
 			send.extend(asked);
@@ -3290,6 +3377,7 @@ impl Listener {
 						let mut guard = chained(shared);
 						let relays = guard.onion_relays();
 						let Chained {
+							chain,
 							online,
 							sync,
 							relay,
@@ -3300,6 +3388,8 @@ impl Listener {
 						let out = online
 							.as_mut()
 							.and_then(|online| online.answer(&asked, &answer, now, &mut chance));
+						let values =
+							|name: &Name| chain.names().record(name).map(|record| record.value);
 						let through = Through {
 							sync,
 							relay,
@@ -3307,6 +3397,7 @@ impl Listener {
 							routed,
 							relay_key,
 							relays: &relays,
+							values: &values,
 						};
 						said(
 							through,
@@ -3329,6 +3420,8 @@ impl Listener {
 				}
 				Event::Answered(answer, to) => {
 					let (payment, paid) = (payment(&answer), console::coins(answer.amount));
+					// (Of a name under a name: whom it was found to be.)
+					purse(&wallet).answered_by(&answer.id, to);
 					let finished = purse(&wallet).finish(&answer);
 					let transaction = match finished {
 						Ok(transaction) => transaction,
@@ -3336,7 +3429,7 @@ impl Listener {
 							let told = format!(
 								"Payment {} answered by wallet {}, and not signed: {}",
 								payment,
-								console::short(&to),
+								crate::address::short(&to),
 								console::unable(why)
 							);
 							self.tell(&told);
@@ -3348,7 +3441,7 @@ impl Listener {
 						Ok(_) => format!(
 							"Payment {} answered by wallet {}: signed and sent, transaction {}, {} with a fee of {}",
 							payment,
-							console::short(&to),
+							crate::address::short(&to),
 							console::short(&id),
 							paid,
 							console::coins(answer.fee)
@@ -3363,7 +3456,7 @@ impl Listener {
 							format!(
 								"Payment {} answered by wallet {}, and the pool did not take it: {:?}",
 								payment,
-								console::short(&to),
+								crate::address::short(&to),
 								unwanted
 							)
 						}
@@ -3374,7 +3467,7 @@ impl Listener {
 					let told = format!(
 						"Payment {} passed on to wallet {}: its answer is waited for",
 						payment(&slate),
-						console::short(&to)
+						crate::address::short(&to)
 					);
 					self.tell(&told);
 				}
@@ -3383,7 +3476,7 @@ impl Listener {
 					let told = format!(
 						"Payment {} to wallet {} given up, and nothing spent: {}",
 						payment(&slate),
-						console::short(&to),
+						crate::address::short(&to),
 						why
 					);
 					self.tell(&told);
@@ -3395,8 +3488,171 @@ impl Listener {
 					);
 					self.tell(&told);
 				}
+				Event::Named(cert) => self.named(shared, &cert, now),
+				Event::Given(to) => {
+					let mut wallet = purse(&wallet);
+					let given: Vec<(Digest, Given)> = (wallet.given_names().iter())
+						.filter(|(_, given)| given.holder == to && !given.given)
+						.map(|(point, given)| (*point, *given))
+						.collect();
+					for (point, given) in given {
+						let _ = wallet.give_name(
+							point,
+							Given {
+								given: true,
+								..given
+							},
+						);
+						let told = format!(
+							"Name {}@{} given to wallet {}",
+							given.label,
+							given.name,
+							crate::address::short(&to)
+						);
+						self.main_log.log(&told);
+					}
+				}
+				Event::NotGiven(to, why) => {
+					let told = format!(
+						"A name under a name was not given to wallet {}, and is given again later: {}",
+						crate::address::short(&to),
+						why
+					);
+					self.main_log.log(&told);
+				}
 				Event::Publish(..) | Event::Published(..) => {}
 			}
+		}
+	}
+
+	/// A certificate of a name under a name, `cert`, came to this
+	/// wallet: held, and the wallet reached by the name, if it names this
+	/// wallet, holds, and is signed by the key that the name stands for on
+	/// the chain; and if it is later than one held of it, or there is room
+	/// for another.
+	fn named(&mut self, shared: &Shared, cert: &[u8], now: u64) {
+		let Some(wallet) = self.wallet.clone() else {
+			return;
+		};
+		let Some(read) = subname::read(cert, now / 1000) else {
+			return;
+		};
+		let mut wallet = purse(&wallet);
+		let mut guard = chained(shared);
+		let value = guard
+			.chain
+			.names()
+			.record(&read.name)
+			.map(|record| record.value);
+		let own = guard.online.as_ref().map(Online::id);
+		if value != Some(read.by) || own != Some(read.holder) {
+			return;
+		}
+		let held = wallet::Held {
+			seq: read.seq,
+			expires: read.expires,
+			cert: cert.to_vec(),
+		};
+		let point = read.point();
+		let new = !wallet.held_names().contains_key(&point);
+		if !wallet.hold_name(point, held, guard.max_names) {
+			drop((wallet, guard));
+			if new {
+				let told = format!(
+					"Name {}@{} came, and is not held: the wallet is reached by as many names as it may be (--max-names)",
+					read.label, read.name
+				);
+				self.main_log.log(&told);
+			}
+			return;
+		}
+		if let Some(online) = guard.online.as_mut() {
+			online.hold(point, cert.to_vec());
+		}
+		drop((wallet, guard));
+		if new {
+			let told = format!(
+				"Name {}@{} is this wallet's, given by wallet {}: it is reached by it",
+				read.label,
+				read.name,
+				crate::address::short(&read.by)
+			);
+			self.tell(&told);
+		}
+	}
+
+	/// Of the names under names that the wallet gave and holds, at `now`:
+	/// those it holds whose certificates ran out are let go; and each that
+	/// it gave is signed again when it is due ([`subname::RENEWED`]), and
+	/// given again if it was not passed on a while ago, while the name
+	/// stands for this wallet still.
+	fn subnames(&mut self, shared: &Shared, reachable: &[(SocketAddr, Cookie)], now: u64) {
+		/// How long a certificate that was not passed on waits to be given
+		/// again, in milliseconds.
+		const AGAIN: u64 = 600_000;
+		let Some(wallet) = self.wallet.clone() else {
+			return;
+		};
+		let seconds = now / 1000;
+		let mut wallet = purse(&wallet);
+		let mut guard = chained(shared);
+		if guard.online.is_none() {
+			return;
+		}
+		let ran_out: Vec<Digest> = (wallet.held_names().iter())
+			.filter(|(_, held)| held.expires <= seconds)
+			.map(|(point, _)| *point)
+			.collect();
+		for point in &ran_out {
+			wallet.let_go_name(point);
+			if let Some(online) = guard.online.as_mut() {
+				online.let_go(point);
+			}
+		}
+		let own = wallet.online_id();
+		let due = |given: &Given, tried: Option<&u64>| {
+			let renew = given.expires.saturating_sub(seconds) <= subname::HOLDS - subname::RENEWED;
+			let again = !given.given && tried.is_none_or(|at| now.saturating_sub(*at) >= AGAIN);
+			renew || again
+		};
+		let mut due: Vec<(Digest, Given)> = (wallet.given_names().iter())
+			.filter(|(point, given)| due(given, guard.naming.get(*point)))
+			.map(|(point, given)| (*point, *given))
+			.collect();
+		let stands = |name: &Name| guard.chain.names().record(name).map(|record| record.value);
+		due.retain(|(_, given)| stands(&given.name) == Some(own));
+		let identity = wallet.identity();
+		let mut told = Vec::new();
+		for (point, given) in due {
+			let renew = given.expires.saturating_sub(seconds) <= subname::HOLDS - subname::RENEWED;
+			let (seq, expires) = match renew {
+				true => (seconds.max(given.seq + 1), seconds + subname::HOLDS),
+				false => (given.seq, given.expires),
+			};
+			let names = (&given.label, &given.name);
+			let cert = subname::certify(&identity, names, &given.holder, (seq, expires));
+			let again = Given {
+				seq,
+				expires,
+				given: given.given && !renew,
+				..given
+			};
+			if wallet.give_name(point, again).is_err() {
+				continue;
+			}
+			guard.naming.insert(point, now);
+			told.extend(give_cert(
+				&mut wallet,
+				&mut guard,
+				reachable,
+				(point, again),
+				cert,
+				now,
+			));
+		}
+		drop((wallet, guard));
+		for line in told {
+			self.main_log.log(&line);
 		}
 	}
 
@@ -3740,6 +3996,7 @@ impl Listener {
 			let mut guard = chained(shared);
 			let relays = guard.onion_relays();
 			let Chained {
+				chain,
 				online,
 				sync,
 				relay,
@@ -3747,6 +4004,7 @@ impl Listener {
 				relay_key,
 				..
 			} = &mut *guard;
+			let values = |name: &Name| chain.names().record(name).map(|record| record.value);
 			let through = Through {
 				sync,
 				relay,
@@ -3754,6 +4012,7 @@ impl Listener {
 				routed,
 				relay_key,
 				relays: &relays,
+				values: &values,
 			};
 			said(through, reachable, (Vec::new(), acts), moved, now)
 		};
@@ -4348,6 +4607,7 @@ impl Listener {
 		// blocks that are wanted are asked for.
 		if let Some(shared) = self.chain.clone() {
 			let reachable = self.peers.reachable();
+			self.subnames(&shared, &reachable, now);
 			let (outcome, begun, leaves) = {
 				let mut guard = chained(&shared);
 				let Chained {
@@ -4400,16 +4660,28 @@ impl Listener {
 				let (republished, given_up) = Self::republish(&mut guard, now);
 				let relays = guard.onion_relays();
 				let unresolved = guard.unresolved();
-				let (by_ways, direct) = match guard.online.as_ref().map(Online::id) {
-					Some(id) => guard.own_points(&id, &peers),
-					None => (Vec::new(), Vec::new()),
+				// Where the wallet is reached: for its id, and for each name
+				// under a name that it holds.
+				let ids: Vec<Digest> = match guard.online.as_ref() {
+					Some(online) => [online.id()]
+						.into_iter()
+						.chain(online.names().copied())
+						.collect(),
+					None => Vec::new(),
 				};
-				let nodes: Vec<SocketAddr> = direct
-					.iter()
-					.copied()
-					.chain(by_ways.iter().map(|point| point.1))
-					.collect();
+				let (mut by_ways, mut nodes) = (Vec::new(), Vec::new());
+				for id in ids {
+					let (ways, direct) = guard.own_points(&id, &peers);
+					for point in ways {
+						nodes.push((point.1, id));
+						if !by_ways.contains(&point) {
+							by_ways.push(point);
+						}
+					}
+					nodes.extend(direct.into_iter().map(|at| (at, id)));
+				}
 				let Chained {
+					chain,
 					sync,
 					relay,
 					online,
@@ -4448,6 +4720,7 @@ impl Listener {
 					Some(online) => online.tick(&nodes, now, &mut chance),
 					None => (Vec::new(), Vec::new()),
 				};
+				let values = |name: &Name| chain.names().record(name).map(|record| record.value);
 				let through = Through {
 					sync,
 					relay,
@@ -4455,6 +4728,7 @@ impl Listener {
 					routed,
 					relay_key,
 					relays: &relays,
+					values: &values,
 				};
 				let (wallets, more) = said(through, &reachable, (outs, acts), moved, now);
 				events.extend(more);
@@ -4659,7 +4933,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 43);
+		assert_eq!(lines.len(), 44);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -4684,7 +4958,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[42], "-".repeat(100));
+		assert_eq!(lines[43], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -5372,10 +5646,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[31].contains("] no_mine: "), "{}", s);
+		assert!(lines[32].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:             '{}'", table.display());
-		assert!(lines[32].ends_with(&table), "{}", s);
+		assert!(lines[33].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -5383,35 +5657,35 @@ mod test {
 			"{}",
 			s
 		);
-		assert!(lines[33].ends_with("] sync_point:            144"), "{}", s);
+		assert!(lines[34].ends_with("] sync_point:            144"), "{}", s);
 		assert!(
-			lines[34].ends_with("] sync_behind:           1,008"),
+			lines[35].ends_with("] sync_behind:           1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[35].ends_with("] max_undo_blocks:       1,008"),
+			lines[36].ends_with("] max_undo_blocks:       1,008"),
 			"{}",
 			s
 		);
-		assert!(lines[36].ends_with("] max_block_leaves:      4"), "{}", s);
+		assert!(lines[37].ends_with("] max_block_leaves:      4"), "{}", s);
 		assert!(
-			lines[37].ends_with("] max_tx_size:           256 KiB"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[38].ends_with("] no_prompt:             false"),
+			lines[38].ends_with("] max_tx_size:           256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[39].ends_with("] no_wallet:             true"),
+			lines[39].ends_with("] no_prompt:             false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[40].ends_with("] no_wallet:             true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[42..45], all);
+		assert_eq!(lines[43..46], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -5431,7 +5705,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[45], "-".repeat(100));
+		assert_eq!(lines[46], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -6334,7 +6608,11 @@ mod test {
 		let (miner, _mining, addr) = chain_node(&dir.join("miner"), &[], network, true);
 		let relay = |at: u32| {
 			let id = consensus::file_hash(&at.to_le_bytes());
-			format!("relay {} relay{}.example.org:3737\n", display::hex(&id), at)
+			format!(
+				"relay {} relay{}.example.org:3737\n",
+				crate::address::encode(&id),
+				at
+			)
 		};
 		let relays: String = (0..40).map(relay).collect();
 		let text = format!("# the relays\nmode onion\n{}", relays);
@@ -6452,7 +6730,7 @@ mod test {
 		};
 		assert_eq!(
 			said(&bob, "address"),
-			format!("{}\n", display::hex(&bob_id))
+			format!("{}\n", crate::address::encode(&bob_id))
 		);
 		let has = || said(&bob, "relays").contains(&format!("{}, which has it", at));
 		assert!(wait_long(has), "{}", said(&bob, "relays"));
@@ -6465,11 +6743,14 @@ mod test {
 		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
 		// What is no wallet's address is not paid.
 		let told = said(&alice, "pay 3 nobody");
-		assert_eq!(told, "'nobody' is no wallet's address: sixty-four digits\n");
-		let told = said(&alice, &format!("pay 3 {} 1", display::hex(&bob_id)));
-		let to = display::hex(&bob_id[..8]);
+		assert_eq!(told, "'nobody' is no address (tab1…) and no @name\n");
+		let told = said(
+			&alice,
+			&format!("pay 3 {} 1", crate::address::encode(&bob_id)),
+		);
+		let to = crate::address::short(&bob_id);
 		assert!(told.starts_with("Payment "), "{}", told);
-		let begun = format!(" begun: 3 to wallet {}, leaving 1. ", to);
+		let begun = format!(" begun: 3 to {}, leaving 1. ", to);
 		assert!(told.contains(&begun), "{}", told);
 		let payment = &told["Payment ".len()..][..8];
 		// Bob is told that it came, and Alice that he answered it, and
@@ -6567,7 +6848,13 @@ mod test {
 		};
 		let lines: String = relays
 			.iter()
-			.map(|(server, _, addr)| format!("relay {} {}\n", display::hex(&id_of(server)), addr))
+			.map(|(server, _, addr)| {
+				format!(
+					"relay {} {}\n",
+					crate::address::encode(&id_of(server)),
+					addr
+				)
+			})
 			.collect();
 		let text = format!("# the relays of the test\nmode onion\n{}", lines);
 		let all = relays.iter().map(|relay| &relay.0).chain([&alice, &bob]);
@@ -6605,7 +6892,10 @@ mod test {
 		};
 		let alices = alice.console().unwrap().wallet.unwrap();
 		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
-		let told = said(&alice, &format!("pay 3 {} 1", display::hex(&bob_id)));
+		let told = said(
+			&alice,
+			&format!("pay 3 {} 1", crate::address::encode(&bob_id)),
+		);
 		assert!(told.starts_with("Payment "), "{}", told);
 		let payment = &told["Payment ".len()..][..8];
 		// (What each node told of, if this does not come to pass: to see
@@ -6619,7 +6909,7 @@ mod test {
 		};
 		let received = format!("] Payment {} received: 3 to this wallet", payment);
 		assert!(wait_long(|| log("bob").contains(&received)), "{}", logs());
-		let to = display::hex(&bob_id[..8]);
+		let to = crate::address::short(&bob_id);
 		let sent = format!(
 			"] Payment {} answered by wallet {}: signed and sent, transaction ",
 			payment, to
@@ -7903,8 +8193,9 @@ mod test {
 		assert_eq!(header.state, chain::state_of(&outputs, &names));
 		drop(guard);
 		let line = format!(
-			"] Name 'alice' registered: owner {}, value 0303030303030303",
-			display::hex(&key.hash()[..8])
+			"] Name 'alice' registered: owner {}, value {}",
+			display::hex(&key.hash()[..8]),
+			crate::address::short(&[3; 32])
 		);
 		assert!(wait_long(|| log().contains(&line)), "{}", log());
 		// Once the store has them, none of it is in mind: and a node
@@ -8299,6 +8590,8 @@ mod test {
 			relay_key: None,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
+			max_names: crate::subname::DEFAULT_MAX_NAMES,
+			naming: std::collections::HashMap::new(),
 		}));
 		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);

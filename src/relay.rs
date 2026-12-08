@@ -33,7 +33,9 @@
 //! (NOTICE): passed on, or not, and why.
 
 use crate::hash::Digest;
-use crate::sealed::{self, Announced, MAX_SEALED};
+use crate::name::Name;
+use crate::sealed::{self, MAX_SEALED};
+use crate::subname;
 use crate::sync::Object;
 use crate::way;
 use std::collections::HashMap;
@@ -128,7 +130,24 @@ pub struct Session {
 	pub hash: Digest,
 	/// When it last said it was there.
 	pub seen: u64,
+	/// Of the session of a name under a name ([`crate::subname`]): the
+	/// number of its certificate, and the time that it holds until (in
+	/// seconds). A later certificate takes the place of an earlier, of
+	/// whatever wallet, and one that runs out is let go.
+	pub cert: Option<(u64, u64)>,
 }
+
+impl Session {
+	/// What one announcement is held to another by: the number of its
+	/// certificate, if it has one, and then its own.
+	fn order(&self) -> (u64, u64) {
+		(self.cert.map_or(0, |cert| cert.0), self.seq)
+	}
+}
+
+/// What the name that a name under a name is of stands for, on the chain:
+/// the id of the wallet that gives names under it, if it is registered.
+pub type Values<'a> = &'a dyn Fn(&Name) -> Option<Digest>;
 
 /// An announcement that is being asked for, of the node that said so.
 #[derive(Clone, Copy, Debug)]
@@ -256,8 +275,12 @@ impl Relay {
 		let at = Where::Addr(from);
 		let held = self.sessions.get_mut(&id);
 		let held_seq = held.as_ref().map_or(0, |session| session.seq);
+		// (Of a name under a name, another announcement is asked for
+		// whatever its number: it may be of a later certificate, of
+		// another wallet. Which is held is for when it comes.)
 		if let Some(session) = held
 			&& session.seq >= seq
+			&& (session.cert.is_none() || session.hash == hash)
 		{
 			// Seen again where it is: and from elsewhere, nothing.
 			if session.at == at && session.seq == seq {
@@ -289,8 +312,17 @@ impl Relay {
 	/// The announcement `bytes` came of `from`, whose hash is `hash`, at
 	/// the time `now` (in milliseconds): it is held, if it was asked for
 	/// of that node and is the wallet's, of that number, said from an
-	/// address, and holds.
-	pub fn announced(&mut self, from: SocketAddr, hash: &Digest, bytes: Vec<u8>, now: u64) -> bool {
+	/// address, and holds. Or, with a certificate after it, of the name
+	/// under a name that was asked for, if the certificate holds and is
+	/// signed by the key that the name stands for (`values`).
+	pub fn announced(
+		&mut self,
+		from: SocketAddr,
+		hash: &Digest,
+		bytes: Vec<u8>,
+		values: Values,
+		now: u64,
+	) -> bool {
 		let Some(asked) = self.asked.get(hash).copied() else {
 			return false;
 		};
@@ -298,17 +330,19 @@ impl Relay {
 			return false;
 		}
 		self.asked.remove(hash);
-		let Some(read) = Announced::read(&bytes, now / 1000) else {
+		let Some((id, read, cert)) = subname::reached(&bytes, now / 1000, values) else {
 			return false;
 		};
-		if read.id() != asked.id || read.seq() != asked.seq || read.bind() != 0 {
+		if id != asked.id || read.seq() != asked.seq || read.bind() != 0 {
 			return false;
 		}
+		let cert = cert.map(|cert| (cert.seq, cert.expires));
+		let order = (cert.map_or(0, |cert| cert.0), asked.seq);
 		// Not of a lower number than one held since it was asked for.
 		if self
 			.sessions
 			.get(&asked.id)
-			.is_some_and(|held| held.seq >= asked.seq)
+			.is_some_and(|held| held.order() >= order)
 		{
 			return false;
 		}
@@ -318,6 +352,7 @@ impl Relay {
 			announce: Arc::new(bytes),
 			hash: *hash,
 			seen: now,
+			cert,
 		};
 		self.sessions.insert(asked.id, session);
 		true
@@ -334,16 +369,18 @@ impl Relay {
 		way: (SocketAddr, u64),
 		bind: Option<u64>,
 		bytes: &[u8],
+		values: Values,
 		now: u64,
 	) -> Option<Vec<u8>> {
 		let at = Where::Way(way.0, way.1);
-		let read = Announced::read(bytes, now / 1000)?;
-		let id = read.id();
+		let (id, read, cert) = subname::reached(bytes, now / 1000, values)?;
+		let cert = cert.map(|cert| (cert.seq, cert.expires));
 		let bound = bind.is_some_and(|bind| bind == read.bind());
 		// (Of the same number, said along another way: the wallet's own,
 		// as nobody else has what is bound to it. Its way was made anew.)
 		let held = self.sessions.get(&id);
-		let later = held.is_none_or(|held| held.seq <= read.seq());
+		let order = (cert.map_or(0, |cert| cert.0), read.seq());
+		let later = held.is_none_or(|held| held.order() <= order);
 		let room = held.is_some() || !self.full(&at);
 		if bound && later && room {
 			let session = Session {
@@ -352,6 +389,7 @@ impl Relay {
 				announce: Arc::new(bytes.to_vec()),
 				hash: sealed::announce_hash(bytes),
 				seen: now,
+				cert,
 			};
 			self.sessions.insert(id, session);
 		}
@@ -575,8 +613,10 @@ impl Relay {
 	/// were not taken, and whom messages long passed on came of. Whoever
 	/// gave a message that was not taken is told.
 	pub fn tick(&mut self, now: u64) -> Vec<Act> {
+		// (A name under a name whose certificate ran out is let go.)
+		let holds = |session: &Session| session.cert.is_none_or(|cert| cert.1 > now / 1000);
 		self.sessions
-			.retain(|_, session| now.saturating_sub(session.seen) < IDLE);
+			.retain(|_, session| now.saturating_sub(session.seen) < IDLE && holds(session));
 		self.asked
 			.retain(|_, asked| now.saturating_sub(asked.at) < KEPT);
 		self.routes
@@ -609,8 +649,11 @@ mod test {
 	use crate::hash::Digest;
 	use crate::mldsa;
 	use crate::mlkem;
+	use crate::name::Name;
+	use crate::relay::Values;
 	use crate::relay::{Act, EACH_HOST, IDLE, KEPT, Notice, Relay, Where};
 	use crate::sealed::{self, KIND_SLATE};
+	use crate::subname;
 	use crate::sync::Object;
 	use std::net::SocketAddr;
 
@@ -641,7 +684,12 @@ mod test {
 		let hash = sealed::announce_hash(&bytes);
 		let (_, asked) = relay.said(at, (w.2, seq, hash), 1000);
 		assert_eq!(asked, Some(Act::Fetch(at, Object::Announce, hash)));
-		assert!(relay.announced(at, &hash, bytes, 1000));
+		assert!(relay.announced(at, &hash, bytes, &none, 1000));
+	}
+
+	/// No name stands for anything.
+	fn none(_: &Name) -> Option<Digest> {
+		None
 	}
 
 	#[test]
@@ -658,8 +706,8 @@ mod test {
 			(0, Some(Act::Fetch(at, Object::Announce, hash)))
 		);
 		// Not of another node than was asked.
-		assert!(!relay.announced(elsewhere, &hash, bytes.clone(), 1000));
-		assert!(relay.announced(at, &hash, bytes.clone(), 1000));
+		assert!(!relay.announced(elsewhere, &hash, bytes.clone(), &none, 1000));
+		assert!(relay.announced(at, &hash, bytes.clone(), &none, 1000));
 		assert_eq!(relay.said(at, (alice.2, 5, hash), 2000), (5, None));
 		assert_eq!(
 			relay.announcement(&alice.2),
@@ -677,7 +725,7 @@ mod test {
 			asked,
 			Some(Act::Fetch(elsewhere, Object::Announce, later_hash))
 		);
-		assert!(relay.announced(elsewhere, &later_hash, later, 2000));
+		assert!(relay.announced(elsewhere, &later_hash, later, &none, 2000));
 		assert_eq!(relay.session(&alice.2).unwrap().at, Where::Addr(elsewhere));
 		// One that is not the wallet's that was said, or not of the
 		// number said, or past its time, is not held.
@@ -685,16 +733,92 @@ mod test {
 		let bobs = announced(&bob, 1);
 		let bobs_hash = sealed::announce_hash(&bobs);
 		relay.said(at, (alice.2, 7, bobs_hash), 3000);
-		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), 3000));
+		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), &none, 3000));
 		relay.said(at, (bob.2, 2, bobs_hash), 3000);
-		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), 3000));
+		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), &none, 3000));
 		relay.said(at, (bob.2, 1, bobs_hash), 3000);
-		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), 10_000_000));
+		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), &none, 10_000_000));
 		// And a wallet that says nothing is forgotten.
 		relay.tick(2000 + IDLE - 1);
 		assert_eq!(relay.sessions(), 1);
 		relay.tick(2000 + IDLE);
 		assert_eq!(relay.sessions(), 0);
+	}
+
+	#[test]
+	fn relay_named() {
+		// A name under a name: held as the announcement of its point, with
+		// the certificate after it. A later certificate takes the place of
+		// an earlier one, of another wallet, though that one's
+		// announcement is of a higher number; an earlier one, or one of a
+		// name that stands for another key, does not. And one that runs
+		// out is let go.
+		let mut relay = Relay::new(10);
+		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
+		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		let values = |name: &Name| (*name == shop).then_some(carol.2);
+		let point = subname::point(&label, &shop);
+		let cert = |holder: &Digest, seq: u64, expires: u64| {
+			subname::certify(&carol.0, (&label, &shop), holder, (seq, expires))
+		};
+		let (bob_at, dave_at) = (addr(2, 1), addr(4, 1));
+		let present = |relay: &mut Relay,
+		               w: &(mldsa::SecretKey, mlkem::SecretKey, Digest),
+		               at: SocketAddr,
+		               (seq, cert): (u64, Vec<u8>),
+		               values: Values,
+		               now: u64| {
+			let bytes = [announced(w, seq), cert].concat();
+			let hash = sealed::announce_hash(&bytes);
+			let (_, asked) = relay.said(at, (point, seq, hash), now);
+			asked.is_some() && relay.announced(at, &hash, bytes, values, now)
+		};
+		assert!(present(
+			&mut relay,
+			&bob,
+			bob_at,
+			(9, cert(&bob.2, 2, 5)),
+			&values,
+			1000
+		));
+		assert_eq!(
+			relay.session(&point).map(|held| held.cert),
+			Some(Some((2, 5)))
+		);
+		// Not of a name that stands for nobody, or of an earlier certificate.
+		let mut other = Relay::new(10);
+		assert!(!present(
+			&mut other,
+			&bob,
+			bob_at,
+			(9, cert(&bob.2, 2, 5)),
+			&none,
+			1000
+		));
+		assert!(!present(
+			&mut relay,
+			&dave,
+			dave_at,
+			(20, cert(&dave.2, 1, 5)),
+			&values,
+			1000
+		));
+		// A later one, of Dave's, though his announcement is of a lower
+		// number than Bob's.
+		assert!(present(
+			&mut relay,
+			&dave,
+			dave_at,
+			(3, cert(&dave.2, 3, 6)),
+			&values,
+			1000
+		));
+		assert_eq!(relay.session(&point).map(|held| held.seq), Some(3));
+		// Run out: let go.
+		relay.tick(5_999);
+		assert!(relay.session(&point).is_some());
+		relay.tick(6_000);
+		assert!(relay.session(&point).is_none());
 	}
 
 	#[test]

@@ -47,9 +47,10 @@
 use crate::hash::Digest;
 use crate::mldsa;
 use crate::mlkem;
-use crate::relay::Notice;
-use crate::sealed::{self, Announced, KIND_SLATE};
+use crate::relay::{Notice, Values};
+use crate::sealed::{self, KIND_NAME, KIND_SLATE};
 use crate::slate::Slate;
+use crate::subname;
 use crate::sync::Object;
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -99,6 +100,14 @@ pub enum Event {
 	Passed(Slate, Digest),
 	/// A payment was given up, and why.
 	Failed(Slate, Digest, String),
+	/// A certificate of a name under a name came to this wallet, which it
+	/// names ([`crate::subname`]): to be checked against the chain, and
+	/// held.
+	Named(Vec<u8>),
+	/// A certificate that this wallet gave was passed on to the wallet it
+	/// names; or was given up, and why.
+	Given(Digest),
+	NotGiven(Digest, String),
 	/// Another node has announced this wallet at a node, since this
 	/// one did: two copies of one wallet are running.
 	Twin(SocketAddr),
@@ -137,10 +146,22 @@ enum Stage {
 	Passed(Digest),
 }
 
-/// A payment being made.
+/// What is sent to a wallet: a slate, which is answered; or a
+/// certificate of a name under a name, which is not.
+#[derive(Clone, Debug)]
+enum What {
+	Slate(Slate),
+	Cert(Vec<u8>),
+}
+
+/// A payment being made, or a certificate being given.
 struct Paying {
+	/// The wallet it is to: by its id, or, `named`, by the point of a name
+	/// under a name, whose holder is found from what is announced for it.
 	to: Digest,
-	slate: Slate,
+	named: bool,
+	holder: Option<Digest>,
+	what: What,
 	/// The nodes the wallet is reached at, and which of them is tried.
 	nodes: Vec<SocketAddr>,
 	tried: usize,
@@ -151,8 +172,18 @@ struct Paying {
 	reply: Option<mlkem::SecretKey>,
 }
 
-/// A node this wallet is reached at: the number of the announcement it
-/// holds, and when it was last told that the wallet is there.
+/// A name under a name that this wallet is reached by: its certificate,
+/// and its announcement with the certificate after it, and that one's
+/// hash.
+struct Alias {
+	cert: Arc<Vec<u8>>,
+	announce: Arc<Vec<u8>>,
+	hash: Digest,
+}
+
+/// A node this wallet is reached at, for its id or a name: the number of
+/// the announcement it holds, and when it was last told that the wallet
+/// is there.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Point {
 	pub held: u64,
@@ -176,7 +207,11 @@ pub struct Online {
 	seq: u64,
 	expires: u64,
 	bound: HashMap<u64, Arc<Vec<u8>>>,
-	points: HashMap<SocketAddr, Point>,
+	/// The nodes it is reached at, each for what it is reached by there:
+	/// its id, or the point of a name.
+	points: HashMap<(SocketAddr, Digest), Point>,
+	/// The names under names that it is reached by, by their points.
+	names: HashMap<Digest, Alias>,
 	paying: Vec<Paying>,
 	/// What this wallet gives, to be asked for: by id, with when it
 	/// was made.
@@ -216,6 +251,7 @@ impl Online {
 			expires: 0,
 			bound: HashMap::new(),
 			points: HashMap::new(),
+			names: HashMap::new(),
 			paying: Vec::new(),
 			giving: HashMap::new(),
 			taken: HashMap::new(),
@@ -235,9 +271,54 @@ impl Online {
 		self.seq
 	}
 
-	/// The nodes this wallet is reached at, and what each holds.
-	pub fn points(&self) -> &HashMap<SocketAddr, Point> {
+	/// The nodes this wallet is reached at, each for what it is reached
+	/// by there, and what each holds.
+	pub fn points(&self) -> &HashMap<(SocketAddr, Digest), Point> {
 		&self.points
+	}
+
+	/// What the node `at` holds of this wallet, for `id`: its own, or the
+	/// point of a name.
+	pub fn point(&self, at: &SocketAddr, id: &Digest) -> Option<&Point> {
+		self.points.get(&(*at, *id))
+	}
+
+	/// Has the wallet be reached by the name under a name of the point
+	/// `point` as well, by the certificate `cert` ([`crate::subname`]):
+	/// in the place of one held for it before.
+	pub fn hold(&mut self, point: Digest, cert: Vec<u8>) {
+		let cert = Arc::new(cert);
+		let announce = Arc::new([&self.announce[..], &cert].concat());
+		let hash = sealed::announce_hash(&announce);
+		let alias = Alias {
+			cert,
+			announce,
+			hash,
+		};
+		self.names.insert(point, alias);
+	}
+
+	/// The wallet is reached by the name of the point `point` no longer.
+	pub fn let_go(&mut self, point: &Digest) {
+		self.names.remove(point);
+		self.points.retain(|(_, id), _| id != point);
+	}
+
+	/// The points of the names under names that the wallet is reached by.
+	pub fn names(&self) -> impl Iterator<Item = &Digest> {
+		self.names.keys()
+	}
+
+	/// What is announced for `id`, its hash and its length: of the
+	/// wallet's own id, or of a name it is reached by.
+	fn announced_for(&self, id: &Digest) -> Option<(Digest, u32)> {
+		match *id == self.id {
+			true => Some((self.hash, self.announce.len() as u32)),
+			false => {
+				let alias = self.names.get(id)?;
+				Some((alias.hash, alias.announce.len() as u32))
+			}
+		}
 	}
 
 	/// How many payments are being made.
@@ -258,6 +339,13 @@ impl Online {
 		self.announce = Arc::new(announce);
 		(self.seq, self.expires) = (seq, expires);
 		self.bound.clear();
+		// The names it is reached by, announced with the new key.
+		let names: Vec<(Digest, Arc<Vec<u8>>)> = (self.names.iter())
+			.map(|(point, alias)| (*point, Arc::clone(&alias.cert)))
+			.collect();
+		for (point, cert) in names {
+			self.hold(point, cert.to_vec());
+		}
 		self.keys.insert(0, (key, now));
 		Some(())
 	}
@@ -266,6 +354,17 @@ impl Online {
 	/// key that the consensus file knows it by ([`crate::onion`]).
 	pub fn identity(&self) -> &mldsa::SecretKey {
 		&self.identity
+	}
+
+	/// What is announced for `id` along the way of the number `bind`:
+	/// the wallet's announcement ([`Online::bound`]), and of a name it is
+	/// reached by, that name's certificate after it.
+	pub fn bound_for(&mut self, bind: u64, id: &Digest) -> Vec<u8> {
+		let bound = self.bound(bind);
+		match self.names.get(id) {
+			Some(alias) => [&bound[..], &alias.cert].concat(),
+			None => bound.to_vec(),
+		}
 	}
 
 	/// The last announcement, as it is said along the way of the number
@@ -286,7 +385,7 @@ impl Online {
 	/// it is told that the wallet is there at the next look, as a node it
 	/// was never told.
 	pub fn unreached(&mut self, point: &SocketAddr) {
-		self.points.remove(point);
+		self.points.retain(|(at, _), _| at != point);
 	}
 
 	/// What this wallet gives of what is asked for by `id`: its
@@ -295,16 +394,20 @@ impl Online {
 		if *id == self.hash {
 			return Some(Arc::clone(&self.announce));
 		}
+		if let Some(alias) = self.names.values().find(|alias| alias.hash == *id) {
+			return Some(Arc::clone(&alias.announce));
+		}
 		self.giving.get(id).map(|giving| Arc::clone(&giving.0))
 	}
 
 	/// What is to be done at the time `now`, when the nodes the wallet
-	/// is reached at are `nodes`: a new key made, if one is due; each
-	/// told that the wallet is there, if it is due; and a payment whose
-	/// step has not come passed on to the next node, or given up.
+	/// is reached at are `nodes`, each for what it is reached by there
+	/// (its id, or the point of a name): a new key made, if one is due;
+	/// each told that the wallet is there, if it is due; and a payment
+	/// whose step has not come passed on to the next node, or given up.
 	pub fn tick(
 		&mut self,
-		nodes: &[SocketAddr],
+		nodes: &[(SocketAddr, Digest)],
 		now: u64,
 		chance: &mut impl FnMut() -> Option<[u8; 32]>,
 	) -> (Vec<Out>, Vec<Event>) {
@@ -320,14 +423,16 @@ impl Online {
 		self.taken
 			.retain(|_, came| now.saturating_sub(*came) < KEPT);
 		self.points.retain(|at, _| nodes.contains(at));
-		for node in nodes {
-			let point = self.points.entry(*node).or_default();
+		for (node, id) in nodes {
+			let Some((hash, len)) = self.announced_for(id) else {
+				continue;
+			};
+			let point = self.points.entry((*node, *id)).or_default();
 			let due = now.saturating_sub(point.said) >= SAY_EVERY;
 			let behind = point.answered && point.held < self.seq;
 			if due || (behind && now.saturating_sub(point.said) >= 1000) {
 				point.said = now;
-				let len = self.announce.len() as u32;
-				out.push(Out::Session(*node, self.id, self.seq, self.hash, len));
+				out.push(Out::Session(*node, *id, self.seq, hash, len));
 			}
 		}
 		// Those begun are asked for.
@@ -366,15 +471,12 @@ impl Online {
 	/// The node at `from` holds, for the wallet `id`, the announcement
 	/// of the number `seq`.
 	pub fn state(&mut self, from: SocketAddr, id: &Digest, seq: u64) -> Option<Event> {
-		if *id != self.id {
-			return None;
-		}
-		let point = self.points.get_mut(&from)?;
+		let point = self.points.get_mut(&(from, *id))?;
 		point.held = seq;
 		point.answered = true;
 		// Of a higher number than this wallet made: another node has
 		// it, which is told of once.
-		if seq > self.seq && !self.twin {
+		if *id == self.id && seq > self.seq && !self.twin {
 			self.twin = true;
 			return Some(Event::Twin(from));
 		}
@@ -383,11 +485,35 @@ impl Online {
 
 	/// Begins a payment of `slate` to the wallet `to`, which is reached
 	/// at `nodes`: its announcement is asked of the first, when next it
-	/// is time ([`Online::tick`]).
+	/// is time ([`Online::tick`]). `to` is a wallet's id; or, `named`,
+	/// the point of a name under a name, which the wallet it names is
+	/// reached by.
 	pub fn pay(
 		&mut self,
-		to: Digest,
+		(to, named): (Digest, bool),
 		slate: Slate,
+		nodes: Vec<SocketAddr>,
+		now: u64,
+	) -> Result<(), String> {
+		self.send((to, named), What::Slate(slate), nodes, now)
+	}
+
+	/// Begins to give the certificate `cert` to the wallet `to` that it
+	/// names, which is reached at `nodes`, as a payment is begun.
+	pub fn give(
+		&mut self,
+		to: Digest,
+		cert: Vec<u8>,
+		nodes: Vec<SocketAddr>,
+		now: u64,
+	) -> Result<(), String> {
+		self.send((to, false), What::Cert(cert), nodes, now)
+	}
+
+	fn send(
+		&mut self,
+		(to, named): (Digest, bool),
+		what: What,
 		nodes: Vec<SocketAddr>,
 		now: u64,
 	) -> Result<(), String> {
@@ -398,7 +524,9 @@ impl Online {
 		}
 		let paying = Paying {
 			to,
-			slate,
+			named,
+			holder: None,
+			what,
 			nodes,
 			tried: 0,
 			stage: Stage::Begun,
@@ -407,6 +535,21 @@ impl Online {
 		};
 		self.paying.push(paying);
 		Ok(())
+	}
+
+	/// The wallet that what is sent is to: the holder of the name, if it
+	/// was found, or the wallet `to` is the id of.
+	fn whom(paying: &Paying) -> Digest {
+		paying.holder.unwrap_or(paying.to)
+	}
+
+	/// What tells that what was sent, `paying`, was given up, and why.
+	fn failed(paying: Paying, why: &str) -> Event {
+		let whom = Self::whom(&paying);
+		match paying.what {
+			What::Slate(slate) => Event::Failed(slate, whom, String::from(why)),
+			What::Cert(_) => Event::NotGiven(whom, String::from(why)),
+		}
 	}
 
 	/// Has the payment `i` go on at the next node the wallet it pays is
@@ -420,8 +563,7 @@ impl Online {
 		paying.reply = None;
 		let Some(node) = paying.nodes.get(paying.tried).copied() else {
 			let paying = self.paying.remove(i);
-			let failed = Event::Failed(paying.slate, paying.to, String::from(why));
-			return (Vec::new(), vec![failed]);
+			return (Vec::new(), vec![Self::failed(paying, why)]);
 		};
 		paying.stage = Stage::Looking;
 		(vec![Out::GetAnnounce(node, paying.to)], Vec::new())
@@ -461,14 +603,17 @@ impl Online {
 		(vec![Out::Fetch(from, Object::Announce, *hash)], Vec::new())
 	}
 
-	/// The announcement `bytes`, of the hash `hash`, came of `from`: the
-	/// slate of the payment that it is for is sealed to it, and offered
-	/// to that node.
+	/// The announcement `bytes`, of the hash `hash`, came of `from`: what
+	/// is sent that it is for is sealed to it, and offered to that node.
+	/// Of a name under a name, the announcement is of the holder, with the
+	/// certificate after it, which is to be signed by the key that the
+	/// name stands for (`values`, of the chain): and what is sent is
+	/// sealed for the name's point, which the node passes it on by.
 	pub fn announcement(
 		&mut self,
 		from: SocketAddr,
-		hash: &Digest,
-		bytes: &[u8],
+		(hash, bytes): (&Digest, &[u8]),
+		values: Values,
 		now: u64,
 		chance: &mut impl FnMut() -> Option<[u8; 32]>,
 	) -> (Vec<Out>, Vec<Event>) {
@@ -476,15 +621,19 @@ impl Online {
 		let Some(i) = self.find(from, fetching) else {
 			return (Vec::new(), Vec::new());
 		};
-		let to = self.paying[i].to;
-		let read = Announced::read(bytes, now / 1000).filter(|read| read.id() == to);
-		let sealed = read.and_then(|read| {
+		let (to, named) = (self.paying[i].to, self.paying[i].named);
+		let reached = subname::reached(bytes, now / 1000, values);
+		let reached = reached.filter(|(at, _, cert)| *at == to && cert.is_some() == named);
+		let sealed = reached.and_then(|(_, read, _)| {
 			let reply = mlkem::keygen(&chance64(chance)?);
-			let body = self.paying[i].slate.to_bytes();
-			let sealed = sealed::seal(&read, reply.public_key(), KIND_SLATE, &body, &chance()?)?;
-			Some((reply, sealed))
+			let (kind, body) = match &self.paying[i].what {
+				What::Slate(slate) => (KIND_SLATE, slate.to_bytes()),
+				What::Cert(cert) => (KIND_NAME, cert.clone()),
+			};
+			let sealed = sealed::seal_for(&read, &to, reply.public_key(), kind, &body, &chance()?)?;
+			Some((reply, sealed, read.id()))
 		});
-		let Some((reply, sealed)) = sealed else {
+		let Some((reply, sealed, holder)) = sealed else {
 			let why = "what the node gave was not the wallet's announcement";
 			return self.next(i, now, why);
 		};
@@ -493,6 +642,7 @@ impl Online {
 		self.giving.insert(id, (Arc::new(sealed), now));
 		let paying = &mut self.paying[i];
 		paying.reply = Some(reply);
+		paying.holder = Some(holder);
 		paying.stage = Stage::Offered(id);
 		paying.at = now;
 		(vec![Out::Offer(from, to, id, len)], Vec::new())
@@ -511,10 +661,18 @@ impl Online {
 			return (Vec::new(), Vec::new());
 		};
 		if notice == Notice::Passed {
+			// A certificate is given, and is answered by nothing.
+			if matches!(self.paying[i].what, What::Cert(_)) {
+				let paying = self.paying.remove(i);
+				return (Vec::new(), vec![Event::Given(Self::whom(&paying))]);
+			}
 			let paying = &mut self.paying[i];
 			paying.stage = Stage::Passed(*id);
 			paying.at = now;
-			let passed = Event::Passed(paying.slate, paying.to);
+			let What::Slate(slate) = paying.what.clone() else {
+				return (Vec::new(), Vec::new());
+			};
+			let passed = Event::Passed(slate, Self::whom(paying));
 			return (Vec::new(), vec![passed]);
 		}
 		self.next(i, now, notice.name())
@@ -537,7 +695,8 @@ impl Online {
 			Stage::Offered(sent) | Stage::Passed(sent) => sent == *whom,
 			_ => false,
 		};
-		let ours = *whom == self.id || self.paying.iter().any(answers);
+		let named = self.names.contains_key(whom);
+		let ours = *whom == self.id || named || self.paying.iter().any(answers);
 		ours.then_some(Out::Fetch(from, Object::Sealed, *id))
 	}
 
@@ -555,16 +714,25 @@ impl Online {
 			return (Vec::new(), Vec::new());
 		}
 		let taken = vec![Out::Notice(from, *id, Notice::Taken)];
-		// A slate for this wallet: opened by whichever key it was sealed
-		// to.
-		if sealed::sealed_to(bytes) == Some(self.id) {
+		// For this wallet, or a name it is reached by: opened by whichever
+		// key it was sealed to. A certificate of a name, to this wallet's
+		// own id; or a slate.
+		let to = sealed::sealed_to(bytes);
+		if let Some(to) = to.filter(|to| *to == self.id || self.names.contains_key(to)) {
 			let opened = self
 				.keys
 				.iter()
-				.find_map(|(key, _)| sealed::open(key, &self.id, bytes));
-			let Some(opened) = opened.filter(|opened| opened.kind == KIND_SLATE) else {
+				.find_map(|(key, _)| sealed::open(key, &to, bytes));
+			let Some(opened) = opened else {
 				return (Vec::new(), Vec::new());
 			};
+			if opened.kind == KIND_NAME && to == self.id {
+				self.taken.insert(*id, now);
+				return (taken, vec![Event::Named(opened.body)]);
+			}
+			if opened.kind != KIND_SLATE {
+				return (Vec::new(), Vec::new());
+			}
 			let slate = Slate::from_bytes(&opened.body).filter(|slate| slate.to.is_none());
 			let Some(slate) = slate else {
 				return (Vec::new(), Vec::new());
@@ -584,7 +752,9 @@ impl Online {
 			return (Vec::new(), Vec::new());
 		};
 		let sent = |paying: &Paying| match paying.stage {
-			Stage::Offered(sent) | Stage::Passed(sent) => sent == answers,
+			Stage::Offered(sent) | Stage::Passed(sent) => {
+				sent == answers && matches!(paying.what, What::Slate(_))
+			}
 			_ => false,
 		};
 		let Some(i) = self.paying.iter().position(sent) else {
@@ -594,11 +764,14 @@ impl Online {
 		let Some(reply) = &paying.reply else {
 			return (Vec::new(), Vec::new());
 		};
+		// Of the wallet that it was sent to: the holder of a name.
+		let whom = Self::whom(paying);
 		let opened = sealed::open_answer(reply, &answers, bytes);
-		let opened =
-			opened.filter(|opened| opened.from == Some(paying.to) && opened.kind == KIND_SLATE);
+		let opened = opened.filter(|opened| opened.from == Some(whom) && opened.kind == KIND_SLATE);
 		let answer = opened.and_then(|opened| Slate::from_bytes(&opened.body));
-		let begun = paying.slate;
+		let What::Slate(begun) = paying.what.clone() else {
+			return (Vec::new(), Vec::new());
+		};
 		let same = |slate: &Slate| {
 			let of = (slate.id, slate.amount, slate.fee);
 			of == (begun.id, begun.amount, begun.fee) && slate.to.is_some()
@@ -607,8 +780,8 @@ impl Online {
 			return (Vec::new(), Vec::new());
 		};
 		self.taken.insert(*id, now);
-		let paying = self.paying.remove(i);
-		(taken, vec![Event::Answered(answer, paying.to)])
+		self.paying.remove(i);
+		(taken, vec![Event::Answered(answer, whom)])
 	}
 
 	/// Gives back `answer`, the answer to the slate that came as
@@ -641,10 +814,12 @@ impl Online {
 mod test {
 	use crate::hash::Digest;
 	use crate::mldsa;
+	use crate::name::Name;
 	use crate::online::{Event, KEPT, Online, Out, RENEW, SAY_EVERY, WAIT};
-	use crate::relay::{Act, Notice, Relay};
+	use crate::relay::{Act, Notice, Relay, Values};
 	use crate::sealed;
 	use crate::slate::Slate;
+	use crate::subname;
 	use crate::sync::Object;
 	use std::net::SocketAddr;
 
@@ -682,7 +857,7 @@ mod test {
 		// key now and then, announced by a higher number.
 		let now = 1_000_000;
 		let mut alice = online(1, now);
-		let nodes = [addr(1), addr(2)];
+		let nodes = [(addr(1), alice.id()), (addr(2), alice.id())];
 		let (out, _) = alice.tick(&nodes, now, &mut chance());
 		let hash = sealed::announce_hash(&alice.object(&alice.hash).unwrap());
 		let len = sealed::ANNOUNCE_LEN as u32;
@@ -697,7 +872,7 @@ mod test {
 				.is_empty()
 		);
 		assert_eq!(alice.state(addr(1), &alice.id(), now), None);
-		assert_eq!(alice.points()[&addr(1)].held, now);
+		assert_eq!(alice.point(&addr(1), &alice.id()).unwrap().held, now);
 		assert_eq!(
 			alice.tick(&nodes, now + SAY_EVERY, &mut chance()).0.len(),
 			2
@@ -733,6 +908,23 @@ mod test {
 		out: Vec<(SocketAddr, Out)>,
 		now: u64,
 	) -> Vec<(usize, Event)> {
+		carry_named(relay, at, wallets, out, &none, now)
+	}
+
+	/// No name stands for anything.
+	fn none(_: &Name) -> Option<Digest> {
+		None
+	}
+
+	/// The same, where names stand for what `values` says.
+	fn carry_named(
+		relay: &mut Relay,
+		at: SocketAddr,
+		wallets: &mut [(&mut Online, SocketAddr)],
+		out: Vec<(SocketAddr, Out)>,
+		values: Values,
+		now: u64,
+	) -> Vec<(usize, Event)> {
 		let mut events = Vec::new();
 		let mut queue: Vec<(SocketAddr, Out)> = out;
 		while let Some((from, out)) = queue.pop() {
@@ -749,7 +941,8 @@ mod test {
 					}
 					if let Some(Act::Fetch(of, _, hash)) = act {
 						let bytes = wallets[who(of, wallets).unwrap()].0.object(&hash).unwrap();
-						assert!(relay.announced(of, &hash, bytes.to_vec(), now));
+						// (Held, or not: what is held is looked at after.)
+						relay.announced(of, &hash, bytes.to_vec(), values, now);
 					}
 				}
 				Out::GetAnnounce(_, id) => {
@@ -765,7 +958,7 @@ mod test {
 					let (out, evs) =
 						wallets[w]
 							.0
-							.announcement(at, &hash, &bytes, now, &mut chance());
+							.announcement(at, (&hash, &bytes), values, now, &mut chance());
 					queue.extend(out.into_iter().map(|out| (from, out)));
 					events.extend(evs.into_iter().map(|event| (w, event)));
 				}
@@ -848,13 +1041,15 @@ mod test {
 		let (mut alice, mut bob) = (online(1, now), online(2, now));
 		let (relay_at, alice_at, bob_at) = (addr(9), addr(1), addr(2));
 		let mut relay = Relay::new(10);
-		let (out, _) = bob.tick(&[relay_at], now, &mut chance());
+		let (out, _) = bob.tick(&[(relay_at, bob.id())], now, &mut chance());
 		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
 		let mut wallets = [(&mut alice, alice_at), (&mut bob, bob_at)];
 		carry(&mut relay, relay_at, &mut wallets, out, now);
 		assert_eq!(relay.sessions(), 1);
 		let bob_id = wallets[1].0.id();
-		let paid = wallets[0].0.pay(bob_id, slate(50), vec![relay_at], now);
+		let paid = wallets[0]
+			.0
+			.pay((bob_id, false), slate(50), vec![relay_at], now);
 		assert_eq!(paid, Ok(()));
 		// (Asked for when it is next time.)
 		let (first, _) = wallets[0].0.tick(&[], now, &mut chance());
@@ -895,6 +1090,101 @@ mod test {
 	}
 
 	#[test]
+	fn online_named() {
+		// Carol, whose address `@shop` stands for, gives `pay@shop` to Bob:
+		// the certificate goes to him as a slate does, and he is reached by
+		// it at the relay, which holds his announcement with it as the
+		// name's. Alice pays `pay@shop`: the slate goes to Bob, sealed for
+		// the name, and his answer comes back to her, of Bob.
+		let now = 1_000_000;
+		let (mut alice, mut bob, mut carol) = (online(1, now), online(2, now), online(3, now));
+		let (relay_at, alice_at, bob_at, carol_at) = (addr(9), addr(1), addr(2), addr(3));
+		let (bob_id, carol_id) = (bob.id(), carol.id());
+		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		let values = |name: &Name| (*name == shop).then_some(carol_id);
+		let point = subname::point(&label, &shop);
+		let expires = now / 1000 + subname::HOLDS;
+		let cert = subname::certify(carol.identity(), (&label, &shop), &bob_id, (1, expires));
+		let mut relay = Relay::new(10);
+		let (out, _) = bob.tick(&[(relay_at, bob_id)], now, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+		let mut wallets = [
+			(&mut alice, alice_at),
+			(&mut bob, bob_at),
+			(&mut carol, carol_at),
+		];
+		carry_named(&mut relay, relay_at, &mut wallets, out, &values, now);
+		// The certificate, given: Bob has it, and Carol is told.
+		let given = wallets[2].0.give(bob_id, cert.clone(), vec![relay_at], now);
+		assert_eq!(given, Ok(()));
+		let (first, _) = wallets[2].0.tick(&[], now, &mut chance());
+		let first = first.into_iter().map(|out| (carol_at, out)).collect();
+		let events = carry_named(&mut relay, relay_at, &mut wallets, first, &values, now);
+		assert!(
+			events.contains(&(1, Event::Named(cert.clone()))),
+			"{:?}",
+			events
+		);
+		assert!(events.contains(&(2, Event::Given(bob_id))), "{:?}", events);
+		assert_eq!(wallets[2].0.paying(), 0);
+		// Bob is reached by it: the relay holds his announcement for the
+		// name, with the certificate after it.
+		wallets[1].0.hold(point, cert.clone());
+		assert_eq!(wallets[1].0.names().collect::<Vec<_>>(), [&point]);
+		let nodes = [(relay_at, bob_id), (relay_at, point)];
+		let (out, _) = wallets[1].0.tick(&nodes, now, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+		carry_named(&mut relay, relay_at, &mut wallets, out, &values, now);
+		let session = relay.session(&point).expect("held for the name");
+		assert_eq!(&session.announce[sealed::ANNOUNCE_LEN..], &cert[..]);
+		// Alice pays the name.
+		let paid = wallets[0]
+			.0
+			.pay((point, true), slate(50), vec![relay_at], now);
+		assert_eq!(paid, Ok(()));
+		let (first, _) = wallets[0].0.tick(&[], now, &mut chance());
+		let first = first.into_iter().map(|out| (alice_at, out)).collect();
+		let events = carry_named(&mut relay, relay_at, &mut wallets, first, &values, now);
+		let asked = events.iter().find_map(|(w, event)| match event {
+			Event::Asked(asked) if *w == 1 => Some(asked.clone()),
+			_ => None,
+		});
+		let asked = asked.expect("Bob is asked, by the name");
+		assert!(events.contains(&(0, Event::Passed(slate(50), bob_id))));
+		let answered = Slate {
+			to: Some([7; 32]),
+			..slate(50)
+		};
+		let out = wallets[1]
+			.0
+			.answer(&asked, &answered, now, &mut chance())
+			.unwrap();
+		let events = carry_named(
+			&mut relay,
+			relay_at,
+			&mut wallets,
+			vec![(bob_at, out)],
+			&values,
+			now,
+		);
+		assert!(
+			events.contains(&(0, Event::Answered(answered, bob_id))),
+			"{:?}",
+			events
+		);
+		// A relay that finds that the name stands for nobody holds nothing
+		// for it; nor for a certificate that Bob signed himself.
+		let mut other = Relay::new(10);
+		let (out, _) = wallets[1].0.tick(&nodes, now + SAY_EVERY, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+		carry_named(&mut other, relay_at, &mut wallets, out, &none, now);
+		assert!(other.session(&point).is_none() && other.session(&bob_id).is_some());
+		// Let go, it is reached by it no more.
+		wallets[1].0.let_go(&point);
+		assert_eq!(wallets[1].0.names().count(), 0);
+	}
+
+	#[test]
 	fn online_unreached() {
 		// A wallet that is reached at none of the nodes: each is tried,
 		// and the payment given up.
@@ -902,7 +1192,10 @@ mod test {
 		let mut alice = online(1, now);
 		let (one, two) = (addr(8), addr(9));
 		let nobody = [5; 32];
-		assert_eq!(alice.pay(nobody, slate(5), vec![one, two], now), Ok(()));
+		assert_eq!(
+			alice.pay((nobody, false), slate(5), vec![one, two], now),
+			Ok(())
+		);
 		let (out, _) = alice.tick(&[], now, &mut chance());
 		assert_eq!(out, [Out::GetAnnounce(one, nobody)]);
 		// Of another node than was asked, nothing.
@@ -921,23 +1214,31 @@ mod test {
 		);
 		assert_eq!(alice.paying(), 0);
 		// And one whose step does not come in time, likewise.
-		alice.pay(nobody, slate(6), vec![one], now).unwrap();
+		alice
+			.pay((nobody, false), slate(6), vec![one], now)
+			.unwrap();
 		alice.tick(&[], now, &mut chance());
 		assert!(alice.tick(&[], now + WAIT - 1, &mut chance()).1.is_empty());
 		let (_, events) = alice.tick(&[], now + WAIT, &mut chance());
 		assert!(matches!(&events[..], [Event::Failed(..)]));
 		// And with no node at all, it is not begun.
-		assert!(alice.pay(nobody, slate(7), Vec::new(), now).is_err());
+		assert!(
+			alice
+				.pay((nobody, false), slate(7), Vec::new(), now)
+				.is_err()
+		);
 		// One passed on waits for its answer longer, and is then given
 		// up.
 		let (relay_at, mut bob) = (addr(9), online(2, now));
 		let bob_id = bob.id();
-		alice.pay(bob_id, slate(8), vec![relay_at], now).unwrap();
+		alice
+			.pay((bob_id, false), slate(8), vec![relay_at], now)
+			.unwrap();
 		alice.tick(&[], now, &mut chance());
 		let bobs = bob.object(&bob.hash).unwrap();
 		let hash = sealed::announce_hash(&bobs);
 		alice.announced_is(relay_at, &bob_id, &hash, now);
-		let (out, _) = alice.announcement(relay_at, &hash, &bobs, now, &mut chance());
+		let (out, _) = alice.announcement(relay_at, (&hash, &bobs), &none, now, &mut chance());
 		let [Out::Offer(_, _, id, _)] = out[..] else {
 			panic!("{:?}", out)
 		};
@@ -957,21 +1258,26 @@ mod test {
 		let (mut alice, mut bob, mut carol) = (online(1, now), online(2, now), online(3, now));
 		let relay_at = addr(9);
 		let bob_id = bob.id();
-		alice.pay(bob_id, slate(5), vec![relay_at], now).unwrap();
+		alice
+			.pay((bob_id, false), slate(5), vec![relay_at], now)
+			.unwrap();
 		alice.tick(&[], now, &mut chance());
 		let carols = carol.object(&carol.hash).unwrap();
 		let hash = sealed::announce_hash(&carols);
 		alice.announced_is(relay_at, &bob_id, &hash, now);
-		let (out, events) = alice.announcement(relay_at, &hash, &carols, now, &mut chance());
+		let (out, events) =
+			alice.announcement(relay_at, (&hash, &carols), &none, now, &mut chance());
 		assert!(out.is_empty());
 		assert!(matches!(&events[..], [Event::Failed(..)]));
 		// Sealed to Bob: Carol answers in his place, and is not taken.
-		alice.pay(bob_id, slate(5), vec![relay_at], now).unwrap();
+		alice
+			.pay((bob_id, false), slate(5), vec![relay_at], now)
+			.unwrap();
 		alice.tick(&[], now, &mut chance());
 		let bobs = bob.object(&bob.hash).unwrap();
 		let hash = sealed::announce_hash(&bobs);
 		alice.announced_is(relay_at, &bob_id, &hash, now);
-		let (out, _) = alice.announcement(relay_at, &hash, &bobs, now, &mut chance());
+		let (out, _) = alice.announcement(relay_at, (&hash, &bobs), &none, now, &mut chance());
 		let [Out::Offer(_, _, id, _)] = out[..] else {
 			panic!("{:?}", out)
 		};

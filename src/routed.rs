@@ -39,8 +39,9 @@ use crate::blake3;
 use crate::hash::Digest;
 use crate::mldsa;
 use crate::online::{self, Event, Online};
-use crate::relay::{Act, Notice, Relay};
-use crate::sealed::{self, Announced};
+use crate::relay::{Act, Notice, Relay, Values};
+use crate::sealed;
+use crate::subname;
 use crate::sync::Object;
 use crate::way::{self, Came, Limits, Purpose, Relayed, Step, Way};
 use std::collections::{HashMap, HashSet};
@@ -77,6 +78,9 @@ const WAITS: u64 = 30_000;
 
 /// A relay of the consensus file in force: its id, and where it is.
 pub type Listed = (Digest, SocketAddr);
+
+/// Which relay of onion mode, if any, is at an address.
+pub type Onion<'a> = &'a dyn Fn(&SocketAddr) -> Option<Listed>;
 
 /// How a step goes to the neighbour that it is for: whole, in a datagram
 /// of its own (STEP); or told of, by its hash and length, to be asked for
@@ -620,7 +624,7 @@ impl Routed {
 		&mut self,
 		online: &mut Online,
 		outs: Vec<online::Out>,
-		onion: &dyn Fn(&SocketAddr) -> Option<Listed>,
+		(onion, values): (Onion, Values),
 		ctx: &mut Ctx,
 		now: u64,
 	) -> (Vec<online::Out>, Vec<Moved>, Vec<Event>) {
@@ -643,10 +647,10 @@ impl Routed {
 					let Some(bind) = self.bind(&to) else {
 						continue;
 					};
-					let held = online.points().get(&to).is_some_and(|at| at.held == seq);
+					let held = online.point(&to, &id).is_some_and(|at| at.held == seq);
 					let said = match held {
 						true => made(way::STILL, &[&id, &seq.to_le_bytes()]),
-						false => made(way::HERE, &[&online.bound(bind)]),
+						false => made(way::HERE, &[&online.bound_for(bind, &id)]),
 					};
 					moved.extend(self.say(Purpose::Session, point, said, now));
 				}
@@ -681,7 +685,7 @@ impl Routed {
 					};
 					let (outs, more) = match object {
 						Object::Announce => {
-							online.announcement(to, &hash, &bytes, now, &mut ctx.chance)
+							online.announcement(to, (&hash, &bytes), values, now, &mut ctx.chance)
 						}
 						Object::Sealed => online.sealed(to, &hash, &bytes, now),
 						_ => (Vec::new(), Vec::new()),
@@ -702,7 +706,7 @@ impl Routed {
 		&mut self,
 		online: &mut Online,
 		(purpose, point, said): (Purpose, SocketAddr, &[u8]),
-		onion: &dyn Fn(&SocketAddr) -> Option<Listed>,
+		(onion, values): (Onion, Values),
 		ctx: &mut Ctx,
 		now: u64,
 	) -> (Vec<online::Out>, Vec<Moved>, Vec<Event>) {
@@ -735,13 +739,15 @@ impl Routed {
 					Vec::new(),
 				)
 			}
+			// (What is announced for a wallet, or for a name under a name
+			// with the certificate after it.)
 			(Purpose::Send, way::ANNOUNCED) => {
-				let Some(read) = Announced::read(rest, now / 1000) else {
+				let Some((at, _, _)) = subname::reached(rest, now / 1000, values) else {
 					return (Vec::new(), Vec::new(), Vec::new());
 				};
 				let hash = sealed::announce_hash(rest);
 				self.stash.insert(hash, rest.to_vec());
-				online.announced_is(point, &read.id(), &hash, now)
+				online.announced_is(point, &at, &hash, now)
 			}
 			(Purpose::Send, way::ABSENT) => match rest.try_into() {
 				Ok(id) => online.announced_is(point, &id, &[0; 32], now),
@@ -778,7 +784,7 @@ impl Routed {
 			}
 			_ => (Vec::new(), Vec::new()),
 		};
-		let (direct, moved, more) = self.wallet(online, outs, onion, ctx, now);
+		let (direct, moved, more) = self.wallet(online, outs, (onion, values), ctx, now);
 		(direct, moved, events.into_iter().chain(more).collect())
 	}
 
@@ -790,6 +796,7 @@ impl Routed {
 		relay: &mut Relay,
 		way: (SocketAddr, u64),
 		said: &[u8],
+		values: Values,
 		now: u64,
 	) -> (Vec<Moved>, Vec<Act>) {
 		let Some((&code, rest)) = said.split_first() else {
@@ -802,7 +809,7 @@ impl Routed {
 				let bind = self.relayed.bind_of(&way);
 				acts.extend(
 					relay
-						.here(way, bind, rest, now)
+						.here(way, bind, rest, values, now)
 						.map(|back| Act::Say(way, back)),
 				);
 			}
@@ -847,15 +854,23 @@ impl Routed {
 
 #[cfg(test)]
 mod test {
+	use crate::hash::Digest;
 	use crate::mldsa;
+	use crate::name::Name;
 	use crate::online::{Event, Online};
 	use crate::relay::{Act, Relay};
 	use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 	use crate::sealed::id_of;
 	use crate::slate::Slate;
+	use crate::subname;
 	use crate::way::{self, Purpose, Step};
 	use std::collections::HashMap;
 	use std::net::SocketAddr;
+
+	/// No name stands for anything.
+	fn none(_: &Name) -> Option<Digest> {
+		None
+	}
 
 	/// When the tests begin, in milliseconds.
 	const T: u64 = 1_000_000;
@@ -891,6 +906,8 @@ mod test {
 		/// The steps that went from one node to another: to see what each
 		/// was given.
 		given: Vec<(SocketAddr, SocketAddr, Step)>,
+		/// What names stand for, on the chain of the tests.
+		named: Vec<(Name, Digest)>,
 	}
 
 	impl Net {
@@ -921,6 +938,7 @@ mod test {
 				relays,
 				events: Vec::new(),
 				given: Vec::new(),
+				named: Vec::new(),
 			}
 		}
 
@@ -930,6 +948,13 @@ mod test {
 			let mut queue: Vec<(SocketAddr, Moved)> =
 				moved.into_iter().map(|moved| (here, moved)).collect();
 			let relays = self.relays.clone();
+			let named = self.named.clone();
+			let values = |name: &Name| {
+				named
+					.iter()
+					.find(|(of, _)| of == name)
+					.map(|(_, value)| *value)
+			};
 			let mut chance = chance();
 			while let Some((here, moved)) = queue.pop() {
 				let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
@@ -993,9 +1018,13 @@ mod test {
 					}
 					Moved::Point(way, said) => {
 						let node = self.nodes.get_mut(&here).unwrap();
-						let (more, acts) =
-							node.routed
-								.at_point(node.relay.as_mut().unwrap(), way, &said, now);
+						let (more, acts) = node.routed.at_point(
+							node.relay.as_mut().unwrap(),
+							way,
+							&said,
+							&values,
+							now,
+						);
 						assert!(acts.is_empty(), "{:?}", acts);
 						queue.extend(more.into_iter().map(|moved| (here, moved)));
 					}
@@ -1009,7 +1038,7 @@ mod test {
 						let (direct, more, events) = node.routed.from_point(
 							&mut node.online,
 							(purpose, point, &said),
-							&onion,
+							(&onion, &values),
 							&mut ctx,
 							now,
 						);
@@ -1026,6 +1055,13 @@ mod test {
 		/// its wallet reached at `points`.
 		fn tick(&mut self, here: SocketAddr, points: &[Listed], now: u64) {
 			let relays = self.relays.clone();
+			let named = self.named.clone();
+			let values = |name: &Name| {
+				named
+					.iter()
+					.find(|(of, _)| of == name)
+					.map(|(_, value)| *value)
+			};
 			let peers: Vec<SocketAddr> = relays
 				.iter()
 				.map(|relay| relay.1)
@@ -1048,11 +1084,17 @@ mod test {
 				chance: &mut random,
 			};
 			let mut moved = node.routed.keep(&plan, &mut ctx, now);
-			let nodes: Vec<SocketAddr> = points.iter().map(|point| point.1).collect();
+			let ids: Vec<Digest> = [node.online.id()]
+				.into_iter()
+				.chain(node.online.names().copied())
+				.collect();
+			let nodes: Vec<_> = (points.iter())
+				.flat_map(|point| ids.iter().map(|id| (point.1, *id)))
+				.collect();
 			let (outs, events) = node.online.tick(&nodes, now, &mut chance());
 			let (direct, more, more_events) =
 				node.routed
-					.wallet(&mut node.online, outs, &onion, &mut ctx, now);
+					.wallet(&mut node.online, outs, (&onion, &values), &mut ctx, now);
 			assert!(direct.is_empty());
 			moved.extend(more);
 			self.events.extend(
@@ -1118,7 +1160,7 @@ mod test {
 		let mut relay = Relay::new(10);
 		let way = (at(2), 7);
 		let given = [&[way::PUBLISH][..], b"a transaction"].concat();
-		let (moved, acts) = routed.at_point(&mut relay, way, &given, T);
+		let (moved, acts) = routed.at_point(&mut relay, way, &given, &none, T);
 		assert!(moved.is_empty());
 		assert_eq!(acts, [Act::Publish(way, b"a transaction".to_vec())]);
 		let key = mldsa::keygen(&[3; 32]);
@@ -1133,15 +1175,15 @@ mod test {
 		let onion = |_: &SocketAddr| None;
 		let said = [&[way::PUBLISHED][..], &[5; 32], &[0]].concat();
 		let point = (Purpose::Send, at(1), &said[..]);
-		let (_, _, events) = routed.from_point(&mut online, point, &onion, &mut ctx, T);
+		let (_, _, events) = routed.from_point(&mut online, point, (&onion, &none), &mut ctx, T);
 		assert_eq!(events, [Event::Published([5; 32], true)]);
 		let said = [&[way::PUBLISHED][..], &[5; 32], &[1]].concat();
 		let point = (Purpose::Send, at(1), &said[..]);
-		let (_, _, events) = routed.from_point(&mut online, point, &onion, &mut ctx, T);
+		let (_, _, events) = routed.from_point(&mut online, point, (&onion, &none), &mut ctx, T);
 		assert_eq!(events, [Event::Published([5; 32], false)]);
 		// Not from a way that the wallet sends by: nothing.
 		let point = (Purpose::Session, at(1), &said[..]);
-		let (_, _, events) = routed.from_point(&mut online, point, &onion, &mut ctx, T);
+		let (_, _, events) = routed.from_point(&mut online, point, (&onion, &none), &mut ctx, T);
 		assert!(events.is_empty());
 	}
 
@@ -1172,7 +1214,7 @@ mod test {
 		let session = relay.session(&id).expect("held at the end of the way");
 		assert!(matches!(session.at, crate::relay::Where::Way(..)));
 		assert_eq!(
-			net.nodes[&wallet].online.points()[&point.1].held,
+			net.nodes[&wallet].online.point(&point.1, &id).unwrap().held,
 			net.nodes[&wallet].online.seq()
 		);
 		// The way is of three relays: the first, a peer; the last, the
@@ -1224,7 +1266,7 @@ mod test {
 			.get_mut(&payer)
 			.unwrap()
 			.online
-			.pay(to, slate, vec![point.1], T + 3000)
+			.pay((to, false), slate, vec![point.1], T + 3000)
 			.unwrap();
 		// (The way that it sends by is opened at the next look, and what
 		// waits is said along it once it is open.)
@@ -1261,9 +1303,13 @@ mod test {
 			listed: &listed,
 			chance: &mut chance,
 		};
-		let (direct, moved, _) =
-			node.routed
-				.wallet(&mut node.online, vec![out], &onion, &mut ctx, T + 4000);
+		let (direct, moved, _) = node.routed.wallet(
+			&mut node.online,
+			vec![out],
+			(&onion, &none),
+			&mut ctx,
+			T + 4000,
+		);
 		assert!(direct.is_empty());
 		net.run(paid, moved, T + 4000);
 		let answered = net.events.iter().find_map(|(at_, event)| match event {
@@ -1285,6 +1331,56 @@ mod test {
 				.any(|given| given.0 == payer && given.1 == paid)
 		);
 		assert!(!first_of_paid.is_empty());
+	}
+
+	#[test]
+	fn routed_named() {
+		// A wallet reached by a name under a name, by ways: it says that it
+		// is there for the name along its way to the relay, with the
+		// certificate after its announcement; and a wallet that pays the
+		// name asks for it there, and has the slate to it down its way,
+		// sealed for the name, and its answer back.
+		let mut net = Net::new();
+		let (payer, paid) = (at(10), at(20));
+		let point = net.relays[2];
+		let owner = mldsa::keygen(&[30; 32]);
+		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		net.named.push((shop, id_of(owner.public_key())));
+		let to = net.nodes[&paid].online.id();
+		let named = subname::point(&label, &shop);
+		let expires = T / 1000 + subname::HOLDS;
+		let cert = subname::certify(&owner, (&label, &shop), &to, (1, expires));
+		net.nodes.get_mut(&paid).unwrap().online.hold(named, cert);
+		net.tick(paid, &[point], T + 1000);
+		net.tick(paid, &[point], T + 2000);
+		let relay = net.nodes[&point.1].relay.as_ref().unwrap();
+		let session = relay.session(&named).expect("held for the name");
+		assert!(matches!(session.at, crate::relay::Where::Way(..)));
+		assert!(relay.session(&to).is_some());
+		let slate = Slate {
+			id: [8; 16],
+			amount: 5,
+			fee: 1,
+			to: None,
+			memo: [0; crate::payment::MEMO],
+		};
+		net.nodes
+			.get_mut(&payer)
+			.unwrap()
+			.online
+			.pay((named, true), slate, vec![point.1], T + 3000)
+			.unwrap();
+		net.tick(payer, &[], T + 3000);
+		net.tick(payer, &[], T + 3100);
+		let asked = net.events.iter().find_map(|(at_, event)| match event {
+			Event::Asked(asked) if *at_ == paid => Some(asked.clone()),
+			_ => None,
+		});
+		let asked = asked.expect("the slate came to the wallet of the name");
+		assert_eq!(asked.slate, slate);
+		let passed = (net.events.iter())
+			.any(|(at_, event)| *at_ == payer && *event == Event::Passed(slate, to));
+		assert!(passed, "{:?}", net.events);
 	}
 
 	#[test]
