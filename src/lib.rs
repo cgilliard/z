@@ -76,6 +76,7 @@ pub mod switch;
 pub mod sync;
 pub mod table;
 pub mod target;
+pub mod terminal;
 pub mod terms;
 #[cfg(test)]
 pub(crate) mod testing;

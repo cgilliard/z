@@ -13,6 +13,11 @@
 //! - [`strip_prefix`], which takes the first character off an argument
 //!   of the command line;
 //! - [`cores`], how many cores the machine has.
+//!
+//! And [`terminal`]: the terminal's settings, changed so that keys come
+//! one at a time while a line is typed at the prompt
+//! ([`crate::terminal`]), and how wide it is. On Linux and macOS; on any
+//! other system the prompt reads whole lines, as the system edits them.
 
 use std::io;
 
@@ -216,6 +221,173 @@ mod sys {
 	/// it is not known.
 	pub fn cores() -> Option<usize> {
 		None
+	}
+}
+
+/// The terminal, where the prompt edits the line being typed itself
+/// ([`crate::terminal`]): its settings, and how wide it is.
+///
+/// This is the one place, with the seed on Windows, that the node has
+/// unsafe code in it: there is no way in the standard library to have a
+/// terminal give keys one at a time, and the system is called for it.
+/// What is unsafe is no more than the calls themselves, each with what
+/// makes it sound beside it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(unsafe_code)]
+pub mod terminal {
+	use std::io;
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	/// Whether the line can be edited here.
+	pub const CAN: bool = true;
+
+	unsafe extern "C" {
+		fn tcgetattr(fd: i32, termios: *mut u8) -> i32;
+		fn tcsetattr(fd: i32, when: i32, termios: *const u8) -> i32;
+		fn ioctl(fd: i32, request: core::ffi::c_ulong, ...) -> i32;
+		fn signal(signal: i32, handler: usize) -> usize;
+		fn raise(signal: i32) -> i32;
+		fn atexit(call: extern "C" fn()) -> i32;
+	}
+
+	// Where the settings that matter lie in what the system keeps of a
+	// terminal, which is laid out differently on each: the flags of how
+	// what is typed is treated, and the two numbers that say how much
+	// is waited for before a read returns. (Linux's is the same on
+	// x86-64, arm64 and RISC-V, under glibc and under musl.)
+	#[cfg(target_os = "linux")]
+	mod at {
+		pub const LOCAL: usize = 12;
+		pub const FLAG_BYTES: usize = 4;
+		pub const ICANON: u64 = 0x2;
+		pub const ECHO: u64 = 0x8;
+		pub const VMIN: usize = 17 + 6;
+		pub const VTIME: usize = 17 + 5;
+		pub const WINSZ: core::ffi::c_ulong = 0x5413;
+	}
+	#[cfg(target_os = "macos")]
+	mod at {
+		pub const LOCAL: usize = 24;
+		pub const FLAG_BYTES: usize = 8;
+		pub const ICANON: u64 = 0x100;
+		pub const ECHO: u64 = 0x8;
+		pub const VMIN: usize = 32 + 16;
+		pub const VTIME: usize = 32 + 17;
+		pub const WINSZ: core::ffi::c_ulong = 0x4008_7468;
+	}
+
+	/// Room for the settings, whatever the system's layout of them: more
+	/// than any has, and laid as its widest numbers want.
+	#[repr(C, align(8))]
+	#[derive(Clone, Copy)]
+	struct Settings([u8; 256]);
+
+	/// The settings as they were before the node changed them, to be put
+	/// back whenever it ends, however it ends.
+	static mut WERE: Settings = Settings([0; 256]);
+	static KEPT: AtomicBool = AtomicBool::new(false);
+	static CHANGED: AtomicBool = AtomicBool::new(false);
+
+	/// Puts the terminal back as it was. (Nothing here but what may be
+	/// done when a signal comes.)
+	extern "C" fn put_back() {
+		if CHANGED.swap(false, Ordering::SeqCst) {
+			// SAFETY: the settings were read whole from the system
+			// before `CHANGED` was first set, and are not written to
+			// after.
+			unsafe { tcsetattr(0, 0, (&raw const WERE).cast()) };
+		}
+	}
+
+	/// A signal that ends the node: the terminal is put back, and the
+	/// signal then does what it does.
+	extern "C" fn ended(sig: i32) {
+		put_back();
+		// SAFETY: both may be called when a signal comes; zero is the
+		// system's own handling of it.
+		unsafe {
+			signal(sig, 0);
+			raise(sig);
+		}
+	}
+
+	/// The terminal giving keys one at a time, with nothing shown of
+	/// them, for as long as this is kept.
+	pub struct Raw;
+
+	impl Raw {
+		pub fn enter() -> io::Result<Raw> {
+			let mut now = Settings([0; 256]);
+			// SAFETY: room for more than the system writes.
+			if unsafe { tcgetattr(0, now.0.as_mut_ptr()) } != 0 {
+				return Err(io::Error::last_os_error());
+			}
+			if !KEPT.swap(true, Ordering::SeqCst) {
+				// SAFETY: written once, here, before anything reads it
+				// (`CHANGED` is not yet set); the handlers are the
+				// system's to call.
+				unsafe {
+					WERE = now;
+					atexit(put_back);
+					// (Interrupt, quit, hang-up and terminate.)
+					for sig in [2, 3, 1, 15] {
+						signal(sig, ended as extern "C" fn(i32) as usize);
+					}
+				}
+			}
+			let mut flags = [0u8; 8];
+			let local = at::LOCAL..at::LOCAL + at::FLAG_BYTES;
+			flags[..at::FLAG_BYTES].copy_from_slice(&now.0[local.clone()]);
+			let flags = (u64::from_ne_bytes(flags) & !(at::ECHO | at::ICANON)).to_ne_bytes();
+			now.0[local].copy_from_slice(&flags[..at::FLAG_BYTES]);
+			// (A read returns as soon as there is a byte.)
+			(now.0[at::VMIN], now.0[at::VTIME]) = (1, 0);
+			CHANGED.store(true, Ordering::SeqCst);
+			// SAFETY: the settings the system gave, changed in place.
+			if unsafe { tcsetattr(0, 0, now.0.as_ptr()) } != 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(Raw)
+		}
+	}
+
+	impl Drop for Raw {
+		fn drop(&mut self) {
+			put_back();
+		}
+	}
+
+	/// How wide the terminal is: eighty columns, if it does not say.
+	pub fn columns() -> usize {
+		let mut size = [0u16; 4];
+		// SAFETY: the system writes four numbers of sixteen bits.
+		let said = unsafe { ioctl(1, at::WINSZ, size.as_mut_ptr()) };
+		if said == 0 && size[1] > 0 {
+			size[1] as usize
+		} else {
+			80
+		}
+	}
+}
+
+/// The same, on a system where the line is not edited here: the
+/// terminal is left as it is.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub mod terminal {
+	use std::io;
+
+	pub const CAN: bool = false;
+
+	pub struct Raw;
+
+	impl Raw {
+		pub fn enter() -> io::Result<Raw> {
+			Ok(Raw)
+		}
+	}
+
+	pub fn columns() -> usize {
+		80
 	}
 }
 

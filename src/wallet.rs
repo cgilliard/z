@@ -145,9 +145,15 @@ const _: () = assert!(TRAIL >= UNDO);
 
 /// What the wallet's file begins with: that it is one, and of which
 /// form. The forms before this one are still read: the first had
-/// nothing of slates or of names, and the second nothing of names.
-const MAGIC: &[u8; 8] = b"tabwall\x03";
-const MAGIC_BEFORE: [&[u8; 8]; 2] = [b"tabwall\x01", b"tabwall\x02"];
+/// nothing of slates or of names, the second nothing of names, and
+/// the third nothing of what was answered or is being sent.
+const MAGIC: &[u8; 8] = b"tabwall\x04";
+const MAGIC_BEFORE: [&[u8; 8]; 3] = [b"tabwall\x01", b"tabwall\x02", b"tabwall\x03"];
+
+/// For how many blocks a slate that the wallet answered is counted as
+/// to be paid to it, if no block pays it: as long as a block can be
+/// taken back.
+pub const ANSWERED_FOR: u32 = UNDO as u32;
 
 /// What the salt of a commitment to a name is made from, with the
 /// seed, the name and the number of the key that is to own it.
@@ -334,11 +340,30 @@ pub enum Unable {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Balance {
 	/// What can be spent now, and in how many outputs.
-	pub unspent: u64,
+	pub spendable: u64,
 	pub outputs: usize,
-	/// What is spent by transactions of the wallet's that are in no
-	/// block yet.
-	pub sent: u64,
+	/// What the wallet's own transactions that are in no block yet pay
+	/// back to it: their change, coming.
+	pub pending: u64,
+	/// What is to be paid to the wallet by the slates it answered, which
+	/// no block has paid yet. Whoever began a slate may never finish
+	/// it, so it is not counted as coming: only as told of.
+	pub unverified: u64,
+	/// What the wallet's transactions that are in no block yet spend:
+	/// about to leave.
+	pub locked: u64,
+}
+
+/// What a block settled of the wallet's, to be told of
+/// ([`Wallet::take_settled`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+	/// A slate that the wallet answered was paid, so much, by the block
+	/// of this height.
+	Received(u64, u32),
+	/// A transaction of the wallet's, of this id, which paid so much to
+	/// others, is in the block of this height.
+	Sent(Digest, u64, u32),
 }
 
 /// The wallet.
@@ -361,6 +386,16 @@ pub struct Wallet {
 	begun: BTreeMap<[u8; 16], (u64, u64)>,
 	/// The names that the wallet has to do with.
 	names: BTreeMap<Name, Named>,
+	/// The slates that the wallet answered, which no block has paid
+	/// yet: by the key that each is to be paid to, with its amount and
+	/// the height that the wallet had come to when it answered.
+	answered: BTreeMap<u32, (u64, u32)>,
+	/// The wallet's transactions that are in no block yet, by their
+	/// ids: what each pays to others, and what it pays back.
+	sending: BTreeMap<Digest, (u64, u64)>,
+	/// What blocks settled of the wallet's that is not yet told of.
+	/// (Not kept in the file.)
+	settled: Vec<Settled>,
 	/// Where it is kept: nowhere, for a wallet that is all in mind.
 	path: Option<PathBuf>,
 }
@@ -384,6 +419,9 @@ impl Wallet {
 			height: 0,
 			begun: BTreeMap::new(),
 			names: BTreeMap::new(),
+			answered: BTreeMap::new(),
+			sending: BTreeMap::new(),
+			settled: Vec::new(),
 			path: None,
 		};
 		wallet.current();
@@ -460,14 +498,26 @@ impl Wallet {
 		for owned in self.outputs.values() {
 			match owned.state {
 				State::Unspent => {
-					balance.unspent += owned.amount;
+					balance.spendable += owned.amount;
 					balance.outputs += 1;
 				}
-				State::Sent(_) => balance.sent += owned.amount,
+				State::Sent(_) => balance.locked += owned.amount,
 				State::Spent(_) => {}
 			}
 		}
+		for (_, back) in self.sending.values() {
+			balance.pending += back;
+		}
+		for (amount, _) in self.answered.values() {
+			balance.unverified += amount;
+		}
 		balance
+	}
+
+	/// What blocks settled of the wallet's since this was last asked:
+	/// slates that it answered, paid, and its transactions, in blocks.
+	pub fn take_settled(&mut self) -> Vec<Settled> {
+		std::mem::take(&mut self.settled)
 	}
 
 	/// The blocks that the wallet has gone through and remembers,
@@ -505,6 +555,13 @@ impl Wallet {
 	fn take(&mut self, height: u32, id: Digest, body: &Body, next: u64) {
 		for spent in &body.spent {
 			if let Some(owned) = self.outputs.get_mut(spent) {
+				// A transaction of the wallet's that it was sending is
+				// in this block.
+				if let State::Sent(sent) = owned.state
+					&& let Some((paid, _)) = self.sending.remove(&sent)
+				{
+					self.settled.push(Settled::Sent(sent, paid, height));
+				}
 				owned.state = State::Spent(height);
 			}
 		}
@@ -526,6 +583,10 @@ impl Wallet {
 				};
 				self.outputs.insert(position, owned);
 				self.keys[*key as usize].paid = true;
+				// A slate that it answered, paid.
+				if self.answered.remove(key).is_some() {
+					self.settled.push(Settled::Received(output.amount, height));
+				}
 			}
 		}
 		for (_, record) in &body.named {
@@ -671,7 +732,8 @@ impl Wallet {
 	/// which is then to be kept ([`Wallet::save`]).
 	pub fn follow(&mut self, chain: &impl Followed, pooled: &dyn Fn(&Digest) -> bool) -> bool {
 		let kept = |wallet: &Self| (wallet.at(), wallet.outputs.clone(), wallet.keys.clone());
-		let before = (kept(self), self.names.clone());
+		let more = |wallet: &Self| (wallet.answered.clone(), wallet.sending.clone());
+		let before = (kept(self), self.names.clone(), more(self));
 		if self.trail.is_empty() {
 			self.trail = VecDeque::from([chain.best()]);
 			self.height = chain.height();
@@ -707,8 +769,25 @@ impl Wallet {
 				owned.state = State::Unspent;
 			}
 		}
+		self.forget_settled();
 		self.current();
-		before != (kept(self), self.names.clone())
+		before != (kept(self), self.names.clone(), more(self))
+	}
+
+	/// Lets go of what is no longer coming: the transactions that the
+	/// wallet was sending of which no output is sent any longer, and
+	/// the slates that it answered too long ago to be paid.
+	fn forget_settled(&mut self) {
+		let outputs = &self.outputs;
+		let sent = |id: &Digest| {
+			outputs
+				.values()
+				.any(|owned| owned.state == State::Sent(*id))
+		};
+		self.sending.retain(|id, _| sent(id));
+		let height = self.height;
+		self.answered
+			.retain(|_, (_, at)| height.saturating_sub(*at) < ANSWERED_FOR);
 	}
 
 	/// What can be spent now: all that is unspent of the keys that
@@ -762,8 +841,11 @@ impl Wallet {
 		}
 		let current = self.current() as usize;
 		self.keys[current].paid = true;
+		let answered = (slate.amount, self.height);
+		self.answered.insert(current as u32, answered);
 		if self.save().is_err() {
 			self.keys[current].paid = false;
+			self.answered.remove(&(current as u32));
 			return Err(Unable::Unkept);
 		}
 		Ok(Slate {
@@ -930,8 +1012,12 @@ impl Wallet {
 				.expect("an output that was chosen");
 			owned.state = State::Sent(id);
 		}
+		// What it pays others, and what back.
+		let paid = needed - fee;
+		self.sending.insert(id, (paid, change));
 		if self.save().is_err() {
 			(self.keys, self.outputs) = was;
+			self.sending.remove(&id);
 			return Err(Unable::Unkept);
 		}
 		let signatures: HashMap<u32, _> = leaves
@@ -1241,12 +1327,15 @@ impl Wallet {
 				owned.state = State::Unspent;
 			}
 		}
+		self.sending.remove(id);
 	}
 
 	/// The wallet as it is kept: what the file begins with; the seed;
 	/// each key; the blocks that it has gone through; each output;
-	/// each payment by slate that is begun; each name; and the hash
-	/// of all of that. Numbers are the lowest byte first.
+	/// each payment by slate that is begun; each name; each slate that
+	/// it answered and no block has paid; each of its transactions in
+	/// no block yet; and the hash of all of that. Numbers are the
+	/// lowest byte first.
 	fn to_bytes(&self) -> Vec<u8> {
 		let mut bytes = MAGIC.to_vec();
 		bytes.extend(self.seed);
@@ -1296,6 +1385,18 @@ impl Wallet {
 			bytes.extend(position.to_le_bytes());
 			bytes.extend(made.to_le_bytes());
 		}
+		bytes.extend((self.answered.len() as u32).to_le_bytes());
+		for (key, (amount, at)) in &self.answered {
+			bytes.extend(key.to_le_bytes());
+			bytes.extend(amount.to_le_bytes());
+			bytes.extend(at.to_le_bytes());
+		}
+		bytes.extend((self.sending.len() as u32).to_le_bytes());
+		for (id, (paid, back)) in &self.sending {
+			bytes.extend(id);
+			bytes.extend(paid.to_le_bytes());
+			bytes.extend(back.to_le_bytes());
+		}
 		let hash = blake3::hash(&bytes);
 		bytes.extend(hash);
 		bytes
@@ -1308,8 +1409,9 @@ impl Wallet {
 		if blake3::hash(bytes)[..] != *hash {
 			return None;
 		}
-		// Which form it is of: the first, the second, or this one.
-		let forms = [MAGIC_BEFORE[0], MAGIC_BEFORE[1], MAGIC];
+		// Which form it is of: the first, the second, the third, or
+		// this one.
+		let forms = [MAGIC_BEFORE[0], MAGIC_BEFORE[1], MAGIC_BEFORE[2], MAGIC];
 		let form = forms
 			.iter()
 			.position(|magic| bytes.starts_with(&magic[..]))?;
@@ -1329,6 +1431,9 @@ impl Wallet {
 			height: 0,
 			begun: BTreeMap::new(),
 			names: BTreeMap::new(),
+			answered: BTreeMap::new(),
+			sending: BTreeMap::new(),
+			settled: Vec::new(),
 			path: None,
 		};
 		for number in 0..u32::from_le_bytes(take(&mut left)?) {
@@ -1417,6 +1522,30 @@ impl Wallet {
 			};
 			wallet.names.insert(name, named);
 		}
+		// And one of the third, here.
+		let (answered, sending) = match form {
+			0..=2 => (0, 0),
+			_ => (u32::from_le_bytes(take(&mut left)?), 0),
+		};
+		for _ in 0..answered {
+			let key = u32::from_le_bytes(take(&mut left)?);
+			let amount = u64::from_le_bytes(take(&mut left)?);
+			let at = u32::from_le_bytes(take(&mut left)?);
+			if key as usize >= wallet.keys.len() {
+				return None;
+			}
+			wallet.answered.insert(key, (amount, at));
+		}
+		let sending = match form {
+			0..=2 => sending,
+			_ => u32::from_le_bytes(take(&mut left)?),
+		};
+		for _ in 0..sending {
+			let id = take(&mut left)?;
+			let paid = u64::from_le_bytes(take(&mut left)?);
+			let back = u64::from_le_bytes(take(&mut left)?);
+			wallet.sending.insert(id, (paid, back));
+		}
 		(left.is_empty() && !wallet.keys.is_empty()).then_some(wallet)
 	}
 
@@ -1451,7 +1580,9 @@ mod test {
 	use crate::slate::Slate;
 	use crate::target::{Schedule, Target};
 	use crate::testing::scratch;
-	use crate::wallet::{Balance, MAGIC_BEFORE, State, Unable, Wallet, free};
+	use crate::wallet::{
+		ANSWERED_FOR, Balance, MAGIC_BEFORE, Settled, State, Unable, Wallet, free,
+	};
 	use crate::work::Params;
 	use std::fs;
 
@@ -1568,9 +1699,9 @@ mod test {
 		}
 		let all = subsidy(2) + subsidy(3) + subsidy(4);
 		let balance = Balance {
-			unspent: all,
+			spendable: all,
 			outputs: 3,
-			sent: 0,
+			..Balance::default()
 		};
 		assert_eq!(wallet.balance(), balance);
 		// Blocks that pay another are gone through, and nothing is
@@ -1636,7 +1767,7 @@ mod test {
 		};
 		assert_eq!(state(&wallet, sent), State::Sent(id));
 		let balance = wallet.balance();
-		assert_eq!((balance.unspent, balance.sent), (2 * given, given));
+		assert_eq!((balance.spendable, balance.locked), (2 * given, given));
 		let second = wallet.pay(&to, 2 * given - 1, 1).unwrap();
 		assert_eq!(second.inputs.len(), 2);
 		assert!(second.signed() && second.outputs.len() == 1);
@@ -1645,7 +1776,7 @@ mod test {
 		// One that the pool did not take is the wallet's again: and a
 		// key signs with another one-time key the next time.
 		wallet.release(&second.id());
-		assert_eq!(wallet.balance().unspent, 2 * given);
+		assert_eq!(wallet.balance().spendable, 2 * given);
 		let third = wallet.pay(&to, 2 * given, 0).unwrap();
 		assert!(third.signed());
 		assert!(third.inputs.iter().all(|input| input.signature.leaf == 1));
@@ -1660,7 +1791,7 @@ mod test {
 		assert_eq!(state(&wallet, sent), State::Spent(4));
 		let change = wallet.outputs().find(|(_, owned)| owned.made == 4).unwrap();
 		assert_eq!(change.1.amount, given - given / 2 - 7);
-		assert_eq!(wallet.balance().unspent, 3 * given - given / 2 - 7);
+		assert_eq!(wallet.balance().spendable, 3 * given - given / 2 - 7);
 		assert_ne!(wallet.address(), current);
 		// What was sent and waits in the pool no longer, with no
 		// block having spent it, is the wallet's again.
@@ -1699,7 +1830,7 @@ mod test {
 		grow(&mut chain, &second, 0, vec![payment.clone()]);
 		wallet.follow(&chain, &none);
 		assert_eq!(wallet.balance().outputs, 2);
-		let was = wallet.balance().unspent;
+		let was = wallet.balance().spendable;
 		assert_eq!(was, subsidy(1) - 5 + subsidy(2));
 		// The other branch is longer, and has nothing of the wallet
 		// after the first block.
@@ -1721,7 +1852,7 @@ mod test {
 		let owned: Vec<_> = wallet.outputs().collect();
 		assert_eq!(owned.len(), 1);
 		assert_eq!((owned[0].0, owned[0].1.state), (0, State::Unspent));
-		assert_eq!(wallet.balance().unspent, subsidy(1));
+		assert_eq!(wallet.balance().spendable, subsidy(1));
 		// The key that the lost block paid was paid to, all the same:
 		// it is not the current one again.
 		assert!(wallet.address() != first && wallet.address() != second);
@@ -1875,7 +2006,7 @@ mod test {
 		);
 		let slate = payer.begin(700, 5).unwrap();
 		assert_eq!((slate.amount, slate.fee, slate.to), (700, 5, None));
-		assert_eq!((payer.begun(), payer.balance().unspent), (1, 2 * given));
+		assert_eq!((payer.begun(), payer.balance().spendable), (1, 2 * given));
 		let other = payer.begin(700, 5).unwrap();
 		assert_ne!(other.id, slate.id);
 		// Answered: with the current key of the wallet that is paid,
@@ -1948,6 +2079,75 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_coming() {
+		// What is coming and what is leaving, before a block has it: a
+		// slate that the wallet answered is unverified, until a block
+		// pays it; what a payment pays back is pending, and what it
+		// spends locked, until a block has it. Each is told of when a
+		// block settles it, and each is kept in the file.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 32]), Wallet::new([2; 32]));
+		payer.follow(&chain, &none);
+		paid.follow(&chain, &none);
+		let to = payer.address();
+		grow(&mut chain, &to, 0, Vec::new());
+		payer.follow(&chain, &none);
+		paid.follow(&chain, &none);
+		let given = subsidy(1);
+		let slate = payer.begin(700, 7).unwrap();
+		let answered = paid.answer(&slate).unwrap();
+		let unverified = Balance {
+			unverified: 700,
+			..Balance::default()
+		};
+		assert_eq!(paid.balance(), unverified);
+		let payment = payer.finish(&answered).unwrap();
+		let balance = payer.balance();
+		let coming = (balance.spendable, balance.pending, balance.locked);
+		assert_eq!(coming, (0, given - 707, given));
+		// Kept: a wallet read from its bytes has the same.
+		let read = Wallet::from_bytes(&payer.to_bytes()).unwrap();
+		assert_eq!(read.balance(), payer.balance());
+		let read = Wallet::from_bytes(&paid.to_bytes()).unwrap();
+		assert_eq!(read.balance(), paid.balance());
+		// The block that has it settles both, and each is told of once.
+		grow(&mut chain, &[8; 32], 0, vec![payment.clone()]);
+		payer.follow(&chain, &none);
+		paid.follow(&chain, &none);
+		assert_eq!(paid.take_settled(), [Settled::Received(700, 2)]);
+		assert_eq!(payer.take_settled(), [Settled::Sent(payment.id(), 700, 2)]);
+		assert!(paid.take_settled().is_empty() && payer.take_settled().is_empty());
+		let settled = Balance {
+			spendable: 700,
+			outputs: 1,
+			..Balance::default()
+		};
+		assert_eq!(paid.balance(), settled);
+		let balance = payer.balance();
+		let left = (balance.spendable, balance.pending, balance.locked);
+		assert_eq!(left, (given - 707, 0, 0));
+		// A payment that the pool lets go of is nothing that is
+		// coming: what it spent is the wallet's again.
+		let slate = payer.begin(5, 0).unwrap();
+		let answered = paid.answer(&slate).unwrap();
+		let dropped = payer.finish(&answered).unwrap();
+		assert!(payer.balance().pending > 0);
+		payer.release(&dropped.id());
+		let balance = payer.balance();
+		let left = (balance.spendable, balance.pending, balance.locked);
+		assert_eq!(left, (given - 707, 0, 0));
+		// And a slate that was answered and never paid is told of as
+		// coming no longer, long after.
+		assert_eq!(paid.balance().unverified, 5);
+		paid.height += ANSWERED_FOR - 1;
+		paid.forget_settled();
+		assert_eq!(paid.balance().unverified, 5);
+		paid.height += 1;
+		paid.forget_settled();
+		assert_eq!(paid.balance().unverified, 0);
+	}
+
+	#[test]
 	fn wallet_slates_kept() {
 		// What is begun is kept with the wallet: and a file of the
 		// form before there were slates is read, as one with none.
@@ -1962,11 +2162,12 @@ mod test {
 		grow(&mut chain, &to, 0, Vec::new());
 		wallet.follow(&chain, &none);
 		wallet.save().unwrap();
-		// As it was before: the same bytes, without how many names
-		// there are, or without how many slates are begun either,
-		// under the mark of that form.
+		// As it was before: the same bytes, without how many slates
+		// were answered and how many transactions are being sent, and
+		// without how many names there are, or how many slates are
+		// begun either, under the mark of that form.
 		let bytes = fs::read(&path).unwrap();
-		for (form, less) in [(0, 8), (1, 4)] {
+		for (form, less) in [(0, 16), (1, 12), (2, 8)] {
 			let mut before = MAGIC_BEFORE[form].to_vec();
 			before.extend(&bytes[8..bytes.len() - 32 - less]);
 			let hash = crate::blake3::hash(&before);
@@ -2157,7 +2358,7 @@ mod test {
 		assert_eq!(flags(&other.keys[..was.len()]), flags(&was));
 		assert_eq!(other.names().count(), 1);
 		// More than it has: the same.
-		let all = wallet.balance().unspent;
+		let all = wallet.balance().spendable;
 		assert_eq!(
 			wallet.commit(bob, None, all + 1).err(),
 			Some(Unable::Short(all))

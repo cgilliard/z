@@ -23,17 +23,19 @@ use crate::random;
 use crate::relay::{Act, Notice, Relay};
 use crate::request::{self, Proved, Request, Requests};
 use crate::sealed;
+use crate::slate::Slate;
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
 use crate::sync::{self, Keep, Object, Sync};
 use crate::table::{self, Table};
 use crate::target::Target;
+use crate::terminal;
 use crate::time::{self, Moment};
-use crate::wallet::Wallet;
+use crate::wallet::{self, Wallet};
 use crate::work::{self, Params};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fs::File;
-use std::io::{self, BufRead, ErrorKind, IsTerminal, Write};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -220,6 +222,12 @@ impl Chained {
 		let points = sealed::reached_points(id, self.chain.height(), seeds.len());
 		points.into_iter().map(|point| seeds[point]).collect()
 	}
+}
+
+/// What a payment by slate is known by, as it is told of: the first
+/// four bytes of the slate's id.
+fn payment(slate: &Slate) -> String {
+	display::hex(&slate.id[..4])
 }
 
 /// Random bytes, where a wallet online wants them: none, if the system
@@ -542,6 +550,9 @@ pub struct Server {
 	updates: OnceLock<Updates>,
 	/// Whether the node was told to stop, at its prompt.
 	quit: Arc<AtomicBool>,
+	/// Whether someone is at the prompt, to be told of what comes of
+	/// the wallet as it comes ([`Listener::tell`]).
+	aloud: Arc<AtomicBool>,
 	/// The wallet, once the server runs: none, for a node that has
 	/// none. And what gives a transaction to the node.
 	wallet: OnceLock<Option<Purse>>,
@@ -1194,6 +1205,7 @@ impl Server {
 			peers: OnceLock::new(),
 			updates: OnceLock::new(),
 			quit: Arc::new(AtomicBool::new(false)),
+			aloud: Arc::new(AtomicBool::new(false)),
 			wallet: OnceLock::new(),
 			submit: OnceLock::new(),
 		}
@@ -1235,12 +1247,25 @@ impl Server {
 		// The prompt, where there is someone to type at it and to
 		// read what it says: a thread of its own, which is not waited
 		// for.
+		// Where the terminal can be, the line being typed is edited
+		// here, and what the node tells as it runs is written above it.
 		let at_terminal = io::stdin().is_terminal() && io::stdout().is_terminal();
 		if !self.config.no_prompt && at_terminal {
-			let prompted = self.prompt(|| io::stdin().lock(), io::stdout());
+			let mut edited = terminal::Prompt::new(Box::new(console::complete));
+			let prompted = match edited.edited() {
+				true => self.prompt(
+					move |console, output| console::prompt_edited(console, &mut edited, output),
+					io::stdout(),
+				),
+				false => self.prompt(
+					|console, output| console::prompt(console, io::stdin().lock(), output),
+					io::stdout(),
+				),
+			};
 			if let Err(err) = prompted {
 				return Err(self.failed("Cannot start the prompt", err));
 			}
+			self.aloud.store(true, Ordering::Relaxed);
 		}
 		let ended = running.0.recv();
 		// Told to stop: the thread that writes has put in the store
@@ -1266,15 +1291,16 @@ impl Server {
 		})
 	}
 
-	/// Starts the prompt, on a thread of its own: it reads from what
-	/// `input` gives, and writes to `output` ([`console::prompt`]).
-	/// When it is told to stop the node, what waits to be put in the
-	/// store is, and the node then stops ([`Server::start`]). When
-	/// there is no more for it to read, it ends, and the node runs on.
-	fn prompt<R: BufRead>(
+	/// Starts the prompt, on a thread of its own: `run` reads lines and
+	/// has the console do what each says, writing to `output`
+	/// ([`console::prompt`], [`console::prompt_edited`]). When it is
+	/// told to stop the node, what waits to be put in the store is, and
+	/// the node then stops ([`Server::start`]). When there is no more
+	/// for it to read, it ends, and the node runs on.
+	fn prompt<W: Write + Send + 'static>(
 		&self,
-		input: impl FnOnce() -> R + Send + 'static,
-		mut output: impl Write + Send + 'static,
+		run: impl FnOnce(&Console, &mut W) -> Ended + Send + 'static,
+		mut output: W,
 	) -> Result<(), Error> {
 		let (Some(console), Some(updates)) = (self.console(), self.updates.get()) else {
 			return Err(Code::Fault.into());
@@ -1283,7 +1309,7 @@ impl Server {
 		let prompt = thread::Builder::new().name(String::from("prompt"));
 		prompt.spawn(move || {
 			let _ = output.write_all(console::GREETING.as_bytes());
-			match console::prompt(&console, input(), &mut output) {
+			match run(&console, &mut output) {
 				Ended::Quit => {
 					// No more blocks of its own: and what the store
 					// is to have, it has before the node stops.
@@ -1638,6 +1664,7 @@ impl Server {
 				chain: Some(Arc::clone(&chain)),
 				wallet: wallet.clone(),
 				served: Arc::clone(&served),
+				aloud: Arc::clone(&self.aloud),
 			})
 		};
 		for thread in 0..self.config.threads {
@@ -1997,6 +2024,9 @@ struct Listener {
 	wallet: Option<Purse>,
 	/// The blocks that were last asked for, as they are sent.
 	served: Arc<Served>,
+	/// Whether someone is at the prompt, to be told of what comes of
+	/// the wallet.
+	aloud: Arc<AtomicBool>,
 }
 
 impl Listener {
@@ -2623,11 +2653,20 @@ impl Listener {
 		self.wallet_events(shared, reachable, events);
 	}
 
+	/// Tells `line` in the main log, and to whoever is at the prompt, if
+	/// someone is: above the line being typed ([`terminal::tell`]).
+	fn tell(&mut self, line: &str) {
+		self.main_log.log(line);
+		if self.aloud.load(Ordering::Relaxed) {
+			terminal::tell(line, console::PROMPT);
+		}
+	}
+
 	/// Does what the wallet online says is to be done, or told of: a
 	/// slate that came is answered, the answer to one that this wallet
-	/// sent finishes the payment, and the rest is told of in the main
-	/// log. The wallet is taken before the chain, as wherever both
-	/// are.
+	/// sent finishes the payment, and each is told of
+	/// ([`Listener::tell`]). The wallet is taken before the chain, as
+	/// wherever both are.
 	fn wallet_events(
 		&mut self,
 		shared: &Shared,
@@ -2642,17 +2681,18 @@ impl Listener {
 			match event {
 				Event::Asked(asked) => {
 					let answered = purse(&wallet).answer(&asked.slate);
-					let paid = console::coins(asked.slate.amount);
+					let (payment, paid) =
+						(payment(&asked.slate), console::coins(asked.slate.amount));
 					let answer = match answered {
 						Ok(answer) => answer,
 						Err(why) => {
 							let told = format!(
-								"A payment of {} came by {}, and was not answered: {}",
+								"Payment {} of {} came, and was not answered: {}",
+								payment,
 								paid,
-								asked.by,
 								console::unable(why)
 							);
-							self.main_log.log(&told);
+							self.tell(&told);
 							continue;
 						}
 					};
@@ -2672,36 +2712,37 @@ impl Listener {
 					for (to, message) in &send {
 						self.send(*to, message);
 					}
-					let key = answer.to.as_ref().map_or_else(String::new, console::short);
 					let told = format!(
-						"A payment of {} came by {}: answered, to be paid to this wallet's key {}",
-						paid, asked.by, key
+						"Payment {} received: {} to this wallet, unverified until a block has it",
+						payment, paid
 					);
-					self.main_log.log(&told);
+					self.tell(&told);
 				}
 				Event::Answered(answer, to) => {
-					let paid = console::coins(answer.amount);
+					let (payment, paid) = (payment(&answer), console::coins(answer.amount));
 					let finished = purse(&wallet).finish(&answer);
 					let transaction = match finished {
 						Ok(transaction) => transaction,
 						Err(why) => {
 							let told = format!(
-								"The payment of {} to wallet {} was answered, and not finished: {}",
-								paid,
+								"Payment {} answered by wallet {}, and not signed: {}",
+								payment,
 								console::short(&to),
 								console::unable(why)
 							);
-							self.main_log.log(&told);
+							self.tell(&told);
 							continue;
 						}
 					};
 					let id = transaction.id();
 					let told = match self.submit(transaction) {
 						Ok(_) => format!(
-							"The payment of {} to wallet {} was answered: transaction {} sent",
-							paid,
+							"Payment {} answered by wallet {}: signed and sent, transaction {}, {} with a fee of {}",
+							payment,
 							console::short(&to),
-							console::short(&id)
+							console::short(&id),
+							paid,
+							console::coins(answer.fee)
 						),
 						Err(unwanted) => {
 							// It is the wallet's again, and the slate is to be
@@ -2711,39 +2752,39 @@ impl Listener {
 							wallet.reopen(&answer);
 							let _ = wallet.save();
 							format!(
-								"The payment of {} to wallet {} was answered, and the pool did not take it: {:?}",
-								paid,
+								"Payment {} answered by wallet {}, and the pool did not take it: {:?}",
+								payment,
 								console::short(&to),
 								unwanted
 							)
 						}
 					};
-					self.main_log.log(&told);
+					self.tell(&told);
 				}
 				Event::Passed(slate, to) => {
 					let told = format!(
-						"The payment of {} to wallet {} was passed on to it: its answer is waited for",
-						console::coins(slate.amount),
+						"Payment {} passed on to wallet {}: its answer is waited for",
+						payment(&slate),
 						console::short(&to)
 					);
-					self.main_log.log(&told);
+					self.tell(&told);
 				}
 				Event::Failed(slate, to, why) => {
 					purse(&wallet).abandon(&slate.id);
 					let told = format!(
-						"The payment of {} to wallet {} was given up, and nothing spent: {}",
-						console::coins(slate.amount),
+						"Payment {} to wallet {} given up, and nothing spent: {}",
+						payment(&slate),
 						console::short(&to),
 						why
 					);
-					self.main_log.log(&told);
+					self.tell(&told);
 				}
 				Event::Twin(at) => {
 					let told = format!(
-						"This wallet is announced at {} by another node as well: is it running twice?",
+						"Warning: this wallet is announced at {} by another node as well: is it running twice?",
 						at
 					);
-					self.main_log.log(&told);
+					self.tell(&told);
 				}
 			}
 		}
@@ -2851,9 +2892,28 @@ impl Listener {
 			true => wallet.save(),
 			false => Ok(()),
 		};
+		let settled = wallet.take_settled();
+		drop(wallet);
 		if let Err(err) = kept {
 			self.main_log
 				.log(&format!("Cannot write the wallet: {}", err));
+		}
+		// What the blocks settled of the wallet's is told of.
+		for settled in settled {
+			let told = match settled {
+				wallet::Settled::Received(amount, height) => format!(
+					"Received {} to this wallet: in block {}",
+					console::coins(amount),
+					display::commas(u64::from(height))
+				),
+				wallet::Settled::Sent(id, paid, height) => format!(
+					"Sent {}: transaction {} is in block {}",
+					console::coins(paid),
+					console::short(&id),
+					display::commas(u64::from(height))
+				),
+			};
+			self.tell(&told);
 		}
 	}
 
@@ -3966,6 +4026,7 @@ mod test {
 			debug: false,
 			wallet: None,
 			served: Arc::default(),
+			aloud: Arc::default(),
 		};
 		let hello = Message::Hello {
 			id: [9; 32],
@@ -4145,6 +4206,7 @@ mod test {
 			debug: false,
 			wallet: None,
 			served: Arc::default(),
+			aloud: Arc::default(),
 		};
 		(listener, queue)
 	}
@@ -4744,6 +4806,7 @@ mod test {
 			debug: false,
 			wallet: None,
 			served: Arc::default(),
+			aloud: Arc::default(),
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let mut datagram = [0u8; 100];
@@ -4790,6 +4853,7 @@ mod test {
 			debug: false,
 			wallet: None,
 			served: Arc::default(),
+			aloud: Arc::default(),
 		};
 		let mut datagram = [0u8; 100];
 		let mut received = |peer: &UdpSocket| {
@@ -5482,36 +5546,53 @@ mod test {
 		assert_eq!(said(&relay, "id"), "the node has no wallet\n");
 		// Alice has something to pay with.
 		let alices = alice.console().unwrap().wallet.unwrap();
-		assert!(wait_long(|| purse(&alices).balance().unspent >= 10 * COIN));
+		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
 		// What is no wallet's id is not paid.
 		let told = said(&alice, "pay 3 nobody");
 		assert_eq!(told, "'nobody' is no wallet's id: sixty-four digits\n");
 		let told = said(&alice, &format!("pay 3 {} 1", display::hex(&bob_id)));
-		let paying = format!(
-			"Paying 3 to wallet {}, leaving 1: ",
-			display::hex(&bob_id[..8])
-		);
-		assert!(told.starts_with(&paying), "{}", told);
-		// Bob answers it, and Alice finishes it.
+		let to = display::hex(&bob_id[..8]);
+		assert!(told.starts_with("Payment "), "{}", told);
+		let begun = format!(" begun: 3 to wallet {}, leaving 1. ", to);
+		assert!(told.contains(&begun), "{}", told);
+		let payment = &told["Payment ".len()..][..8];
+		// Bob is told that it came, and Alice that he answered it, and
+		// that she sent it: each as it comes.
 		let log =
 			|name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap_or_default();
-		let asked = "] A payment of 3 came by ";
-		assert!(wait_long(|| log("bob").contains(asked)), "{}", log("bob"));
+		let received = format!(
+			"] Payment {} received: 3 to this wallet, unverified until a block has it",
+			payment
+		);
+		assert!(
+			wait_long(|| log("bob").contains(&received)),
+			"{}",
+			log("bob")
+		);
 		let answered = format!(
-			"] The payment of 3 to wallet {} was answered: transaction ",
-			display::hex(&bob_id[..8])
+			"] Payment {} answered by wallet {}: signed and sent, transaction ",
+			payment, to
 		);
 		assert!(
 			wait_long(|| log("alice").contains(&answered)),
 			"{}",
 			log("alice")
 		);
-		let passed = "was passed on to it: its answer is waited for";
-		assert!(log("alice").contains(passed), "{}", log("alice"));
-		// And once a block has it, it is Bob's.
+		let passed = format!(
+			"] Payment {} passed on to wallet {}: its answer is waited for",
+			payment, to
+		);
+		assert!(log("alice").contains(&passed), "{}", log("alice"));
+		// And once a block has it, it is Bob's: and each is told that
+		// a block has it.
 		let bobs = bob.console().unwrap().wallet.unwrap();
-		let paid = || purse(&bobs).balance().unspent == 3 * COIN;
+		let paid = || purse(&bobs).balance().spendable == 3 * COIN;
 		assert!(wait_long(paid), "{:?}", purse(&bobs).balance());
+		assert_eq!(purse(&bobs).balance().unverified, 0);
+		assert!(wait_long(
+			|| log("bob").contains("] Received 3 to this wallet: in block ")
+		));
+		assert!(wait_long(|| log("alice").contains("] Sent 3: transaction ")));
 		assert_eq!(purse(&alices).begun(), 0);
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -6136,7 +6217,10 @@ mod test {
 		// on.
 		let written = Written::default();
 		server
-			.prompt(|| io::Cursor::new("mine\n"), written.clone())
+			.prompt(
+				|console, output| console::prompt(console, io::Cursor::new("mine\n"), output),
+				written.clone(),
+			)
 			.unwrap();
 		let closed = [
 			console::GREETING,
@@ -6156,7 +6240,10 @@ mod test {
 		let written = Written::default();
 		let typed = "mine off\nstatus\nquit\nmine on\n";
 		server
-			.prompt(move || io::Cursor::new(typed), written.clone())
+			.prompt(
+				move |console, output| console::prompt(console, io::Cursor::new(typed), output),
+				written.clone(),
+			)
 			.unwrap();
 		let ended = stopped.recv_timeout(Duration::from_secs(30));
 		assert!(
@@ -6215,7 +6302,7 @@ mod test {
 		let mined = height(&server);
 		let all: u64 = (1..=mined).map(chain::subsidy).sum();
 		let balance = purse(&wallet).balance();
-		assert_eq!((balance.unspent, balance.outputs), (all, mined as usize));
+		assert_eq!((balance.spendable, balance.outputs), (all, mined as usize));
 		// Each block paid another key: and each output is where the
 		// wallet says, paid to that key.
 		let owned: Vec<(u64, crate::wallet::Owned)> = (purse(&wallet).outputs())
@@ -6232,13 +6319,9 @@ mod test {
 		assert!(said("status").contains(&format!("in {} outputs\n", mined)));
 		// A payment, with something left for whoever mines it: which
 		// is this node, so that it comes back.
-		let to = "ab".repeat(32);
-		let told = said(&format!("send 2.5 {} 0.5", to));
-		assert!(
-			told.starts_with("Sent 2.5 to abababababababab\n"),
-			"{}",
-			told
-		);
+		let made = purse(&wallet).pay(&[0xab; 32], 5 * COIN / 2, COIN / 2);
+		let submit = console.submit.clone().unwrap();
+		assert!(submit(made.unwrap()).is_ok());
 		assert_eq!(chained(&shared).pool.len(), 1);
 		assert_eq!(said("mine on"), "The node mines.\n");
 		assert!(wait_long(|| chained(&shared).pool.is_empty()));
@@ -6246,8 +6329,8 @@ mod test {
 		assert!(wait_long(followed));
 		let now = height(&server);
 		let all: u64 = (1..=now).map(chain::subsidy).sum();
-		assert_eq!(purse(&wallet).balance().unspent, all - 5 * COIN / 2);
-		assert_eq!(purse(&wallet).balance().sent, 0);
+		assert_eq!(purse(&wallet).balance().spendable, all - 5 * COIN / 2);
+		assert_eq!(purse(&wallet).balance().locked, 0);
 		let paid = commitment(&[0xab; 32], 5 * COIN / 2);
 		let records = chained(&shared).chain.outputs().records();
 		assert!(records.iter().any(|(_, record)| record.commitment == paid));
@@ -7109,6 +7192,7 @@ mod test {
 			debug: false,
 			wallet: None,
 			served: Arc::default(),
+			aloud: Arc::default(),
 		};
 		// What stands for a node: a socket of this machine.
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();

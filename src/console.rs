@@ -25,14 +25,11 @@ use crate::consensus;
 use crate::display;
 use crate::hash::Digest;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
-use crate::payment::{MEMO, Output, Transaction, commitment};
+use crate::payment::Transaction;
 use crate::peers::Peers;
-use crate::platform;
-use crate::policy::{Condition, Shown, Spend, lock};
 use crate::server::{Purse, Shared, Submit, chained, purse};
 use crate::slate::Slate;
-use crate::terms::{self, Terms};
-use crate::tree::EMPTY;
+use crate::terminal::Prompt;
 use crate::wallet::{State, Unable, Wallet};
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
@@ -60,10 +57,7 @@ Commands:
   address           What the wallet is paid to now: the hash of its current key
   balance           What the wallet has to spend, and what it has sent that is in no block yet
   outputs           Each output of the wallet's: where it lies, its amount, and what became of it
-  send AMOUNT TO [FEE]
-                    Pay AMOUNT coins to TO, the hash of a key (64 digits) or @NAME for what a
-                    name stands for: leaving FEE coins for whoever mines it (nothing, if not said)
-  send-file AMOUNT [FEE] FILE
+  send AMOUNT [FEE] FILE
                     Begin a payment by file: write a slate to FILE, for the wallet that is to be
                     paid to 'receive'. Its answer is then given to 'finalize' here
   receive FILE [OUT]
@@ -74,8 +68,8 @@ Commands:
                     the nodes it is reached at, and whether each has it
   pay AMOUNT ID [FEE]
                     Pay AMOUNT coins online to the wallet of ID (64 digits): a slate goes to it
-                    through the nodes it is reached at, and its answer back. The main log tells
-                    what comes of it
+                    through the nodes it is reached at, and its answer back. What comes of it
+                    is told here as it comes
   names             The names that the wallet has, and those that it has committed to
   name-commit NAME [VALUE [FEE]]
                     Begin to take a name: commit to it, which says nothing of what name it is.
@@ -90,19 +84,6 @@ Commands:
                     'address'. The name then stands for that key too
   sweep POSITION [FEE]
                     Take out a commitment to a name that was not revealed in its time
-  policy-key        A key of this wallet's to put in a policy: its hash. It is held for that
-  policy-lock [SECRET]
-                    A lock to put in a policy, and the secret that opens it: SECRET (64 digits),
-                    or a new one
-  policy FILE       The policy that FILE writes, a leaf to a line: its root, which is what is
-                    paid ('send AMOUNT ROOT'), its leaves, and the outputs under it
-  policy-spend FILE POSITION LEAF [to KEY:AMOUNT]... [fee FEE] [open SECRET] [state N] [out OUT]
-                    Spend the output at POSITION under the policy of FILE, by its leaf LEAF:
-                    paying each KEY:AMOUNT, leaving FEE, and what is over to this wallet. Signed
-                    with this wallet's keys: if more are to sign, the transaction is written to
-                    OUT (FILE with '.spend' after it) for 'policy-sign' at another wallet
-  policy-sign FILE  Sign the transaction of FILE with this wallet's keys: and give it to the
-                    node, if no more are to sign
   scan              Find the wallet's outputs and names again, by reading all that the chain has
   help              This
   quit              Stop the node
@@ -268,10 +249,8 @@ impl Console {
 			("address", []) => self.address(),
 			("balance", []) => self.balance(),
 			("outputs", []) => self.outputs(),
-			("send", [amount, to]) => self.send(amount, to, None),
-			("send", [amount, to, fee]) => self.send(amount, to, Some(fee)),
-			("send-file", [amount, file]) => self.send_file(amount, None, file),
-			("send-file", [amount, fee, file]) => self.send_file(amount, Some(fee), file),
+			("send", [amount, file]) => self.send(amount, None, file),
+			("send", [amount, fee, file]) => self.send(amount, Some(fee), file),
 			("receive", [file]) => self.receive(file, None),
 			("receive", [file, out]) => self.receive(file, Some(out)),
 			("finalize", [file]) => self.finalize(file),
@@ -291,14 +270,6 @@ impl Console {
 			("name-give", [name, to, fee]) => self.name_give(name, to, Some(fee)),
 			("sweep", [position]) => self.sweep(position, None),
 			("sweep", [position, fee]) => self.sweep(position, Some(fee)),
-			("policy-key", []) => self.policy_key(),
-			("policy-lock", []) => policy_lock(None),
-			("policy-lock", [secret]) => policy_lock(Some(secret)),
-			("policy", [file]) => self.policy(file),
-			("policy-spend", [file, position, leaf, told @ ..]) => {
-				self.policy_spend(file, position, leaf, told)
-			}
-			("policy-sign", [file]) => self.policy_sign(file),
 			("scan", []) => self.scan(),
 			(command, _) if HELP.lines().any(|line| is_of(line, command)) => {
 				Err(format!("'{}' is not given so: see 'help'", command))
@@ -368,7 +339,7 @@ impl Console {
 			let balance = purse(wallet).balance();
 			told += &format!(
 				"Wallet:  {} to spend, in {}\n",
-				coins(balance.unspent),
+				coins(balance.spendable),
 				counted(balance.outputs, "output", "outputs")
 			);
 		}
@@ -388,16 +359,35 @@ impl Console {
 
 	fn balance(&self) -> Result<String, String> {
 		let balance = purse(self.wallet()?).balance();
+		// What there is to spend, first; and then, of what is in no
+		// block yet, what is coming back, what is told of as coming,
+		// and what is leaving: each where there is some.
 		let mut told = format!(
-			"{} to spend, in {}\n",
-			coins(balance.unspent),
+			"spendable   {}  (in {})\n",
+			coins(balance.spendable),
 			counted(balance.outputs, "output", "outputs")
 		);
-		if balance.sent > 0 {
-			told += &format!(
-				"{} spent by what the wallet sent, which is in no block yet\n",
-				coins(balance.sent)
-			);
+		let rest = [
+			(
+				"pending",
+				balance.pending,
+				"paid back by what this wallet sent, which is in no block yet",
+			),
+			(
+				"unverified",
+				balance.unverified,
+				"to be paid by slates this wallet answered, which no block has paid",
+			),
+			(
+				"locked",
+				balance.locked,
+				"spent by what this wallet sent, which is in no block yet",
+			),
+		];
+		for (what, amount, why) in rest {
+			if amount > 0 {
+				told += &format!("{:<11} {}  ({})\n", what, coins(amount), why);
+			}
 		}
 		Ok(told)
 	}
@@ -428,44 +418,6 @@ impl Console {
 		}
 	}
 
-	/// What `to` says is to be paid: the hash of a key, or what a
-	/// name stands for.
-	fn paid(&self, to: &str) -> Result<Digest, String> {
-		let Some(name) = to.strip_prefix('@') else {
-			let none = format!("'{}' is no key's hash: sixty-four digits, or @NAME", to);
-			return hash_of(to).ok_or(none);
-		};
-		let Some(name) = Name::new(name) else {
-			return Err(format!("'{}' is no name", name));
-		};
-		let guard = chained(&self.chain);
-		let record = guard.chain.names().record(&name);
-		let record = record.ok_or_else(|| format!("the name '{}' is not registered", name))?;
-		Ok(record.value)
-	}
-
-	fn send(&self, sum: &str, to: &str, fee: Option<&str>) -> Result<String, String> {
-		let wallet = self.wallet()?;
-		let submit = self
-			.submit
-			.as_ref()
-			.ok_or("the node takes no transactions")?;
-		let (paid, fee) = Self::amounts(sum, fee)?;
-		let to = self.paid(to)?;
-		// The wallet first, and then the chain: as wherever both
-		// are taken.
-		let mut wallet = purse(wallet);
-		let transaction = wallet.pay(&to, paid, fee).map_err(unable)?;
-		let id = transaction.id();
-		let (spends, makes) = (transaction.inputs.len(), transaction.outputs.len());
-		if let Err(unwanted) = submit(transaction) {
-			wallet.release(&id);
-			let _ = wallet.save();
-			return Err(format!("the pool did not take it: {:?}", unwanted));
-		}
-		Ok(sent(paid, fee, &to, &id, (spends, makes)))
-	}
-
 	/// The amount and the fee that `sum` and `fee` say, in coins:
 	/// with no fee said, none.
 	fn amounts(sum: &str, fee: Option<&str>) -> Result<(u64, u64), String> {
@@ -478,7 +430,7 @@ impl Console {
 		Ok((paid, fee))
 	}
 
-	fn send_file(&self, sum: &str, fee: Option<&str>, file: &str) -> Result<String, String> {
+	fn send(&self, sum: &str, fee: Option<&str>, file: &str) -> Result<String, String> {
 		let wallet = self.wallet()?;
 		let (paid, fee) = Self::amounts(sum, fee)?;
 		let slate = purse(wallet).begin(paid, fee).map_err(unable)?;
@@ -596,8 +548,9 @@ impl Console {
 			return Err(why);
 		}
 		Ok(format!(
-			"Paying {} to wallet {}, leaving {}: the slate goes to it through the nodes it is \
-			 reached at. The main log tells what comes of it\n",
+			"Payment {} begun: {} to wallet {}, leaving {}. It goes to that wallet through the \
+			 nodes it is reached at, and what comes of it is told here\n",
+			display::hex(&slate.id[..4]),
 			coins(paid),
 			short(&to),
 			coins(fee)
@@ -814,258 +767,6 @@ impl Console {
 		))
 	}
 
-	fn policy_key(&self) -> Result<String, String> {
-		let hash = purse(self.wallet()?).hold().map_err(unable)?;
-		Ok(format!("{}\n", display::hex(&hash)))
-	}
-
-	fn policy(&self, file: &str) -> Result<String, String> {
-		let terms = terms_of(file)?;
-		let root = terms.policy.root();
-		let leaves = &terms.policy.0;
-		let mut told = format!(
-			"Policy of {}: what is paid is its root\n  {}\n",
-			counted(leaves.len(), "leaf", "leaves"),
-			display::hex(&root)
-		);
-		// The wallet first, and then the chain: as wherever both
-		// are taken.
-		let wallet = self.wallet.as_ref().map(purse);
-		for (index, (conditions, pays)) in leaves.iter().zip(&terms.pays).enumerate() {
-			let said: Vec<String> = conditions.iter().map(|of| condition(of, pays)).collect();
-			let own = |key: &&Digest| {
-				wallet
-					.as_ref()
-					.is_some_and(|wallet| wallet.key_of(key).is_some())
-			};
-			let keys = conditions.iter().flat_map(|condition| match condition {
-				Condition::Signed { keys, .. } | Condition::Rebind { keys, .. } => &keys[..],
-				_ => &[],
-			});
-			let own = match keys.filter(own).count() {
-				0 => String::new(),
-				own => format!(" ({} of this wallet's)", counted(own, "key", "keys")),
-			};
-			told += &format!("  leaf {}: {}{}\n", index, said.join(", "), own);
-		}
-		// Each output of the chain, tried against the root: an
-		// output says what it is paid to only by its commitment.
-		// Of a copy of them, which is of what is in mind and no
-		// more: read with the chain let go.
-		const AT_ONCE: u64 = 1 << 12;
-		let outputs = chained(&self.chain).chain.outputs().clone();
-		let (mut from, mut under) = (0, String::new());
-		while from < outputs.next() {
-			for (position, record) in outputs.range(from, from + AT_ONCE) {
-				if record.amount > 0 && commitment(&root, record.amount) == record.commitment {
-					under += &format!(
-						"  position {}: {}, made in block {}\n",
-						display::commas(position),
-						coins(record.amount),
-						display::commas(u64::from(record.made))
-					);
-				}
-			}
-			from += AT_ONCE;
-		}
-		told += &match under.is_empty() {
-			true => String::from("No output is under it.\n"),
-			false => format!("Outputs under it:\n{}", under),
-		};
-		Ok(told)
-	}
-
-	fn policy_spend(
-		&self,
-		file: &str,
-		position: &str,
-		leaf: &str,
-		told: &[&str],
-	) -> Result<String, String> {
-		let (wallet, submit) = (self.wallet()?, self.submit()?);
-		let terms = terms_of(file)?;
-		let number = position.replace(',', "").parse::<u64>();
-		let position = number.map_err(|_| format!("'{}' is no position", position))?;
-		let leaves = terms.policy.0.len();
-		let index = leaf
-			.parse::<u32>()
-			.ok()
-			.filter(|index| (*index as usize) < leaves);
-		let index = index.ok_or_else(|| {
-			format!(
-				"'{}' is no leaf of that policy: its leaves are 0 to {}",
-				leaf,
-				leaves - 1
-			)
-		})?;
-		// What else is told: a word, and what it is of.
-		let (mut to, mut fee, mut opens, mut state) = (Vec::new(), 0, None, 0);
-		let mut out = format!("{}.spend", file);
-		for pair in told.chunks(2) {
-			let [word, of] = pair else {
-				return Err(format!("'{}' is told nothing: see 'help'", pair[0]));
-			};
-			match *word {
-				"to" => to.push(terms::output(of)?),
-				"fee" => fee = fee_of(Some(of))?,
-				"open" => {
-					let none = format!("'{}' is no secret: sixty-four digits", of);
-					opens = Some(hash_of(of).ok_or(none)?);
-				}
-				"state" => {
-					let number = of.replace(',', "").parse::<u32>();
-					state = number.map_err(|_| format!("'{}' is no state's number", of))?;
-				}
-				"out" => out = String::from(*of),
-				word => return Err(format!("'{}' is nothing that it is told: see 'help'", word)),
-			}
-		}
-		let conditions = &terms.policy.0[index as usize];
-		let root = terms.policy.root();
-		let mut wallet = purse(wallet);
-		let (record, next) = {
-			let guard = chained(&self.chain);
-			let record = guard.chain.outputs().record(position);
-			(record, guard.chain.height().saturating_add(1))
-		};
-		let under = |record: &crate::outputs::Record| {
-			record.amount > 0 && commitment(&root, record.amount) == record.commitment
-		};
-		let record = record.filter(under);
-		let record = record.ok_or("no output under that policy is at that position")?;
-		let mut spend = Spend::of(&terms.policy, index, record.amount, position);
-		let spend = spend.as_mut().ok_or("the policy has no such leaf")?;
-		spend.state = state;
-		let shown = terms::unsigned(conditions, opens);
-		spend.shown = shown.ok_or("that leaf has a lock: say 'open SECRET'")?;
-		// What it makes: the outputs that the leaf's covenant names,
-		// those that are said, and what is over to this wallet. The
-		// policy is held to the covenant's: or, where the leaf's keys
-		// sign outputs, to those that are said.
-		let covenant = &terms.pays[index as usize];
-		let signs = |condition: &Condition| matches!(condition, Condition::Rebind { .. });
-		let covered = match covenant.len() {
-			0 if conditions.iter().any(signs) => to.len(),
-			covenant => covenant,
-		};
-		let mut outputs = covenant.clone();
-		outputs.extend(to);
-		let made = outputs
-			.iter()
-			.try_fold(fee, |sum, output| sum.checked_add(output.amount));
-		let over = made.and_then(|made| record.amount.checked_sub(made));
-		let over = over.ok_or_else(|| {
-			format!(
-				"the output is of {}: less than that pays and leaves",
-				coins(record.amount)
-			)
-		})?;
-		if over > 0 {
-			outputs.push(Output {
-				key: wallet.address(),
-				amount: over,
-				memo: [0; MEMO],
-			});
-		}
-		let transaction = Transaction {
-			policies: vec![spend.clone()],
-			outputs,
-			covered: covered as u32,
-			..Transaction::default()
-		};
-		unmet(
-			&transaction.policies[0],
-			next,
-			record.made,
-			&transaction.cover(),
-		)?;
-		let wanted = terms::wanted(&transaction);
-		let (signed, given) = passed(submit, &mut wallet, transaction, &out)?;
-		let of = format!(
-			"the output at position {}, by leaf {} of the policy",
-			display::commas(position),
-			index
-		);
-		Ok(match given {
-			Some(line) => format!("Spent {}\n{}", of, line),
-			None => format!(
-				"Began to spend {}: signed with {}, of {} that are to sign\n  \
-				Written to '{}': for 'policy-sign', at a wallet that has another of the keys.\n",
-				of,
-				counted(signed, "key", "keys"),
-				wanted,
-				out
-			),
-		})
-	}
-
-	fn policy_sign(&self, file: &str) -> Result<String, String> {
-		let (wallet, submit) = (self.wallet()?, self.submit()?);
-		let text = std::fs::read_to_string(file);
-		let text = text.map_err(|err| format!("cannot read '{}': {}", file, err))?;
-		let transaction = terms::read(&text);
-		let transaction =
-			transaction.ok_or_else(|| format!("'{}' has no transaction in it, whole", file))?;
-		if transaction.policies.is_empty() {
-			return Err(String::from(
-				"that transaction spends nothing under a policy",
-			));
-		}
-		let mut wallet = purse(wallet);
-		// Whether it would hold, but for who has signed: before a
-		// one-time key is used on it.
-		let cover = transaction.cover();
-		for spend in &transaction.policies {
-			let (record, next) = {
-				let guard = chained(&self.chain);
-				let record = guard.chain.outputs().record(spend.position);
-				(record, guard.chain.height().saturating_add(1))
-			};
-			let record = record.filter(|record| record.commitment == spend.commitment());
-			let record = record.ok_or("it spends what is not there to be spent")?;
-			unmet(spend, next, record.made, &cover)?;
-		}
-		let wanted = terms::wanted(&transaction);
-		let mut told = format!(
-			"The transaction spends {} under a policy, and leaves {}. It pays:\n",
-			counted(transaction.policies.len(), "output", "outputs"),
-			coins(transaction.fee())
-		);
-		for output in &transaction.outputs {
-			let own = match wallet.key_of(&output.key) {
-				Some(key) => format!(", this wallet's key {}", key),
-				None => String::new(),
-			};
-			told += &format!(
-				"  {} to {}{}\n",
-				coins(output.amount),
-				short(&output.key),
-				own
-			);
-		}
-		let (signed, given) = passed(submit, &mut wallet, transaction, file)?;
-		Ok(told
-			+ &match given {
-				Some(line) => format!(
-					"Signed with {}: given to the node\n{}",
-					counted(signed, "key", "keys"),
-					line
-				),
-				None if signed == 0 => {
-					return Err(format!(
-						"no key of this wallet's is to sign that, which wants {} more",
-						wanted
-					));
-				}
-				None => format!(
-					"Signed with {}: {} more to sign. Written to '{}', for the next.\n",
-					counted(signed, "key", "keys"),
-					wanted - signed,
-					file
-				),
-			})
-	}
-
 	fn scan(&self) -> Result<String, String> {
 		let mut wallet = purse(self.wallet()?);
 		// All that the chain has is read with the chain let go: by
@@ -1079,7 +780,7 @@ impl Console {
 		Ok(format!(
 			"Found {}: {} to spend\n",
 			counted(found, "output", "outputs"),
-			coins(balance.unspent)
+			coins(balance.spendable)
 		))
 	}
 
@@ -1470,129 +1171,6 @@ pub(crate) fn unable(unable: Unable) -> String {
 	}
 }
 
-fn policy_lock(secret: Option<&str>) -> Result<String, String> {
-	let secret = match secret {
-		Some(text) => {
-			let none = format!("'{}' is no secret: sixty-four digits", text);
-			hash_of(text).ok_or(none)?
-		}
-		None => platform::seed().map_err(|err| format!("the system gave no secret: {}", err))?,
-	};
-	Ok(format!(
-		"secret {}\nlock   {}\n",
-		display::hex(&secret),
-		display::hex(&lock(&secret))
-	))
-}
-
-/// The policy that the file `file` writes.
-fn terms_of(file: &str) -> Result<Terms, String> {
-	let text = std::fs::read_to_string(file);
-	let text = text.map_err(|err| format!("cannot read '{}': {}", file, err))?;
-	Terms::from_text(&text).map_err(|why| format!("'{}' writes no policy: {}", file, why))
-}
-
-/// A condition, as it is told of: `pays` being the outputs that the
-/// leaf's covenant names, if it has one.
-fn condition(condition: &Condition, pays: &[Output]) -> String {
-	match condition {
-		Condition::Signed { by, keys } => format!("signed by {} of {}", by, keys.len()),
-		Condition::Lock(lock) => format!("the lock {} opened", short(lock)),
-		Condition::After(height) => {
-			format!("from block {}", display::commas(u64::from(*height)))
-		}
-		Condition::Older(blocks) => format!(
-			"{} after the output was made",
-			counted(*blocks as usize, "block", "blocks")
-		),
-		Condition::State(above) => format!("a state above {}", above),
-		Condition::Outputs(_) => {
-			let sum = pays
-				.iter()
-				.fold(0u64, |sum, output| sum.saturating_add(output.amount));
-			format!(
-				"pays {} that it names, of {}",
-				counted(pays.len(), "output", "outputs"),
-				coins(sum)
-			)
-		}
-		Condition::Rebind { by, keys, channel } => format!(
-			"its outputs signed by {} of {}, for the channel {}",
-			by,
-			keys.len(),
-			short(channel)
-		),
-	}
-}
-
-/// Why the leaf that `spend` shows does not hold, whoever signs: in
-/// a block of the height `height`, for an output made at the height
-/// `made`, in a transaction whose covered outputs have the hash
-/// `cover`. Nothing, if it holds but for who has signed.
-fn unmet(spend: &Spend, height: u32, made: u32, cover: &Digest) -> Result<(), String> {
-	for (condition, shown) in spend.conditions.iter().zip(&spend.shown) {
-		let why = match (condition, shown) {
-			(Condition::After(at), _) if height < *at => format!(
-				"that leaf holds from block {}: the next is {}",
-				display::commas(u64::from(*at)),
-				display::commas(u64::from(height))
-			),
-			(Condition::Older(blocks), _) if height.saturating_sub(made) < *blocks => format!(
-				"that leaf holds {} after the output was made: from block {}",
-				counted(*blocks as usize, "block", "blocks"),
-				display::commas(u64::from(made) + u64::from(*blocks))
-			),
-			(Condition::State(above), _) if spend.state <= *above => {
-				format!(
-					"that leaf wants a state above {}: say 'state NUMBER'",
-					above
-				)
-			}
-			(Condition::Lock(of), Shown::Opened(opens)) if lock(opens) != *of => {
-				String::from("that secret does not open the leaf's lock")
-			}
-			(Condition::Outputs(of), _) if cover != of => {
-				String::from("the transaction's outputs are not those that the leaf names")
-			}
-			(Condition::Rebind { .. }, _) if *cover == EMPTY => {
-				String::from("that leaf's keys sign outputs: say 'to KEY:AMOUNT'")
-			}
-			_ => continue,
-		};
-		return Err(why);
-	}
-	Ok(())
-}
-
-/// Has `wallet` sign `transaction`, which spends under policies, with
-/// what keys of its own are wanted: and gives it to the node by
-/// `submit`, if no more are to sign, or writes it to the file `file`
-/// for the next signer, if any did. How many keys signed, and what is
-/// said of the transaction if the node has it.
-fn passed(
-	submit: &Submit,
-	wallet: &mut Wallet,
-	mut transaction: Transaction,
-	file: &str,
-) -> Result<(usize, Option<String>), String> {
-	let before = terms::wanted(&transaction);
-	let signed = wallet.sign(&mut transaction).map_err(unable)?;
-	if terms::wanted(&transaction) > 0 {
-		// Written, where there is anything new to write: or where
-		// nothing was, which is a transaction begun for others.
-		if signed > 0 || before == terms::wanted(&transaction) {
-			let written = std::fs::write(file, terms::written(&transaction));
-			written.map_err(|err| format!("cannot write '{}': {}", file, err))?;
-		}
-		return Ok((signed, None));
-	}
-	let line = format!("  transaction {}\n", transaction_line(&transaction));
-	match submit(transaction) {
-		Ok(_) => Ok((signed, Some(line))),
-		Err(unwanted) => Err(format!("the pool did not take it: {:?}", unwanted)),
-	}
-}
-
 /// The name that `text` is: or why it is none.
 fn name_of(text: &str) -> Result<Name, String> {
 	let rule = "one to thirty-two of a-z, 0-9 and _";
@@ -1679,6 +1257,78 @@ fn command_of(line: &str) -> Option<&str> {
 /// Whether `line` of [`HELP`] is the line of the command `command`.
 fn is_of(line: &str, command: &str) -> bool {
 	command_of(line) == Some(command)
+}
+
+/// The commands that take a file: for which tab finishes the names
+/// of files.
+const OF_FILES: [&str; 4] = ["send", "receive", "finalize", "vote"];
+
+/// What a word begun at the prompt could be, for tab
+/// ([`crate::terminal`]): of `before`, the line up to the cursor, where
+/// the word begins (in characters), and each word that it could be,
+/// whole. The first word is a command; a word after a command that
+/// takes a file, or that is a path, is the name of a file, or of a
+/// directory with a stroke after it.
+pub fn complete(before: &str) -> (usize, Vec<String>) {
+	let begins = before.rfind(' ').map_or(0, |at| at + 1);
+	let (from, word) = (before[..begins].chars().count(), &before[begins..]);
+	let Some(command) = before[..begins].split_whitespace().next() else {
+		let commands = HELP.lines().filter_map(command_of);
+		let fit = commands.filter(|command| command.starts_with(word));
+		return (from, fit.map(String::from).collect());
+	};
+	let mut fit = Vec::new();
+	let path = word.contains('/') || word.starts_with('.') || word.starts_with('~');
+	if path || OF_FILES.contains(&command) {
+		// The files of the directory that the word is in that begin as
+		// it does: each as the word would be written. (Those whose
+		// names begin with a dot only if the word does, and none with
+		// a space in it, which could not be said at the prompt.)
+		let (dir, begun) = word
+			.rfind('/')
+			.map_or(("", word), |at| word.split_at(at + 1));
+		let home = std::env::var("HOME").unwrap_or_default();
+		let read = match dir {
+			"" => String::from("."),
+			dir if dir.starts_with("~/") && !home.is_empty() => format!("{}/{}", home, &dir[2..]),
+			dir => String::from(dir),
+		};
+		for entry in std::fs::read_dir(read).into_iter().flatten().flatten() {
+			let Ok(name) = entry.file_name().into_string() else {
+				continue;
+			};
+			let shown = begun.starts_with('.') || !name.starts_with('.');
+			if name.starts_with(begun) && shown && !name.contains(' ') {
+				let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
+				let stroke = if is_dir { "/" } else { "" };
+				fit.push(format!("{}{}{}", dir, name, stroke));
+			}
+		}
+	}
+	(from, fit)
+}
+
+/// The prompt at a terminal that the line is edited at
+/// ([`crate::terminal::Prompt`]): as [`prompt`], with what was typed
+/// before brought back with the arrows, words finished with tab, and
+/// what the node tells as it runs written above the line being typed.
+pub fn prompt_edited(console: &Console, edited: &mut Prompt, mut output: impl Write) -> Ended {
+	loop {
+		let line = match edited.read(PROMPT) {
+			Ok(Some(line)) => line,
+			Ok(None) | Err(_) => return Ended::Closed,
+		};
+		match console.run(&line) {
+			Reply::Quit => return Ended::Quit,
+			Reply::Nothing => {}
+			Reply::Said(said) => {
+				let written = write!(output, "{}", said).and_then(|()| output.flush());
+				if written.is_err() {
+					return Ended::Closed;
+				}
+			}
+		}
+	}
 }
 
 /// What the prompt ended with.
@@ -1894,8 +1544,8 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 34);
-		assert!(commands.contains(&"send-file") && commands.contains(&"quit"));
+		assert_eq!(commands.len(), 28);
+		assert!(commands.contains(&"send") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
 			let known = match console.run(command) {
@@ -2335,7 +1985,7 @@ mod test {
 			"{}",
 			told
 		);
-		assert_eq!(said(&console, "balance"), "0 to spend, in 0 outputs\n");
+		assert_eq!(said(&console, "balance"), "spendable   0  (in 0 outputs)\n");
 		assert_eq!(said(&console, "outputs"), "The wallet has no outputs.\n");
 		// What it is paid to: the hash of its current key, which is
 		// another once something is paid to it.
@@ -2353,7 +2003,10 @@ mod test {
 			said(&console, "address"),
 			format!("{}\n", display::hex(&first))
 		);
-		assert_eq!(said(&console, "balance"), "4,500 to spend, in 3 outputs\n");
+		assert_eq!(
+			said(&console, "balance"),
+			"spendable   4,500  (in 3 outputs)\n"
+		);
 		assert!(said(&console, "status").ends_with("Wallet:  4,500 to spend, in 3 outputs\n"));
 		let listed = [
 			"position 0: 1,500, made in block 1, key 0: unspent\n",
@@ -2362,24 +2015,19 @@ mod test {
 		];
 		assert_eq!(said(&console, "outputs"), listed.concat());
 
-		// A payment: to the hash of a key. It is given to the node,
-		// which has it in its pool; what it spends is sent.
-		let to = "ab".repeat(32);
-		let told = said(&console, &format!("send 100.5 {} 0.25", to));
-		let pooled = chained(&console.chain).pool.ids(8);
-		assert_eq!(pooled.len(), 1);
-		let id = display::hex(&pooled[0][..8]);
-		let sent = [
-			String::from("Sent 100.5 to abababababababab\n"),
-			format!(
-				"  transaction {}: spends 1 output, makes 2, leaves 0.25\n",
-				id
-			),
-		];
-		assert_eq!(told, sent.concat());
+		// A payment, made by the wallet and given to the node, which
+		// has it in its pool: what it spends is locked, and what it
+		// pays back pending, until a block has it.
+		let to = [0xab; 32];
+		let made = purse(&wallet).pay(&to, 1005 * COIN / 10, COIN / 4);
+		let payment = made.unwrap();
+		let id = display::hex(&payment.id()[..8]);
+		let submit = console.submit.clone().unwrap();
+		assert!(submit(payment.clone()).is_ok());
 		let balance = [
-			"3,000 to spend, in 2 outputs\n",
-			"1,500 spent by what the wallet sent, which is in no block yet\n",
+			"spendable   3,000  (in 2 outputs)\n",
+			"pending     1,399.25  (paid back by what this wallet sent, which is in no block yet)\n",
+			"locked      1,500  (spent by what this wallet sent, which is in no block yet)\n",
 		];
 		assert_eq!(said(&console, "balance"), balance.concat());
 		let line = format!(
@@ -2392,11 +2040,6 @@ mod test {
 		// The block that has it: with what it leaves paid to the
 		// wallet, which mines. What it spent is spent, and what it
 		// paid back is the wallet's.
-		let payment = chained(&console.chain)
-			.pool
-			.get(&pooled[0])
-			.cloned()
-			.unwrap();
 		let current = purse(&wallet).address();
 		grow_to(&console, &current, vec![payment]);
 		{
@@ -2405,10 +2048,8 @@ mod test {
 			pool.settle((chain.outputs(), chain.names()), chain.height() + 1);
 		}
 		follow(&console, &wallet);
-		assert_eq!(
-			said(&console, "balance"),
-			"5,899.5 to spend, in 4 outputs\n"
-		);
+		let balance = "spendable   5,899.5  (in 4 outputs)\n";
+		assert_eq!(said(&console, "balance"), balance);
 		let told = said(&console, "outputs");
 		assert!(told.starts_with("position 0: 1,500, made in block 1, key 0: spent in block 4\n"));
 		assert!(
@@ -2422,103 +2063,53 @@ mod test {
 			told
 		);
 
-		// What cannot be paid, and why.
-		let short = said(&console, &format!("send 5900 {}", to));
+		// What cannot be paid, and why: by file, or online.
+		let nowhere = "/no/such/dir/slate";
+		let short = said(&console, &format!("send 5900 {}", nowhere));
 		assert_eq!(short, "the wallet has 5,899.5 to spend\n");
-		assert_eq!(
-			said(&console, &format!("send 0 {}", to)),
-			"nothing is paid by that\n"
-		);
-		assert_eq!(
-			said(&console, &format!("send x {}", to)),
-			"'x' is no amount of coins\n"
-		);
-		let bad_fee = said(&console, &format!("send 1 {} -1", to));
+		let told = said(&console, &format!("send 0 {}", nowhere));
+		assert_eq!(told, "nothing is paid by that\n");
+		let told = said(&console, &format!("send x {}", nowhere));
+		assert_eq!(told, "'x' is no amount of coins\n");
+		let bad_fee = said(&console, &format!("send 1 -1 {}", nowhere));
 		assert_eq!(bad_fee, "'-1' is no amount of coins\n");
-		let told = said(&console, "send 1 abab");
-		assert_eq!(
-			told,
-			"'abab' is no key's hash: sixty-four digits, or @NAME\n"
-		);
-		assert_eq!(said(&console, "send 1 @Bob"), "'Bob' is no name\n");
-		let told = said(&console, "send 1 @bob");
-		assert_eq!(told, "the name 'bob' is not registered\n");
+		let told = said(&console, "pay 1 abab");
+		assert_eq!(told, "'abab' is no wallet's id: sixty-four digits\n");
+		let id = "cd".repeat(32);
+		let told = said(&console, &format!("pay 5900 {}", id));
+		assert_eq!(told, "the wallet has 5,899.5 to spend\n");
+		// A node with no wallet online pays nobody online, and the
+		// payment is not begun.
+		let told = said(&console, &format!("pay 1 {}", id));
+		assert_eq!(told, "the node has no wallet online\n");
+		assert_eq!(purse(&wallet).begun(), 0);
 		assert!(chained(&console.chain).pool.is_empty());
-		assert_eq!(
-			said(&console, "balance"),
-			"5,899.5 to spend, in 4 outputs\n"
-		);
-		// One that the pool does not take is the wallet's again.
-		let refusing: Submit = Arc::new(|_| Err(crate::pool::Unwanted::Full));
-		let other = Console {
-			chain: Arc::clone(&console.chain),
-			peers: Arc::clone(&console.peers),
-			wallet: Some(Arc::clone(&wallet)),
-			submit: Some(refusing),
-			..console
-		};
-		let told = said(&other, &format!("send 1 {}", to));
-		assert_eq!(told, "the pool did not take it: Full\n");
-		assert_eq!(said(&other, "balance"), "5,899.5 to spend, in 4 outputs\n");
+		assert_eq!(said(&console, "balance"), balance);
 
 		// Every output of the chain read again: what is unspent of
 		// the wallet's is found.
-		assert_eq!(said(&other, "scan"), "Found 4 outputs: 5,899.5 to spend\n");
-		assert_eq!(said(&other, "balance"), "5,899.5 to spend, in 4 outputs\n");
+		assert_eq!(
+			said(&console, "scan"),
+			"Found 4 outputs: 5,899.5 to spend\n"
+		);
+		assert_eq!(said(&console, "balance"), balance);
 		// A node that has no wallet says so, of each of them.
 		let none = Console {
 			wallet: None,
-			..other
+			..console
 		};
 		let told = "this node has no wallet: it was started with --no-wallet\n";
-		for line in ["address", "balance", "outputs", "scan", "send 1 ab"] {
+		for line in [
+			"address",
+			"balance",
+			"outputs",
+			"scan",
+			"send 1 ab",
+			"pay 1 ab",
+		] {
 			assert_eq!(said(&none, line), told, "{}", line);
 		}
 		assert!(said(&none, "status").ends_with("nobody can spend\n"));
-	}
-
-	#[test]
-	fn console_pays_name() {
-		// A payment to a name: to what the name stands for, which is
-		// the hash of a key.
-		let key = Secret::new(&[5; 32], PLAIN);
-		let (console, wallet) = walleted(&key);
-		follow(&console, &wallet);
-		let to = purse(&wallet).address();
-		grow_to(&console, &to, Vec::new());
-		let alice = Record {
-			name: Name::new("alice").unwrap(),
-			owner: [1; 32],
-			value: [0xcd; 32],
-			memo: [0; 32],
-		};
-		let named = |operation: Op| Transaction {
-			outputs: Vec::new(),
-			operations: vec![operation],
-			..Transaction::default()
-		};
-		let commit = Op::Commit {
-			commit: alice.commit(&[8; 32]),
-			memo: [0; 20],
-		};
-		grow(&console, &key, vec![named(commit)]);
-		let reveal = Op::Reveal {
-			record: alice,
-			salt: [8; 32],
-			position: 1,
-		};
-		grow(&console, &key, vec![named(reveal)]);
-		follow(&console, &wallet);
-		let told = said(&console, "send 7 @alice");
-		assert!(told.starts_with("Sent 7 to cdcdcdcdcdcdcdcd\n"), "{}", told);
-		let pooled = chained(&console.chain).pool.ids(8);
-		let payment = chained(&console.chain)
-			.pool
-			.get(&pooled[0])
-			.cloned()
-			.unwrap();
-		assert_eq!(payment.outputs[0].key, [0xcd; 32]);
-		assert_eq!(payment.outputs[0].amount, 7 * COIN);
 	}
 
 	#[test]
@@ -2550,7 +2141,7 @@ mod test {
 		follow(&paid, &paid_wallet);
 		// Begun: the slate is in the file, as text.
 		let (slate, answer) = (file("pay.slate"), file("pay.slate.answer"));
-		let told = said(&payer, &format!("send-file 250.5 0.5 {}", slate));
+		let told = said(&payer, &format!("send 250.5 0.5 {}", slate));
 		let begun = format!("Slate written to '{}': to pay 250.5, leaving 0.5\n", slate);
 		assert!(told.starts_with(&begun), "{}", told);
 		let text = std::fs::read_to_string(&slate).unwrap();
@@ -2578,6 +2169,12 @@ mod test {
 			),
 		];
 		assert_eq!(told, answered.concat());
+		// What it is to be paid is told of, as no block has it yet.
+		let unverified = [
+			"spendable   0  (in 0 outputs)\n",
+			"unverified  250.5  (to be paid by slates this wallet answered, which no block has paid)\n",
+		];
+		assert_eq!(said(&paid, "balance"), unverified.concat());
 		// An answer is not answered again: and the wallet that is
 		// paid did not begin it.
 		let again = said(&paid, &format!("receive {}", answer));
@@ -2604,6 +2201,12 @@ mod test {
 			),
 		];
 		assert_eq!(told, sent.concat());
+		let sending = [
+			"spendable   0  (in 0 outputs)\n",
+			"pending     1,249  (paid back by what this wallet sent, which is in no block yet)\n",
+			"locked      1,500  (spent by what this wallet sent, which is in no block yet)\n",
+		];
+		assert_eq!(said(&payer, "balance"), sending.concat());
 		// And once.
 		let twice = said(&payer, &format!("finalize {}", answer));
 		assert!(twice.starts_with("this wallet did not begin that slate, or has finished"));
@@ -2613,13 +2216,16 @@ mod test {
 		grow(&payer, &key, vec![payment]);
 		follow(&paid, &paid_wallet);
 		follow(&payer, &wallet);
-		assert_eq!(said(&paid, "balance"), "250.5 to spend, in 1 output\n");
-		assert_eq!(said(&payer, "balance"), "1,249 to spend, in 1 output\n");
+		assert_eq!(said(&paid, "balance"), "spendable   250.5  (in 1 output)\n");
+		assert_eq!(
+			said(&payer, "balance"),
+			"spendable   1,249  (in 1 output)\n"
+		);
 
 		// To a file that is named for the answer: and what is no
 		// slate, no file, no amount.
 		let (second, out) = (file("second"), file("out"));
-		said(&paid, &format!("send-file 100 {}", second));
+		said(&paid, &format!("send 100 {}", second));
 		let told = said(&payer, &format!("receive {} {}", second, out));
 		assert!(told.contains(&format!("Written to '{}'", out)), "{}", told);
 		assert!(said(&paid, &format!("finalize {}", out)).starts_with("Sent 100 to "));
@@ -2630,12 +2236,12 @@ mod test {
 		assert_eq!(said(&payer, &format!("finalize {}", junk)), none);
 		let missing = said(&payer, &format!("receive {}", file("missing")));
 		assert!(missing.starts_with("cannot read '"), "{}", missing);
-		let told = said(&payer, &format!("send-file x {}", second));
+		let told = said(&payer, &format!("send x {}", second));
 		assert_eq!(told, "'x' is no amount of coins\n");
-		let told = said(&payer, &format!("send-file 99999 {}", second));
+		let told = said(&payer, &format!("send 99999 {}", second));
 		assert!(told.starts_with("the wallet has "), "{}", told);
 		let nowhere = file("no/such/dir/slate");
-		let told = said(&payer, &format!("send-file 1 {}", nowhere));
+		let told = said(&payer, &format!("send 1 {}", nowhere));
 		assert!(told.starts_with("cannot write '"), "{}", told);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
@@ -2794,9 +2400,11 @@ mod test {
 			"no commitment to a name is at that position\n"
 		);
 
-		// Paid by its name, from the other node: to that key.
-		let told = said(&other, "send 5 @alice");
-		assert!(told.starts_with(&format!("Sent 5 to {}\n", display::hex(&record.value[..8]))));
+		// Paid to what it stands for, from the other node's wallet: to
+		// that key.
+		let others = other.wallet.clone().unwrap();
+		let payment = purse(&others).pay(&record.value, 5 * COIN, 0).unwrap();
+		assert!(other.submit.clone().unwrap()(payment).is_ok());
 		mine(&first, &pays, &both);
 		let paid = |owned: (u64, &crate::wallet::Owned)| (owned.1.key, owned.1.amount);
 		assert!(
@@ -2883,358 +2491,5 @@ mod test {
 		let last = chained(&first.chain).chain.names().record(&alice).unwrap();
 		assert!(last.owner != to && purse(&other_wallet).key_of(&last.owner).is_some());
 		assert_eq!(chained(&first.chain).pool.len(), 0);
-	}
-
-	/// Two nodes of one chain, each with a wallet that a block has
-	/// paid: and what the first is paid to, for the blocks after.
-	fn pair(key: &Secret) -> ([Console; 2], [Purse; 2], [u8; 32]) {
-		let (first, wallet) = walleted(key);
-		let other_wallet: Purse = Arc::new(Mutex::new(Wallet::new([2; 32])));
-		let other = Console {
-			chain: Arc::clone(&first.chain),
-			peers: Arc::clone(&first.peers),
-			mine_to: None,
-			wallet: Some(Arc::clone(&other_wallet)),
-			submit: first.submit.clone(),
-			now: || NOW,
-		};
-		follow(&first, &wallet);
-		follow(&other, &other_wallet);
-		for paid in [&other_wallet, &wallet, &wallet] {
-			let to = purse(paid).address();
-			mine(&first, &to, &[&wallet, &other_wallet]);
-		}
-		let pays = purse(&wallet).address();
-		([first, other], [wallet, other_wallet], pays)
-	}
-
-	/// The last line that `told` has, which is a hash's digits: as
-	/// thirty-two bytes.
-	fn hash_said(told: &str) -> [u8; 32] {
-		let digits = told.lines().last().unwrap().split(' ').next_back().unwrap();
-		crate::console::hash_of(digits).unwrap_or_else(|| panic!("{}", told))
-	}
-
-	#[test]
-	fn console_policies() {
-		// An output under a policy of two wallets' keys: made, found,
-		// and spent by a secret, and by both keys, the transaction
-		// going from one prompt to the other as a file.
-		let dir = crate::testing::scratch("console_policies");
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-		let key = Secret::new(&[5; 32], PLAIN);
-		let ([first, other], [wallet, other_wallet], pays) = pair(&key);
-		let both = [&wallet, &other_wallet];
-		// A key of each wallet's, held for the policy: another each
-		// time, and never what the wallet is paid to.
-		let (a, b) = (
-			hash_said(&said(&first, "policy-key")),
-			hash_said(&said(&other, "policy-key")),
-		);
-		assert_ne!(hash_said(&said(&first, "policy-key")), a);
-		assert!(purse(&wallet).key_of(&a).is_some() && purse(&other_wallet).key_of(&b).is_some());
-		assert_ne!(purse(&wallet).address(), a);
-		// A lock, and the secret that opens it: one that is said, or
-		// a new one.
-		let secret = display::hex(&[9; 32]);
-		let told = said(&first, &format!("policy-lock {}", secret));
-		let lock = crate::policy::lock(&[9; 32]);
-		assert_eq!(
-			told,
-			format!("secret {}\nlock   {}\n", secret, display::hex(&lock))
-		);
-		let told = said(&first, "policy-lock");
-		let lines: Vec<&str> = told.lines().collect();
-		assert!(
-			lines[0].starts_with("secret ") && lines[1].starts_with("lock   "),
-			"{}",
-			told
-		);
-		assert_eq!(
-			said(&first, "policy-lock x"),
-			"'x' is no secret: sixty-four digits\n"
-		);
-
-		// The policy, written.
-		let file = dir.join("shared.policy").display().to_string();
-		let (hex_a, hex_b) = (display::hex(&a), display::hex(&b));
-		let text = format!(
-			"# Both: or the second with the secret: or the first, later.\n\
-			signed 2 {hex_a} {hex_b}\n\
-			lock {} signed 1 {hex_b}\n\
-			after 100 signed 1 {hex_a}\n\
-			older 1000 signed 1 {hex_a}\n",
-			display::hex(&lock)
-		);
-		std::fs::write(&file, text).unwrap();
-		let terms = crate::terms::Terms::from_text(&std::fs::read_to_string(&file).unwrap());
-		let root = terms.unwrap().policy.root();
-		let listed = [
-			format!(
-				"Policy of 4 leaves: what is paid is its root\n  {}\n",
-				display::hex(&root)
-			),
-			String::from("  leaf 0: signed by 2 of 2 (1 key of this wallet's)\n"),
-			format!(
-				"  leaf 1: the lock {} opened, signed by 1 of 1\n",
-				display::hex(&lock[..8])
-			),
-			String::from("  leaf 2: from block 100, signed by 1 of 1 (1 key of this wallet's)\n"),
-			String::from(
-				"  leaf 3: 1,000 blocks after the output was made, signed by 1 of 1 (1 key of this \
-				wallet's)\n",
-			),
-			String::from("No output is under it.\n"),
-		];
-		assert_eq!(said(&first, &format!("policy {}", file)), listed.concat());
-		// A node with no wallet reads one too.
-		let told = said(&console(&key), &format!("policy {}", file));
-		assert!(told.contains("  leaf 0: signed by 2 of 2\n"), "{}", told);
-		// Paid: twice. The outputs are found by the root.
-		let next = chained(&first.chain).chain.outputs().next();
-		for sum in ["300", "200"] {
-			let told = said(&first, &format!("send {} {}", sum, display::hex(&root)));
-			assert!(told.starts_with(&format!("Sent {} to ", sum)), "{}", told);
-		}
-		mine(&first, &pays, &both);
-		let told = said(&other, &format!("policy {}", file));
-		let under = format!(
-			"Outputs under it:\n  position {}: 300, made in block 4\n  position {}: 200, made in \
-			block 4\n",
-			next,
-			next + 2
-		);
-		assert!(told.ends_with(&under), "{}", told);
-		let (large, small) = (next, next + 2);
-
-		// A leaf that does not hold yet, whoever signs: nothing is
-		// signed for it.
-		let spend =
-			|leaf: u32, more: &str| format!("policy-spend {} {} {} {}", file, large, leaf, more);
-		let told = said(&first, &spend(2, ""));
-		assert_eq!(told, "that leaf holds from block 100: the next is 5\n");
-		let told = said(&first, &spend(3, ""));
-		let later = "that leaf holds 1,000 blocks after the output was made: from block 1,004\n";
-		assert_eq!(told, later);
-		// By the secret: not without it, nor with another.
-		let told = said(&other, &spend(1, ""));
-		assert_eq!(told, "that leaf has a lock: say 'open SECRET'\n");
-		let told = said(
-			&other,
-			&spend(1, &format!("open {}", display::hex(&[8; 32]))),
-		);
-		assert_eq!(told, "that secret does not open the leaf's lock\n");
-		assert!(chained(&first.chain).pool.is_empty());
-		let told = said(&other, &spend(1, &format!("open {} fee 1", secret)));
-		let lines: Vec<&str> = told.lines().collect();
-		let spent = format!(
-			"Spent the output at position {}, by leaf 1 of the policy",
-			large
-		);
-		assert_eq!(lines[0], spent);
-		let line = ": spends 1 (1 under policies), makes 1, leaves 1";
-		assert!(
-			lines[1].starts_with("  transaction ") && lines[1].ends_with(line),
-			"{}",
-			told
-		);
-		mine(&first, &pays, &both);
-		let unspent = purse(&other_wallet).balance().unspent;
-		assert_eq!(unspent, (1500 + 299) * COIN);
-
-		// By both keys: begun at one prompt, which signs with its
-		// key and writes the transaction; signed at the other, which
-		// gives it to its node.
-		let paid = display::hex(&[7; 32]);
-		let spend =
-			|leaf: u32, more: &str| format!("policy-spend {} {} {} {}", file, small, leaf, more);
-		let told = said(&first, &spend(0, &format!("to {}:50 fee 0.5", paid)));
-		let passed = format!("{}.spend", file);
-		let begun = [
-			format!(
-				"Began to spend the output at position {}, by leaf 0 of the policy: signed with 1 \
-				key, of 2 that are to sign\n",
-				small
-			),
-			format!(
-				"  Written to '{}': for 'policy-sign', at a wallet that has another of the keys.\n",
-				passed
-			),
-		];
-		assert_eq!(told, begun.concat());
-		assert!(chained(&first.chain).pool.is_empty());
-		let told = said(&first, &format!("policy-sign {}", passed));
-		let no_key = "no key of this wallet's is to sign that, which wants 1 more\n";
-		assert_eq!(told, no_key);
-		let told = said(&other, &format!("policy-sign {}", passed));
-		let lines: Vec<&str> = told.lines().collect();
-		let does = "The transaction spends 1 output under a policy, and leaves 0.5. It pays:";
-		assert_eq!(lines[0], does);
-		assert_eq!(lines[1], format!("  50 to {}", &paid[..16]));
-		assert!(lines[2].starts_with("  149.5 to "), "{}", told);
-		assert_eq!(lines[3], "Signed with 1 key: given to the node");
-		let line = ": spends 1 (1 under policies), makes 2, leaves 0.5";
-		assert!(lines[4].ends_with(line), "{}", told);
-		assert_eq!(chained(&first.chain).pool.len(), 1);
-		mine(&first, &pays, &both);
-		let over = |owned: (u64, &crate::wallet::Owned)| owned.1.amount == 149 * COIN + COIN / 2;
-		assert!(purse(&wallet).outputs().any(over));
-		// It is spent: the file is of nothing now.
-		let told = said(&other, &format!("policy-sign {}", passed));
-		assert_eq!(told, "it spends what is not there to be spent\n");
-		assert!(said(&other, &format!("policy {}", file)).ends_with("No output is under it.\n"));
-
-		// What is not given so.
-		let told = said(&first, "policy /no/such/file");
-		assert!(
-			told.starts_with("cannot read '/no/such/file': "),
-			"{}",
-			told
-		);
-		let junk = dir.join("junk").display().to_string();
-		std::fs::write(&junk, "sign here").unwrap();
-		let told = said(&first, &format!("policy {}", junk));
-		let none = format!(
-			"'{}' writes no policy: line 1: 'sign' is no condition\n",
-			junk
-		);
-		assert_eq!(told, none);
-		let told = said(&first, &format!("policy-sign {}", junk));
-		assert_eq!(
-			told,
-			format!("'{}' has no transaction in it, whole\n", junk)
-		);
-		let told = said(&first, &format!("policy-spend {} 0 0", file));
-		assert_eq!(told, "no output under that policy is at that position\n");
-		let told = said(&first, &format!("policy-spend {} x 0", file));
-		assert_eq!(told, "'x' is no position\n");
-		let told = said(&first, &format!("policy-spend {} 0 4", file));
-		assert_eq!(
-			told,
-			"'4' is no leaf of that policy: its leaves are 0 to 3\n"
-		);
-		let told = said(&first, &format!("policy-spend {} 0 0 to", file));
-		assert_eq!(told, "'to' is told nothing: see 'help'\n");
-		let told = said(&first, &format!("policy-spend {} 0 0 sing x", file));
-		assert_eq!(told, "'sing' is nothing that it is told: see 'help'\n");
-		let told = said(&first, &format!("policy-spend {} 0 0 to x", file));
-		assert_eq!(told, "'x' is no output: KEY:AMOUNT\n");
-		let no_wallet = "this node has no wallet: it was started with --no-wallet\n";
-		assert_eq!(said(&console(&key), "policy-key"), no_wallet);
-		let _ = std::fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	fn console_covenants() {
-		// A leaf that names the outputs it is spent into: and a
-		// channel, whose keys sign a state and its outputs.
-		let dir = crate::testing::scratch("console_covenants");
-		let _ = std::fs::remove_dir_all(&dir);
-		std::fs::create_dir_all(&dir).unwrap();
-		let key = Secret::new(&[5; 32], PLAIN);
-		let ([first, other], [wallet, other_wallet], pays) = pair(&key);
-		let both = [&wallet, &other_wallet];
-		let (a, b) = (
-			hash_said(&said(&first, "policy-key")),
-			hash_said(&said(&other, "policy-key")),
-		);
-		let file = dir.join("channel.policy").display().to_string();
-		let (held, channel) = (display::hex(&[6; 32]), display::hex(&[4; 32]));
-		let text = format!(
-			"outputs {held}:100 {held}:20.5 signed 1 {}\n\
-			rebind 2 {channel} {} {} state 2\n",
-			display::hex(&a),
-			display::hex(&a),
-			display::hex(&b)
-		);
-		std::fs::write(&file, text).unwrap();
-		let told = said(&first, &format!("policy {}", file));
-		let lines: Vec<&str> = told.lines().collect();
-		let root = hash_said(lines[1]);
-		let leaves = [
-			"  leaf 0: pays 2 outputs that it names, of 120.5, signed by 1 of 1 (1 key of this \
-			wallet's)",
-			"  leaf 1: its outputs signed by 2 of 2, for the channel 0404040404040404, a state \
-			above 2 (1 key of this wallet's)",
-		];
-		assert_eq!(lines[2..4], leaves);
-		let next = chained(&first.chain).chain.outputs().next();
-		for _ in 0..2 {
-			said(&first, &format!("send 150 {}", display::hex(&root)));
-		}
-		mine(&first, &pays, &both);
-		let (one, two) = (next, next + 2);
-
-		// The covenant: the transaction's first outputs are those
-		// that the leaf names, and it is held to them. What is over
-		// is this wallet's.
-		let told = said(&first, &format!("policy-spend {} {} 0 fee 0.5", file, one));
-		assert!(
-			told.starts_with("Spent the output at position "),
-			"{}",
-			told
-		);
-		let pooled = chained(&first.chain).pool.chosen(64, crate::body::MOST);
-		let made: Vec<(u8, u64)> = (pooled[0].outputs.iter())
-			.map(|output| (output.key[0], output.amount))
-			.collect();
-		assert_eq!(made[..2], [(6, 100 * COIN), (6, 20 * COIN + COIN / 2)]);
-		assert_eq!(
-			(made.len(), made[2].1, pooled[0].covered),
-			(3, 29 * COIN, 2)
-		);
-		mine(&first, &pays, &both);
-		// More than the output has is not paid.
-		let told = said(&first, &format!("policy-spend {} {} 0 fee 100", file, two));
-		assert_eq!(
-			told,
-			"the output is of 150: less than that pays and leaves\n"
-		);
-
-		// The channel: a state above the leaf's, and outputs for
-		// the keys to sign. Each signs with the one-time key of the
-		// state's number.
-		let spend = |more: &str| format!("policy-spend {} {} 1 {}", file, two, more);
-		let told = said(&first, &spend("state 3"));
-		assert_eq!(told, "that leaf's keys sign outputs: say 'to KEY:AMOUNT'\n");
-		let told = said(&first, &spend(&format!("to {}:150 state 2", held)));
-		assert_eq!(
-			told,
-			"that leaf wants a state above 2: say 'state NUMBER'\n"
-		);
-		let out = dir.join("state3").display().to_string();
-		let told = said(
-			&first,
-			&spend(&format!(
-				"to {}:100 to {}:50 state 3 out {}",
-				held, held, out
-			)),
-		);
-		assert!(
-			told.contains("signed with 1 key, of 2 that are to sign"),
-			"{}",
-			told
-		);
-		assert!(told.contains(&format!("Written to '{}'", out)), "{}", told);
-		let told = said(&other, &format!("policy-sign {}", out));
-		assert!(
-			told.contains("Signed with 1 key: given to the node\n"),
-			"{}",
-			told
-		);
-		let pooled = chained(&first.chain).pool.chosen(64, crate::body::MOST);
-		let spend = &pooled[0].policies[0];
-		let Shown::Signers(signers) = &spend.shown[0] else {
-			panic!("no signers");
-		};
-		let leaves: Vec<u32> = (signers.iter().flatten())
-			.map(|(_, signature)| signature.leaf)
-			.collect();
-		assert_eq!((leaves, spend.state, pooled[0].covered), (vec![3, 3], 3, 2));
-		assert!(pooled[0].signed());
-		mine(&first, &pays, &both);
-		assert!(said(&first, &format!("policy {}", file)).ends_with("No output is under it.\n"));
-		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

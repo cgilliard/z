@@ -3304,23 +3304,19 @@ that it does not have is stopped by the system.
 | `name NAME` | what a name is registered as: its owner and its value |
 | `mine [on\|off]` | whether the node mines: or has it mine, or stop |
 | `address` | what the wallet is paid to now: the hash of its current key |
-| `balance` | what the wallet has to spend, in how many outputs: and what it has sent that is in no block yet |
+| `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked) |
 | `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block |
-| `send AMOUNT TO [FEE]` | pays so many coins to the hash of a key, or to what a name stands for (`@name`), leaving a fee for whoever mines it |
-| `send-file AMOUNT [FEE] FILE` | begins a payment by file: writes a slate, for the wallet that is to be paid |
+| `send AMOUNT [FEE] FILE` | begins a payment by file: writes a slate, for the wallet that is to be paid |
 | `receive FILE [OUT]` | answers a slate, with a key of this wallet's to be paid: written to `OUT`, or to the file's name with `.answer` after it |
 | `finalize FILE` | makes the payment that an answered slate is of, and gives it to the node |
+| `id` | the wallet's id, which a wallet that pays it online is given; and the nodes it is reached at, and whether each has it |
+| `pay AMOUNT ID [FEE]` | pays a wallet online, by its id: a slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online") |
 | `names` | each name that the wallet has to do with: its own, with what it stands for; one that it has committed to, with where the commitment lies and until which block it may be revealed; one that is another's now |
 | `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: sixty-four digits, or `-` (or nothing) for a key of the wallet's |
 | `name-reveal NAME [FEE]` | takes a name that the wallet committed to, once a block has the commitment |
 | `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE`, under another key of the wallet's |
 | `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, the hash of a key: another wallet's `address`. The name then stands for that key |
 | `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time |
-| `policy-key` | a key of the wallet's to put in a policy: its hash. It is held for that |
-| `policy-lock [SECRET]` | a lock to put in a policy, and the secret that opens it: one that is said, or a new one |
-| `policy FILE` | the policy that the file writes: its root, which is what is paid; each leaf, with how many of its keys are the wallet's; and the outputs of the chain that are under it |
-| `policy-spend FILE POSITION LEAF [to KEY:AMOUNT]... [fee FEE] [open SECRET] [state N] [out OUT]` | spends the output at a position under the policy, by one leaf: signed with the wallet's keys, and given to the node, or written for the other signers |
-| `policy-sign FILE` | signs a transaction that another wallet wrote, with the wallet's keys: and gives it to the node, if no more are to sign |
 | `scan` | reads every output and every name of the chain, and finds the wallet's again |
 | `help`, `quit` | the commands; and stops the node |
 
@@ -3342,14 +3338,26 @@ Run at a terminal, with the prover: each command asked of a node
 that had mined two blocks, and `quit`, after which the process had
 ended with no error.
 
+**The line is edited at the prompt** ([`terminal`](../src/terminal.rs)),
+on Linux and macOS: the terminal gives the keys as they are struck,
+by the system's own calls (the one unsafe code of the node, in
+[`platform`](../src/platform.rs), with the seed of Windows), and the
+prompt draws the line itself. The arrows move in it and bring back
+what was typed before; the keys of a shell kill a word, or the line,
+or to its end; tab finishes a command, or the name of a file for a
+command that takes one, and lists what could be meant at a second
+tab. Where the terminal cannot be edited so (on Windows, whose
+console edits lines itself), the line is read whole.
+
+**What comes of the wallet is told as it comes**: a payment that
+came and was answered, one that was answered and sent, one passed
+on or given up, and one that a block has. Each is written above the
+line being typed, which is drawn again under it, so that what is
+typed is not lost; and to the main log. While a command runs it is
+written between what the command says and the next prompt.
+
 What is not there:
 
-- **A line is read whole**, as the terminal gives it: nothing typed
-  before is recalled, and no word is finished. Both want the keys as
-  they are struck, which is the system's own calls: to be in
-  [`platform`](../src/platform.rs), with the others.
-- **What the node tells of** while a line is typed goes to its log
-  and not to the terminal, but for what it says as it starts.
 - **A transaction comes to a node by its own prompt**, and by its
   peers: by nothing else. The directory that a node took
   transactions from, and the tool that made them by hand, are gone:
@@ -3406,11 +3414,29 @@ key. The transaction is given to the node as one that is put in its
 directory is: taken into the pool if it would hold, and told of to
 the peers. What it spends is kept as sent, and is not spent again
 while the transaction waits: if the pool has it no longer and no
-block spent it, it is the wallet's again.
+block spent it, it is the wallet's again. A payment is made only by a
+slate, by file (`send`) or online (`pay`): the prompt has no command
+that pays the hash of a key given to it.
+
+**What is coming, and what is leaving.** The wallet keeps, besides
+what it has, what is in no block yet: its own transactions, each
+with what it pays others and what it pays back to the wallet; and
+the slates that it answered, each with the key that is to be paid and
+the amount. `balance` says what can be spent, and then, where there
+is any: **pending**, what its transactions pay back to it;
+**unverified**, what the slates that it answered are to pay it, which
+whoever began a slate may never pay, so that it is told of and not
+counted on; and **locked**, what its transactions spend. When a block
+has a transaction of the wallet's, or pays a key that it answered
+with, that is told (`Sent 3: transaction … is in block 12`, `Received
+3 to this wallet: in block 12`). A slate answered and not paid in
+1,008 blocks is no longer told of as coming. All of it is in the
+wallet's file, of a fourth form: a file of the forms before is read,
+as one with nothing coming.
 
 **Paying by a slate.** Two wallets may agree a payment by passing a
 file between them ([`slate`](../src/slate.rs)), with no address
-given beforehand. Whoever pays begins it (`send-file`): the slate
+given beforehand. Whoever pays begins it (`send`): the slate
 says the amount and what is to be left, and the wallet remembers
 that it began it. Whoever is paid answers (`receive`): the slate
 then has the hash of that wallet's current key, which the wallet
@@ -3459,10 +3485,12 @@ under a key of its own, has to do with the name from then on, and is
 not paid to that key again.
 
 Unless another is said, a name stands for the hash of a second key
-that the wallet holds for it: so `send AMOUNT @NAME` at another node
-pays the wallet. That key signs sixteen times and no more, as any
-does: a name that is paid often is given another value now and then
-(`name-update NAME`).
+that the wallet holds for it: what is paid to that key is the
+wallet's. That key signs sixteen times and no more, as any does: a
+name that is paid often is given another value now and then
+(`name-update NAME`). The prompt no longer pays what a name stands
+for (`send AMOUNT @NAME` was the command that paid a key's hash): a
+name is to stand for a wallet's id, to be paid online, later.
 
 Whose a name is, the wallet does not keep: it keeps the names that it
 has to do with, and asks the chain. So a block that is taken back
@@ -3496,8 +3524,15 @@ leaf, and a leaf is its conditions, each a word and what it is of:
 | `outputs KEY:AMOUNT...` | the transaction's first outputs are these |
 | `rebind N CHANNEL KEY...` | `N` of these keys sign the channel, the outputs and the state |
 
+**The prompt has no commands for policies at present.** The chain's
+rules for them, the wallet's part in them and the tests of both are
+as they were; what is to be typed is to come back as a command for
+each kind of output (several keys, a lock with a time, and so on),
+and not as one for any policy that a file writes. What follows is
+how the commands that were here worked, and were run.
+
 The wallet keeps no policy and no output under one. Its part is its
-keys: `policy-key` gives the hash of one that is held for a policy,
+keys: `policy-key` gave the hash of one that is held for a policy,
 as a name's is, and `policy-lock` a lock with its secret. An output
 is put under a policy by paying its root, which `policy FILE` says:
 `send AMOUNT ROOT`, as any payment. The same command finds the
@@ -4237,7 +4272,7 @@ The settings that a node writes as it starts have `seeds` and
 ### Paying online
 
 A wallet may pay another by passing a slate to it and back as files
-(`send-file`, `receive`, `finalize`). It may also do so online: the
+(`send`, `receive`, `finalize`). It may also do so online: the
 slate goes to the other wallet through the nodes that stand between
 wallets, and the answer comes back the same way. Nothing of this is of
 the chain. A node that never pays or is paid online reads none of it,
@@ -4320,9 +4355,13 @@ through other relays: that is not built yet.
 A node that does not have the wallet, or does not answer within twenty
 seconds, is passed over for the next that the wallet is reached at. An
 answer is waited for for five minutes. When there is no node left to
-try, the payment is given up, and nothing is spent. The main log tells
-of each step: a payment passed on, answered and sent, or given up; and
-on the side that is paid, a payment that came and was answered.
+try, the payment is given up, and nothing is spent. Each step is told
+at the prompt as it comes, above the line being typed, and in the main
+log: a payment known by the first four bytes of its slate's id
+(`Payment 911dc1ff begun`), passed on, answered and sent, or given up;
+on the side that is paid, `Payment 911dc1ff received: 3 to this
+wallet`, unverified until a block has it; and on both, when a block
+has it.
 
 Announcements and sealed messages are more than a datagram, and are
 fetched as a consensus file is: with GET_PARTS, by their hash or id,
