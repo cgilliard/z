@@ -3,10 +3,9 @@
 //!
 //! A transaction is taken into the pool if it would hold in the next
 //! block, by the outputs as they are: it is signed, what it spends is
-//! there and was made in a block before, it makes no more than it
-//! spends, and it spends nothing that a transaction of the pool spends
-//! already. It spends something: what makes outputs from nothing is
-//! the miner's own, and no transaction that is sent.
+//! there and was made in a block before, and it makes no more than it
+//! spends. It spends something: what makes outputs from nothing is the
+//! miner's own, and no transaction that is sent.
 //!
 //! An input under a policy ([`crate::policy`]) is held to its
 //! conditions as a block would hold it: so one whose time has not
@@ -18,13 +17,49 @@
 //! miner's to take in the block that holds it ([`fees`]): which a
 //! block must, as a block makes all of what it spends and is given.
 //!
+//! # The fee market
+//!
+//! None of this is a rule of the chain: it is what a node asks before
+//! it holds a transaction and passes it on, and what a miner of it
+//! puts in its blocks first ([`Policy`]).
+//!
+//! - A fee is so much a unit of a transaction's weight ([`Weights`]),
+//!   in which an output counts for more than an input: every node keeps
+//!   the outputs for as long as they are unspent, where a signature is
+//!   proven once. A transaction pays at least [`MIN_FEE_PER_UNIT`] a
+//!   unit, and makes no output of less than [`DUST`], what spending
+//!   it at that rate costs.
+//! - A transaction that spends what one of the pool spends takes its
+//!   place (and that of any other it is at odds with) if it pays at
+//!   least what they pay together and [`REPLACEMENT_FEE_PER_UNIT`] a
+//!   unit of its own weight besides: which is how a wallet takes back a
+//!   payment, or has it in a block sooner. What it adds keeps a sender
+//!   from having the network pass on replacements for nothing.
+//! - The pool holds so many bytes ([`CAPACITY`]). When it is full, a
+//!   transaction that pays more for its weight puts out the one that
+//!   pays least, and the least that the pool takes rises to what that
+//!   one paid and the increment, and falls back to the floor by halves
+//!   ([`Pool::admission_fee`]). The oldest transactions, so many bytes
+//!   of them ([`PROTECT_BYTES`]), are not put out, and are taken
+//!   whatever that least is: they are what the reserve is for.
+//! - A miner fills a block first with the transactions that have
+//!   waited longest, oldest first, for a share of it ([`RESERVE_PERCENT`],
+//!   the reserve), whatever they pay; and the rest by what they pay
+//!   for their weight, most first ([`Pool::chosen`]).
+//! - A transaction that has waited [`EXPIRY_SECS`] is let go, and its
+//!   id is refused for as long again ([`Pool::expire`]).
+//! - The pool remembers what the transactions that went into blocks
+//!   paid and how long they waited, and says from that what a payment
+//!   is to pay to be in a block soon, within the hour, or within the
+//!   day ([`Pool::suggest`]).
+//!
 //! When the chain has another last block, the pool is gone through
 //! again ([`Pool::settle`]): what the block spent is spent, and a
 //! transaction that would no longer hold is let go.
 //!
-//! Nothing here reads a clock, a socket or a file.
+//! Nothing here reads a clock, a socket or a file: the time is given.
 
-use crate::body::Body;
+use crate::body::{self, Body};
 use crate::hash::Digest;
 use crate::logic::Refused;
 use crate::name::{self, Op};
@@ -32,45 +67,333 @@ use crate::names::Names;
 use crate::outputs::Outputs;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::policy::Spend;
-use std::collections::HashSet;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::Arc;
 
-/// The most transactions that the pool holds.
-pub const MOST: usize = 4096;
+/// Base units a unit of weight ([`Weights`]) that a transaction pays
+/// at the least to be held and passed on: so that passing on a
+/// signature, and adding to the outputs that every node keeps, costs
+/// something. (2.5 millionths of a coin.)
+pub const MIN_FEE_PER_UNIT: u64 = 25_000;
+
+/// Base units a unit of its own weight that a replacement pays over
+/// what it replaces.
+pub const REPLACEMENT_FEE_PER_UNIT: u64 = MIN_FEE_PER_UNIT;
+
+/// The least output held: worth what spending it costs at the floor.
+pub const DUST: u64 = MIN_FEE_PER_UNIT * Weights::DEFAULT.input;
+
+/// The bytes of transactions that the pool holds at the most.
+pub const CAPACITY: usize = 64 << 20;
+
+/// The bytes of the oldest transactions that are not put out of a full
+/// pool, and are taken whatever it asks: about a day of the reserve.
+pub const PROTECT_BYTES: usize = 4 << 20;
+
+/// How long the least that the pool takes, raised, takes to fall half
+/// of the way back to the floor.
+pub const HALF_LIFE_SECS: u64 = 12 * 3600;
+
+/// How long a transaction waits in the pool at the most.
+pub const EXPIRY_SECS: u64 = 14 * 86_400;
+
+/// The ids of transactions let go for waiting too long that are
+/// remembered, at the most: the first let go are forgotten first.
+const EXPIRED_MOST: usize = 100_000;
+
+/// The share of a block, of a hundred, that a miner gives to the
+/// transactions that have waited longest, whatever they pay.
+pub const RESERVE_PERCENT: usize = 10;
+
+/// How many inputs a block of a miner as it is by default has room for
+/// ([`crate::config::DEFAULT_MAX_BLOCK_LEAVES`], fifteen a leaf): what
+/// a block is taken to be, to say what a payment is to pay.
+pub const BLOCK_INPUTS: usize = 60;
+
+/// How long a block is waited for, in seconds; and an hour, and a day:
+/// the waits that what a payment is to pay is said for.
+pub const TARGET_BLOCK: u64 = 600;
+pub const TARGET_HOUR: u64 = 3600;
+pub const TARGET_DAY: u64 = 86_400;
+
+/// Transactions in a row that a block being filled has no room for,
+/// before it is taken to be full.
+const MISFITS: usize = 32;
+
+/// How many of the transactions that went into blocks are remembered,
+/// and for how long, to say what a payment is to pay.
+const CONFIRMED_KEPT: usize = 5000;
+const CONFIRMED_FOR: u64 = 7 * 86_400;
+
+/// How many transactions at or above a rate are needed to say anything
+/// of it, and the share of them that must have gone into a block in
+/// time.
+const MIN_SAMPLES: usize = 20;
+const SUCCESS: f64 = 0.85;
+
+/// What a transaction weighs, for its fee: so much an input (and an
+/// input under a policy, so much a key that signs for it, and as one
+/// at the least), an output, and an operation on a name. A commitment
+/// is an output; a reveal takes one out and has a name for good; an
+/// update is a signature; a sweep is an input.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Weights {
+	pub input: u64,
+	pub output: u64,
+	pub commit: u64,
+	pub reveal: u64,
+	pub update: u64,
+}
+
+impl Weights {
+	pub const DEFAULT: Weights = Weights {
+		input: 1,
+		output: 3,
+		commit: 3,
+		reveal: 4,
+		update: 1,
+	};
+
+	/// The weight of a transaction of `inputs` and `outputs`, and no
+	/// operations on names.
+	pub const fn of(&self, inputs: usize, outputs: usize) -> u64 {
+		inputs as u64 * self.input + outputs as u64 * self.output
+	}
+
+	/// The weight of `transaction`.
+	pub fn weigh(&self, transaction: &Transaction) -> u64 {
+		let under: usize = transaction.policies.iter().map(signs).sum();
+		let operations: u64 = transaction
+			.operations
+			.iter()
+			.map(|operation| self.of_operation(operation))
+			.sum();
+		self.of(transaction.inputs.len() + under, transaction.outputs.len()) + operations
+	}
+
+	/// The weight of an operation on a name.
+	pub fn of_operation(&self, operation: &Op) -> u64 {
+		match operation {
+			Op::Commit { .. } => self.commit,
+			Op::Reveal { .. } => self.reveal,
+			Op::Update { .. } => self.update,
+			Op::Sweep { .. } => self.input,
+		}
+	}
+}
+
+/// How many inputs an input under a policy counts for: the keys that
+/// sign for it, and one at the least. It is the signatures that a
+/// proof's time goes by.
+fn signs(spend: &Spend) -> usize {
+	spend.signers().max(1)
+}
+
+/// What a node asks of a transaction besides that it would hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Policy {
+	/// The floor: base units a unit of weight.
+	pub min_fee_per_unit: u64,
+	/// What a replacement pays a unit of its weight over what it
+	/// replaces; and what the least taken rises by over a transaction
+	/// put out.
+	pub replacement_per_unit: u64,
+	pub weights: Weights,
+	/// The least output.
+	pub dust: u64,
+	/// The bytes that the pool holds.
+	pub capacity: usize,
+	/// The bytes of the oldest that are kept from being put out: half
+	/// of the pool at the most, so that fees always vie for the rest.
+	pub protect_bytes: usize,
+	pub half_life_secs: u64,
+	pub expiry_secs: u64,
+	/// The share of a block, of a hundred, for those that have waited
+	/// longest.
+	pub reserve_percent: usize,
+}
+
+impl Policy {
+	pub const MAIN: Policy = Policy {
+		min_fee_per_unit: MIN_FEE_PER_UNIT,
+		replacement_per_unit: REPLACEMENT_FEE_PER_UNIT,
+		weights: Weights::DEFAULT,
+		dust: DUST,
+		capacity: CAPACITY,
+		protect_bytes: PROTECT_BYTES,
+		half_life_secs: HALF_LIFE_SECS,
+		expiry_secs: EXPIRY_SECS,
+		reserve_percent: RESERVE_PERCENT,
+	};
+
+	/// Anything that holds, whatever it pays (but a replacement, which
+	/// pays as it does here): for what is tried.
+	pub const NONE: Policy = Policy {
+		min_fee_per_unit: 0,
+		dust: 0,
+		..Policy::MAIN
+	};
+
+	/// The least fee of a transaction of `weight`.
+	pub fn min_fee(&self, weight: u64) -> u64 {
+		self.min_fee_per_unit.saturating_mul(weight)
+	}
+}
 
 /// Why a transaction is not taken into the pool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Unwanted {
 	/// It is in the pool already.
 	Known,
+	/// It waited in the pool too long of late, and is not taken again
+	/// for as long.
+	Expired,
 	/// It spends nothing.
 	NoInput,
-	/// It spends what a transaction of the pool spends.
-	Spent,
 	/// An input of it under a policy says a state that no condition
 	/// reads.
 	Loose,
+	/// An output of less than the least, `min`.
+	Dust { min: u64 },
+	/// It pays less than the least that the pool takes now, which is
+	/// `min` for it.
+	FeeTooLow { min: u64 },
+	/// It spends what a transaction of the pool spends, and does not
+	/// pay `min`, which would replace what it is at odds with.
+	Replacement { min: u64 },
 	/// It reveals or updates a name that a transaction of the pool
-	/// does.
+	/// does, which it would not replace.
 	Named,
-	/// The pool holds as many as it may.
+	/// The pool is full of what pays more.
 	Full,
 	/// It would not hold in a block: by this rule.
 	Refused(Refused),
 }
 
+impl fmt::Display for Unwanted {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		let units = |min: &u64| crate::display::commas(*min);
+		match self {
+			Unwanted::Known => f.write_str("it is in the pool already"),
+			Unwanted::Expired => f.write_str("it waited in the pool too long of late"),
+			Unwanted::NoInput => f.write_str("it spends nothing"),
+			Unwanted::Loose => f.write_str("an input says a state that no condition reads"),
+			Unwanted::Dust { min } => {
+				write!(f, "an output is less than the least, {} units", units(min))
+			}
+			Unwanted::FeeTooLow { min } => {
+				write!(
+					f,
+					"it pays less than the pool takes now: {} units at the least",
+					units(min)
+				)
+			}
+			Unwanted::Replacement { min } => write!(
+				f,
+				"it spends what a transaction of the pool spends: to take its place it pays {} units at the least",
+				units(min)
+			),
+			Unwanted::Named => {
+				f.write_str("a transaction of the pool has to do with the same name")
+			}
+			Unwanted::Full => f.write_str("the pool is full of what pays more"),
+			Unwanted::Refused(refused) => write!(f, "it would not hold in a block ({:?})", refused),
+		}
+	}
+}
+
+/// A transaction of the pool, with what the pool knows of it.
+#[derive(Clone, Debug)]
+pub struct Entry {
+	pub transaction: Arc<Transaction>,
+	pub id: Digest,
+	/// What it leaves, and what it weighs.
+	pub fee: u64,
+	pub weight: u64,
+	/// Its bytes, as it is sent.
+	pub size: usize,
+	/// When it came, in seconds since 1970; and its place in the order
+	/// that the pool took transactions, which tells apart those that
+	/// came in the same second.
+	pub arrived: u64,
+	order: u64,
+}
+
+impl Entry {
+	/// What it pays for its weight, by 2^16 a unit.
+	fn rate(&self) -> u128 {
+		rate(self.fee, self.weight)
+	}
+
+	/// Base units a unit of weight that it pays, rounded up.
+	pub fn per_unit(&self) -> u64 {
+		per_unit(self.rate())
+	}
+
+	fn age(&self) -> (u64, u64) {
+		(self.arrived, self.order)
+	}
+
+	/// The inputs that it counts for, in a block.
+	fn inputs(&self) -> usize {
+		inputs_of(&self.transaction)
+	}
+}
+
+/// What `fee` is for `weight`, by 2^16 a unit.
+fn rate(fee: u64, weight: u64) -> u128 {
+	(u128::from(fee) << 16) / u128::from(weight.max(1))
+}
+
+/// A rate by 2^16, as base units a unit, rounded up.
+fn per_unit(rate: u128) -> u64 {
+	rate.div_ceil(1 << 16).min(u128::from(u64::MAX)) as u64
+}
+
+/// The bytes of `transaction`, as it is sent.
+pub fn size_of(transaction: &Transaction) -> usize {
+	body::encode(std::slice::from_ref(transaction)).len() - 4
+}
+
+/// The inputs that `transaction` counts for, in a block.
+fn inputs_of(transaction: &Transaction) -> usize {
+	transaction.inputs.len() + transaction.policies.iter().map(signs).sum::<usize>()
+}
+
 /// The pool.
-#[derive(Default)]
 pub struct Pool {
-	/// The transactions, in the order that they came, each with its
-	/// id. (Each is held so that a copy of them all is of no more
-	/// than where they are: [`Pool::all`].)
-	held: Vec<(Digest, Arc<Transaction>)>,
+	policy: Policy,
+	/// The transactions, by their ids.
+	held: HashMap<Digest, Entry>,
+	/// Their ids, the oldest first.
+	by_age: BTreeMap<(u64, u64), Digest>,
 	/// The positions that they spend, by an input or by an operation
-	/// on names.
-	spent: HashSet<u64>,
-	/// The places of the names that they reveal or update.
-	named: HashSet<u128>,
+	/// on names, with the id of the one that spends each.
+	spent: HashMap<u64, Digest>,
+	/// The places of the names that they reveal or update, likewise.
+	named: HashMap<u128, Digest>,
+	/// Their bytes.
+	bytes: usize,
+	/// The place in the order of the next taken.
+	next: u64,
+	/// The least that the pool takes, as it was raised (by 2^16 a
+	/// unit), and when.
+	rolling: u128,
+	rolling_at: u64,
+	/// The ids of those let go for waiting too long, with until when
+	/// each is refused.
+	expired: HashMap<Digest, u64>,
+	/// Of the transactions that went into blocks, what each paid a
+	/// unit, how long it waited, and when it went in: the first first.
+	confirmed: VecDeque<(u64, u64, u64)>,
+}
+
+impl Default for Pool {
+	fn default() -> Self {
+		Self::with_policy(Policy::MAIN)
+	}
 }
 
 /// What `transactions` leave between them: their inputs less their
@@ -143,9 +466,72 @@ fn counted(transaction: &Transaction) -> (u32, u32) {
 	(commits as u32, reveals as u32)
 }
 
+/// A block being filled: what it has, and the room that is left.
+struct Filling {
+	chosen: Vec<Transaction>,
+	taken: HashSet<Digest>,
+	inputs: usize,
+	size: usize,
+	commits: u32,
+	reveals: u32,
+}
+
+impl Filling {
+	/// Has `entry` in the block, if it is not and there is room for it
+	/// within `inputs` and `bytes`: whether it is. The first is taken
+	/// however many inputs it has, if `first` is set and there is to be
+	/// any input: so that a transaction of more inputs than a miner
+	/// would have in a block is not left for ever, and is in a block by
+	/// itself.
+	fn add(&mut self, entry: &Entry, inputs: usize, bytes: usize, first: bool) -> bool {
+		if self.taken.contains(&entry.id) {
+			return false;
+		}
+		// A block has only so many commits of names, and reveals.
+		let more = counted(&entry.transaction);
+		if self.commits + more.0 > name::COMMITS || self.reveals + more.1 > name::REVEALS {
+			return false;
+		}
+		let spent = self.inputs + entry.inputs();
+		// As much as it adds to a block's body: what it spends, makes
+		// and names, and none of its signatures.
+		let size = self.size + Body::cost(&entry.transaction);
+		let alone = first && self.chosen.is_empty() && inputs > 0;
+		if (spent > inputs && !alone) || size > bytes {
+			return false;
+		}
+		(self.inputs, self.size) = (spent, size);
+		(self.commits, self.reveals) = (self.commits + more.0, self.reveals + more.1);
+		self.taken.insert(entry.id);
+		self.chosen.push(Transaction::clone(&entry.transaction));
+		true
+	}
+}
+
 impl Pool {
 	pub fn new() -> Self {
 		Self::default()
+	}
+
+	/// A pool that asks what `policy` says.
+	pub fn with_policy(policy: Policy) -> Self {
+		Self {
+			policy,
+			held: HashMap::new(),
+			by_age: BTreeMap::new(),
+			spent: HashMap::new(),
+			named: HashMap::new(),
+			bytes: 0,
+			next: 0,
+			rolling: 0,
+			rolling_at: 0,
+			expired: HashMap::new(),
+			confirmed: VecDeque::new(),
+		}
+	}
+
+	pub fn policy(&self) -> &Policy {
+		&self.policy
 	}
 
 	/// How many transactions the pool holds.
@@ -157,68 +543,136 @@ impl Pool {
 		self.held.is_empty()
 	}
 
-	/// The transaction of the id `id`, if the pool holds it.
-	pub fn get(&self, id: &Digest) -> Option<&Transaction> {
-		self.held
-			.iter()
-			.find(|(held, _)| held == id)
-			.map(|(_, transaction)| &**transaction)
+	/// Their bytes.
+	pub fn bytes(&self) -> usize {
+		self.bytes
 	}
 
-	/// The ids of the transactions, in the order that they came: the
-	/// first `most` of them.
+	/// The transaction of the id `id`, if the pool holds it.
+	pub fn get(&self, id: &Digest) -> Option<&Transaction> {
+		self.held.get(id).map(|entry| &*entry.transaction)
+	}
+
+	/// What the pool knows of the transaction of the id `id`.
+	pub fn entry(&self, id: &Digest) -> Option<&Entry> {
+		self.held.get(id)
+	}
+
+	/// The ids of the transactions, the oldest first: the first `most`
+	/// of them.
 	pub fn ids(&self, most: usize) -> Vec<Digest> {
-		self.held.iter().take(most).map(|(id, _)| *id).collect()
+		self.by_age.values().take(most).copied().collect()
+	}
+
+	/// The transactions, the oldest first.
+	fn oldest(&self) -> impl Iterator<Item = &Entry> {
+		self.by_age.values().map(|id| &self.held[id])
+	}
+
+	/// The least that the pool takes at `now`, by 2^16 a unit, and the
+	/// floor at the least: as it was raised, falling by halves (in a
+	/// half or a quarter of the time while the pool is less than half
+	/// or a quarter full), and the floor again once it is within half
+	/// of the increment of it.
+	fn rolling_rate(&self, now: u64) -> u128 {
+		let floor = u128::from(self.policy.min_fee_per_unit) << 16;
+		if self.rolling <= floor {
+			return floor;
+		}
+		let mut half_life = self.policy.half_life_secs as f64;
+		if self.bytes < self.policy.capacity / 4 {
+			half_life /= 4.0;
+		} else if self.bytes < self.policy.capacity / 2 {
+			half_life /= 2.0;
+		}
+		let elapsed = now.saturating_sub(self.rolling_at) as f64;
+		let excess = match half_life > 0.0 {
+			true => (self.rolling - floor) as f64 * 0.5f64.powf(elapsed / half_life),
+			false => 0.0,
+		};
+		if excess < (u128::from(self.policy.replacement_per_unit) << 15) as f64 {
+			return floor;
+		}
+		floor + excess as u128
+	}
+
+	/// Has the least that the pool takes be as it is at `now`, so that
+	/// how full the pool is from here sets how fast it falls.
+	fn settle_rolling(&mut self, now: u64) {
+		self.rolling = self.rolling_rate(now);
+		self.rolling_at = now;
+	}
+
+	/// The least that the pool takes at `now`, base units a unit of
+	/// weight: the floor, or more for a while after it was full.
+	pub fn admission_fee(&self, now: u64) -> u64 {
+		per_unit(self.rolling_rate(now))
+	}
+
+	/// The bytes of the oldest that are kept from being put out.
+	fn protect_budget(&self) -> usize {
+		self.policy.protect_bytes.min(self.policy.capacity / 2)
+	}
+
+	/// The age of the youngest of those kept from being put out: the
+	/// oldest, while their bytes fit what is kept.
+	fn protected_until(&self) -> Option<(u64, u64)> {
+		let budget = self.protect_budget();
+		let (mut used, mut last) = (0, None);
+		for entry in self.oldest() {
+			used += entry.size;
+			if used > budget {
+				break;
+			}
+			last = Some(entry.age());
+		}
+		last
+	}
+
+	/// Whether a transaction of `size` bytes, of the age `age`, would be
+	/// among those kept from being put out.
+	fn would_protect(&self, age: (u64, u64), size: usize) -> bool {
+		let budget = self.protect_budget();
+		let mut used = size;
+		for id in self.by_age.range(..age).map(|(_, id)| id) {
+			used += self.held[id].size;
+			if used > budget {
+				return false;
+			}
+		}
+		used <= budget
 	}
 
 	/// Takes `transaction`, if it would hold in a block of the height
-	/// `height`, when the outputs before that block are `outputs`: its
-	/// id is given.
+	/// `height`, when the outputs before that block are `outputs`, and
+	/// pays what the pool asks at `now`: its id is given.
 	pub fn take(
 		&mut self,
 		transaction: Transaction,
 		state: (&Outputs, &Names),
 		height: u32,
+		now: u64,
 	) -> Result<Digest, Unwanted> {
-		self.take_held(Arc::new(transaction), state, height)
+		self.take_as(Arc::new(transaction), Some((state, height)), false, now)
 	}
 
 	/// Takes `transaction`, which whoever gives it has found to hold
 	/// in the next block, as the outputs are ([`holds`]): it is held
-	/// here only to what the pool has.
-	pub fn take_checked(&mut self, transaction: Transaction) -> Result<Digest, Unwanted> {
-		self.take_as(Arc::new(transaction), None, true)
-	}
-
-	/// The same, of a transaction as the pool holds one.
-	fn take_held(
-		&mut self,
-		transaction: Arc<Transaction>,
-		state: (&Outputs, &Names),
-		height: u32,
-	) -> Result<Digest, Unwanted> {
-		self.take_as(transaction, Some((state, height)), false)
-	}
-
-	/// The same, of one that the pool held before, and so found to
-	/// be signed: its signatures are not checked again.
-	fn take_again(
-		&mut self,
-		transaction: Arc<Transaction>,
-		state: (&Outputs, &Names),
-		height: u32,
-	) -> Result<Digest, Unwanted> {
-		self.take_as(transaction, Some((state, height)), true)
+	/// here only to what the pool has and asks.
+	pub fn take_checked(&mut self, transaction: Transaction, now: u64) -> Result<Digest, Unwanted> {
+		self.take_as(Arc::new(transaction), None, true, now)
 	}
 
 	/// Takes `transaction`: held to the rules of a block of a height,
-	/// with the outputs before it, if those are given; and with its
-	/// signatures taken for checked, if `signed` is set.
+	/// with the outputs before it, if those are given; with its
+	/// signatures taken for checked, if `signed` is set; and to what the
+	/// pool asks at `now`.
 	fn take_as(
 		&mut self,
 		transaction: Arc<Transaction>,
 		held_to: Option<((&Outputs, &Names), u32)>,
 		signed: bool,
+		now: u64,
 	) -> Result<Digest, Unwanted> {
 		if transaction.inputs.is_empty() && transaction.policies.is_empty() {
 			return Err(Unwanted::NoInput);
@@ -227,113 +681,375 @@ impl Pool {
 			return Err(Unwanted::Loose);
 		}
 		let id = transaction.id();
-		if self.get(&id).is_some() {
+		if self.held.contains_key(&id) {
 			return Err(Unwanted::Known);
 		}
-		if spends(&transaction).any(|position| self.spent.contains(&position)) {
-			return Err(Unwanted::Spent);
+		if self.expired.get(&id).is_some_and(|until| *until > now) {
+			return Err(Unwanted::Expired);
 		}
-		if names_of(&transaction).any(|place| self.named.contains(&place)) {
+		let dust = self.policy.dust;
+		if transaction
+			.outputs
+			.iter()
+			.any(|output| output.amount < dust)
+		{
+			return Err(Unwanted::Dust { min: dust });
+		}
+		// What it pays for its weight: the floor at the least, and as
+		// much as the pool asks now, unless it is to be among the
+		// oldest, which are taken whatever is asked.
+		let (fee, weight) = (transaction.fee(), self.policy.weights.weigh(&transaction));
+		let floor = self.policy.min_fee(weight);
+		if fee < floor {
+			return Err(Unwanted::FeeTooLow { min: floor });
+		}
+		let size = size_of(&transaction);
+		self.settle_rolling(now);
+		let asked = self.rolling_rate(now);
+		if rate(fee, weight) < asked && !self.would_protect((now, self.next), size) {
+			let min = per_unit(asked).saturating_mul(weight);
+			return Err(Unwanted::FeeTooLow { min });
+		}
+		// What it is at odds with: it takes their place, if it pays
+		// for that. A name that one of the pool has to do with is to
+		// be had only by one that takes the place of that one.
+		let mut odds: Vec<Digest> = spends(&transaction)
+			.filter_map(|position| self.spent.get(&position).copied())
+			.collect();
+		odds.sort();
+		odds.dedup();
+		let named = |place: u128| {
+			self.named
+				.get(&place)
+				.is_some_and(|holder| !odds.contains(holder))
+		};
+		if names_of(&transaction).any(named) {
 			return Err(Unwanted::Named);
 		}
-		if self.held.len() >= MOST {
+		if !odds.is_empty() {
+			let replaced: u64 = odds.iter().map(|id| self.held[id].fee).sum();
+			let more = self.policy.replacement_per_unit.saturating_mul(weight);
+			let min = replaced.saturating_add(more);
+			if fee < min {
+				return Err(Unwanted::Replacement { min });
+			}
+		}
+		if size > self.policy.capacity {
 			return Err(Unwanted::Full);
 		}
+		// Whether it holds last: its signatures are most of what that
+		// costs.
 		if let Some((state, height)) = held_to {
 			holds_as(&transaction, state, height, signed).map_err(Unwanted::Refused)?;
 		}
-		self.spent.extend(spends(&transaction));
-		self.named.extend(names_of(&transaction));
-		self.held.push((id, transaction));
+		let entry = Entry {
+			transaction,
+			id,
+			fee,
+			weight,
+			size,
+			arrived: now,
+			order: self.next,
+		};
+		self.next += 1;
+		// What it replaces goes first, so that its room counts: and is
+		// had again if there is no room for this all the same.
+		let replaced: Vec<Entry> = odds.iter().filter_map(|id| self.remove(id)).collect();
+		if let Err(unwanted) = self.make_room(entry.size, entry.rate(), now) {
+			for entry in replaced {
+				self.add(entry);
+			}
+			return Err(unwanted);
+		}
+		self.add(entry);
 		Ok(id)
 	}
 
-	/// The transactions for a block, in the order that they came: as
-	/// many as have no more than `inputs` inputs between them, and are
-	/// no more than `bytes` bytes as a block's body. An input under a
-	/// policy counts for as many as the keys that sign for it, and for
-	/// one if none does: it is the signatures that a proof's time goes
-	/// by. The first is taken however many inputs it has, if there is
-	/// to be any input: so that a transaction of more inputs than a
-	/// miner would have in a block is not left for ever, and is in a
-	/// block by itself.
-	pub fn chosen(&self, inputs: usize, bytes: usize) -> Vec<Transaction> {
-		let (mut chosen, mut spent) = (Vec::new(), 0);
-		let mut size = Body::default().len();
-		let (mut commits, mut reveals) = (0, 0);
-		for (_, transaction) in &self.held {
-			// A block has only so many commits of names, and reveals:
-			// a transaction that would be one more is passed over, for
-			// a later block, and those after it are not kept waiting.
-			let more = counted(transaction);
-			if commits + more.0 > name::COMMITS || reveals + more.1 > name::REVEALS {
-				continue;
-			}
-			let under = |spend: &Spend| spend.signers().max(1);
-			let under: usize = transaction.policies.iter().map(under).sum();
-			spent += transaction.inputs.len() + under;
-			// As much as it adds to a block's body: what it spends,
-			// makes and names, and none of its signatures.
-			size += Body::cost(transaction);
-			let alone = chosen.is_empty() && inputs > 0;
-			if (spent > inputs && !alone) || size > bytes {
+	/// Puts out what pays least for its weight, of what is not kept
+	/// from that, until there is room for `size` bytes: raising the
+	/// least that the pool takes past each. Or nothing, if what would
+	/// be put out pays as much as `paying` (by 2^16 a unit).
+	fn make_room(&mut self, size: usize, paying: u128, now: u64) -> Result<(), Unwanted> {
+		if self.bytes + size <= self.policy.capacity {
+			return Ok(());
+		}
+		let until = self.protected_until();
+		let mut least: Vec<&Entry> = self
+			.held
+			.values()
+			.filter(|entry| until.is_none_or(|until| entry.age() > until))
+			.collect();
+		least.sort_by_key(|entry| (entry.rate(), Reverse(entry.age())));
+		let mut room = self.policy.capacity.saturating_sub(self.bytes);
+		let mut out = Vec::new();
+		for entry in least {
+			if room >= size {
 				break;
 			}
-			(commits, reveals) = (commits + more.0, reveals + more.1);
-			chosen.push(Transaction::clone(transaction));
+			if entry.rate() >= paying {
+				return Err(Unwanted::Full);
+			}
+			room += entry.size;
+			out.push((entry.id, entry.rate()));
 		}
-		chosen
+		if room < size {
+			return Err(Unwanted::Full);
+		}
+		self.settle_rolling(now);
+		let more = u128::from(self.policy.replacement_per_unit) << 16;
+		for (id, rate) in out {
+			self.remove(&id);
+			self.rolling = self.rolling.max(rate + more);
+		}
+		Ok(())
+	}
+
+	fn add(&mut self, entry: Entry) {
+		for position in spends(&entry.transaction) {
+			self.spent.insert(position, entry.id);
+		}
+		for place in names_of(&entry.transaction) {
+			self.named.insert(place, entry.id);
+		}
+		self.bytes += entry.size;
+		self.by_age.insert(entry.age(), entry.id);
+		self.held.insert(entry.id, entry);
+	}
+
+	/// Lets go of the transaction of the id `id`: it is given, if the
+	/// pool held it.
+	pub fn remove(&mut self, id: &Digest) -> Option<Entry> {
+		let entry = self.held.remove(id)?;
+		for position in spends(&entry.transaction) {
+			self.spent.remove(&position);
+		}
+		for place in names_of(&entry.transaction) {
+			self.named.remove(&place);
+		}
+		self.bytes -= entry.size;
+		self.by_age.remove(&entry.age());
+		Some(entry)
+	}
+
+	/// Lets go of the transactions that have waited as long as they may
+	/// by `now`, and refuses their ids for as long again: their ids are
+	/// given.
+	pub fn expire(&mut self, now: u64) -> Vec<Digest> {
+		self.settle_rolling(now);
+		let most = self.policy.expiry_secs;
+		let old: Vec<Digest> = self
+			.oldest()
+			.take_while(|entry| now.saturating_sub(entry.arrived) >= most)
+			.map(|entry| entry.id)
+			.collect();
+		for id in &old {
+			self.remove(id);
+			self.expired.insert(*id, now.saturating_add(most));
+		}
+		self.expired.retain(|_, until| *until > now);
+		if self.expired.len() > EXPIRED_MOST {
+			let mut by_time: Vec<(u64, Digest)> = self
+				.expired
+				.iter()
+				.map(|(id, until)| (*until, *id))
+				.collect();
+			by_time.sort_unstable();
+			for (_, id) in &by_time[..self.expired.len() - EXPIRED_MOST] {
+				self.expired.remove(id);
+			}
+		}
+		old
+	}
+
+	/// The transactions for a block: as many as have no more than
+	/// `inputs` inputs between them (an input under a policy counts for
+	/// as many as the keys that sign for it, and for one if none does:
+	/// it is the signatures that a proof's time goes by), and are no
+	/// more than `bytes` bytes as a block's body. First those that have
+	/// waited longest, oldest first, as far as they fit the reserve's
+	/// share of both; then the rest by what they pay for their weight,
+	/// most first. One that would be one commit or reveal of a name too
+	/// many is passed over, for a later block.
+	pub fn chosen(&self, inputs: usize, bytes: usize) -> Vec<Transaction> {
+		let mut filling = Filling {
+			chosen: Vec::new(),
+			taken: HashSet::new(),
+			inputs: 0,
+			size: Body::default().len(),
+			commits: 0,
+			reveals: 0,
+		};
+		// The reserve: the oldest, while they fit its share. (The wait
+		// for it is by age alone: it stops at the first that does not
+		// fit, which goes by its fee.)
+		let percent = self.policy.reserve_percent;
+		let reserve_inputs = inputs * percent / 100;
+		let reserve_bytes = filling.size + bytes.saturating_sub(filling.size) * percent / 100;
+		if reserve_inputs > 0 {
+			for entry in self.oldest() {
+				if !filling.add(entry, reserve_inputs, reserve_bytes, false) {
+					break;
+				}
+			}
+		}
+		let mut by_rate: Vec<&Entry> = self.held.values().collect();
+		by_rate.sort_by_key(|entry| (Reverse(entry.rate()), entry.age()));
+		let mut misfits = 0;
+		for entry in by_rate {
+			if filling.taken.contains(&entry.id) {
+				continue;
+			}
+			match filling.add(entry, inputs, bytes, true) {
+				true => misfits = 0,
+				false => misfits += 1,
+			}
+			if misfits >= MISFITS {
+				break;
+			}
+		}
+		filling.chosen
 	}
 
 	/// Goes through the pool again, now that the outputs are `outputs`
 	/// and the next block is of the height `height`: a transaction
-	/// that would no longer hold is let go. How many were is given.
-	/// (Their signatures are not checked again: those are as they
-	/// were when the pool took them.)
-	pub fn settle(&mut self, state: (&Outputs, &Names), height: u32) -> usize {
-		let held = std::mem::take(&mut self.held);
-		let before = held.len();
-		self.spent.clear();
-		self.named.clear();
-		for (_, transaction) in held {
-			let _ = self.take_again(transaction, state, height);
-		}
-		before - self.held.len()
+	/// that would no longer hold is let go, and given. (Their
+	/// signatures are not checked again: those are as they were when
+	/// the pool took them.)
+	pub fn settle(&mut self, state: (&Outputs, &Names), height: u32) -> Vec<Entry> {
+		let settled = Settled::of(self.all(), state, height);
+		self.settled(settled, state, height)
 	}
 
-	/// The transactions that the pool holds, in the order that they
-	/// came: for whoever goes through them with the pool let go
-	/// ([`Settled`]).
-	pub fn all(&self) -> Vec<Arc<Transaction>> {
-		let held = self.held.iter();
-		held.map(|(_, transaction)| Arc::clone(transaction))
-			.collect()
+	/// The transactions that the pool holds, the oldest first: for
+	/// whoever goes through them with the pool let go ([`Settled`]).
+	pub fn all(&self) -> Vec<Entry> {
+		self.oldest().cloned().collect()
 	}
 
 	/// Has the pool be what going through it came to ([`Settled`]):
 	/// with the transactions that it has taken since, if they hold
 	/// beside those, now that the outputs are `state` and the next
-	/// block is of the height `height`. How many were let go is given.
-	pub fn settled(&mut self, settled: Settled, state: (&Outputs, &Names), height: u32) -> usize {
-		let Settled { mut pool, of } = settled;
-		let held = std::mem::take(&mut self.held);
-		let mut all = of.len();
-		for (id, transaction) in held {
-			if !of.contains(&id) {
-				all += 1;
-				let _ = pool.take_again(transaction, state, height);
+	/// block is of the height `height`. What was let go is given.
+	pub fn settled(
+		&mut self,
+		settled: Settled,
+		state: (&Outputs, &Names),
+		height: u32,
+	) -> Vec<Entry> {
+		let Settled { kept, gone, of } = settled;
+		let mut gone = gone;
+		let meanwhile: Vec<Entry> = self
+			.all()
+			.into_iter()
+			.filter(|entry| !of.contains(&entry.id))
+			.collect();
+		self.held.clear();
+		self.by_age.clear();
+		self.spent.clear();
+		self.named.clear();
+		self.bytes = 0;
+		for entry in kept {
+			self.add(entry);
+		}
+		for entry in meanwhile {
+			match self.fits(&entry) && holds_as(&entry.transaction, state, height, true).is_ok() {
+				true => self.add(entry),
+				false => gone.push(entry),
 			}
 		}
-		*self = pool;
-		all - self.held.len()
+		gone
+	}
+
+	/// Whether `entry` is at odds with nothing that the pool holds.
+	fn fits(&self, entry: &Entry) -> bool {
+		!spends(&entry.transaction).any(|position| self.spent.contains_key(&position))
+			&& !names_of(&entry.transaction).any(|place| self.named.contains_key(&place))
+	}
+
+	/// Of `gone`, which the pool let go when a block came, those whose
+	/// outputs that block made, `made`, at the time `at`: in the block.
+	/// What each paid and how long it waited is remembered, to say what
+	/// a payment is to pay ([`Pool::estimate`]).
+	pub fn confirmed(&mut self, gone: &[Entry], made: &[Output], at: u64) {
+		for entry in gone {
+			let outputs = &entry.transaction.outputs;
+			if outputs.is_empty() || !outputs.iter().all(|output| made.contains(output)) {
+				continue;
+			}
+			let waited = at.saturating_sub(entry.arrived);
+			self.confirmed.push_back((entry.per_unit(), waited, at));
+			if self.confirmed.len() > CONFIRMED_KEPT {
+				self.confirmed.pop_front();
+			}
+		}
+	}
+
+	/// The least rate, base units a unit of weight, at which the pool
+	/// has seen transactions go into a block within `target` seconds:
+	/// of those it saw at or above that rate (that went into blocks of
+	/// late, or wait still and have waited longer than that), so many
+	/// of them in time ([`SUCCESS`]). None, until it has seen enough.
+	pub fn estimate(&self, target: u64, now: u64) -> Option<u64> {
+		let lately = |(_, _, at): &&(u64, u64, u64)| now.saturating_sub(*at) < CONFIRMED_FOR;
+		let mut samples: Vec<(u64, bool)> = self
+			.confirmed
+			.iter()
+			.filter(lately)
+			.map(|(rate, waited, _)| (*rate, *waited <= target))
+			.collect();
+		let waiting = self
+			.held
+			.values()
+			.filter(|entry| now.saturating_sub(entry.arrived) > target);
+		samples.extend(waiting.map(|entry| (entry.per_unit(), false)));
+		samples.sort_unstable_by_key(|(rate, _)| Reverse(*rate));
+		let (mut total, mut in_time, mut best) = (0usize, 0usize, None);
+		for (at, (rate, timely)) in samples.iter().enumerate() {
+			total += 1;
+			in_time += usize::from(*timely);
+			// Only once every one at this rate is counted.
+			if samples.get(at + 1).is_some_and(|next| next.0 == *rate) || total < MIN_SAMPLES {
+				continue;
+			}
+			if (in_time as f64) < SUCCESS * total as f64 {
+				break;
+			}
+			best = Some(*rate);
+		}
+		best
+	}
+
+	/// The rate, base units a unit of weight, for a payment to be in a
+	/// block within `target` seconds: the least that the pool takes,
+	/// while what it holds would fit a block (there is nothing to wait
+	/// behind); or else what it has seen, and that at the least.
+	pub fn suggest(&self, target: u64, now: u64) -> u64 {
+		let least = self.admission_fee(now);
+		let inputs: usize = self.held.values().map(Entry::inputs).sum();
+		if inputs < BLOCK_INPUTS {
+			return least;
+		}
+		self.estimate(target, now)
+			.map_or(least, |rate| rate.max(least))
+	}
+
+	/// How many blocks a transaction that came now would wait at the
+	/// most for the reserve, if miners keep it as this node does: all
+	/// that the pool holds is older, and before it. None, with no
+	/// reserve.
+	pub fn reserve_wait(&self) -> Option<u64> {
+		let reserve = BLOCK_INPUTS * self.policy.reserve_percent / 100;
+		let inputs: usize = self.held.values().map(Entry::inputs).sum();
+		(reserve > 0).then(|| (inputs + 1).div_ceil(reserve) as u64)
 	}
 }
 
 /// What going through a pool's transactions came to, done with the
-/// pool let go: those of them that hold still, as a pool, and which
-/// transactions were gone through.
+/// pool let go: those of them that hold still, those that do not, and
+/// which were gone through.
 pub struct Settled {
-	pool: Pool,
+	kept: Vec<Entry>,
+	gone: Vec<Entry>,
 	of: HashSet<Digest>,
 }
 
@@ -341,14 +1057,26 @@ impl Settled {
 	/// Goes through `all`, which a pool held ([`Pool::all`]), now
 	/// that the outputs are `state` and the next block is of the
 	/// height `height`: as [`Pool::settle`] does, but of a copy.
-	pub fn of(all: Vec<Arc<Transaction>>, state: (&Outputs, &Names), height: u32) -> Self {
+	pub fn of(all: Vec<Entry>, state: (&Outputs, &Names), height: u32) -> Self {
 		let mut settled = Self {
-			pool: Pool::new(),
+			kept: Vec::new(),
+			gone: Vec::new(),
 			of: HashSet::new(),
 		};
-		for transaction in all {
-			settled.of.insert(transaction.id());
-			let _ = settled.pool.take_again(transaction, state, height);
+		let (mut spent, mut named) = (HashSet::new(), HashSet::new());
+		for entry in all {
+			settled.of.insert(entry.id);
+			let transaction = &entry.transaction;
+			let apart = !spends(transaction).any(|position| spent.contains(&position))
+				&& !names_of(transaction).any(|place| named.contains(&place));
+			match apart && holds_as(transaction, state, height, true).is_ok() {
+				true => {
+					spent.extend(spends(transaction));
+					named.extend(names_of(transaction));
+					settled.kept.push(entry);
+				}
+				false => settled.gone.push(entry),
+			}
 		}
 		settled
 	}
@@ -357,15 +1085,22 @@ impl Settled {
 #[cfg(test)]
 mod test {
 	use crate::body::{self, Body};
+	use crate::chain::COIN;
 	use crate::logic::Refused;
 	use crate::name::{Name, Op, Record};
 	use crate::names::Names;
 	use crate::outputs::Outputs;
 	use crate::payment::{Input, Output, Transaction, commitment};
 	use crate::policy::{self, Condition, Policy, Shown, Spend};
-	use crate::pool::{MOST, Pool, Settled, Unwanted, fees};
+	use crate::pool::{self, Pool, Settled, Unwanted, fees};
 	use crate::signature::Secret;
 	use std::sync::OnceLock;
+
+	/// A pool that asks for no fee, and has replacements pay as
+	/// they do.
+	fn empty() -> Pool {
+		Pool::with_policy(pool::Policy::NONE)
+	}
 
 	fn key() -> &'static Secret {
 		static KEY: OnceLock<Secret> = OnceLock::new();
@@ -423,16 +1158,16 @@ mod test {
 		// A transaction that would hold in the next block is taken:
 		// one that leaves something, and one that leaves nothing.
 		let outputs = outputs();
-		let mut pool = Pool::new();
+		let mut pool = empty();
 		assert!(pool.is_empty());
 		let first = spending(&[(0, 100)], vec![paid(60, 9), paid(30, 9)], 0);
 		let second = spending(&[(1, 100), (2, 100)], vec![paid(200, 9)], 1);
 		let id = pool
-			.take(first.clone(), (&outputs, &Names::new()), 2)
+			.take(first.clone(), (&outputs, &Names::new()), 2, 0)
 			.unwrap();
 		assert_eq!(id, first.id());
 		assert_eq!(
-			pool.take(second.clone(), (&outputs, &Names::new()), 2),
+			pool.take(second.clone(), (&outputs, &Names::new()), 2, 0),
 			Ok(second.id())
 		);
 		assert_eq!((pool.len(), pool.is_empty()), (2, false));
@@ -450,22 +1185,30 @@ mod test {
 		assert_eq!(pool.chosen(3, body::MOST), [first.clone(), second.clone()]);
 		assert_eq!(pool.chosen(2, body::MOST), std::slice::from_ref(&first));
 		assert!(pool.chosen(0, body::MOST).is_empty());
-		// The first is taken though it has more inputs than that, and
-		// is then alone: but not where there is to be none.
-		let mut other = Pool::new();
+		// By what they pay for their weight, most first: whichever came
+		// first. The first is taken though it has more inputs than
+		// there is room for, and is then alone: but not where there is
+		// to be none.
+		let mut other = empty();
 		other
-			.take(second.clone(), (&outputs, &Names::new()), 2)
+			.take(second.clone(), (&outputs, &Names::new()), 2, 0)
 			.unwrap();
 		other
-			.take(first.clone(), (&outputs, &Names::new()), 2)
+			.take(first.clone(), (&outputs, &Names::new()), 2, 0)
 			.unwrap();
-		assert_eq!(other.chosen(1, body::MOST), std::slice::from_ref(&second));
-		assert_eq!(other.chosen(2, body::MOST), std::slice::from_ref(&second));
-		assert_eq!(other.chosen(3, body::MOST).len(), 2);
-		assert!(other.chosen(0, body::MOST).is_empty());
+		assert_eq!(other.chosen(8, body::MOST), [first.clone(), second.clone()]);
+		assert_eq!(other.chosen(1, body::MOST), std::slice::from_ref(&first));
+		let alone = empty();
+		let mut alone = alone;
+		alone
+			.take(second.clone(), (&outputs, &Names::new()), 2, 0)
+			.unwrap();
+		assert_eq!(alone.chosen(1, body::MOST), std::slice::from_ref(&second));
+		assert!(alone.chosen(0, body::MOST).is_empty());
 		let size = Body::of(std::slice::from_ref(&first)).len();
 		assert_eq!(pool.chosen(8, size), std::slice::from_ref(&first));
-		assert!(pool.chosen(8, size - 1).is_empty());
+		// (One that has no room is passed over for one that has.)
+		assert_eq!(pool.chosen(8, size - 1), std::slice::from_ref(&second));
 		// A block of them holds, with what they leave paid out.
 		let mut block = pool.chosen(8, body::MOST);
 		block.push(Transaction {
@@ -477,27 +1220,289 @@ mod test {
 		assert!(outputs.clone().apply(2, 50, [0; 32], &block).is_ok());
 	}
 
+	/// Outputs after one block, which made `count` of a coin each, at
+	/// the positions from nothing on.
+	fn rich(count: u8) -> Outputs {
+		let mut outputs = Outputs::new();
+		let made = Transaction {
+			outputs: (0..count).map(|memo| paid(COIN, memo)).collect(),
+			..Transaction::default()
+		};
+		outputs
+			.apply(1, u64::from(count) * COIN, [0; 32], &[made])
+			.unwrap();
+		outputs
+	}
+
+	/// A transaction that spends the coin at `position` and leaves
+	/// `fee`, paying the rest to one output.
+	fn leaving(position: u64, fee: u64) -> Transaction {
+		spending(
+			&[(position, COIN)],
+			vec![paid(COIN - fee, position as u8)],
+			position as u32 % 8,
+		)
+	}
+
+	#[test]
+	fn pool_fees() {
+		// What the pool asks of a transaction: so much a unit of its
+		// weight, an input one and an output three; no output of less
+		// than spending one costs; and what takes the place of another
+		// pays what it did and more.
+		let outputs = rich(4);
+		let state = (&outputs, &Names::new());
+		let mut pool = Pool::new();
+		let floor = pool::MIN_FEE_PER_UNIT * 4;
+		assert_eq!(pool::Weights::DEFAULT.of(1, 1), 4);
+		assert_eq!(pool.policy().min_fee(4), floor);
+		assert_eq!(pool.admission_fee(0), pool::MIN_FEE_PER_UNIT);
+		let low = leaving(0, floor - 1);
+		assert_eq!(
+			pool.take(low, state, 2, 0),
+			Err(Unwanted::FeeTooLow { min: floor })
+		);
+		let fee = pool::MIN_FEE_PER_UNIT * 7;
+		let dusty = spending(
+			&[(0, COIN)],
+			vec![
+				paid(COIN - fee - pool::DUST + 1, 1),
+				paid(pool::DUST - 1, 2),
+			],
+			0,
+		);
+		let dust = Unwanted::Dust { min: pool::DUST };
+		assert_eq!(pool.take(dusty, state, 2, 0), Err(dust));
+		// At the floor, it is taken.
+		let first = leaving(0, floor);
+		assert_eq!(pool.take(first.clone(), state, 2, 0), Ok(first.id()));
+		assert_eq!(
+			pool.entry(&first.id())
+				.map(|entry| (entry.weight, entry.per_unit())),
+			Some((4, pool::MIN_FEE_PER_UNIT))
+		);
+		// Another that spends the same: not for less than what it pays
+		// and the increment for its weight; and for that, in its place.
+		let min = floor + pool::REPLACEMENT_FEE_PER_UNIT * 4;
+		let cheap = spending(&[(0, COIN)], vec![paid(COIN - min + 1, 7)], 1);
+		assert_eq!(
+			pool.take(cheap, state, 2, 0),
+			Err(Unwanted::Replacement { min })
+		);
+		let better = spending(&[(0, COIN)], vec![paid(COIN - min, 7)], 1);
+		assert_eq!(pool.take(better.clone(), state, 2, 0), Ok(better.id()));
+		assert_eq!((pool.len(), pool.get(&first.id())), (1, None));
+		assert_eq!(pool.spent.get(&0), Some(&better.id()));
+		assert_eq!(pool.bytes(), pool::size_of(&better));
+		// What is said of each.
+		let told = Unwanted::FeeTooLow { min: floor }.to_string();
+		assert!(told.contains("100,000 units at the least"), "{}", told);
+		assert!(
+			Unwanted::Replacement { min }
+				.to_string()
+				.contains("200,000")
+		);
+	}
+
+	#[test]
+	fn pool_full() {
+		// A full pool puts out what pays least for what pays more, and
+		// then asks more than the floor for a while: by halves, as the
+		// time goes, back to it. What pays no more than what it would
+		// put out is not taken.
+		let outputs = rich(6);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let size = pool::size_of(&leaving(0, 4 * per));
+		let mut pool = Pool::with_policy(pool::Policy {
+			capacity: 2 * size,
+			protect_bytes: 0,
+			half_life_secs: 100,
+			..pool::Policy::MAIN
+		});
+		let a = leaving(0, 4 * per);
+		let b = leaving(1, 8 * per);
+		pool.take(a.clone(), state, 2, 0).unwrap();
+		pool.take(b.clone(), state, 2, 0).unwrap();
+		let c = leaving(2, 6 * per);
+		assert_eq!(pool.take(c.clone(), state, 2, 0), Ok(c.id()));
+		assert!(pool.get(&a.id()).is_none() && pool.len() == 2);
+		// It asks what was put out paid, and the increment.
+		assert_eq!(pool.admission_fee(0), 2 * per);
+		let d = leaving(3, 7 * per);
+		let asked = Unwanted::FeeTooLow { min: 8 * per };
+		assert_eq!(pool.take(d.clone(), state, 2, 0), Err(asked));
+		// Half of what it is over the floor a half-life later; and the
+		// floor once that is less than half of the increment.
+		assert_eq!(pool.admission_fee(100), per + per / 2);
+		assert_eq!(pool.admission_fee(200), per);
+		assert_eq!(pool.take(d.clone(), state, 2, 200), Ok(d.id()));
+		assert!(pool.get(&c.id()).is_none());
+		// One that pays no more than the least of the pool.
+		let e = leaving(4, 4 * per);
+		assert_eq!(pool.take(e, state, 2, 1000), Err(Unwanted::Full));
+		assert_eq!(pool.ids(8), [b.id(), d.id()]);
+	}
+
+	#[test]
+	fn pool_protects() {
+		// The oldest, as many bytes of them as are kept, are not put out
+		// of a full pool, whatever they pay.
+		let outputs = rich(4);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let size = pool::size_of(&leaving(0, 4 * per));
+		let mut pool = Pool::with_policy(pool::Policy {
+			capacity: 2 * size,
+			protect_bytes: size,
+			..pool::Policy::MAIN
+		});
+		let (old, young) = (leaving(0, 4 * per), leaving(1, 5 * per));
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		pool.take(young.clone(), state, 2, 1).unwrap();
+		let late = leaving(2, 8 * per);
+		assert_eq!(pool.take(late.clone(), state, 2, 2), Ok(late.id()));
+		assert_eq!(pool.ids(8), [old.id(), late.id()]);
+	}
+
+	#[test]
+	fn pool_reserve() {
+		// A block has the oldest first, for a share of it, whatever they
+		// pay: and then what pays most.
+		let outputs = rich(4);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let old = leaving(0, 4 * per);
+		let rest = [
+			leaving(1, 5 * per),
+			leaving(2, 9 * per),
+			leaving(3, 7 * per),
+		];
+		let mut pool = Pool::new();
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		for (at, transaction) in rest.iter().enumerate() {
+			pool.take(transaction.clone(), state, 2, 10 + at as u64)
+				.unwrap();
+		}
+		// A tenth of ten inputs is one: the oldest's.
+		let chosen = pool.chosen(10, body::MOST);
+		assert_eq!(
+			chosen,
+			[
+				old.clone(),
+				rest[1].clone(),
+				rest[2].clone(),
+				rest[0].clone()
+			]
+		);
+		assert_eq!(
+			pool.chosen(2, body::MOST),
+			[rest[1].clone(), rest[2].clone()]
+		);
+		assert_eq!(
+			pool.chosen(10, body::MOST)[..2],
+			[old.clone(), rest[1].clone()]
+		);
+		// With no reserve, by what they pay alone.
+		let mut fees_alone = Pool::with_policy(pool::Policy {
+			reserve_percent: 0,
+			..pool::Policy::MAIN
+		});
+		fees_alone.take(old.clone(), state, 2, 0).unwrap();
+		for transaction in &rest {
+			fees_alone.take(transaction.clone(), state, 2, 10).unwrap();
+		}
+		assert_eq!(fees_alone.chosen(10, body::MOST)[3], old);
+		// The longest a transaction that came now waits for the
+		// reserve: all that is before it, six inputs a block.
+		assert_eq!(pool.reserve_wait(), Some(1));
+	}
+
+	#[test]
+	fn pool_expires() {
+		// What has waited as long as it may is let go, and is not taken
+		// again for as long.
+		let outputs = rich(2);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::with_policy(pool::Policy {
+			expiry_secs: 100,
+			..pool::Policy::MAIN
+		});
+		let (first, second) = (leaving(0, 4 * per), leaving(1, 4 * per));
+		pool.take(first.clone(), state, 2, 0).unwrap();
+		pool.take(second.clone(), state, 2, 50).unwrap();
+		assert!(pool.expire(99).is_empty());
+		assert_eq!(pool.expire(100), [first.id()]);
+		assert_eq!(pool.ids(8), [second.id()]);
+		assert_eq!(
+			pool.take(first.clone(), state, 2, 150),
+			Err(Unwanted::Expired)
+		);
+		assert_eq!(pool.take(first.clone(), state, 2, 200), Ok(first.id()));
+	}
+
+	#[test]
+	fn pool_estimates() {
+		// What a payment is to pay to be in a block in time: what the
+		// pool saw go into blocks in that time, so many of them, at the
+		// least; and the least that it takes, while what it holds
+		// would fit a block.
+		let outputs = rich(24);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		for position in 0..24 {
+			let fee = if position < 20 { 8 * per } else { 4 * per };
+			pool.take(leaving(position, fee), state, 2, 0).unwrap();
+		}
+		assert_eq!(pool.estimate(pool::TARGET_BLOCK, 300), None);
+		// The first twenty go into a block, five minutes after they
+		// came: and one whose outputs the block did not make is not
+		// counted.
+		let all = pool.all();
+		let made: Vec<Output> = all[..20]
+			.iter()
+			.flat_map(|entry| entry.transaction.outputs.clone())
+			.collect();
+		pool.confirmed(&all, &made, 300);
+		for entry in &all[..20] {
+			pool.remove(&entry.id);
+		}
+		assert_eq!(pool.confirmed.len(), 20);
+		assert_eq!(pool.estimate(pool::TARGET_BLOCK, 300), Some(2 * per));
+		// Not within a minute: they all waited longer.
+		assert_eq!(pool.estimate(60, 300), None);
+		// What the pool holds fits a block: the least that it takes.
+		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 300), per);
+		// Those that wait still and have waited longer than the time
+		// count against their rate.
+		assert_eq!(pool.estimate(pool::TARGET_BLOCK, 10_000), Some(2 * per));
+	}
+
 	#[test]
 	fn pool_refuses() {
 		// What is not taken, and why.
 		let outputs = outputs();
-		let mut pool = Pool::new();
+		let mut pool = empty();
 		let first = spending(&[(0, 100)], vec![paid(90, 9)], 0);
-		pool.take(first.clone(), (&outputs, &Names::new()), 2)
+		pool.take(first.clone(), (&outputs, &Names::new()), 2, 0)
 			.unwrap();
 		let refused = |pool: &mut Pool, transaction: Transaction| {
 			let before = pool.len();
 			let refused = pool
-				.take(transaction, (&outputs, &Names::new()), 2)
+				.take(transaction, (&outputs, &Names::new()), 2, 0)
 				.unwrap_err();
 			assert_eq!(pool.len(), before);
 			refused
 		};
 		// One that the pool has; one that spends what another of the
-		// pool spends; one that spends nothing.
+		// pool spends, and does not pay enough to take its place; one
+		// that spends nothing.
 		assert_eq!(refused(&mut pool, first.clone()), Unwanted::Known);
 		let again = spending(&[(0, 100), (1, 100)], vec![paid(200, 9)], 1);
-		assert_eq!(refused(&mut pool, again), Unwanted::Spent);
+		let min = 10 + pool::REPLACEMENT_FEE_PER_UNIT * 5;
+		assert_eq!(refused(&mut pool, again), Unwanted::Replacement { min });
 		let from_nothing = Transaction {
 			inputs: Vec::new(),
 			outputs: vec![paid(5, 9)],
@@ -543,18 +1548,26 @@ mod test {
 		// output of that block's own height.
 		let fresh = spending(&[(1, 100)], vec![paid(100, 9)], 1);
 		assert_eq!(
-			pool.take(fresh.clone(), (&outputs, &Names::new()), 1),
+			pool.take(fresh.clone(), (&outputs, &Names::new()), 1, 0),
 			Err(Unwanted::Refused(Refused::TooNew))
 		);
 		assert_eq!(
-			pool.take(fresh, (&outputs, &Names::new()), 2).map(|_| ()),
+			pool.take(fresh, (&outputs, &Names::new()), 2, 0)
+				.map(|_| ()),
 			Ok(())
 		);
-		// And when it holds as many as it may, no more.
-		pool.held.resize(MOST, pool.held[0].clone());
-		let late = spending(&[(2, 100)], vec![paid(100, 9)], 2);
+		// And when it holds as many bytes as it may, no more of what
+		// pays no more.
+		let mut full = Pool::with_policy(pool::Policy {
+			capacity: pool::size_of(&first),
+			protect_bytes: 0,
+			..pool::Policy::NONE
+		});
+		full.take(first.clone(), (&outputs, &Names::new()), 2, 0)
+			.unwrap();
+		let late = spending(&[(2, 100)], vec![paid(90, 9)], 2);
 		assert_eq!(
-			pool.take(late, (&outputs, &Names::new()), 2),
+			full.take(late, (&outputs, &Names::new()), 2, 0),
 			Err(Unwanted::Full)
 		);
 	}
@@ -566,28 +1579,28 @@ mod test {
 		// of them spent. The rest stay, and what was let go is free to
 		// be spent no longer.
 		let mut outputs = outputs();
-		let mut pool = Pool::new();
+		let mut pool = empty();
 		let first = spending(&[(0, 100)], vec![paid(100, 9)], 0);
 		let second = spending(&[(1, 100)], vec![paid(100, 9)], 1);
 		let third = spending(&[(2, 100)], vec![paid(100, 9)], 2);
 		for transaction in [&first, &second, &third] {
-			pool.take(transaction.clone(), (&outputs, &Names::new()), 2)
+			pool.take(transaction.clone(), (&outputs, &Names::new()), 2, 0)
 				.unwrap();
 		}
-		assert_eq!(pool.settle((&outputs, &Names::new()), 2), 0);
+		assert!(pool.settle((&outputs, &Names::new()), 2).is_empty());
 		// A block with the first, and with another transaction that
 		// spends what the second does.
 		let other = spending(&[(1, 100)], vec![paid(50, 8), paid(50, 8)], 3);
 		outputs
 			.apply(2, 0, [0; 32], &[first.clone(), other])
 			.unwrap();
-		assert_eq!(pool.settle((&outputs, &Names::new()), 3), 2);
+		assert_eq!(pool.settle((&outputs, &Names::new()), 3).len(), 2);
 		assert_eq!((pool.len(), pool.get(&third.id())), (1, Some(&third)));
 		assert_eq!(pool.spent.len(), 1);
 		// What the block made can be spent in a block after it.
 		let onward = spending(&[(4, 100)], vec![paid(100, 7)], 4);
 		assert_eq!(
-			pool.take(onward.clone(), (&outputs, &Names::new()), 3),
+			pool.take(onward.clone(), (&outputs, &Names::new()), 3, 0),
 			Ok(onward.id())
 		);
 	}
@@ -600,18 +1613,21 @@ mod test {
 		// it holds beside the rest.
 		let mut outputs = outputs();
 		let none = Names::new();
-		let mut pool = Pool::new();
+		let mut pool = empty();
 		let first = spending(&[(0, 100)], vec![paid(100, 9)], 0);
 		let second = spending(&[(1, 100)], vec![paid(100, 9)], 1);
 		let third = spending(&[(2, 100)], vec![paid(100, 9)], 2);
 		for transaction in [&first, &second, &third] {
-			pool.take(transaction.clone(), (&outputs, &none), 2)
+			pool.take(transaction.clone(), (&outputs, &none), 2, 0)
 				.unwrap();
 		}
 		// A copy of all of them is of where they are, and no more.
 		let all = pool.all();
 		assert_eq!(all.len(), 3);
-		assert!(std::ptr::eq(&*all[2], pool.get(&third.id()).unwrap()));
+		assert!(std::ptr::eq(
+			&*all[2].transaction,
+			pool.get(&third.id()).unwrap()
+		));
 		// The block: with the first, and with another transaction
 		// that spends what the second does.
 		let other = spending(&[(1, 100)], vec![paid(50, 8), paid(50, 8)], 3);
@@ -622,15 +1638,15 @@ mod test {
 		// Meanwhile the pool takes one that spends what the block
 		// made, and one that spends what the third does.
 		let onward = spending(&[(4, 100)], vec![paid(100, 7)], 4);
-		pool.take(onward.clone(), (&outputs, &none), 3).unwrap();
+		pool.take(onward.clone(), (&outputs, &none), 3, 0).unwrap();
 		assert_eq!(pool.len(), 4);
-		assert_eq!(pool.settled(settled, (&outputs, &none), 3), 2);
+		assert_eq!(pool.settled(settled, (&outputs, &none), 3).len(), 2);
 		assert_eq!(pool.ids(8), [third.id(), onward.id()]);
 		assert_eq!(pool.spent.len(), 2);
 		// As going through the pool itself comes to.
-		let mut same = Pool::new();
+		let mut same = empty();
 		for transaction in [&third, &onward] {
-			same.take(transaction.clone(), (&outputs, &none), 3)
+			same.take(transaction.clone(), (&outputs, &none), 3, 0)
 				.unwrap();
 		}
 		assert_eq!((pool.ids(8), &pool.spent), (same.ids(8), &same.spent));
@@ -638,10 +1654,10 @@ mod test {
 		// is left is let go.
 		let all = pool.all();
 		let settled = Settled::of(all, (&outputs, &none), 3);
-		let mut late = Pool::new();
+		let mut late = empty();
 		let clash = spending(&[(2, 100)], vec![paid(60, 5), paid(40, 5)], 5);
-		late.take(clash, (&outputs, &none), 3).unwrap();
-		assert_eq!(late.settled(settled, (&outputs, &none), 3), 1);
+		late.take(clash, (&outputs, &none), 3, 0).unwrap();
+		assert_eq!(late.settled(settled, (&outputs, &none), 3).len(), 1);
 		assert_eq!(late.ids(8), [third.id(), onward.id()]);
 	}
 
@@ -713,30 +1729,34 @@ mod test {
 			position: 5 + 2 * at as u64,
 		};
 		let state = (&outputs, &names);
-		let mut pool = Pool::new();
+		let mut pool = empty();
 		let first = naming(0, vec![reveal(0)]);
-		assert_eq!(pool.take(first.clone(), state, 9), Ok(first.id()));
+		assert_eq!(pool.take(first.clone(), state, 9, 0), Ok(first.id()));
 		// Not the other commitment to that name, which would not hold
 		// after the first: nor the same commitment again.
 		let other = naming(1, vec![reveal(1)]);
-		assert_eq!(pool.take(other, state, 9), Err(Unwanted::Named));
+		assert_eq!(pool.take(other, state, 9, 0), Err(Unwanted::Named));
 		let again = naming(1, vec![reveal(0)]);
-		assert_eq!(pool.take(again, state, 9), Err(Unwanted::Spent));
+		let min = 10 + pool::REPLACEMENT_FEE_PER_UNIT * 8;
+		assert_eq!(
+			pool.take(again, state, 9, 0),
+			Err(Unwanted::Replacement { min })
+		);
 		// One that the names refuse is refused: a reveal in the block
 		// of its commitment, here, and a commitment that is not there.
 		let early = naming(1, vec![reveal(6)]);
 		let refused = Unwanted::Refused(Refused::Window);
-		assert_eq!(pool.take(early, state, 8), Err(refused));
+		assert_eq!(pool.take(early, state, 8, 0), Err(refused));
 		let mut none = reveal(2);
 		if let Op::Reveal { position, .. } = &mut none {
 			*position = 4;
 		}
 		let refused = Unwanted::Refused(Refused::NoCommitment);
-		assert_eq!(pool.take(naming(1, vec![none]), state, 9), Err(refused));
+		assert_eq!(pool.take(naming(1, vec![none]), state, 9, 0), Err(refused));
 		// Two commits in one transaction are more than a block has.
 		let two = naming(1, vec![commit(&bob, 8), commit(&bob, 9)]);
 		let refused = Unwanted::Refused(Refused::Commits);
-		assert_eq!(pool.take(two, state, 9), Err(refused));
+		assert_eq!(pool.take(two, state, 9, 0), Err(refused));
 		// Two transactions with a commit each are both taken: and a
 		// block has the first, and a payment that came after both.
 		let commits = [
@@ -745,14 +1765,15 @@ mod test {
 		];
 		for transaction in &commits {
 			assert_eq!(
-				pool.take(transaction.clone(), state, 9),
+				pool.take(transaction.clone(), state, 9, 0),
 				Ok(transaction.id())
 			);
 		}
 		let payment = naming(3, Vec::new());
-		pool.take(payment.clone(), state, 9).unwrap();
+		pool.take(payment.clone(), state, 9, 0).unwrap();
+		// (By what each pays for its weight: the payment weighs least.)
 		let chosen = pool.chosen(8, body::MOST);
-		assert_eq!(chosen, [first.clone(), commits[0].clone(), payment.clone()]);
+		assert_eq!(chosen, [payment.clone(), commits[0].clone(), first.clone()]);
 		let mut block = chosen;
 		block.push(Transaction {
 			inputs: Vec::new(),
@@ -764,17 +1785,19 @@ mod test {
 		after.apply_with(&mut named, 9, 0, [0; 32], &block).unwrap();
 		// After that block, the pool has what was left: the other
 		// commit, which the next block has.
-		assert_eq!(pool.settle((&after, &named), 10), 3);
+		assert_eq!(pool.settle((&after, &named), 10).len(), 3);
 		assert_eq!(pool.chosen(8, body::MOST), [commits[1].clone()]);
 		// And the other commitment to the name that was revealed is
 		// not taken: the name is taken.
 		let refused = Unwanted::Refused(Refused::Taken);
 		let other = naming(2, vec![reveal(1)]);
 		assert_eq!(
-			pool.take(other.clone(), (&after, &named), 10),
-			Err(Unwanted::Spent)
+			pool.take(other.clone(), (&after, &named), 10, 0),
+			Err(Unwanted::Replacement {
+				min: 10 + pool::REPLACEMENT_FEE_PER_UNIT * 8
+			})
 		);
-		assert_eq!(Pool::new().take(other, (&after, &named), 10), Err(refused));
+		assert_eq!(empty().take(other, (&after, &named), 10, 0), Err(refused));
 		// A block has five reveals: of six in a pool, the first five.
 		let (mut outputs, mut names) = (outputs.clone(), names.clone());
 		let more = Transaction {
@@ -786,13 +1809,13 @@ mod test {
 		outputs
 			.apply_with(&mut names, 9, 400, [0; 32], &[more])
 			.unwrap();
-		let mut pool = Pool::new();
+		let mut pool = empty();
 		let reveals: Vec<Transaction> = [(0, 0), (1, 2), (2, 3), (3, 4), (19, 5), (20, 6)]
 			.iter()
 			.map(|(spent, at)| naming(*spent, vec![reveal(*at)]))
 			.collect();
 		for transaction in &reveals {
-			let taken = pool.take(transaction.clone(), (&outputs, &names), 10);
+			let taken = pool.take(transaction.clone(), (&outputs, &names), 10, 0);
 			assert_eq!(taken, Ok(transaction.id()));
 		}
 		assert_eq!(pool.chosen(8, body::MOST), reveals[..5]);
@@ -842,15 +1865,19 @@ mod test {
 		};
 		let opened = |_: &[u8; 32]| vec![Shown::Nothing, Shown::Opened([9; 32])];
 		let state = (&outputs, &names);
-		let mut pool = Pool::new();
+		let mut pool = empty();
 		// One that its key signed: it spends something, though by no
 		// input of a key, and leaves what it does not make.
 		let first = spending(&signed, 0, 90, &by_key);
-		assert_eq!(pool.take(first.clone(), state, 2), Ok(first.id()));
+		assert_eq!(pool.take(first.clone(), state, 2, 0), Ok(first.id()));
 		assert_eq!(fees(&pool.chosen(8, body::MOST)), 10);
-		assert_eq!(pool.take(first.clone(), state, 2), Err(Unwanted::Known));
+		assert_eq!(pool.take(first.clone(), state, 2, 0), Err(Unwanted::Known));
 		let again = spending(&signed, 0, 80, &by_key);
-		assert_eq!(pool.take(again, state, 2), Err(Unwanted::Spent));
+		let min = 10 + pool::REPLACEMENT_FEE_PER_UNIT * 4;
+		assert_eq!(
+			pool.take(again, state, 2, 0),
+			Err(Unwanted::Replacement { min })
+		);
 		// One whose signer signed something else.
 		let forged = |_: &[u8; 32]| {
 			let signer = Some((key().public(), key().sign(1, &[5; 32])));
@@ -858,19 +1885,19 @@ mod test {
 		};
 		let unsigned = spending(&signed, 0, 70, &forged);
 		let refused = Unwanted::Refused(Refused::Unsigned);
-		assert_eq!(Pool::new().take(unsigned, state, 2), Err(refused));
+		assert_eq!(empty().take(unsigned, state, 2, 0), Err(refused));
 		// One whose time has not come is not taken: and is, when the
 		// next block is of that height.
 		let second = spending(&locked, 1, 100, &opened);
 		let refused = Unwanted::Refused(Refused::Locked);
-		assert_eq!(pool.take(second.clone(), state, 4), Err(refused));
-		assert_eq!(pool.take(second.clone(), state, 5), Ok(second.id()));
+		assert_eq!(pool.take(second.clone(), state, 4, 0), Err(refused));
+		assert_eq!(pool.take(second.clone(), state, 5, 0), Ok(second.id()));
 		// One whose lock is not opened: and one that says a state
 		// which nothing reads, though a block would have it.
 		let closed = |_: &[u8; 32]| vec![Shown::Nothing, Shown::Opened([8; 32])];
 		let refused = Unwanted::Refused(Refused::Closed);
 		assert_eq!(
-			pool.take(spending(&locked, 2, 100, &closed), state, 5),
+			pool.take(spending(&locked, 2, 100, &closed), state, 5, 0),
 			Err(refused)
 		);
 		let mut loose = spending(&locked, 2, 100, &opened);
@@ -879,7 +1906,7 @@ mod test {
 		let mut after = outputs.clone();
 		let block = std::slice::from_ref(&loose);
 		assert!(after.apply(5, 0, [0; 32], block).is_ok());
-		assert_eq!(pool.take(loose, state, 5), Err(Unwanted::Loose));
+		assert_eq!(pool.take(loose, state, 5, 0), Err(Unwanted::Loose));
 		// For a block, an input under a policy counts for the keys
 		// that sign for it, and for one if none does.
 		assert_eq!(pool.chosen(1, body::MOST), std::slice::from_ref(&first));
@@ -894,7 +1921,7 @@ mod test {
 		];
 		let mut after = outputs.clone();
 		after.apply(5, 0, [0; 32], &block).unwrap();
-		assert_eq!(pool.settle((&after, &names), 6), 1);
+		assert_eq!(pool.settle((&after, &names), 6).len(), 1);
 		assert_eq!(pool.chosen(8, body::MOST), [second]);
 	}
 }

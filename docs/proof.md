@@ -1930,7 +1930,10 @@ file in it:
   `aserti3-2d`, held in a test to values reckoned apart from it; and
   the work that a target stands for, `2^256 / (target + 1)`.
 - [`body`](../src/body.rs): a block's transactions as bytes, read
-  strictly, two million at the most. An input of a key of four
+  strictly, each count of a transaction's inputs, outputs and so on in
+  four bytes (it was two, which said too few of a transaction of more
+  than 65,535); how many bytes they may be is for whoever has them to
+  say (below, "What bounds a block"). An input of a key of four
   levels is 2,373 bytes, and an output 60. (A block's body is other
   now, as section 2 has it: "A block is what it spends, makes and
   names", below. Transactions are still sent whole so, from pool to
@@ -3307,8 +3310,13 @@ that it does not have is stopped by the system.
 | `key` | the hash of the wallet's current key: what a block is mined to with `--mine-to`, and a name given with `name-give` |
 | `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked) |
 | `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block |
+| `txs [ROW\|pending\|all]` | what the wallet did and was paid, a row each with a number that stays: payments sent and received, operations on names, and what took another's place; the last thirty, those in no block yet, all, or one with its ids. `ROW`, wherever a command takes one, is that number or the first digits of an id |
+| `fees` | what a payment is to pay a unit of its weight: the least the pool takes, and what is said for a block or so, the hour, and the day; and how long the reserve is waited for at the most |
+| `cancel ROW [FEE]` | takes back a row, if it can be: a payment begun is given up, one to come is waited for no longer, and one sent and in no block yet has another take its place that pays it all back to the wallet |
+| `bump ROW [FEE]` | has a payment sent and in no block yet pay a higher fee, from its change: the least that replaces it, if no fee is said |
+| `resend ROW` | gives the pool a payment sent and in no block yet again, as it was signed |
 | `send AMOUNT [FEE] FILE` | begins a payment by file: writes a slate, for the wallet that is to be paid |
-| `receive FILE [OUT]` | answers a slate, with a key of this wallet's to be paid: written to `OUT`, or to the file's name with `.answer` after it |
+| `receive FILE [OUT]` | answers a slate, with a key of this wallet's to be paid: written to `OUT`, or to the file's name with `.answer` before its `.slate` |
 | `finalize FILE` | makes the payment that an answered slate is of, and gives it to the node |
 | `seed` | the wallet's phrase, its 12 words: asked for with its password, if it has one |
 | `password` | gives the wallet a password, changes it, or takes it away: the one it has asked for first |
@@ -3322,6 +3330,10 @@ that it does not have is stopped by the system.
 | `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time |
 | `scan` | reads every output and every name of the chain, and finds the wallet's again |
 | `help`, `quit` | the commands; and stops the node |
+
+`FEE`, wherever a command takes one, is coins in all, or `N/unit`:
+base units a unit of the transaction's weight. With none said, it is
+what the pool says for a block or so (`fees`).
 
 The commands are one function, from a line to what is said
 (`Console::run`), which reads the node as it is and prints nothing:
@@ -3422,7 +3434,7 @@ they own, making as many keys as it finds paid to and twenty more,
 and reading again until it makes no more: so a gap of twenty keys that
 nothing was paid to is as far as it looks.
 
-What a key has signed is in the wallet's file, and in no block: a
+What a key has signed is in the wallet's store, and in no block: a
 block has no signatures. So a key of the wallet that it was, which may
 have signed with some of its one-time keys, signs from the highest of
 them down, as that wallet signed from the lowest up; the two meet only
@@ -3469,10 +3481,74 @@ signature; pays what is asked; and pays the rest to its current
 key. The transaction is given to the node as one that is put in its
 directory is: taken into the pool if it would hold, and told of to
 the peers. What it spends is kept as sent, and is not spent again
-while the transaction waits: if the pool has it no longer and no
-block spent it, it is the wallet's again. A payment is made only by a
-slate, by file (`send`) or online (`pay`): the prompt has no command
-that pays the hash of a key given to it.
+while the transaction waits: it stays sent until a block has it or it
+is taken back (`cancel`), whether a pool holds it or not. The wallet
+keeps the transaction as it was signed, and gives it to the pool
+again when the node starts, since a pool is not kept from one run to
+the next (and `resend` gives it again at any time). A payment is made
+only by a slate, by file (`send`) or online (`pay`): the prompt has
+no command that pays the hash of a key given to it.
+
+**Fees** ([`pool`](../src/pool.rs)). None of this is a rule of the
+chain: it is what a node asks before it holds a transaction and
+passes it on, and what its miner puts in a block first.
+
+- A fee is so much a unit of a transaction's weight: an input weighs
+  one (an input under a policy, one for each key that signs for it),
+  an output three, a commitment to a name three, a reveal four, an
+  update one, a sweep one. An output weighs more because every node
+  keeps it for as long as it is unspent, where a signature is proven
+  once. A transaction pays at least 25,000 base units a unit (a
+  payment of one input, an output paid and one of change, weighs
+  seven: 0.0000175 coins), and makes no output of less than 25,000.
+- A transaction that spends what one of the pool spends takes its
+  place, and that of any other it is at odds with, if it pays at
+  least what they pay together and 25,000 a unit of its own weight
+  besides. This is how a payment is sped up (`bump`: the same, with
+  the fee taken from its change) or taken back (`cancel`: what it
+  spent, all back to the wallet). What it adds keeps anyone from
+  having the network pass on replacements for nothing. A name that a
+  transaction of the pool reveals or updates is had only by one that
+  takes that one's place.
+- The pool holds 64 MiB. A full pool puts out what pays least for its
+  weight, for what pays more; the least it takes then rises to what it
+  put out paid and the increment, and falls by halves back to the
+  floor, a half every twelve hours (sooner, while the pool is less
+  than half full). The oldest 4 MiB of transactions are not put out,
+  and are taken whatever is asked.
+- A miner gives a tenth of each block (of its inputs, and of its
+  bytes) to the transactions that have waited longest, oldest first,
+  whatever they pay: and the rest to what pays most for its weight.
+  So what pays only the floor is in a block in time, however full the
+  pool. A transaction that has no room is passed over for one that
+  has.
+- A transaction that has waited fourteen days is let go, and its id
+  refused for as long again.
+- The pool remembers, of the transactions that went into blocks,
+  what each paid and how long it waited, and says from that what a
+  payment is to pay to be in a block within a block or so, an hour,
+  or a day: the least rate at which, of twenty or more that it saw
+  at or above it, 85 of a hundred went in in time. While what the pool
+  holds would fit a block, it says the floor. A payment with no fee
+  said pays what is said for a block or so.
+
+**Taken back, and sped up.** What takes another's place spends the
+same outputs, and so signs again, with a one-time key of each key
+that it spends that has not signed: a payment may be taken back or
+sped up as often as its keys have one-time keys left. A replacement
+that the node does not take is given up, and the payment is as it
+was. What a block has is not taken back; a payment begun and not
+signed is given up, and one that was to come is waited for no
+longer.
+
+**The list** (`txs`). The wallet keeps a row for each thing it did or
+was paid by a slate it answered: a payment sent, begun or signed; a
+payment to come; an operation on a name; and a cancellation or a
+bump, with the row it took the place of. A row's number never
+changes, and its state follows what becomes of it: begun, sent (in
+the pool or not), in a block, given up, replaced by another, or in a
+block that was taken back. What a block pays the miner is not a row
+(`outputs` has it).
 
 **What is coming, and what is leaving.** The wallet keeps, besides
 what it has, what is in no block yet: its own transactions, each
@@ -3487,8 +3563,7 @@ has a transaction of the wallet's, or pays a key that it answered
 with, that is told (`Sent 3: transaction … is in block 12`, `Received
 3 to this wallet: in block 12`). A slate answered and not paid in
 1,008 blocks is no longer told of as coming. All of it is in the
-wallet's file, of a fourth form: a file of the forms before is read,
-as one with nothing coming.
+wallet's store, with each transaction as it was signed and the list.
 
 **Paying by a slate.** Two wallets may agree a payment by passing a
 file between them ([`slate`](../src/slate.rs)), with no address
@@ -3500,7 +3575,11 @@ holds from then on as paid to, so that each payment is to a key of
 its own. Whoever pays finishes it (`finalize`): the wallet pays that
 key, if the slate is one that it began and has not finished, of the
 amount and the fee that it began it with. So an answer pays once,
-and cannot be made to pay more than was meant.
+and cannot be made to pay more than was meant. A slate's file is
+named so: `send`, `receive` and `finalize` take no file whose name
+does not end in `.slate` (`pay.slate`, answered as `pay.answer.slate`),
+so that one that is given what is meant for another command, as an
+address to `send`, writes nothing.
 
 Nothing is set aside between the first step and the last: what is
 spent is chosen when the payment is finished, so a slate that is
@@ -3632,14 +3711,26 @@ it to its node, and a block later that wallet had 349 and the first
 had the 149.5 that was over. Neither data directory has a directory
 for transactions any more.
 
-**The file** is of a fifth form, with the secret where the seed was,
-and how many keys were found again at its end: a file of a form before
-is read, as a wallet with its seed as it is and no phrase. It is
-written whole each time the wallet changes, to
-another name and then given its own, with the hash of all of it at
-its end: it is what it was or what it is to be, and a file that is
-not whole is no wallet, and the node does not start on it. The
-wallet and the chain are two things that threads share: a thread
+**The store.** The wallet is kept in a store of its own
+(`<data-path>/wallet`), of the kind that the chain is kept in
+([`store`](../src/store.rs)), and not in the chain's: so that a store
+of the chain that is taken away, to sync again, takes nothing of the
+wallet with it. Each thing of the wallet is a key of a table of it:
+its secret, the height it has come to and how many keys were found
+again; each key, by its number; the blocks it went through, by
+height; each output, by position; each payment begun, each name,
+each slate answered, each transaction being sent, each row of the
+list. When the wallet changes, what is other than it was is written,
+in one transaction that is on the disk before the change is gone on
+with (before a signature of a one-time key that it keeps as used is
+made known): so what is written for a block a miner's wallet is paid
+by is that output, and not all the wallet. A store is one node's
+while it runs: the file is locked, and a second node that would open
+it is refused. It is made for its owner alone to read (0600), under
+another name, and given its own once all of the wallet is in it. A
+file of the wallet as it was kept before, which was one file written
+whole, is not read: before the chain begins, a wallet is made again.
+The wallet and the chain are two things that threads share: a thread
 that has both takes the wallet first.
 
 Run as two processes at terminals, with the prover. A node that
@@ -3662,13 +3753,10 @@ What is not there:
   it is not offered. (The prototype's answer is to sign, for what
   is found by reading the chain, with the half of a key's one-time
   keys that a wallet never uses otherwise.)
-- **What was sent is the wallet's again when the pool has it no
-  longer**, as after the node is started again, since a pool is not
-  kept: and may then be spent by another transaction while the
-  first still waits in another node's pool. One of the two is in a
-  block, and the other is let go.
-- **A fee is what is said**, and nothing if nothing is: there is no
-  rule yet of what a transaction is to leave.
+- **The pool is not kept** from one run of a node to the next: the
+  wallet gives its own transactions to it again as the node starts,
+  but what the pool saw go into blocks, which it says fees by, is
+  gone, and it says the floor until it has seen enough again.
 - **Reading every output** tries each against every key: a wallet
   of many keys, as a miner's is, is long about it on a long chain.
 - **A commitment that the wallet lets go** (it commits again to a
@@ -4138,6 +4226,34 @@ not settled here. A miner still puts
 no more inputs in a block than its proof's leaves hold (15 a leaf,
 and four leaves unless it is told more): what it proves in time is
 what is in its blocks.
+
+What bounds a block, for whoever checks it, is its body's bytes, and
+nothing else that grows with it: a block's proof is one proof of the
+chain, however many leaves it was made of ([`chained`](../src/chained.rs)),
+no more than a megabyte; no rule counts its inputs, signatures,
+transactions or leaves; and no item of one (an input under a policy of
+the most conditions and keys, an update) is more than a part holds.
+The rules of a block that count are of names: one commit and five
+reveals. So a block of 2,000,000 bytes of anything that holds is a
+block, if its proof can be made: a miner told enough leaves
+(`--max-block-leaves`) fills one, slowly. A body of more is taken by
+no node, whether it came as bytes, which are read no further, or was
+made by the node itself, which neither makes nor takes it
+([`Chain::build`](../src/chain.rs), `take_block`): so no node has a
+block of its own that none other would read. `chain_full` (a slow
+test) makes and takes a block of 33,333 outputs, 1,999,990 bytes.
+
+Nor is a transaction bounded by any rule: one of a single input and
+output, or one of many thousands of each that is a whole block, whose
+items run across as many leaves as they take. What bounds one is how
+nodes pass it on. A node asks a peer that tells of a transaction for
+it only if it is no more than so many bytes, as it is written whole
+(`--max-tx-size`, 256 KiB unless it is told otherwise, and 75,497,472
+at the most, as much as a thing asked for in parts may be): an input
+is some 2,373 bytes with its signature and an output 60, so some 110
+inputs or 4,300 outputs. One of more is not in the node's pool, and is
+not passed on by it. A miner's own transaction is held to no such
+number, and may be in its blocks however large.
 
 ### The network is built in
 

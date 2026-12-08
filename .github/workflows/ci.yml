@@ -101,6 +101,7 @@ jobs:
           - chained::test::chained_built_in
           - server::test::server_load
           - table::test::table_main
+          - chain::test::chain_full
     steps:
       # The repository names its objects by SHA-256, which the checkout
       # action cannot fetch: it is fetched by hand.

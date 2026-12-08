@@ -234,7 +234,8 @@ pub const SPURN_FOR: u64 = 600_000;
 pub const LOOSE_FETCHES: usize = 8;
 const WAITING_MOST: usize = 1024;
 const SEEN_MOST: usize = 4096;
-/// The most bytes that a transaction is, as it is asked for.
+/// The most bytes that a transaction is, as it is asked for, unless
+/// the node is told otherwise ([`Sync::loose_most`]).
 pub const LOOSE_MOST: u32 = 1 << 18;
 
 /// How long headers are waited for, after some that were not known
@@ -1152,6 +1153,10 @@ pub struct Sync {
 	/// nothing, if it does only when it cannot go over to the best
 	/// chain by taking blocks back.
 	pub behind: u32,
+	/// The most bytes that a transaction is that a peer tells of, as
+	/// it is written whole, for it to be asked for
+	/// ([`crate::config::NodeConfig::max_tx_size`]).
+	pub loose_most: u32,
 	/// The block that the node is to begin from, when it is beginning
 	/// from a proof: and how many times that has come to nothing.
 	quick_to: Option<Quick>,
@@ -1314,7 +1319,10 @@ pub(crate) fn echo(peers: &[(SocketAddr, Cookie)], to: &SocketAddr) -> Option<Co
 
 impl Sync {
 	pub fn new() -> Self {
-		Self::default()
+		Self {
+			loose_most: LOOSE_MOST,
+			..Self::default()
+		}
 	}
 
 	/// Takes `header`, which `from` told of, at the time `now`: and
@@ -2497,7 +2505,8 @@ impl Sync {
 			return;
 		};
 		let link = self.links.entry(from).or_default();
-		let came = fetch.place_of(link, round, (check, length), index, bytes, now, LOOSE_MOST);
+		let most = self.loose_most;
+		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
 		let unknown = fetch.whole.is_none();
 		match came {
 			// One that is more than a transaction may be is asked
@@ -2587,23 +2596,24 @@ impl Sync {
 	/// block of the chain as it was then, and whether the transaction
 	/// held. If the chain is at that block still, the pool takes one
 	/// that held with no more ado. If the chain has gone on, or
-	/// nothing was checked, it is held to the rules here.
+	/// nothing was checked, it is held to the rules here. `seconds` is
+	/// the time, for what the pool asks.
 	pub fn loosed(
 		&mut self,
 		chain: &Chain,
 		pool: &mut Pool,
 		peers: &[(SocketAddr, Cookie)],
 		(transaction, from): (Transaction, SocketAddr),
-		checked: Option<(Digest, bool)>,
+		(checked, seconds): (Option<(Digest, bool)>, u64),
 	) -> Outcome {
 		let mut outcome = Outcome::default();
 		let id = transaction.id();
 		let taken = match checked.filter(|(at, _)| *at == chain.best()) {
-			Some((_, true)) => pool.take_checked(transaction),
+			Some((_, true)) => pool.take_checked(transaction, seconds),
 			Some((_, false)) => return outcome,
 			None => {
 				let state = (chain.outputs(), chain.names());
-				pool.take(transaction, state, chain.height() + 1)
+				pool.take(transaction, state, chain.height() + 1, seconds)
 			}
 		};
 		if taken.is_ok() {
@@ -3063,7 +3073,7 @@ mod test {
 			let node = |_| Node {
 				chain: Chain::new(network()),
 				sync: Sync::new(),
-				pool: Pool::new(),
+				pool: Pool::with_policy(crate::pool::Policy::NONE),
 				kept: Vec::new(),
 				staged: Staged::default(),
 				pieces: 0,
@@ -3097,7 +3107,7 @@ mod test {
 				let node = &mut self.nodes[at];
 				let taken = node
 					.sync
-					.loosed(&node.chain, &mut node.pool, &peers, loose, None);
+					.loosed(&node.chain, &mut node.pool, &peers, loose, (None, 0));
 				outcome.send.extend(taken.send);
 				outcome.pooled.extend(taken.pooled);
 			}
@@ -3157,6 +3167,7 @@ mod test {
 				transaction,
 				(node.chain.outputs(), node.chain.names()),
 				node.chain.height() + 1,
+				0,
 			)?;
 			let send = node.sync.have(&[id], &peers, None);
 			let outcome = Outcome {
@@ -3927,6 +3938,27 @@ mod test {
 		// came.
 		let again = Message::Have { echo: [0; 16], ids };
 		assert!(answered(&mut net, 1, 0, again).is_empty());
+	}
+
+	#[test]
+	fn sync_relay_most() {
+		// How many bytes a transaction may be, as it is asked for, is
+		// the node's to say: one of more is not had, and one of no more
+		// comes to its pool.
+		let spend = spending(&[0]);
+		let length = crate::body::encode(std::slice::from_ref(&spend)).len() as u32;
+		assert!(length < LOOSE_MOST);
+		assert_eq!(Sync::new().loose_most, LOOSE_MOST);
+		for (most, taken) in [(length - 1, false), (length, true)] {
+			let mut net = settled(2);
+			net.nodes[1].sync.loose_most = most;
+			let id = spend.id();
+			assert_eq!(net.submit(0, spend.clone()), Ok(id));
+			net.deliver();
+			let node = &net.nodes[1];
+			assert_eq!(node.pool.get(&id).is_some(), taken, "{}", most);
+			assert!(node.sync.loose.is_empty());
+		}
 	}
 
 	#[test]

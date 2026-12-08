@@ -27,10 +27,11 @@ use crate::hash::Digest;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
 use crate::payment::Transaction;
 use crate::peers::Peers;
+use crate::pool;
 use crate::server::{Purse, Shared, Submit, chained, purse};
 use crate::slate::Slate;
 use crate::terminal::Prompt;
-use crate::wallet::{State, Unable, Wallet};
+use crate::wallet::{Fee, Kind, Row, Stage, State, Unable, Wallet};
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -59,12 +60,26 @@ Commands:
                     --mine-to, and a name given with 'name-give'
   balance           What the wallet has to spend, and what it has sent that is in no block yet
   outputs           Each output of the wallet's: where it lies, its amount, and what became of it
+  txs [ROW|pending|all]
+                    What the wallet did and was paid, a row each with a number that stays: the
+                    last thirty, those in no block yet, or all. ROW, wherever a command takes
+                    one, is that number, or the first digits of the payment's id
+  fees              What a payment is to pay for its weight, to be in a block soon, within the
+                    hour, or within the day. FEE, wherever a command takes one, is coins in all,
+                    or N/unit: base units a unit of weight. With none, what is said for soon
+  cancel ROW [FEE]  Take back a row, if it can be: a payment begun is given up; one sent and in
+                    no block yet has another take its place, which pays it all back to this
+                    wallet (FEE, at least what replaces it); one to come is waited for no longer
+  bump ROW [FEE]    Have a payment sent and in no block yet pay a higher fee, from its change:
+                    the least that replaces it, if no FEE is said
+  resend ROW        Give the pool a payment sent and in no block yet again, as it was signed
   send AMOUNT [FEE] FILE
-                    Begin a payment by file: write a slate to FILE, for the wallet that is to be
-                    paid to 'receive'. Its answer is then given to 'finalize' here
+                    Begin a payment by file: write a slate to FILE (a name that ends in '.slate'),
+                    for the wallet that is to be paid to 'receive'. Its answer is then given to
+                    'finalize' here
   receive FILE [OUT]
                     Answer a slate: say what is to be paid, a key of this wallet's. Written to
-                    OUT, or to FILE with '.answer' after it
+                    OUT, or to FILE with '.answer' before its '.slate'
   finalize FILE     Make the payment that an answered slate is of, and give it to the node
   seed              The wallet's phrase, its 12 words: asked for with its password, if it has one
   password          Give the wallet a password, or change it, or take it away
@@ -303,6 +318,14 @@ impl Console {
 			("key", []) => self.key(),
 			("balance", []) => self.balance(),
 			("outputs", []) => self.outputs(),
+			("txs", []) => self.txs(None),
+			("txs", [which]) => self.txs(Some(which)),
+			("fees", []) => Ok(self.fees()),
+			("cancel", [row]) => self.cancel(row, None),
+			("cancel", [row, fee]) => self.cancel(row, Some(fee)),
+			("bump", [row]) => self.bump(row, None),
+			("bump", [row, fee]) => self.bump(row, Some(fee)),
+			("resend", [row]) => self.resend(row),
 			("send", [amount, file]) => self.send(amount, None, file),
 			("send", [amount, fee, file]) => self.send(amount, Some(fee), file),
 			("receive", [file]) => self.receive(file, None),
@@ -560,28 +583,37 @@ impl Console {
 		}
 	}
 
-	/// The amount and the fee that `sum` and `fee` say, in coins:
-	/// with no fee said, none.
-	fn amounts(sum: &str, fee: Option<&str>) -> Result<(u64, u64), String> {
-		let no_amount = |text: &str| format!("'{}' is no amount of coins", text);
-		let paid = amount(sum).ok_or_else(|| no_amount(sum))?;
-		let fee = match fee {
-			Some(fee) => amount(fee).ok_or_else(|| no_amount(fee))?,
-			None => 0,
-		};
-		Ok((paid, fee))
+	/// The amount that `sum` says, in coins.
+	fn amount_of(sum: &str) -> Result<u64, String> {
+		amount(sum).ok_or_else(|| format!("'{}' is no amount of coins", sum))
+	}
+
+	/// The fee that `fee` says ([`fee_said`]): with none said, so much
+	/// a unit of weight as the pool says a payment is to pay to be in a
+	/// block soon. (The chain is taken for that, and let go.)
+	fn fee(&self, fee: Option<&str>) -> Result<Fee, String> {
+		match fee {
+			Some(fee) => fee_said(fee),
+			None => {
+				let now = (self.now)() / 1000;
+				Ok(Fee::PerUnit(
+					chained(&self.chain).pool.suggest(pool::TARGET_BLOCK, now),
+				))
+			}
+		}
 	}
 
 	fn send(&self, sum: &str, fee: Option<&str>, file: &str) -> Result<String, String> {
+		slate_named(file)?;
 		let wallet = self.wallet()?;
-		let (paid, fee) = Self::amounts(sum, fee)?;
+		let (paid, fee) = (Self::amount_of(sum)?, self.fee(fee)?);
 		let slate = purse(wallet).begin(paid, fee).map_err(unable)?;
 		written(file, &slate)?;
 		let mut told = format!(
 			"Slate written to '{}': to pay {}, leaving {}\n",
 			file,
 			coins(paid),
-			coins(fee)
+			coins(slate.fee)
 		);
 		told +=
 			"  Have the wallet that is to be paid 'receive' it: and 'finalize' its answer here.\n";
@@ -589,10 +621,12 @@ impl Console {
 	}
 
 	fn receive(&self, file: &str, out: Option<&str>) -> Result<String, String> {
+		let stem = slate_named(file)?;
+		let out = out.map_or_else(|| format!("{}.answer{}", stem, SLATE), String::from);
+		slate_named(&out)?;
 		let wallet = self.wallet()?;
 		let slate = read(file)?;
 		let answer = purse(wallet).answer(&slate).map_err(unable)?;
-		let out = out.map_or_else(|| format!("{}.answer", file), String::from);
 		written(&out, &answer)?;
 		let to = answer.to.as_ref().map_or_else(String::new, short);
 		let mut told = format!(
@@ -608,6 +642,7 @@ impl Console {
 	}
 
 	fn finalize(&self, file: &str) -> Result<String, String> {
+		slate_named(file)?;
 		let wallet = self.wallet()?;
 		let submit = self
 			.submit
@@ -626,7 +661,7 @@ impl Console {
 			wallet.release(&id);
 			wallet.reopen(&slate);
 			let _ = wallet.save();
-			return Err(format!("the pool did not take it: {:?}", unwanted));
+			return Err(format!("the pool did not take it: {}", unwanted));
 		}
 		let to = slate.to.unwrap_or_default();
 		Ok(sent(slate.amount, slate.fee, &to, &id, (spends, makes)))
@@ -658,7 +693,7 @@ impl Console {
 
 	fn pay(&self, sum: &str, to: &str, fee: Option<&str>) -> Result<String, String> {
 		let wallet = self.wallet()?;
-		let (paid, fee) = Self::amounts(sum, fee)?;
+		let (paid, fee) = (Self::amount_of(sum)?, self.fee(fee)?);
 		let none = || format!("'{}' is no wallet's address: sixty-four digits", to);
 		let to = hash_of(to).ok_or_else(none)?;
 		// The wallet first, and then the chain: as wherever both are
@@ -688,7 +723,165 @@ impl Console {
 			display::hex(&slate.id[..4]),
 			coins(paid),
 			short(&to),
-			coins(fee)
+			coins(slate.fee)
+		))
+	}
+
+	/// The row of the wallet's list that `said` is.
+	fn row_of(wallet: &Wallet, said: &str) -> Result<Row, String> {
+		wallet
+			.row_said(said)
+			.ok_or_else(|| format!("'{}' is no row of 'txs'", said))
+	}
+
+	fn txs(&self, which: Option<&str>) -> Result<String, String> {
+		// The wallet first, and then the chain: as wherever both are
+		// taken.
+		let wallet = purse(self.wallet()?);
+		let guard = chained(&self.chain);
+		let pooled = |row: &Row| {
+			row.transaction
+				.is_some_and(|id| guard.pool.get(&id).is_some())
+		};
+		let rows = wallet.rows();
+		let shown: Vec<&Row> = match which {
+			None => rows.iter().skip(rows.len().saturating_sub(TXS)).collect(),
+			Some("all") => rows.iter().collect(),
+			Some("pending") => {
+				let pending = |row: &&Row| matches!(row.stage, Stage::Begun | Stage::Sent);
+				rows.iter().filter(pending).collect()
+			}
+			Some(said) => {
+				let row = Self::row_of(&wallet, said)?;
+				return Ok(row_line(&row, pooled(&row), true));
+			}
+		};
+		if shown.is_empty() {
+			return Ok(String::from("No rows.\n"));
+		}
+		let mut told = String::new();
+		if which.is_none() && rows.len() > TXS {
+			told += &format!(
+				"(The last {} of {}: 'txs all' for every one.)\n",
+				TXS,
+				rows.len()
+			);
+		}
+		for row in shown {
+			told += &row_line(row, pooled(row), false);
+		}
+		Ok(told)
+	}
+
+	fn fees(&self) -> String {
+		let now = (self.now)() / 1000;
+		let guard = chained(&self.chain);
+		let pool = &guard.pool;
+		let per = |rate: u64| format!("{} a unit", display::commas(rate));
+		let soon = pool.suggest(pool::TARGET_BLOCK, now);
+		let weights = pool::Weights::DEFAULT;
+		let mut told = format!(
+			"Fees, in base units a unit of weight (an input weighs {}, an output {}):\n",
+			weights.input, weights.output
+		);
+		told += &format!(
+			"  the least the pool takes  {}\n",
+			per(pool.admission_fee(now))
+		);
+		told += &format!("  soon, in a block or so    {}\n", per(soon));
+		told += &format!(
+			"  within the hour           {}\n",
+			per(pool.suggest(pool::TARGET_HOUR, now))
+		);
+		told += &format!(
+			"  within the day            {}\n",
+			per(pool.suggest(pool::TARGET_DAY, now))
+		);
+		let weight = weights.of(1, 2);
+		told += &format!(
+			"A payment of one input, and an output paid and one of change, weighs {}: {} soon.\n",
+			weight,
+			coins(soon.saturating_mul(weight))
+		);
+		if let Some(blocks) = pool.reserve_wait() {
+			told += &format!(
+				"What has waited longest has a tenth of each block, whatever it pays: one sent now waits \
+				 {} for that at the most.\n",
+				counted(blocks as usize, "block", "blocks")
+			);
+		}
+		told
+	}
+
+	fn cancel(&self, said: &str, fee: Option<&str>) -> Result<String, String> {
+		let wallet = self.wallet()?;
+		let fee = fee.map(fee_said).transpose()?;
+		let mut wallet = purse(wallet);
+		let row = Self::row_of(&wallet, said)?;
+		let made = wallet.cancel(row.number, fee).map_err(unable)?;
+		let Some(transaction) = made else {
+			return Ok(match row.kind {
+				Kind::Received => format!("Row {} is waited for no longer\n", row.number),
+				_ => format!("Row {} given up\n", row.number),
+			});
+		};
+		let (back, left) = (transaction.outputs[0].amount, transaction.fee());
+		let line = self.replaced(&mut wallet, transaction)?;
+		let number = wallet.rows().len();
+		Ok(format!(
+			"Row {} taken back, by row {}: {} back to this wallet, leaving {}\n{}",
+			row.number,
+			number,
+			coins(back),
+			coins(left),
+			line
+		))
+	}
+
+	fn bump(&self, said: &str, fee: Option<&str>) -> Result<String, String> {
+		let wallet = self.wallet()?;
+		let fee = fee.map(fee_said).transpose()?;
+		let mut wallet = purse(wallet);
+		let row = Self::row_of(&wallet, said)?;
+		let transaction = wallet.bump(row.number, fee).map_err(unable)?;
+		let left = transaction.fee();
+		let line = self.replaced(&mut wallet, transaction)?;
+		let number = wallet.rows().len();
+		Ok(format!(
+			"Row {} sped up, by row {}: leaving {}, where it left {}\n{}",
+			row.number,
+			number,
+			coins(left),
+			coins(row.fee),
+			line
+		))
+	}
+
+	/// Gives `transaction`, which `wallet` signed to take another's
+	/// place, to the node: what is said of it, a line. If the node does
+	/// not take it, the other is as it was, and why is given.
+	fn replaced(&self, wallet: &mut Wallet, transaction: Transaction) -> Result<String, String> {
+		let submit = self.submit()?;
+		let id = transaction.id();
+		let line = format!("  transaction {}\n", transaction_line(&transaction));
+		if let Err(unwanted) = submit(transaction) {
+			wallet.unreplace(&id);
+			return Err(format!("the pool did not take it: {}", unwanted));
+		}
+		Ok(line)
+	}
+
+	fn resend(&self, said: &str) -> Result<String, String> {
+		let (wallet, submit) = (self.wallet()?, self.submit()?);
+		let wallet = purse(wallet);
+		let row = Self::row_of(&wallet, said)?;
+		let transaction = wallet.resend(row.number).map_err(unable)?;
+		let line = format!("  transaction {}\n", transaction_line(&transaction));
+		submit(transaction)
+			.map_err(|unwanted| format!("the pool did not take it: {}", unwanted))?;
+		Ok(format!(
+			"Row {} given to the pool again\n{}",
+			row.number, line
 		))
 	}
 
@@ -758,7 +951,7 @@ impl Console {
 		fee: Option<&str>,
 	) -> Result<String, String> {
 		let (wallet, submit) = (self.wallet()?, self.submit()?);
-		let (name, value, fee) = (name_of(name)?, value_of(value)?, fee_of(fee)?);
+		let (name, value, fee) = (name_of(name)?, value_of(value)?, self.fee(fee)?);
 		let mut wallet = purse(wallet);
 		if self.record(&name).is_some() {
 			return Err(format!("the name '{}' is registered already", name));
@@ -787,7 +980,7 @@ impl Console {
 
 	fn name_reveal(&self, name: &str, fee: Option<&str>) -> Result<String, String> {
 		let (wallet, submit) = (self.wallet()?, self.submit()?);
-		let (name, fee) = (name_of(name)?, fee_of(fee)?);
+		let (name, fee) = (name_of(name)?, self.fee(fee)?);
 		let mut wallet = purse(wallet);
 		if let Some(record) = self.record(&name) {
 			return Err(match wallet.key_of(&record.owner) {
@@ -820,7 +1013,7 @@ impl Console {
 		fee: Option<&str>,
 	) -> Result<String, String> {
 		let (wallet, submit) = (self.wallet()?, self.submit()?);
-		let (name, fee) = (name_of(name)?, fee_of(fee)?);
+		let (name, fee) = (name_of(name)?, self.fee(fee)?);
 		let mut wallet = purse(wallet);
 		let now = self.record(&name);
 		let now = now.ok_or_else(|| format!("the name '{}' is not registered", name))?;
@@ -878,7 +1071,7 @@ impl Console {
 		let (wallet, submit) = (self.wallet()?, self.submit()?);
 		let number = position.replace(',', "").parse::<u64>();
 		let position = number.map_err(|_| format!("'{}' is no position", position))?;
-		let fee = fee_of(fee)?;
+		let fee = self.fee(fee)?;
 		let mut wallet = purse(wallet);
 		{
 			let guard = chained(&self.chain);
@@ -1303,6 +1496,20 @@ pub(crate) fn unable(unable: Unable) -> String {
 		Unable::Worn => {
 			String::from("a key of this wallet's that is to sign has no one-time key left for it")
 		}
+		Unable::Fee { min } => format!(
+			"that fee is less than what takes its place: {} at the least",
+			coins(min)
+		),
+		Unable::Landed => String::from("a block has it already: it is not to be taken back"),
+		Unable::Unpending => {
+			String::from("that row is of nothing begun, or sent and in no block yet")
+		}
+		Unable::NoChange => {
+			String::from("that payment has no change to pay a higher fee from: 'cancel' it instead")
+		}
+		Unable::Forgotten => String::from(
+			"that payment was sent by a wallet of before, which did not keep it: 'cancel' it, or wait",
+		),
 	}
 }
 
@@ -1330,10 +1537,68 @@ fn value_of(text: Option<&str>) -> Result<Option<Digest>, String> {
 
 /// What `text` says is to be left for whoever mines a transaction, in
 /// coins: with nothing said, nothing.
-fn fee_of(text: Option<&str>) -> Result<u64, String> {
-	match text {
-		Some(text) => amount(text).ok_or_else(|| format!("'{}' is no amount of coins", text)),
-		None => Ok(0),
+/// How many rows of the wallet's list 'txs' says, the last of them.
+const TXS: usize = 30;
+
+/// What is said of `row` of the wallet's list: a line, and with `whole`
+/// the ids it is of besides. `pooled` says whether its transaction is
+/// in the pool.
+fn row_line(row: &Row, pooled: bool, whole: bool) -> String {
+	let kind = match row.kind {
+		Kind::Sent => "sent",
+		Kind::Received => "received",
+		Kind::Commit => "commit",
+		Kind::Reveal => "reveal",
+		Kind::Update => "update",
+		Kind::Give => "give",
+		Kind::Sweep => "sweep",
+		Kind::Cancel => "cancel",
+		Kind::Bump => "bump",
+	};
+	let stage = match (row.stage, row.kind) {
+		(Stage::Begun, Kind::Received) => String::from("to come, in no block yet"),
+		(Stage::Begun, _) => String::from("begun, not signed"),
+		(Stage::Sent, _) if pooled => String::from("sent, in the pool"),
+		(Stage::Sent, _) => String::from("sent, not in the pool: 'resend' it"),
+		(Stage::Confirmed(height), _) => format!("in block {}", display::commas(u64::from(height))),
+		(Stage::Cancelled, _) => String::from("given up"),
+		(Stage::Replaced(by), _) => format!("replaced by row {}", by),
+		(Stage::Orphaned, _) => String::from("in a block that was taken back"),
+	};
+	let of = row
+		.of
+		.map_or_else(String::new, |of| format!(" (of row {})", of));
+	let mut told = format!(
+		"{:>4}  {:<8} {:>16}  fee {:<12} {}{}\n",
+		row.number,
+		kind,
+		coins(row.amount),
+		coins(row.fee),
+		stage,
+		of
+	);
+	if whole {
+		if let Some(slate) = row.slate {
+			told += &format!("      slate {}\n", display::hex(&slate));
+		}
+		if let Some(id) = row.transaction {
+			told += &format!("      transaction {}\n", display::hex(&id));
+		}
+	}
+	told
+}
+
+/// The fee that `text` says: coins in all, or `N/unit`, base units a
+/// unit of weight.
+fn fee_said(text: &str) -> Result<Fee, String> {
+	let wrong = || format!("'{}' is no fee: coins in all, or N/unit", text);
+	match text.strip_suffix("/unit") {
+		Some(rate) => rate
+			.replace(',', "")
+			.parse()
+			.map(Fee::PerUnit)
+			.map_err(|_| wrong()),
+		None => amount(text).map(Fee::Total).ok_or_else(wrong),
 	}
 }
 
@@ -1346,7 +1611,7 @@ fn given(submit: &Submit, wallet: &mut Wallet, transaction: Transaction) -> Resu
 	if let Err(unwanted) = submit(transaction) {
 		wallet.release(&id);
 		let _ = wallet.save();
-		return Err(format!("the pool did not take it: {:?}", unwanted));
+		return Err(format!("the pool did not take it: {}", unwanted));
 	}
 	Ok(line)
 }
@@ -1364,6 +1629,23 @@ fn sent(paid: u64, fee: u64, to: &Digest, id: &Digest, counts: (usize, usize)) -
 		coins(fee)
 	);
 	told
+}
+
+/// What the name of a file that is a slate ends in: so that a slate is
+/// not written over a file of anything else, nor read from one, as one
+/// would be that was named for what it pays (`send 5 f880e2…`).
+const SLATE: &str = ".slate";
+
+/// Whether `file` is named as a slate's file is: what is before its
+/// '.slate', if it is.
+fn slate_named(file: &str) -> Result<&str, String> {
+	match file.strip_suffix(SLATE) {
+		Some(stem) if !stem.is_empty() && !stem.ends_with('/') => Ok(stem),
+		_ => Err(format!(
+			"'{}' is no slate's file: the name of one ends in '{}', as pay.slate does",
+			file, SLATE
+		)),
+	}
 }
 
 /// The slate that the file `file` has.
@@ -1548,12 +1830,12 @@ mod test {
 	use crate::payment::{Input, Output, Transaction, commitment};
 	use crate::peers::Peers;
 	use crate::policy::{Condition, Policy, Shown, Spend};
-	use crate::pool::Pool;
+	use crate::pool::{self, Pool};
 	use crate::server::{Chained, Purse, Submit, chained, purse};
 	use crate::signature::{PLAIN, Secret};
 	use crate::sync::Sync;
 	use crate::target::{Schedule, Target};
-	use crate::wallet::Wallet;
+	use crate::wallet::{Fee, Wallet};
 	use crate::work::Params;
 	use std::io::Cursor;
 	use std::sync::{Arc, Mutex};
@@ -1713,7 +1995,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 31);
+		assert_eq!(commands.len(), 36);
 		assert!(commands.contains(&"send") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
@@ -1989,7 +2271,7 @@ mod test {
 		{
 			let mut guard = chained(&console.chain);
 			let Chained { chain, pool, .. } = &mut *guard;
-			pool.take(pays.clone(), (chain.outputs(), chain.names()), height)
+			pool.take(pays.clone(), (chain.outputs(), chain.names()), height, 0)
 				.unwrap();
 		}
 		let line = format!(
@@ -2201,7 +2483,7 @@ mod test {
 			let mut guard = chained(&chain);
 			let Chained { chain, pool, .. } = &mut *guard;
 			let height = chain.height() + 1;
-			pool.take(transaction, (chain.outputs(), chain.names()), height)
+			pool.take(transaction, (chain.outputs(), chain.names()), height, 0)
 		});
 		let console = Console {
 			mine_to: None,
@@ -2217,7 +2499,105 @@ mod test {
 	fn follow(console: &Console, wallet: &Purse) {
 		let mut wallet = purse(wallet);
 		let guard = chained(&console.chain);
-		wallet.follow(&guard.chain, &|id| guard.pool.get(id).is_some());
+		wallet.follow(&guard.chain);
+	}
+
+	#[test]
+	fn console_replaces() {
+		// What a payment is to pay; the wallet's list; and a payment in
+		// no block yet sped up, taken back, and given to the pool again.
+		let key = Secret::new(&[5; 32], PLAIN);
+		let (console, wallet) = walleted(&key);
+		follow(&console, &wallet);
+		for _ in 0..2 {
+			let to = purse(&wallet).address();
+			grow_to(&console, &to, Vec::new());
+			follow(&console, &wallet);
+		}
+		let fees = said(&console, "fees");
+		assert!(
+			fees.contains("  the least the pool takes  25,000 a unit\n"),
+			"{}",
+			fees
+		);
+		assert!(fees.contains("weighs 7: 0.0000175 soon"), "{}", fees);
+		assert_eq!(said(&console, "txs"), "No rows.\n");
+		// A payment, at what the pool asks: a row.
+		let made = purse(&wallet).pay(&[0xab; 32], COIN, Fee::PerUnit(pool::MIN_FEE_PER_UNIT));
+		let payment = made.unwrap();
+		assert!(console.submit.clone().unwrap()(payment.clone()).is_ok());
+		let told = said(&console, "txs");
+		assert!(told.starts_with("   1  sent"), "{}", told);
+		assert!(told.contains("fee 0.0000175"), "{}", told);
+		assert!(told.ends_with("sent, in the pool\n"), "{}", told);
+		let whole = said(&console, "txs 1");
+		assert!(
+			whole.contains(&format!("transaction {}", display::hex(&payment.id()))),
+			"{}",
+			whole
+		);
+		assert_eq!(said(&console, "txs 9"), "'9' is no row of 'txs'\n");
+		// Sped up: its fee and the increment for its weight, from its
+		// change; the pool has that in its place.
+		let told = said(&console, "bump 1");
+		assert!(
+			told.starts_with(
+				"Row 1 sped up, by row 2: leaving 0.000035, where it left 0.0000175\n"
+			),
+			"{}",
+			told
+		);
+		let pooled = chained(&console.chain).pool.ids(8);
+		assert_eq!(pooled.len(), 1);
+		assert_ne!(pooled[0], payment.id());
+		assert_eq!(
+			said(&console, "bump 1"),
+			"that row is of nothing begun, or sent and in no block yet\n"
+		);
+		let told = said(&console, "bump 2 0.00001");
+		assert!(
+			told.starts_with("that fee is less than what takes its place"),
+			"{}",
+			told
+		);
+		// Taken back: all of it to this wallet.
+		let told = said(&console, "cancel 2");
+		assert!(told.starts_with("Row 2 taken back, by row 3: "), "{}", told);
+		assert_eq!(chained(&console.chain).pool.len(), 1);
+		let pending = said(&console, "txs pending");
+		assert!(pending.starts_with("   3  cancel"), "{}", pending);
+		assert!(pending.contains("(of row 2)"), "{}", pending);
+		assert_eq!(pending.lines().count(), 1);
+		// Given to the pool again: it has it already, and has it again
+		// once it is let go.
+		let told = said(&console, "resend 3");
+		assert_eq!(
+			told,
+			"the pool did not take it: it is in the pool already\n"
+		);
+		let id = chained(&console.chain).pool.ids(1)[0];
+		chained(&console.chain).pool.remove(&id);
+		let told = said(&console, "txs 3");
+		assert!(
+			told.contains("sent, not in the pool: 'resend' it"),
+			"{}",
+			told
+		);
+		assert!(said(&console, "resend 3").starts_with("Row 3 given to the pool again\n"));
+		// Once a block has it, it is not to be taken back.
+		let current = purse(&wallet).address();
+		let back = chained(&console.chain).pool.get(&id).cloned().unwrap();
+		grow_to(&console, &current, vec![back]);
+		follow(&console, &wallet);
+		assert!(said(&console, "txs 3").contains("in block 3"));
+		assert_eq!(
+			said(&console, "cancel 3"),
+			"a block has it already: it is not to be taken back\n"
+		);
+		assert_eq!(
+			said(&console, "fees 1"),
+			"'fees' is not given so: see 'help'\n"
+		);
 	}
 
 	#[test]
@@ -2262,7 +2642,7 @@ mod test {
 		// has it in its pool: what it spends is locked, and what it
 		// pays back pending, until a block has it.
 		let to = [0xab; 32];
-		let made = purse(&wallet).pay(&to, 1005 * COIN / 10, COIN / 4);
+		let made = purse(&wallet).pay(&to, 1005 * COIN / 10, Fee::Total(COIN / 4));
 		let payment = made.unwrap();
 		let id = display::hex(&payment.id()[..8]);
 		let submit = console.submit.clone().unwrap();
@@ -2307,7 +2687,7 @@ mod test {
 		);
 
 		// What cannot be paid, and why: by file, or online.
-		let nowhere = "/no/such/dir/slate";
+		let nowhere = "/no/such/dir/pay.slate";
 		let short = said(&console, &format!("send 5900 {}", nowhere));
 		assert_eq!(short, "the wallet has 5,899.5 to spend\n");
 		let told = said(&console, &format!("send 0 {}", nowhere));
@@ -2315,7 +2695,7 @@ mod test {
 		let told = said(&console, &format!("send x {}", nowhere));
 		assert_eq!(told, "'x' is no amount of coins\n");
 		let bad_fee = said(&console, &format!("send 1 -1 {}", nowhere));
-		assert_eq!(bad_fee, "'-1' is no amount of coins\n");
+		assert_eq!(bad_fee, "'-1' is no fee: coins in all, or N/unit\n");
 		let told = said(&console, "pay 1 abab");
 		assert_eq!(told, "'abab' is no wallet's address: sixty-four digits\n");
 		let id = "cd".repeat(32);
@@ -2347,7 +2727,7 @@ mod test {
 			"balance",
 			"outputs",
 			"scan",
-			"send 1 ab",
+			"send 1 ab.slate",
 			"pay 1 ab",
 		] {
 			assert_eq!(said(&none, line), told, "{}", line);
@@ -2383,7 +2763,7 @@ mod test {
 		follow(&payer, &wallet);
 		follow(&paid, &paid_wallet);
 		// Begun: the slate is in the file, as text.
-		let (slate, answer) = (file("pay.slate"), file("pay.slate.answer"));
+		let (slate, answer) = (file("pay.slate"), file("pay.answer.slate"));
 		let told = said(&payer, &format!("send 250.5 0.5 {}", slate));
 		let begun = format!("Slate written to '{}': to pay 250.5, leaving 0.5\n", slate);
 		assert!(told.starts_with(&begun), "{}", told);
@@ -2467,25 +2847,53 @@ mod test {
 
 		// To a file that is named for the answer: and what is no
 		// slate, no file, no amount.
-		let (second, out) = (file("second"), file("out"));
+		let (second, out) = (file("second.slate"), file("out.slate"));
 		said(&paid, &format!("send 100 {}", second));
 		let told = said(&payer, &format!("receive {} {}", second, out));
 		assert!(told.contains(&format!("Written to '{}'", out)), "{}", told);
 		assert!(said(&paid, &format!("finalize {}", out)).starts_with("Sent 100 to "));
-		std::fs::write(file("junk"), "not a slate").unwrap();
-		let junk = file("junk");
+		std::fs::write(file("junk.slate"), "not a slate").unwrap();
+		let junk = file("junk.slate");
 		let none = format!("'{}' has no slate in it, whole\n", junk);
 		assert_eq!(said(&payer, &format!("receive {}", junk)), none);
 		assert_eq!(said(&payer, &format!("finalize {}", junk)), none);
-		let missing = said(&payer, &format!("receive {}", file("missing")));
+		let missing = said(&payer, &format!("receive {}", file("missing.slate")));
 		assert!(missing.starts_with("cannot read '"), "{}", missing);
 		let told = said(&payer, &format!("send x {}", second));
 		assert_eq!(told, "'x' is no amount of coins\n");
 		let told = said(&payer, &format!("send 99999 {}", second));
 		assert!(told.starts_with("the wallet has "), "{}", told);
-		let nowhere = file("no/such/dir/slate");
+		let nowhere = file("no/such/dir/pay.slate");
 		let told = said(&payer, &format!("send 1 {}", nowhere));
 		assert!(told.starts_with("cannot write '"), "{}", told);
+		// A file whose name does not end in '.slate' is no slate's: none
+		// is begun, written, answered or finished by it, and no file is
+		// written over or read.
+		let begun = purse(&paid_wallet).begun();
+		let named = file("f880e2188fbb8a2557356ea82f60fe964331ac696a54e550606c490ef148154c");
+		for (line, name) in [
+			(format!("send 100 {}", named), &named[..]),
+			(
+				format!("send 100 {}", file("pay.slate.answer")),
+				&file("pay.slate.answer")[..],
+			),
+			(format!("receive {}", file("pay")), &file("pay")[..]),
+			(
+				format!("receive {} {}", slate, file("out")),
+				&file("out")[..],
+			),
+			(format!("finalize {}", file("answer")), &file("answer")[..]),
+			(String::from("send 1 .slate"), ".slate"),
+		] {
+			let told = format!(
+				"'{}' is no slate's file: the name of one ends in '.slate', as pay.slate does\n",
+				name
+			);
+			assert_eq!(said(&paid, &line), told, "{}", line);
+		}
+		assert_eq!(purse(&paid_wallet).begun(), begun);
+		assert!(!std::path::Path::new(&named).exists());
+		assert!(!std::path::Path::new(&file("out")).exists());
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
@@ -2547,7 +2955,7 @@ mod test {
 			told
 		);
 		let told = said(&first, "name-commit alice - x");
-		assert_eq!(told, "'x' is no amount of coins\n");
+		assert_eq!(told, "'x' is no fee: coins in all, or N/unit\n");
 		let told = said(&first, "name-reveal alice");
 		assert!(
 			told.starts_with("the wallet has not committed to that name"),
@@ -2564,7 +2972,7 @@ mod test {
 		assert_eq!(lines[0], owned);
 		assert!(lines[1].starts_with("  transaction "), "{}", told);
 		assert!(
-			lines[1].ends_with(": spends 1, makes 1, on names: commit, leaves 0"),
+			lines[1].ends_with(": spends 1, makes 1, on names: commit, leaves 0.0000175"),
 			"{}",
 			told
 		);
@@ -2646,7 +3054,12 @@ mod test {
 		// Paid to what it stands for, from the other node's wallet: to
 		// that key.
 		let others = other.wallet.clone().unwrap();
-		let payment = purse(&others).pay(&record.value, 5 * COIN, 0).unwrap();
+		let payment = purse(&others).pay(
+			&record.value,
+			5 * COIN,
+			Fee::PerUnit(pool::MIN_FEE_PER_UNIT),
+		);
+		let payment = payment.unwrap();
 		assert!(other.submit.clone().unwrap()(payment).is_ok());
 		mine(&first, &pays, &both);
 		let paid = |owned: (u64, &crate::wallet::Owned)| (owned.1.key, owned.1.amount);
@@ -2668,7 +3081,7 @@ mod test {
 		);
 		assert!(lines[0].contains(", under this wallet's key "), "{}", told);
 		assert!(
-			lines[1].ends_with(", makes 1, on names: update, leaves 0"),
+			lines[1].ends_with(", makes 1, on names: update, leaves 0.000015"),
 			"{}",
 			told
 		);

@@ -1509,7 +1509,6 @@ impl Server {
 			main_log.log_all(&made);
 			return Ok(wallet);
 		}
-		let new = !path.exists();
 		let what = format!("Cannot open the wallet '{}'", path.display());
 		// A password that is typed wrong is asked for again: three times
 		// in all.
@@ -1525,13 +1524,6 @@ impl Server {
 				opened => break opened.map_err(|err| main_log.failed(&what, err))?,
 			}
 		};
-		if new {
-			let made = format!(
-				"Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
-				path.display()
-			);
-			main_log.log_all(&made);
-		}
 		if let Some(words) = phrase {
 			// Shown where it is not kept: the terminal, and not a file
 			// that what the node writes goes to.
@@ -1621,7 +1613,7 @@ impl Server {
 		// else is done.
 		let wallet = match wallet {
 			Some(mut wallet) => {
-				let kept = match wallet.follow(&chain, &|_| false) {
+				let kept = match wallet.follow(&chain) {
 					true => wallet.save(),
 					false => Ok(()),
 				};
@@ -1657,6 +1649,7 @@ impl Server {
 		let blocks = |count: usize| count.min(u32::MAX as usize) as u32;
 		sync.point = blocks(self.config.sync_point);
 		sync.behind = blocks(self.config.sync_behind);
+		sync.loose_most = self.config.max_tx_size.min(u32::MAX as usize) as u32;
 		// What proofs are made and checked by is made ready beside, as
 		// the node starts: so that the first block does not wait for
 		// it.
@@ -1686,6 +1679,18 @@ impl Server {
 			online,
 			seeds: vec![None; names.len()],
 		}));
+		// What the wallet sent that no block has yet is in the pool
+		// again, as it was signed: the pool is not kept from one run to
+		// the next.
+		if let Some(wallet) = &wallet {
+			let unconfirmed = purse(wallet).unconfirmed();
+			let mut guard = chained(&chain);
+			let Chained { chain, pool, .. } = &mut *guard;
+			let (state, height) = ((chain.outputs(), chain.names()), chain.height() + 1);
+			for transaction in unconfirmed {
+				let _ = pool.take(transaction, state, height, time::now() / 1000);
+			}
+		}
 		// The first to run is the one that is kept.
 		let _ = self.chain.set(Arc::clone(&chain));
 		let _ = self.peers.set(Arc::clone(&peers));
@@ -1913,6 +1918,7 @@ impl Server {
 				"max_block_leaves",
 				display::commas(c.max_block_leaves as u64),
 			),
+			("max_tx_size", display::size(c.max_tx_size as u64)),
 			("no_prompt", c.no_prompt.to_string()),
 			("no_wallet", c.no_wallet.to_string()),
 			("restore", c.restore.to_string()),
@@ -2325,7 +2331,14 @@ impl Listener {
 						chain, sync, pool, ..
 					} = &mut *guard;
 					let checked = Some((tip.best(), held));
-					sync.loosed(chain, pool, &reachable, (transaction, peer), checked)
+					let seconds = now / 1000;
+					sync.loosed(
+						chain,
+						pool,
+						&reachable,
+						(transaction, peer),
+						(checked, seconds),
+					)
 				};
 				// One that is in the pool is told of.
 				for id in &outcome.pooled {
@@ -2960,20 +2973,23 @@ impl Listener {
 		// spend is spent. If the chain is at another block when that
 		// is done, it is done again for that one, by whoever saw it
 		// get there.
-		if !pooled.is_empty() {
-			let settled = Settled::of(pooled, (tip.outputs(), tip.names()), height + 1);
-			let mut guard = chained(&shared);
-			let Chained { chain, pool, .. } = &mut *guard;
-			if chain.best() == id {
-				pool.settled(settled, (chain.outputs(), chain.names()), height + 1);
-			}
-		}
 		let last = last.and_then(|held| match held {
 			Held::Bytes(bytes) => Some(bytes),
 			Held::Kept(blocks) => blocks.block(&id),
 		});
 		let body = last.and_then(|bytes| body::unpack(&bytes));
 		let body = body.map(|(body, _)| body).unwrap_or_default();
+		if !pooled.is_empty() {
+			let settled = Settled::of(pooled, (tip.outputs(), tip.names()), height + 1);
+			let mut guard = chained(&shared);
+			let Chained { chain, pool, .. } = &mut *guard;
+			if chain.best() == id {
+				// Of what was let go, what the block made is in it: what
+				// each paid, and how long it waited, is remembered.
+				let gone = pool.settled(settled, (chain.outputs(), chain.names()), height + 1);
+				pool.confirmed(&gone, &body.made, now / 1000);
+			}
+		}
 		let named = names_lines(&body, tip.outputs().next(), &before);
 		let height = display::commas(u64::from(height));
 		let told = format!(
@@ -2999,14 +3015,9 @@ impl Listener {
 		// The chain is held for as long as it takes to copy out what
 		// the wallet is to go through: and the wallet goes through
 		// it, reading the blocks, with the chain let go.
-		let ((height, trail), sent) = (wallet.trail(), wallet.sent());
-		let (seen, pooled) = {
-			let guard = chained(&shared);
-			let waits = |id: &Digest| guard.pool.get(id).is_some();
-			let pooled: HashSet<Digest> = sent.into_iter().filter(waits).collect();
-			(guard.chain.seen(height, &trail), pooled)
-		};
-		let changed = wallet.follow(&seen, &|id| pooled.contains(id));
+		let (height, trail) = wallet.trail();
+		let seen = chained(&shared).chain.seen(height, &trail);
+		let changed = wallet.follow(&seen);
 		let kept = match changed {
 			true => wallet.save(),
 			false => Ok(()),
@@ -3063,17 +3074,18 @@ impl Listener {
 		let tip = chained(&shared).chain.tip();
 		let state = (tip.outputs(), tip.names());
 		let held = pool::holds(&transaction, state, tip.height() + 1);
+		let seconds = time::now() / 1000;
 		let (taken, send) = {
 			let mut guard = chained(&shared);
 			let Chained {
 				chain, sync, pool, ..
 			} = &mut *guard;
 			let taken = match (chain.best() == tip.best(), held) {
-				(true, Ok(())) => pool.take_checked(transaction),
+				(true, Ok(())) => pool.take_checked(transaction, seconds),
 				(true, Err(refused)) => Err(Unwanted::Refused(refused)),
 				(false, _) => {
 					let state = (chain.outputs(), chain.names());
-					pool.take(transaction, state, chain.height() + 1)
+					pool.take(transaction, state, chain.height() + 1, seconds)
 				}
 			};
 			let send = match &taken {
@@ -3101,7 +3113,7 @@ impl Listener {
 				makes,
 				display::commas(leaves)
 			),
-			Err(unwanted) => format!("Transaction {} not taken: {:?}", id, unwanted),
+			Err(unwanted) => format!("Transaction {} not taken: {}", id, unwanted),
 		};
 		self.main_log.log(&told);
 		taken
@@ -3642,6 +3654,14 @@ impl Listener {
 				self.rebase(chain);
 				self.staged(sync);
 				let mut outcome = sync.tick(chain, pool, &reachable, now);
+				// What has waited in the pool too long is let go.
+				let expired = pool.expire(now / 1000);
+				if !expired.is_empty() {
+					let count = display::commas(expired.len() as u64);
+					let told =
+						format!("Pool let go of {} transactions that waited too long", count);
+					self.main_log.log(&told);
+				}
 				let begun = self.keep(&mut outcome);
 				// The leaves of the last blocks that the node has not
 				// are asked for; and its own, if they were set, kept.
@@ -3746,7 +3766,7 @@ mod test {
 	use crate::table::{self, Table};
 	use crate::target::{Schedule, Target};
 	use crate::time;
-	use crate::wallet::Wallet;
+	use crate::wallet::{Fee, Wallet};
 	use crate::work::Params;
 	use std::fs;
 	use std::io::{self, ErrorKind, Write};
@@ -3870,15 +3890,10 @@ mod test {
 		let lines: Vec<&str> = s.lines().collect();
 		assert_eq!(lines.len(), 44);
 		// The chain that the store has is not told of, there being none
-		// yet. The wallet is, which is made, there being none: with
-		// where it is kept, and what that file is to whoever has it.
+		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
+		assert!(!s.contains("Wallet"), "{}", s);
 		let wallet = data.join(crate::server::WALLET_FILE);
-		let made = format!(
-			"] Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
-			wallet.display()
-		);
-		assert!(lines[43].ends_with(&made), "{}", s);
 		assert!(wallet.is_file() && opened.wallet.is_some());
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
@@ -3898,7 +3913,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[42], "-".repeat(100));
+		assert_eq!(lines[43], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -3968,6 +3983,7 @@ mod test {
 		assert!(has(String::from("] max_peers_per_host:    2")));
 		assert!(has(String::from("] max_peers_per_network: 8")));
 		assert!(has(String::from("] max_outbound_peers:    16")));
+		assert!(has(String::from("] max_tx_size:           256 KiB")));
 		// After a header of 26 bytes and a name padded to 22, with a space.
 		for line in &lines[2..28] {
 			assert_eq!(line.as_bytes()[48], b' ');
@@ -4609,17 +4625,22 @@ mod test {
 		);
 		assert!(lines[37].ends_with("] max_block_leaves:      4"), "{}", s);
 		assert!(
-			lines[38].ends_with("] no_prompt:             false"),
+			lines[38].ends_with("] max_tx_size:           256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[39].ends_with("] no_wallet:             true"),
+			lines[39].ends_with("] no_prompt:             false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[40].ends_with("] no_wallet:             true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[42..45], all);
+		assert_eq!(lines[43..46], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -4639,7 +4660,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[45], "-".repeat(100));
+		assert_eq!(lines[46], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -5396,6 +5417,10 @@ mod test {
 	/// run of tries and the next: told to mine again before it has
 	/// looked, it would go on with the block that it had, which was
 	/// built before this. So it is given a moment to have looked.
+	/// What a transaction made here leaves: more than the pool asks
+	/// of one of its weight.
+	const LEFT: u64 = 1_000_000;
+
 	fn give(server: &Server, transaction: &Transaction) -> Result<Digest, Unwanted> {
 		thread::sleep(Duration::from_millis(200));
 		let console = server.console().expect("a node that runs");
@@ -6125,7 +6150,7 @@ mod test {
 		let given = chain::subsidy(1);
 		let outputs = vec![Output {
 			key: [3; 32],
-			amount: given,
+			amount: given - LEFT,
 			memo: [4; MEMO],
 		}];
 		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &outputs);
@@ -6227,7 +6252,7 @@ mod test {
 		let given = chain::subsidy(1);
 		let outputs = vec![Output {
 			key: [3; 32],
-			amount: given,
+			amount: given - LEFT,
 			memo: [4; MEMO],
 		}];
 		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &outputs);
@@ -6296,7 +6321,7 @@ mod test {
 		assert_eq!((record.amount, record.made), (given, 1));
 		let outputs = vec![Output {
 			key: [3; 32],
-			amount: given - 5,
+			amount: given - LEFT,
 			memo: [4; MEMO],
 		}];
 		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &outputs);
@@ -6316,10 +6341,12 @@ mod test {
 		assert_eq!(chained(&shared).pool.len(), 1);
 		assert_eq!(give(&server, &spend), Err(Unwanted::Known));
 		let log = || fs::read_to_string(dir.join("main.log")).unwrap();
-		assert!(wait_long(|| log().contains("not taken: Known")));
+		assert!(wait_long(
+			|| log().contains("not taken: it is in the pool already")
+		));
 		let told = log();
 		let taken = format!(
-			"] Transaction {} taken: spends 1, makes 1, leaves 5",
+			"] Transaction {} taken: spends 1, makes 1, leaves 1,000,000",
 			display::hex(&id[..8])
 		);
 		assert!(told.contains(&taken), "{}", told);
@@ -6334,7 +6361,7 @@ mod test {
 		let body = guard.chain.body(&block).unwrap();
 		assert!(begins(&body, &spend, 1), "{:?}", body);
 		let reward = body.made[spend.outputs.len()].amount;
-		assert_eq!(reward, chain::subsidy(before + 1) + 5);
+		assert_eq!(reward, chain::subsidy(before + 1) + LEFT);
 		assert!(guard.chain.outputs().record(0).is_none());
 		drop(guard);
 		// And the pool has it no longer, once the node has gone
@@ -6344,7 +6371,7 @@ mod test {
 		let told = log();
 		let mined = told.lines().find(|told| told.contains(&line)).unwrap();
 		assert!(
-			mined.contains(", 1 transactions, pays 15,000,000,000,005 at position "),
+			mined.contains(", 1 transactions, pays 15,000,001,000,000 at position "),
 			"{}",
 			mined
 		);
@@ -6493,7 +6520,7 @@ mod test {
 		assert!(said("status").contains(&format!("in {} outputs\n", mined)));
 		// A payment, with something left for whoever mines it: which
 		// is this node, so that it comes back.
-		let made = purse(&wallet).pay(&[0xab; 32], 5 * COIN / 2, COIN / 2);
+		let made = purse(&wallet).pay(&[0xab; 32], 5 * COIN / 2, Fee::Total(COIN / 2));
 		let submit = console.submit.clone().unwrap();
 		assert!(submit(made.unwrap()).is_ok());
 		assert_eq!(chained(&shared).pool.len(), 1);
@@ -6508,21 +6535,13 @@ mod test {
 		let paid = commitment(&[0xab; 32], 5 * COIN / 2);
 		let records = chained(&shared).chain.outputs().records();
 		assert!(records.iter().any(|(_, record)| record.commitment == paid));
-		// The file has it: a wallet read from it is this one. And
-		// the log tells of the wallet being made, and of what it
-		// sent.
+		// The store has it, all of it as it is: and is the node's alone
+		// while it runs. The log tells of what it sent.
 		let path = dir.join(super::WALLET_FILE);
-		let kept = || {
-			let read = Wallet::open(&path).ok()?;
-			Some((read.balance(), read.at()))
-		};
-		// (One thing of the wallet at a time: it is not to be taken
-		// twice at once.)
-		let balance = purse(&wallet).balance();
-		let ours = (balance, purse(&wallet).at());
-		assert!(wait_long(|| kept() == Some(ours)), "{:?}", kept());
+		assert!(wait_long(|| purse(&wallet).kept()));
+		let opened = Wallet::open(&path).err().map(|err| err.code());
+		assert_eq!(opened, Some(Code::StoreLocked));
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
-		assert!(log.contains("] Wallet made, kept in '"), "{}", log);
 		assert!(
 			log.contains("taken: spends 1, makes 2, leaves 5,000,000,000"),
 			"{}",
@@ -6572,7 +6591,7 @@ mod test {
 		let given = chain::subsidy(1);
 		let under = Output {
 			key: policy.root(),
-			amount: given - 5,
+			amount: given - LEFT,
 			memo: [4; MEMO],
 		};
 		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &[under]);
@@ -6589,7 +6608,7 @@ mod test {
 		mined(&pays);
 		// Where the output lies: it is paid to the policy's root, as
 		// any output is paid to a key.
-		let paid_to = commitment(&policy.root(), given - 5);
+		let paid_to = commitment(&policy.root(), given - LEFT);
 		let records = chained(&shared).chain.outputs().records();
 		let found = records
 			.iter()
@@ -6598,10 +6617,10 @@ mod test {
 		let mut spends = Transaction {
 			outputs: vec![Output {
 				key: [3; 32],
-				amount: given - 10,
+				amount: given - 2 * LEFT,
 				memo: [5; MEMO],
 			}],
-			policies: vec![Spend::of(&policy, 0, given - 5, position).unwrap()],
+			policies: vec![Spend::of(&policy, 0, given - LEFT, position).unwrap()],
 			..Transaction::default()
 		};
 		let signer = Some((key, secret.sign(1, &spends.id())));
@@ -6609,7 +6628,7 @@ mod test {
 		mined(&spends);
 		let guard = chained(&shared);
 		assert!(guard.chain.outputs().record(position).is_none());
-		let made = commitment(&[3; 32], given - 10);
+		let made = commitment(&[3; 32], given - 2 * LEFT);
 		let records = guard.chain.outputs().records();
 		assert!(records.iter().any(|(_, record)| record.commitment == made));
 		// The block that spends it has it, before the miner's own.
@@ -6626,7 +6645,7 @@ mod test {
 		drop(guard);
 		let log = || fs::read_to_string(dir.join("main.log")).unwrap();
 		let taken = format!(
-			"] Transaction {} taken: spends 1 (1 under policies), makes 1, leaves 5",
+			"] Transaction {} taken: spends 1 (1 under policies), makes 1, leaves 1,000,000",
 			display::hex(&spends.id()[..8])
 		);
 		assert!(wait_long(|| log().contains(&taken)), "{}", log());
@@ -6672,7 +6691,7 @@ mod test {
 			let given = chain::subsidy(position as u32 + 1);
 			let outputs = vec![Output {
 				key: [3; 32],
-				amount: given - 5,
+				amount: given - LEFT,
 				memo: [position as u8; MEMO],
 			}];
 			let id = Transaction::id_of(&[(commitment(&key.hash(), given), position)], &outputs);
@@ -6710,7 +6729,7 @@ mod test {
 			let block = guard.chain.at(before + 1 + at as u32).unwrap();
 			let body = guard.chain.body(&block).unwrap();
 			assert!(begins(&body, spend, 1), "block {}: {:?}", at, body);
-			let given = chain::subsidy(before + 1 + at as u32) + 5;
+			let given = chain::subsidy(before + 1 + at as u32) + LEFT;
 			assert_eq!(body.made[spend.outputs.len()].amount, given);
 		}
 		drop(guard);
@@ -7662,8 +7681,11 @@ mod test {
 				)
 			})
 			.collect();
+		// (Each output of the one that fans out, and what it leaves for
+		// its weight, an input and as many outputs as there are.)
 		let given = chain::subsidy(1);
-		let each = given / count as u64;
+		let fan_fee = crate::pool::MIN_FEE_PER_UNIT * (1 + 3 * count as u64);
+		let each = (given - fan_fee) / count as u64;
 		let outputs: Vec<Output> = (0..count)
 			.map(|at| Output {
 				key: keys[at / 16].public().hash(),
@@ -7703,7 +7725,7 @@ mod test {
 				let (secret, position) = (&keys[at / 16], first + at as u64);
 				let outputs = vec![Output {
 					key: [3; 32],
-					amount: each,
+					amount: each - LEFT,
 					memo: [(at % 256) as u8; MEMO],
 				}];
 				let spent = [(commitment(&secret.public().hash(), each), position)];

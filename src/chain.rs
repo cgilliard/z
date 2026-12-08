@@ -218,6 +218,9 @@ pub enum Invalid {
 	Proof,
 	/// Bytes that are no block.
 	Malformed,
+	/// A body of more bytes than a body may be ([`body::MOST`]): which
+	/// no node would read as one, wherever it came from.
+	Large,
 	/// A chain that is asked to begin from a block that it may not
 	/// begin from, having blocks ([`Chain::begins_at`]).
 	Begun,
@@ -539,6 +542,9 @@ impl Tip {
 		aux: Digest,
 		signed: bool,
 	) -> Result<Block, Invalid> {
+		if Body::of(&transactions).len() > body::MOST {
+			return Err(Invalid::Large);
+		}
 		let (before, height) = (self.id, self.header.height + 1);
 		let (mut outputs, mut names) = (self.outputs.clone(), self.names.clone());
 		let given = subsidy(height);
@@ -1765,11 +1771,18 @@ impl Chain {
 		body: impl Into<Body>,
 		proof: Vec<u8>,
 	) -> Result<bool, Invalid> {
+		// (As a body that came as bytes is held to, in reading them: so
+		// that no node takes one of its own making that none other
+		// would.)
+		let body = body.into();
+		if body.len() > body::MOST {
+			return Err(Invalid::Large);
+		}
 		let known = self.known.get_mut(id).ok_or(Invalid::NoHeader)?;
 		if known.had() {
 			return Ok(false);
 		}
-		(known.body, known.proof) = (Some(body.into()), proof);
+		(known.body, known.proof) = (Some(body), proof);
 		self.held.insert(*id);
 		// Where proofs are checked by whoever gives the block, the
 		// block waits for that.
@@ -3425,6 +3438,71 @@ pub(crate) mod test {
 		assert!(!young.mine(&mut unmined, 0, 0));
 		let unworked = taken(&mut young, &first).err();
 		assert!(matches!(unworked, Some(Invalid::Target | Invalid::Work)));
+	}
+
+	/// A transaction that pays what the block of the height `height`
+	/// is given in `count` outputs, each with bytes of its own: a body
+	/// of 60 bytes an output, and ten besides.
+	fn fanned(height: u32, count: u64) -> Transaction {
+		let given = subsidy(height);
+		let each = given / count;
+		let mut outputs: Vec<Output> = (0..count)
+			.map(|at| Output {
+				key: key().public().hash(),
+				amount: each,
+				memo: std::array::from_fn(|byte| (at >> (8 * (byte % 8))) as u8),
+			})
+			.collect();
+		outputs[0].amount += given - each * count;
+		Transaction {
+			outputs,
+			..Transaction::default()
+		}
+	}
+
+	#[test]
+	fn chain_too_large() {
+		// A body is 2,000,000 bytes at the most, as bytes are read: and a
+		// block of more is neither made nor taken, though nothing else
+		// of it is wrong, so that no node has a block of its own that
+		// none other would read.
+		let chain = Chain::new(network());
+		let over = fanned(1, 33_334);
+		assert_eq!(
+			Body::of(std::slice::from_ref(&over)).len(),
+			4 + 4 + 60 * 33_334 + 2
+		);
+		assert!(Body::of(std::slice::from_ref(&over)).len() > body::MOST);
+		assert_eq!(
+			chain.build(vec![over.clone()], due(1), [0; 32]).err(),
+			Some(Invalid::Large)
+		);
+		let mut other = Chain::new(network());
+		let id = grown(&mut other, vec![reward(subsidy(1), 1)]);
+		let mut taking = Chain::new(network());
+		assert_eq!(
+			taking.take_body(&id, vec![over.clone()]),
+			Err(Invalid::Large)
+		);
+		let bytes = Body::of(std::slice::from_ref(&over)).encode();
+		assert!(Body::decode(&bytes).is_none());
+	}
+
+	#[test]
+	#[ignore]
+	fn chain_full() {
+		// A block of a body as large as a body may be, all but a few
+		// bytes, is made and taken: what a block may have is as many
+		// outputs, spends and names as come to that, and no fewer.
+		let mut chain = Chain::new(network());
+		let full = fanned(1, 33_333);
+		let len = Body::of(std::slice::from_ref(&full)).len();
+		assert!(len <= body::MOST && body::MOST - len < 60, "{}", len);
+		let bytes = Body::of(std::slice::from_ref(&full)).encode();
+		assert_eq!(Body::decode(&bytes).map(|body| body.len()), Some(len));
+		let block = mined(&chain, vec![full]);
+		assert_eq!(taken(&mut chain, &block), Ok(true));
+		assert_eq!((chain.height(), chain.outputs().next()), (1, 33_333));
 	}
 
 	#[test]

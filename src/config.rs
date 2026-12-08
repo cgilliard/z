@@ -59,6 +59,11 @@ pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
 /// How many leaves the proof of a block that is mined here is made of,
 /// at the most, unless the node is told otherwise.
 pub const DEFAULT_MAX_BLOCK_LEAVES: usize = 4;
+/// How many bytes a transaction that a peer gives this node is, at the
+/// most, unless the node is told otherwise: and how many it may be told,
+/// which are as many as a thing that is asked for in parts may be.
+pub const DEFAULT_MAX_TX_SIZE: usize = 256 << 10;
+pub const MAX_TX_SIZE: usize = crate::message::PART_LEN << 16;
 /// The most that a count may be set to: of peers, or of requests that
 /// wait. More would be more than a machine has the memory for.
 pub const MAX_COUNT: usize = 1 << 20;
@@ -197,6 +202,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--sync-point"
 		| "--sync-behind" => "a whole number, 1,048,576 at the most",
 		"--mine-to" => "the hash of a key, as 64 digits of base sixteen",
+		"--max-tx-size" => "a whole number of bytes from 1 to 75,497,472",
 		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
 			"a whole number of milliseconds"
 		}
@@ -320,6 +326,13 @@ pub struct NodeConfig {
 	/// put in a block, and so of how long its proof takes: no rule of
 	/// what a block may be.
 	pub max_block_leaves: usize,
+	/// How many bytes a transaction is, at the most, as it is written
+	/// whole ([`crate::body::encode`]), that the node asks of a peer
+	/// that tells of it: one of more is not asked for, and so is not
+	/// in the node's pool, nor passed on. Its own are not held to it;
+	/// nor is a block, which has no transactions in it. No rule of
+	/// what a transaction may be.
+	pub max_tx_size: usize,
 	/// Whether the node stands between wallets ([`crate::relay`]): holds
 	/// sessions for those that are reached at it, and passes on what is
 	/// sealed to them; and for how many wallets it holds one, at the
@@ -381,6 +394,7 @@ impl Default for NodeConfig {
 			sync_behind: DEFAULT_SYNC_BEHIND,
 			max_undo_blocks: DEFAULT_MAX_UNDO_BLOCKS,
 			max_block_leaves: DEFAULT_MAX_BLOCK_LEAVES,
+			max_tx_size: DEFAULT_MAX_TX_SIZE,
 			relay: false,
 			max_sessions: relay::DEFAULT_MOST,
 			restore: false,
@@ -655,6 +669,9 @@ impl NodeConfig {
 				Some("--max-block-leaves") => {
 					config.max_block_leaves = count(a, "--max-block-leaves", 1, MAX_COUNT)?
 				}
+				Some("--max-tx-size") => {
+					config.max_tx_size = count(a, "--max-tx-size", 1, MAX_TX_SIZE)?
+				}
 				Some("--relay") => config.relay = true,
 				Some("--restore") => config.restore = true,
 				Some("--password-file") => config.password_file = Some(path(a, "--password-file")?),
@@ -830,6 +847,7 @@ pub fn help() -> String {
 	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
 	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
+	let tx_size = display::size(DEFAULT_MAX_TX_SIZE as u64);
 	let sessions = display::commas(relay::DEFAULT_MOST as u64);
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
@@ -890,6 +908,7 @@ General node configuration options:
   --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
   --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
   --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
+  --max-tx-size <bytes>           Largest transaction taken from a peer [default: {tx_size}]
   --no-prompt                     Run the node with no prompt, though it is started at a terminal
   --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key
   --restore                       Make the wallet again from its 12 words, asked for at the terminal
@@ -1581,30 +1600,34 @@ mod test {
 		);
 		assert_eq!(
 			lines[49],
-			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
+			"  --max-tx-size <bytes>           Largest transaction taken from a peer [default: 256 KiB]"
 		);
 		assert_eq!(
 			lines[50],
-			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
+			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
 		);
 		assert_eq!(
 			lines[51],
-			"  --restore                       Make the wallet again from its 12 words, asked for at the terminal"
+			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
 		);
 		assert_eq!(
 			lines[52],
-			"  --password-file <file>          The wallet's password: the first line of this file"
+			"  --restore                       Make the wallet again from its 12 words, asked for at the terminal"
 		);
 		assert_eq!(
 			lines[53],
-			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
+			"  --password-file <file>          The wallet's password: the first line of this file"
 		);
 		assert_eq!(
 			lines[54],
+			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
+		);
+		assert_eq!(
+			lines[55],
 			"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
 		);
-		assert!(lines[55].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 57);
+		assert!(lines[56].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 58);
 		assert_eq!(
 			lines[27],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1636,7 +1659,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 43);
+		assert_eq!(flags.len(), 44);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');

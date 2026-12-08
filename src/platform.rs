@@ -21,7 +21,7 @@
 
 use std::io;
 
-pub use sys::{cores, home_dir, seed, strip_prefix, sync_dir};
+pub use sys::{cores, home_dir, private, seed, strip_prefix, sync_dir};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("tabminer does not run on this system: platform.rs has nothing for it");
@@ -65,6 +65,18 @@ mod sys {
 	/// crash.
 	pub fn sync_dir(dir: &Path) -> io::Result<()> {
 		File::open(dir)?.sync_all()
+	}
+
+	/// Makes the file `path`, which is not there, for its owner alone to
+	/// read and write (0600): so that it is never, however briefly, of
+	/// anyone else's reading.
+	pub fn private(path: &Path) -> io::Result<File> {
+		use std::os::unix::fs::OpenOptionsExt;
+		std::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.mode(0o600)
+			.open(path)
 	}
 
 	/// Random bytes from the system: what `/dev/urandom` gives.
@@ -163,6 +175,16 @@ mod sys {
 	/// which is made again if it is not there.
 	pub fn sync_dir(_dir: &Path) -> io::Result<()> {
 		Ok(())
+	}
+
+	/// Makes the file `path`, which is not there. Who may read it is as
+	/// the directory that it is in says: a file's own mode is not the
+	/// system's way.
+	pub fn private(path: &Path) -> io::Result<File> {
+		std::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(path)
 	}
 
 	/// Random bytes from the system: what `BCryptGenRandom` gives, from

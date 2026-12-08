@@ -322,7 +322,7 @@ pub fn encode(transactions: &[Transaction]) -> Vec<u8> {
 			transaction.operations.len(),
 		];
 		for count in counts {
-			bytes.extend((count as u16).to_le_bytes());
+			bytes.extend((count as u32).to_le_bytes());
 		}
 		for input in &transaction.inputs {
 			key_bytes(&mut bytes, &input.key);
@@ -573,22 +573,23 @@ impl Reading<'_> {
 }
 
 /// The transactions that `bytes` are: none, if they are not
-/// transactions, or are more than a body may be.
+/// transactions. (How many bytes they may be is for whoever has them
+/// to say: a node, of a transaction that a peer gives it, by what it
+/// asks for at the most, [`crate::config::NodeConfig::max_tx_size`]. What
+/// is read of them is made as it is read, so that a number that says
+/// more than there is costs nothing.)
 pub fn decode(bytes: &[u8]) -> Option<Vec<Transaction>> {
-	if bytes.len() > MOST {
-		return None;
-	}
 	let mut reading = Reading(bytes);
 	let count = u32::from_le_bytes(reading.take()?);
 	let mut transactions = Vec::new();
 	for _ in 0..count {
-		let inputs = u16::from_le_bytes(reading.take()?);
-		let policies = u16::from_le_bytes(reading.take()?);
-		let outputs = u16::from_le_bytes(reading.take()?);
-		let covered = u16::from_le_bytes(reading.take()?);
-		let operations = u16::from_le_bytes(reading.take()?);
+		let inputs = u32::from_le_bytes(reading.take()?);
+		let policies = u32::from_le_bytes(reading.take()?);
+		let outputs = u32::from_le_bytes(reading.take()?);
+		let covered = u32::from_le_bytes(reading.take()?);
+		let operations = u32::from_le_bytes(reading.take()?);
 		let mut transaction = Transaction {
-			covered: u32::from(covered),
+			covered,
 			..Transaction::default()
 		};
 		for _ in 0..inputs {
@@ -702,13 +703,16 @@ mod test {
 		}
 		// Each thing at its place, numbers the lowest byte first.
 		let bytes = encode(&[shaped(1, 2)]);
-		assert_eq!(bytes[..14], [1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 0, 0]);
-		assert_eq!(bytes[14 + 48], 2);
-		assert_eq!(bytes[14 + 49..][..8], (1u64 << 40).to_le_bytes());
-		assert_eq!(bytes[14 + 65..][..4], [4, 3, 2, 1]);
+		let head = [
+			1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+		];
+		assert_eq!(bytes[..24], head);
+		assert_eq!(bytes[24 + 48], 2);
+		assert_eq!(bytes[24 + 49..][..8], (1u64 << 40).to_le_bytes());
+		assert_eq!(bytes[24 + 65..][..4], [4, 3, 2, 1]);
 		// An input of a key of four levels, and an output.
 		let input = 32 + 16 + 1 + 8 + 8 + 4 + 32 + 32 * CHAINS + 32 * 4;
-		assert_eq!(encode(&[shaped(1, 4)]).len(), 4 + 10 + input + 2 * 60);
+		assert_eq!(encode(&[shaped(1, 4)]).len(), 4 + 20 + input + 2 * 60);
 		assert_eq!(input, 2373);
 	}
 
@@ -751,8 +755,11 @@ mod test {
 		let bytes = encode(&body);
 		assert_eq!(decode(&bytes), Some(body));
 		let bytes = encode(&[named()]);
-		assert_eq!(bytes[..14], [1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 4, 0]);
-		let at = 14 + 2 * 60;
+		let head = [
+			1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0,
+		];
+		assert_eq!(bytes[..24], head);
+		let at = 24 + 2 * 60;
 		// A commit: its kind, the commitment and its bytes.
 		assert_eq!((bytes[at], bytes[at + 1], bytes[at + 33]), (1, 4, 5));
 		// A reveal: the record, the salt, the position.
@@ -781,7 +788,7 @@ mod test {
 			other[at] = to;
 			decode(&other)
 		};
-		let first = 14 + 2 * 60;
+		let first = 24 + 2 * 60;
 		assert_eq!(other(first, 0), None);
 		assert_eq!(other(first, 5), None);
 		assert_eq!(other(first + 53 + 1, b'A'), None);
@@ -855,12 +862,15 @@ mod test {
 		let bytes = encode(&body);
 		assert_eq!(decode(&bytes), Some(body));
 		let bytes = encode(&[under()]);
-		assert_eq!(bytes[..14], [1, 0, 0, 0, 1, 0, 2, 0, 2, 0, 1, 0, 0, 0]);
+		let head = [
+			1, 0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 2, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0,
+		];
+		assert_eq!(bytes[..24], head);
 		// After the input by a key: the amount, the position, which
 		// leaf, the hashes beside its way, the state, and how many
 		// conditions.
 		let signed = |height: usize| 32 + 16 + 1 + 4 + 32 + 32 * CHAINS + 32 * height;
-		let at = 14 + 16 + signed(2);
+		let at = 24 + 16 + signed(2);
 		assert_eq!(bytes[at..][..8], (1u64 << 41 | 5).to_le_bytes());
 		assert_eq!(bytes[at + 8..][..8], (1u64 << 35 | 6).to_le_bytes());
 		assert_eq!(
@@ -907,7 +917,7 @@ mod test {
 			other[at] = to;
 			decode(&other)
 		};
-		let first = 14 + 16 + signed(2);
+		let first = 24 + 16 + signed(2);
 		assert_eq!(other(first + 149, 0), None);
 		assert_eq!(other(first + 149, 5), None);
 		assert_eq!(other(first + 150, 0), None);
@@ -1084,25 +1094,27 @@ mod test {
 		more.push(0);
 		assert_eq!(decode(&more), None);
 		let mut tall = bytes.clone();
-		tall[14 + 48] = 21;
+		tall[24 + 48] = 21;
 		assert_eq!(decode(&tall), None);
 		// One that says more transactions than it has, however many.
 		assert_eq!(decode(&[0xff, 0xff, 0xff, 0xff]), None);
 		// Or more of something than it has: of each thing in turn.
 		// How many outputs are covered is a number, and no thing.
 		for count in 0..5 {
-			let mut bytes = vec![1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
-			bytes[4 + 2 * count..][..2].copy_from_slice(&[0xff, 0xff]);
+			let mut bytes = vec![0; 24];
+			bytes[0] = 1;
+			bytes[4 + 4 * count..][..4].copy_from_slice(&[0xff; 4]);
 			assert_eq!(decode(&bytes).is_some(), count == 3, "count {}", count);
 		}
-		// The most that a body may be is one, and a byte more is not.
-		let empty = (MOST - 4) / 10;
-		let mut most = vec![0u8; 4 + 10 * empty];
-		most[..4].copy_from_slice(&(empty as u32).to_le_bytes());
-		assert_eq!(decode(&most).map(|body| body.len()), Some(empty));
-		assert!(most.len() <= MOST && most.len() + 10 > MOST);
-		most.extend([0; 10]);
-		most[..4].copy_from_slice(&(empty as u32 + 1).to_le_bytes());
-		assert_eq!(decode(&most), None);
+		// Each is of as many things as a number of four bytes says: so
+		// that what is written of one of more than 65,535 outputs is
+		// that one, and not one of fewer.
+		let mut wide = shaped(1, 2);
+		let output = wide.outputs[0];
+		wide.outputs = vec![output; 65_537];
+		wide.covered = 70_000;
+		let bytes = encode(std::slice::from_ref(&wide));
+		assert_eq!(bytes[12..20], [1, 0, 1, 0, 0x70, 0x11, 1, 0]);
+		assert_eq!(decode(&bytes), Some(vec![wide]));
 	}
 }
