@@ -316,7 +316,9 @@ fn cookie_of(message: &Message) -> Option<Cookie> {
 		| Message::GetAnnounce { .. }
 		| Message::Announce { .. }
 		| Message::Offer { .. }
-		| Message::Notice { .. } => None,
+		| Message::Notice { .. }
+		| Message::Step { .. }
+		| Message::Carry { .. } => None,
 	}
 }
 
@@ -342,7 +344,9 @@ fn echo_of(message: &Message) -> Option<Cookie> {
 		| Message::GetAnnounce { echo, .. }
 		| Message::Announce { echo, .. }
 		| Message::Offer { echo, .. }
-		| Message::Notice { echo, .. } => Some(*echo),
+		| Message::Notice { echo, .. }
+		| Message::Step { echo, .. }
+		| Message::Carry { echo, .. } => Some(*echo),
 		Message::Hello { .. } => None,
 	}
 }
@@ -469,6 +473,34 @@ impl Sender {
 				length,
 			},
 			Message::Notice { id, what, .. } => Message::Notice { echo, id, what },
+			Message::Step {
+				circuit,
+				kind,
+				count,
+				bytes,
+				..
+			} => Message::Step {
+				echo,
+				circuit,
+				kind,
+				count,
+				bytes,
+			},
+			Message::Carry {
+				circuit,
+				kind,
+				count,
+				hash,
+				length,
+				..
+			} => Message::Carry {
+				echo,
+				circuit,
+				kind,
+				count,
+				hash,
+				length,
+			},
 		}
 	}
 
@@ -582,7 +614,9 @@ fn places(message: &Message) -> (Option<usize>, Option<usize>) {
 		| Message::GetAnnounce { .. }
 		| Message::Announce { .. }
 		| Message::Offer { .. }
-		| Message::Notice { .. } => (Some(6), None),
+		| Message::Notice { .. }
+		| Message::Step { .. }
+		| Message::Carry { .. } => (Some(6), None),
 	}
 }
 

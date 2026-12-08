@@ -58,6 +58,15 @@
 //!  22  to      32    22  id      32
 //!  54  id      32    54  what     1
 //!  86  length   4
+//!
+//!   STEP (22)         CARRY (23)
+//!   6  echo    16     6  echo    16
+//!  22  circuit  8    22  circuit  8
+//!  30  kind     1    30  kind     1
+//!  31  count    8    31  count    8
+//!  39  length   2    39  hash    32
+//!  41  bytes, 1 to   71  length   4
+//!      1,152
 //! ```
 //!
 //! A run is a part's number and how many parts from it on, each in
@@ -160,10 +169,21 @@
 //! a wallet's id, or the id of the message that it answers. NOTICE says
 //! what became of a message: passed on, not passed on for the wallet is
 //! not there, refused, or taken ([`crate::relay::Notice`]).
+//!
+//! # Ways
+//!
+//! What goes along a way through relays ([`crate::way`]) goes from one
+//! node of it to the next as a step: the number the two know the way
+//! by, what kind of step it is, its count, and its bytes. STEP carries
+//! a step whose bytes are no more than 1,152 in its own datagram; CARRY
+//! tells of a longer one, by its hash and length, which is then asked
+//! for with GET_PARTS by its hash and comes in PARTs. Both are between
+//! peers, with an echo.
 
 use crate::auxiliary::{self, Leaves};
 use crate::hash::Digest;
 use crate::header::{self, Header};
+use crate::way::STEPPED;
 use std::fmt;
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 
@@ -309,6 +329,8 @@ const GET_ANNOUNCE: u8 = 18;
 const ANNOUNCE: u8 = 19;
 const OFFER: u8 = 20;
 const NOTICE: u8 = 21;
+const STEP: u8 = 22;
+const CARRY: u8 = 23;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -420,6 +442,21 @@ pub enum Message {
 		id: Digest,
 		what: u8,
 	},
+	Step {
+		echo: Cookie,
+		circuit: u64,
+		kind: u8,
+		count: u64,
+		bytes: Vec<u8>,
+	},
+	Carry {
+		echo: Cookie,
+		circuit: u64,
+		kind: u8,
+		count: u64,
+		hash: Digest,
+		length: u32,
+	},
 }
 
 /// Why a datagram is not a message.
@@ -500,6 +537,8 @@ impl Message {
 			Message::Announce { .. } => "ANNOUNCE",
 			Message::Offer { .. } => "OFFER",
 			Message::Notice { .. } => "NOTICE",
+			Message::Step { .. } => "STEP",
+			Message::Carry { .. } => "CARRY",
 		}
 	}
 
@@ -520,7 +559,9 @@ impl Message {
 			| Message::GetAnnounce { echo, .. }
 			| Message::Announce { echo, .. }
 			| Message::Offer { echo, .. }
-			| Message::Notice { echo, .. } => Some(echo),
+			| Message::Notice { echo, .. }
+			| Message::Step { echo, .. }
+			| Message::Carry { echo, .. } => Some(echo),
 			_ => None,
 		}
 	}
@@ -728,6 +769,37 @@ impl Message {
 				bytes.extend_from_slice(echo);
 				bytes.extend_from_slice(id);
 				bytes.push(*what);
+			}
+			Message::Step {
+				echo,
+				circuit,
+				kind,
+				count,
+				bytes: step,
+			} => {
+				bytes.push(STEP);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(&circuit.to_be_bytes());
+				bytes.push(*kind);
+				bytes.extend_from_slice(&count.to_be_bytes());
+				bytes.extend_from_slice(&(step.len() as u16).to_be_bytes());
+				bytes.extend_from_slice(step);
+			}
+			Message::Carry {
+				echo,
+				circuit,
+				kind,
+				count,
+				hash,
+				length,
+			} => {
+				bytes.push(CARRY);
+				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(&circuit.to_be_bytes());
+				bytes.push(*kind);
+				bytes.extend_from_slice(&count.to_be_bytes());
+				bytes.extend_from_slice(hash);
+				bytes.extend_from_slice(&length.to_be_bytes());
 			}
 		}
 		bytes
@@ -973,6 +1045,44 @@ impl Message {
 					what: body[COOKIE_LEN + ID_LEN],
 				})
 			}
+			STEP | CARRY => {
+				let at = COOKIE_LEN + 8 + 1 + 8;
+				if body.len() < at {
+					return Err(Invalid::Length);
+				}
+				let (echo, kind) = (cookie(0), body[COOKIE_LEN + 8]);
+				let circuit = u64::from_be_bytes(eight(body, COOKIE_LEN).ok_or(Invalid::Length)?);
+				let count = u64::from_be_bytes(eight(body, COOKIE_LEN + 9).ok_or(Invalid::Length)?);
+				match bytes[5] {
+					STEP => {
+						let said = body.get(at..at + 2).ok_or(Invalid::Length)?;
+						let len = usize::from(u16::from_be_bytes([said[0], said[1]]));
+						if len == 0 || len > STEPPED {
+							return Err(Invalid::Length);
+						}
+						sized(at + 2 + len)?;
+						let step = &body[at + 2..];
+						Ok(Message::Step {
+							echo,
+							circuit,
+							kind,
+							count,
+							bytes: step.to_vec(),
+						})
+					}
+					_ => {
+						sized(at + ID_LEN + 4)?;
+						Ok(Message::Carry {
+							echo,
+							circuit,
+							kind,
+							count,
+							hash: id(at),
+							length: number(at + ID_LEN),
+						})
+					}
+				}
+			}
 			kind => Err(Invalid::Kind(kind)),
 		}
 	}
@@ -1116,6 +1226,21 @@ mod test {
 				echo: [73; 16],
 				id: [74; 32],
 				what: 4,
+			},
+			Message::Step {
+				echo: [75; 16],
+				circuit: 1 << 40 | 7,
+				kind: 3,
+				count: 1 << 33 | 9,
+				bytes: vec![76; 1152],
+			},
+			Message::Carry {
+				echo: [77; 16],
+				circuit: 11,
+				kind: 2,
+				count: 0,
+				hash: [78; 32],
+				length: 6_333,
 			},
 		]
 	}
@@ -1353,6 +1478,8 @@ mod test {
 			"ANNOUNCE",
 			"OFFER",
 			"NOTICE",
+			"STEP",
+			"CARRY",
 		];
 		assert_eq!(names, kinds);
 		for (at, message) in messages.iter().enumerate() {
@@ -1546,7 +1673,7 @@ mod test {
 		assert_eq!(Message::decode(b"hello there"), Err(Invalid::Magic));
 		assert_eq!(Message::decode(b"TABM\x02\x01"), Err(Invalid::Version(2)));
 		assert_eq!(Message::decode(b"TABM\x01\x00"), Err(Invalid::Kind(0)));
-		assert_eq!(Message::decode(b"TABM\x01\x16"), Err(Invalid::Kind(22)));
+		assert_eq!(Message::decode(b"TABM\x01\x18"), Err(Invalid::Kind(24)));
 
 		// Each kind, a byte short and a byte long.
 		for message in all() {

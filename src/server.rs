@@ -12,6 +12,7 @@ use crate::hash::Digest;
 use crate::header::Header;
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Check, Cookie, Id, Message, Run};
+use crate::mldsa;
 use crate::name::Op;
 use crate::names::Names;
 use crate::online::{Event, Online, Out};
@@ -23,6 +24,7 @@ use crate::pool::{self, Pool, Settled, Unwanted};
 use crate::random;
 use crate::relay::{Act, Notice, Relay};
 use crate::request::{self, Proved, Request, Requests};
+use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 use crate::sealed;
 use crate::slate::Slate;
 use crate::stats::{self, Gauges, Stats};
@@ -34,7 +36,7 @@ use crate::terminal;
 use crate::time::{self, Moment};
 use crate::wallet::{self, Ask, Wallet};
 use crate::work::{self, Params};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
@@ -212,17 +214,271 @@ pub(crate) struct Chained {
 	/// looked up: where wallets are reached while no consensus file
 	/// names relays.
 	pub(crate) seeds: Vec<Option<SocketAddr>>,
+	/// The ways through the node, and its wallet's: of onion mode
+	/// ([`crate::routed`]).
+	pub(crate) routed: Routed,
+	/// The key that the node signs with as a relay of onion mode: its
+	/// wallet's, where it relays and has one.
+	pub(crate) relay_key: Option<mldsa::SecretKey>,
+	/// What the names of relays that are no addresses were looked up as:
+	/// none, of one that could not be.
+	pub(crate) resolved: HashMap<String, Option<SocketAddr>>,
 }
 
 impl Chained {
-	/// The nodes that the wallet of the id `id` is reached at now: of
-	/// the seeds that are looked up, those that its id and the
-	/// chain's height choose ([`sealed::reached_points`]).
+	/// The relays of `file`, where it is of onion mode, that are known
+	/// where they are: an address as it is written, or a name as it was
+	/// looked up.
+	fn relays_of(&self, file: Option<&consensus::File>) -> Vec<Listed> {
+		let Some(file) = file.filter(|file| file.mode == consensus::Mode::Onion) else {
+			return Vec::new();
+		};
+		let at = |addr: &String| {
+			let written = addr.parse::<SocketAddr>().ok();
+			written.or_else(|| self.resolved.get(addr).copied().flatten())
+		};
+		file.relays
+			.iter()
+			.filter_map(|relay| Some((relay.id, at(&relay.addr)?)))
+			.collect()
+	}
+
+	/// The relays of the file in force, and of the one before it while a
+	/// change lasts; and whether whoever sends goes by the one before
+	/// still, the new one being not yet preferred
+	/// ([`consensus::Consensus::before`]). None of a file of init mode.
+	pub(crate) fn listed(&self) -> (Vec<Listed>, Vec<Listed>, bool) {
+		let now = self.relays_of(self.consensus.current().0.file.as_ref());
+		match self.consensus.before(self.chain.height()) {
+			Some((_, _, preferred)) => (
+				now,
+				self.relays_of(self.consensus.before_file()),
+				!preferred,
+			),
+			None => (now, Vec::new(), false),
+		}
+	}
+
+	/// The relays of either file: those that ways go through.
+	pub(crate) fn onion_relays(&self) -> Vec<Listed> {
+		let (now, before, _) = self.listed();
+		let mut all = now;
+		for relay in before {
+			if !all_has(&all, &relay) {
+				all.push(relay);
+			}
+		}
+		all
+	}
+
+	/// The names of relays of the files that are no addresses, and have
+	/// not been looked up.
+	pub(crate) fn unresolved(&self) -> Vec<String> {
+		let (now, _) = self.consensus.current();
+		let files = now.file.iter().chain(self.consensus.before_file());
+		let names = files.flat_map(|file| file.relays.iter().map(|relay| relay.addr.clone()));
+		let unknown = |addr: &String| {
+			addr.parse::<SocketAddr>().is_err() && !self.resolved.contains_key(addr)
+		};
+		let mut names: Vec<String> = names.filter(unknown).collect();
+		names.dedup();
+		names
+	}
+
+	/// Whether whoever sends goes to a wallet by ways, through the relays
+	/// of onion mode: and not to the seeds.
+	pub(crate) fn by_ways(&self) -> bool {
+		!self.sending().is_empty()
+	}
+
+	/// The relays that whoever sends goes by: those in force, or in the
+	/// first blocks of a change, those of the file before. None, of init
+	/// mode.
+	fn sending(&self) -> Vec<Listed> {
+		match self.listed() {
+			(_, before, true) => before,
+			(now, _, _) => now,
+		}
+	}
+
+	/// The nodes that the wallet of the id `id` is reached at now, by
+	/// whoever sends to it: of the relays that are gone by
+	/// ([`Chained::sending`]), or else of the seeds that are looked up,
+	/// those that its id and the chain's height choose
+	/// ([`sealed::reached_points`]).
 	pub(crate) fn reached_at(&self, id: &Digest) -> Vec<SocketAddr> {
+		let height = self.chain.height();
+		let relays = self.sending();
+		if !relays.is_empty() {
+			let points = sealed::reached_points(id, height, relays.len());
+			return points.into_iter().map(|point| relays[point].1).collect();
+		}
 		let seeds: Vec<SocketAddr> = self.seeds.iter().flatten().copied().collect();
-		let points = sealed::reached_points(id, self.chain.height(), seeds.len());
+		let points = sealed::reached_points(id, height, seeds.len());
 		points.into_iter().map(|point| seeds[point]).collect()
 	}
+
+	/// Where this node's wallet, of the id `id`, is to be reached, by the
+	/// peers `peers`: at relays of either file, by ways; and at the seeds,
+	/// as they are, where a file of init mode is in force, or was before
+	/// it while a change lasts.
+	pub(crate) fn own_points(
+		&self,
+		id: &Digest,
+		peers: &[SocketAddr],
+	) -> (Vec<Listed>, Vec<SocketAddr>) {
+		let height = self.chain.height();
+		let (now, before, _) = self.listed();
+		let changing = self.consensus.before(height).is_some();
+		let mut by_ways: Vec<Listed> = Vec::new();
+		for list in [&now, &before] {
+			for point in sealed::reached_points(id, height, list.len()) {
+				if !by_ways.contains(&list[point]) {
+					by_ways.push(list[point]);
+				}
+			}
+		}
+		let init = now.is_empty() || (changing && before.is_empty());
+		let seeds: Vec<SocketAddr> = self.seeds.iter().flatten().copied().collect();
+		let direct = match init {
+			true => sealed::reached_points(id, height, seeds.len())
+				.into_iter()
+				.map(|point| seeds[point])
+				.filter(|seed| peers.contains(seed))
+				.collect(),
+			false => Vec::new(),
+		};
+		(by_ways, direct)
+	}
+}
+
+/// Whether `all` has the relay `relay`, by its id.
+fn all_has(all: &[Listed], relay: &Listed) -> bool {
+	all.iter().any(|listed| listed.0 == relay.0)
+}
+
+/// What a node's wallet and relay act through: the chain's messages
+/// (for what is asked for), the relay and the wallet online if there
+/// are, the ways, the key the node relays by, and the relays of the
+/// files in force.
+struct Through<'a> {
+	sync: &'a mut Sync,
+	relay: &'a mut Option<Relay>,
+	online: &'a mut Option<Online>,
+	routed: &'a mut Routed,
+	relay_key: &'a Option<mldsa::SecretKey>,
+	relays: &'a [Listed],
+}
+
+/// The message that carries `sent` to the neighbour it is for: none, if
+/// that neighbour is no peer.
+fn stepped(reachable: &[(SocketAddr, Cookie)], sent: Sent) -> Option<(SocketAddr, Message)> {
+	match sent {
+		Sent::Whole(step) => {
+			let echo = sync::echo(reachable, &step.to)?;
+			let message = Message::Step {
+				echo,
+				circuit: step.circuit,
+				kind: step.kind,
+				count: step.count,
+				bytes: step.bytes,
+			};
+			Some((step.to, message))
+		}
+		Sent::Told {
+			to,
+			circuit,
+			kind,
+			count,
+			hash,
+			length,
+		} => {
+			let echo = sync::echo(reachable, &to)?;
+			let message = Message::Carry {
+				echo,
+				circuit,
+				kind,
+				count,
+				hash,
+				length,
+			};
+			Some((to, message))
+		}
+	}
+}
+
+/// What the wallet online and the relay say is to be done, `outs` and
+/// `acts`, and what came along ways, `moved`: done, and all that comes
+/// of it, until nothing more does. What the wallet says to a relay of
+/// onion mode goes along a way ([`Routed::wallet`]); what is said at the
+/// end of a way through this node is the relay's
+/// ([`Routed::at_point`]); and what the end of a way of this node's says
+/// is the wallet's ([`Routed::from_point`]). The messages to send, and
+/// what the wallet is to do, are given.
+fn said(
+	through: Through,
+	reachable: &[(SocketAddr, Cookie)],
+	(outs, acts): (Vec<Out>, Vec<Act>),
+	moved: Vec<Moved>,
+	now: u64,
+) -> (Vec<(SocketAddr, Message)>, Vec<Event>) {
+	let Through {
+		sync,
+		relay,
+		online,
+		routed,
+		relay_key,
+		relays,
+	} = through;
+	let onion = |addr: &SocketAddr| relays.iter().find(|relay| relay.1 == *addr).copied();
+	let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+	let mut random = chance;
+	let mut ctx = Ctx {
+		identity: relay_key.as_ref(),
+		listed: &listed,
+		chance: &mut random,
+	};
+	let (mut send, mut events) = (Vec::new(), Vec::new());
+	let (mut direct, mut queue, mut acts) = (outs, moved, acts);
+	if let Some(online) = online.as_mut() {
+		let (outs, moved, more) =
+			routed.wallet(online, std::mem::take(&mut direct), &onion, &mut ctx, now);
+		(direct, events) = (outs, more);
+		queue.extend(moved);
+	}
+	loop {
+		let (moved, rest) = routed.down(std::mem::take(&mut acts), now);
+		queue.extend(moved);
+		send.extend(carried(
+			sync,
+			reachable,
+			(std::mem::take(&mut direct), rest),
+			now,
+		));
+		let Some(moved) = queue.pop() else {
+			break;
+		};
+		match moved {
+			Moved::Send(sent) => send.extend(stepped(reachable, sent)),
+			Moved::Point(way, said) => {
+				if let Some(relay) = relay.as_mut() {
+					let (moved, more) = routed.at_point(relay, way, &said, now);
+					queue.extend(moved);
+					acts.extend(more);
+				}
+			}
+			Moved::Wallet(purpose, point, said) => {
+				if let Some(online) = online.as_mut() {
+					let (outs, moved, more) =
+						routed.from_point(online, (purpose, point, &said), &onion, &mut ctx, now);
+					direct.extend(outs);
+					queue.extend(moved);
+					events.extend(more);
+				}
+			}
+		}
+	}
+	(send, events)
 }
 
 /// What a payment by slate is known by, as it is told of: the first
@@ -313,6 +569,8 @@ fn carried(
 				};
 				send.extend(sync::echo(reachable, &to).map(|echo| (to, say(echo))));
 			}
+			// (What is said down a way is the way's: [`said`].)
+			Act::Say(..) => {}
 		}
 	}
 	send
@@ -332,7 +590,7 @@ fn came_whole(
 		let (out, event) = match object {
 			Object::Announce => online.announcement(from, &hash, &bytes, now, &mut chance),
 			Object::Sealed => online.sealed(from, &hash, &bytes, now),
-			Object::File => (Vec::new(), Vec::new()),
+			Object::File | Object::Step => (Vec::new(), Vec::new()),
 		};
 		outs.extend(out);
 		events.extend(event);
@@ -341,7 +599,7 @@ fn came_whole(
 		match object {
 			Object::Announce => drop(relay.announced(from, &hash, bytes, now)),
 			Object::Sealed => acts.extend(relay.came(from, &hash, bytes, now)),
-			Object::File => {}
+			Object::File | Object::Step => {}
 		}
 	}
 	(outs, acts, events)
@@ -1667,6 +1925,15 @@ impl Server {
 			.config
 			.relay
 			.then(|| Relay::new(self.config.max_sessions));
+		// A node that relays relays ways too, in onion mode, by its
+		// wallet's key: the key that the consensus file knows it by.
+		let relay_key = online
+			.as_ref()
+			.filter(|_| self.config.relay)
+			.map(|online| online.identity().clone());
+		let numbered = chance().map_or(0, |bytes| {
+			u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"))
+		});
 		let names = self.config.all_seeds();
 		let chain = Arc::new(Mutex::new(Chained {
 			chain,
@@ -1678,6 +1945,9 @@ impl Server {
 			relay,
 			online,
 			seeds: vec![None; names.len()],
+			routed: Routed::new(numbered),
+			relay_key,
+			resolved: HashMap::new(),
 		}));
 		// What the wallet sent that no block has yet is in the pool
 		// again, as it was signed: the pool is not kept from one run to
@@ -2268,12 +2538,18 @@ impl Listener {
 					self.wallets(&shared, &reachable, from, message, request);
 					return;
 				}
+				// And the steps of ways through it, or of its own.
+				message @ (Message::Step { .. } | Message::Carry { .. }) => {
+					self.ways(&shared, &reachable, from, message);
+					return;
+				}
 				message => message,
 			};
 			// The work of headers is done before the chain is taken.
 			let done = self.work(&shared, &from, &message);
 			let (mut outcome, begun, unverified, tip, (wallets, events)) = {
 				let mut guard = chained(&shared);
+				let relays = guard.onion_relays();
 				let Chained {
 					chain,
 					sync,
@@ -2281,25 +2557,54 @@ impl Listener {
 					consensus,
 					relay,
 					online,
+					routed,
+					relay_key,
 					..
 				} = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
 				chain.worked(done);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
-				// A consensus file that came whole is held; and what
-				// wallets say through the node is the relay's and the
-				// wallet's.
-				let (mut said, mut events) = (Vec::new(), Vec::new());
+				// A consensus file that came whole is held; a step of a way
+				// is the way's; and what wallets say through the node is
+				// the relay's and the wallet's.
+				let (mut outs, mut acts, mut moved, mut events) =
+					(Vec::new(), Vec::new(), Vec::new(), Vec::new());
 				for came in outcome.objects.drain(..) {
 					if came.0 == Object::File {
 						consensus.came(&came.1, came.2);
 						continue;
 					}
-					let (outs, acts, more) = came_whole((relay, online), came, now);
-					said.extend(carried(sync, &reachable, (outs, acts), now));
+					if came.0 == Object::Step {
+						let (_, hash, bytes, from) = came;
+						if let Some(step) = routed.fetched(from, &hash, &bytes) {
+							let listed =
+								|addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+							let mut random = chance;
+							let mut ctx = Ctx {
+								identity: relay_key.as_ref(),
+								listed: &listed,
+								chance: &mut random,
+							};
+							moved.extend(routed.step(&mut ctx, from, step, bytes, now));
+						}
+						continue;
+					}
+					let (out, act, more) = came_whole((relay, online), came, now);
+					outs.extend(out);
+					acts.extend(act);
 					events.extend(more);
 				}
+				let through = Through {
+					sync,
+					relay,
+					online,
+					routed,
+					relay_key,
+					relays: &relays,
+				};
+				let (said, more) = said(through, &reachable, (outs, acts), moved, now);
+				events.extend(more);
 				// What is to be kept is asked for before another
 				// thread has the chain: so that it is kept in the
 				// order that the chain came to it.
@@ -2509,7 +2814,16 @@ impl Listener {
 			Some(served) => served,
 			None => {
 				let held = {
-					let guard = chained(shared);
+					let mut guard = chained(shared);
+					// A step told of to the node that asks: not kept to be
+					// given again, being of that node alone.
+					if let Some(step) = guard.routed.object(&from, id) {
+						drop(guard);
+						let check = sync::check_of(&step);
+						self.send_parts((from, echo), (tag, check), &step, runs, request);
+						return Some(());
+					}
+					let guard = guard;
 					let loose = || {
 						let transaction = guard.pool.get(id)?;
 						let bytes = body::encode(std::slice::from_ref(transaction));
@@ -2694,10 +3008,13 @@ impl Listener {
 		let echo = sync::echo(reachable, &from);
 		let (back, send, events) = {
 			let mut guard = chained(shared);
+			let relays = guard.onion_relays();
 			let Chained {
 				relay,
 				online,
 				sync,
+				routed,
+				relay_key,
 				..
 			} = &mut *guard;
 			let (mut back, mut outs, mut acts, mut events) =
@@ -2749,7 +3066,7 @@ impl Listener {
 					let mine = online
 						.as_mut()
 						.and_then(|online| online.offered(from, &to, &id, length));
-					match (mine, relay) {
+					match (mine, relay.as_mut()) {
 						(Some(out), _) => outs.push(out),
 						(None, Some(relay)) => {
 							acts.push(relay.offered(from, (to, id, length), now))
@@ -2771,7 +3088,16 @@ impl Listener {
 				}
 				_ => {}
 			}
-			let send = carried(sync, reachable, (outs, acts), now);
+			let through = Through {
+				sync,
+				relay,
+				online,
+				routed,
+				relay_key,
+				relays: &relays,
+			};
+			let (send, more) = said(through, reachable, (outs, acts), Vec::new(), now);
+			events.extend(more);
 			(back, send, events)
 		};
 		if let Some(back) = back
@@ -2779,6 +3105,78 @@ impl Listener {
 		{
 			request.replied(back.name(), sent);
 		}
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+		self.wallet_events(shared, reachable, events);
+	}
+
+	/// Does what a step of a way that came from `from` calls for
+	/// ([`crate::routed`]): one that came whole is gone on with, and one
+	/// that is told of asked for.
+	fn ways(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		message: Message,
+	) {
+		let now = time::now();
+		let (send, events) = {
+			let mut guard = chained(shared);
+			let relays = guard.onion_relays();
+			let Chained {
+				relay,
+				online,
+				sync,
+				routed,
+				relay_key,
+				..
+			} = &mut *guard;
+			let (mut moved, mut asked) = (Vec::new(), Vec::new());
+			match message {
+				Message::Step {
+					circuit,
+					kind,
+					count,
+					bytes,
+					..
+				} => {
+					let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+					let mut random = chance;
+					let mut ctx = Ctx {
+						identity: relay_key.as_ref(),
+						listed: &listed,
+						chance: &mut random,
+					};
+					moved = routed.step(&mut ctx, from, (circuit, kind, count), bytes, now);
+				}
+				Message::Carry {
+					circuit,
+					kind,
+					count,
+					hash,
+					length,
+					..
+				} if routed.told(from, (circuit, kind, count), (hash, length), now) => {
+					asked = sync
+						.fetch_object(reachable, (Object::Step, &hash), Some(from), now)
+						.send;
+				}
+				_ => {}
+			}
+			let through = Through {
+				sync,
+				relay,
+				online,
+				routed,
+				relay_key,
+				relays: &relays,
+			};
+			let (mut send, events) = said(through, reachable, (Vec::new(), Vec::new()), moved, now);
+			send.extend(asked);
+			(send, events)
+		};
 		for (to, message) in &send {
 			self.send(*to, message);
 		}
@@ -2830,16 +3228,34 @@ impl Listener {
 					};
 					let send = {
 						let mut guard = chained(shared);
-						let Chained { online, sync, .. } = &mut *guard;
+						let relays = guard.onion_relays();
+						let Chained {
+							online,
+							sync,
+							relay,
+							routed,
+							relay_key,
+							..
+						} = &mut *guard;
 						let out = online
 							.as_mut()
 							.and_then(|online| online.answer(&asked, &answer, now, &mut chance));
-						carried(
+						let through = Through {
 							sync,
+							relay,
+							online,
+							routed,
+							relay_key,
+							relays: &relays,
+						};
+						said(
+							through,
 							reachable,
 							(out.into_iter().collect(), Vec::new()),
+							Vec::new(),
 							now,
 						)
+						.0
 					};
 					for (to, message) in &send {
 						self.send(*to, message);
@@ -3646,9 +4062,6 @@ impl Listener {
 					pool,
 					aux,
 					consensus,
-					relay,
-					online,
-					seeds,
 					..
 				} = &mut *guard;
 				self.rebase(chain);
@@ -3683,29 +4096,88 @@ impl Listener {
 					let asked = sync.fetch_file(&reachable, &hash, now);
 					outcome.send.extend(asked.send);
 				}
-				// The relay lets go of what is old, and the wallet says
-				// where it is, and goes on with its payments: to the
-				// nodes it is reached at that are peers now, which are
-				// all that can be told.
+				// The relay lets go of what is old, and of the wallets at the
+				// ends of ways that are no more; the ways of onion mode are
+				// looked to; and the wallet says where it is, and goes on
+				// with its payments: to the seeds that it is reached at that
+				// are peers now, which are all that can be told, and to the
+				// relays it is reached at, by ways.
+				let peers: Vec<SocketAddr> = reachable.iter().map(|(at, _)| *at).collect();
+				let relays = guard.onion_relays();
+				let unresolved = guard.unresolved();
+				let (by_ways, direct) = match guard.online.as_ref().map(Online::id) {
+					Some(id) => guard.own_points(&id, &peers),
+					None => (Vec::new(), Vec::new()),
+				};
+				let nodes: Vec<SocketAddr> = direct
+					.iter()
+					.copied()
+					.chain(by_ways.iter().map(|point| point.1))
+					.collect();
+				let Chained {
+					sync,
+					relay,
+					online,
+					routed,
+					relay_key,
+					resolved: looked_up,
+					..
+				} = &mut *guard;
+				for name in &unresolved {
+					looked_up.insert(name.clone(), None);
+				}
 				let acts = relay
 					.as_mut()
 					.map_or_else(Vec::new, |relay| relay.tick(now));
-				let (outs, events) = match online.as_ref().map(Online::id) {
-					Some(id) => {
-						let seeds: Vec<SocketAddr> = seeds.iter().flatten().copied().collect();
-						let points = sealed::reached_points(&id, chain.height(), seeds.len());
-						let peer = |node: &SocketAddr| reachable.iter().any(|(at, _)| at == node);
-						let nodes: Vec<SocketAddr> = points
-							.into_iter()
-							.map(|point| seeds[point])
-							.filter(peer)
-							.collect();
-						let online = online.as_mut().expect("a wallet online");
-						online.tick(&nodes, now, &mut chance)
-					}
+				if let Some(relay) = relay.as_mut() {
+					relay.ways_gone(|way| !routed.holds(way));
+				}
+				let plan = Plan {
+					relays: &relays,
+					sessions: &by_ways,
+					peers: &peers,
+					own: relay_key
+						.as_ref()
+						.map(|key| sealed::id_of(key.public_key())),
+				};
+				let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+				let mut random = chance;
+				let mut ctx = Ctx {
+					identity: relay_key.as_ref(),
+					listed: &listed,
+					chance: &mut random,
+				};
+				let moved = routed.keep(&plan, &mut ctx, now);
+				let (outs, mut events) = match online.as_mut() {
+					Some(online) => online.tick(&nodes, now, &mut chance),
 					None => (Vec::new(), Vec::new()),
 				};
-				let wallets = carried(sync, &reachable, (outs, acts), now);
+				let through = Through {
+					sync,
+					relay,
+					online,
+					routed,
+					relay_key,
+					relays: &relays,
+				};
+				let (wallets, more) = said(through, &reachable, (outs, acts), moved, now);
+				events.extend(more);
+				drop(guard);
+				// The relays are to be peers, as the seeds are: what goes
+				// along a way goes from one peer to the next. And a relay
+				// known by a name is looked up, once.
+				let addrs: Vec<SocketAddr> = relays.iter().map(|relay| relay.1).collect();
+				self.peers.seed(&addrs);
+				for name in unresolved {
+					let shared = Arc::clone(&shared);
+					let looking = thread::Builder::new().name(String::from("relays"));
+					let _ = looking.spawn(move || {
+						let found = resolved(&name)
+							.ok()
+							.and_then(|addrs| addrs.first().copied());
+						chained(&shared).resolved.insert(name, found);
+					});
+				}
 				(outcome, begun, (leaves, looked.said, wallets, events))
 			};
 			self.tell_begun(begun);
@@ -5742,6 +6214,130 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	/// A node of a chain of `network`, in `dir`, made known to `peers`,
+	/// with a wallet: that mines or not, and relays or not.
+	fn onion_node(
+		dir: &Path,
+		peers: &[SocketAddr],
+		network: Network,
+		(mine, relay): (bool, bool),
+	) -> (Server, Running, SocketAddr) {
+		fs::create_dir_all(dir).unwrap();
+		let mut config = local();
+		config.peers = peers.to_vec();
+		(config.no_mine, config.no_wallet, config.relay) = (!mine, false, relay);
+		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		let (stopped, peers) = server.run(opened).unwrap();
+		(server, Running { stopped, peers }, addr)
+	}
+
+	#[test]
+	fn server_paid_by_ways() {
+		// Onion mode: three relays, each a node with a wallet, which a
+		// consensus file in force lists by their wallets' ids. A wallet is
+		// reached at a relay at the end of a way through others, and is
+		// paid by another along ways of its own: the slate comes down the
+		// way the wallet is reached by, and its answer back up the way it
+		// was sent by. Nothing of either wallet is at the relays but by
+		// ways.
+		let dir = fresh("server_paid_by_ways");
+		let network = network(time::now() / 1000);
+		let (mut relays, mut addrs) = (Vec::new(), Vec::new());
+		for at in 0..3 {
+			let node = onion_node(
+				&dir.join(format!("relay{}", at)),
+				&addrs,
+				network,
+				(false, true),
+			);
+			addrs.push(node.2);
+			relays.push(node);
+		}
+		let (alice, _mining, _) = onion_node(&dir.join("alice"), &addrs, network, (true, false));
+		let (bob, _following, _) = onion_node(&dir.join("bob"), &addrs, network, (false, false));
+		let id_of = |server: &Server| {
+			chained(&server.chain().unwrap())
+				.online
+				.as_ref()
+				.unwrap()
+				.id()
+		};
+		let lines: String = relays
+			.iter()
+			.map(|(server, _, addr)| format!("relay {} {}\n", display::hex(&id_of(server)), addr))
+			.collect();
+		let text = format!("# the relays of the test\nmode onion\n{}", lines);
+		let all = relays.iter().map(|relay| &relay.0).chain([&alice, &bob]);
+		for server in all {
+			chained(&server.chain().unwrap())
+				.consensus
+				.force(text.as_bytes());
+		}
+		// Bob is reached at a relay, at the end of a way: and the relays
+		// are where whoever pays him asks.
+		let bob_id = id_of(&bob);
+		let session = || {
+			relays.iter().find_map(|(server, _, addr)| {
+				let shared = server.chain().unwrap();
+				let guard = chained(&shared);
+				let session = guard.relay.as_ref()?.session(&bob_id)?.clone();
+				Some((*addr, session))
+			})
+		};
+		assert!(wait_long(|| session().is_some()));
+		let (point, held) = session().unwrap();
+		assert!(
+			matches!(held.at, crate::relay::Where::Way(..)),
+			"{:?}",
+			held.at
+		);
+		assert!(addrs.contains(&point));
+		let reached = chained(&alice.chain().unwrap()).reached_at(&bob_id);
+		assert!(reached.contains(&point), "{:?}", reached);
+		assert!(chained(&alice.chain().unwrap()).by_ways());
+		// Alice pays him.
+		let said = |server: &Server, line: &str| match server.console().unwrap().run(line) {
+			console::Reply::Said(said) => said,
+			other => panic!("{:?}", other),
+		};
+		let alices = alice.console().unwrap().wallet.unwrap();
+		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
+		let told = said(&alice, &format!("pay 3 {} 1", display::hex(&bob_id)));
+		assert!(told.starts_with("Payment "), "{}", told);
+		let payment = &told["Payment ".len()..][..8];
+		let log =
+			|name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap_or_default();
+		let received = format!("] Payment {} received: 3 to this wallet", payment);
+		assert!(
+			wait_long(|| log("bob").contains(&received)),
+			"{}",
+			log("bob")
+		);
+		let answered = format!("] Payment {} answered by wallet ", payment);
+		assert!(
+			wait_long(|| log("alice").contains(&answered)),
+			"{}",
+			log("alice")
+		);
+		let bobs = bob.console().unwrap().wallet.unwrap();
+		assert!(
+			wait_long(|| purse(&bobs).balance().spendable == 3 * COIN),
+			"{:?}",
+			purse(&bobs).balance()
+		);
+		// Ways passed through the relays, and none of the wallets' nodes
+		// is a relay of them.
+		let through: usize = relays
+			.iter()
+			.map(|(server, _, _)| chained(&server.chain().unwrap()).routed.counts().0)
+			.sum();
+		assert!(through >= 2, "{}", through);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
 	#[test]
 	fn server_wallet_password() {
 		// A node whose wallet has a password is given it in a file: a new
@@ -7368,6 +7964,9 @@ mod test {
 			relay: None,
 			online: None,
 			seeds: Vec::new(),
+			routed: crate::routed::Routed::new(0),
+			relay_key: None,
+			resolved: std::collections::HashMap::new(),
 		}));
 		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);

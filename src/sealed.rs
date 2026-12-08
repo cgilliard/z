@@ -56,8 +56,10 @@ use crate::keccak::{Sponge, sha3_256};
 use crate::{mldsa, mlkem};
 
 /// The bytes of an announcement: the key that signs, the key to seal
-/// to, the number, the time it holds until, and the signature.
-pub const ANNOUNCE_LEN: usize = mldsa::PK_LEN + mlkem::EK_LEN + 16 + mldsa::SIG_LEN;
+/// to, the number, the time it holds until, the number of the way that
+/// it is said along (nothing, of one said from an address), and the
+/// signature.
+pub const ANNOUNCE_LEN: usize = mldsa::PK_LEN + mlkem::EK_LEN + 24 + mldsa::SIG_LEN;
 /// The most a message may say: what it carries, not what carries it.
 pub const MAX_BODY: usize = 16 << 10;
 /// The bytes a sealed message is longer than what it says by: one sent
@@ -82,7 +84,7 @@ const CTX_ANNOUNCE: &[u8] = b"tab announce";
 const CTX_MESSAGE: &[u8] = b"tab message";
 
 /// What of an announcement is signed: the two keys and the numbers.
-const SIGNED: std::ops::Range<usize> = 0..mldsa::PK_LEN + mlkem::EK_LEN + 16;
+const SIGNED: std::ops::Range<usize> = 0..mldsa::PK_LEN + mlkem::EK_LEN + 24;
 
 /// The id of the wallet whose key that signs is `key`.
 pub fn id_of(key: &[u8]) -> Digest {
@@ -98,18 +100,20 @@ pub fn identity(seed: &[u8; 32]) -> mldsa::SecretKey {
 /// An announcement of the wallet whose key that signs is `identity`:
 /// that `kyber` is the key to seal to it with, from now until
 /// `expires` (in seconds since 1970), unless one of a higher `seq` is
-/// seen.
+/// seen; said along the way of the number `bind`, or from an address
+/// (nothing).
 pub fn announce(
 	identity: &mldsa::SecretKey,
 	kyber: &[u8; mlkem::EK_LEN],
-	seq: u64,
-	expires: u64,
+	(seq, expires): (u64, u64),
+	bind: u64,
 ) -> Vec<u8> {
 	let mut out = Vec::with_capacity(ANNOUNCE_LEN);
 	out.extend_from_slice(identity.public_key());
 	out.extend_from_slice(kyber);
 	out.extend_from_slice(&seq.to_le_bytes());
 	out.extend_from_slice(&expires.to_le_bytes());
+	out.extend_from_slice(&bind.to_le_bytes());
 	let signature = identity.sign(&out[SIGNED], CTX_ANNOUNCE);
 	out.extend_from_slice(&signature);
 	out
@@ -171,6 +175,15 @@ impl<'a> Announced<'a> {
 
 	pub fn expires(&self) -> u64 {
 		self.number(1)
+	}
+
+	/// The number of the way that it is said along, which the wallet
+	/// and the node at the end of the way know and nobody else
+	/// ([`crate::onion::Hop::bind`]): so that nobody who has it says it
+	/// along a way of their own, to be taken for the wallet. Nothing, of
+	/// one said from an address.
+	pub fn bind(&self) -> u64 {
+		self.number(2)
 	}
 }
 
@@ -429,7 +442,7 @@ mod test {
 
 	fn said(w: &Wallet, seq: u64, expires: u64) -> Vec<u8> {
 		let kyber = w.1.public_key().try_into().unwrap();
-		announce(&w.0, kyber, seq, expires)
+		announce(&w.0, kyber, (seq, expires), 0)
 	}
 
 	#[test]
@@ -487,7 +500,13 @@ mod test {
 		let bytes = said(&alice, 7, 2000);
 		assert_eq!(bytes.len(), ANNOUNCE_LEN);
 		let read = Announced::read(&bytes, 1000).unwrap();
-		assert_eq!((read.seq(), read.expires()), (7, 2000));
+		assert_eq!((read.seq(), read.expires(), read.bind()), (7, 2000, 0));
+		let kyber = alice.1.public_key().try_into().unwrap();
+		let bound = announce(&alice.0, kyber, (7, 2000), 99);
+		assert_eq!(
+			Announced::read(&bound, 1000).map(|read| read.bind()),
+			Some(99)
+		);
 		assert_eq!(read.id(), id_of(alice.0.public_key()));
 		assert_eq!(read.kyber(), alice.1.public_key());
 		assert_eq!(read.bytes(), &bytes[..]);
@@ -496,7 +515,13 @@ mod test {
 		assert_ne!(announce_hash(&bytes), announce_hash(&said(&alice, 8, 2000)));
 		// Each part of it is under the signature: the key to seal to
 		// and the numbers; and the key that signs is the id.
-		let places = [0, mldsa::PK_LEN, SIGNED.end - 12, SIGNED.end - 4];
+		let places = [
+			0,
+			mldsa::PK_LEN,
+			SIGNED.end - 20,
+			SIGNED.end - 12,
+			SIGNED.end - 4,
+		];
 		for at in places.into_iter().chain([SIGNED.end, ANNOUNCE_LEN - 1]) {
 			let mut changed = bytes.clone();
 			changed[at] ^= 1;

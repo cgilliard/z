@@ -530,6 +530,10 @@ pub struct Consensus {
 	/// how often the leaves had changed, and how often the files.
 	counted: Option<(Digest, u64, u64)>,
 	changes: u64,
+	/// Whether what is in force was put there by a test, and is not to be
+	/// decided again by the votes.
+	#[cfg(test)]
+	forced: bool,
 }
 
 impl Consensus {
@@ -549,7 +553,23 @@ impl Consensus {
 			known: false,
 			counted: None,
 			changes: 0,
+			#[cfg(test)]
+			forced: false,
 		}
+	}
+
+	/// Has the file `bytes` be in force, and held, whatever the votes are:
+	/// for a test, which would otherwise mine a window of blocks.
+	#[cfg(test)]
+	pub(crate) fn force(&mut self, bytes: &[u8]) {
+		let (hash, file) = self.hold(bytes.to_vec()).expect("a consensus file");
+		self.current = Current {
+			mode: file.mode,
+			winner: Some((hash, 0)),
+			file: Some(file),
+			skipped: Vec::new(),
+		};
+		(self.before, self.known, self.forced) = (None, true, true);
 	}
 
 	/// The file of the hash `hash`, if it is held.
@@ -605,6 +625,12 @@ impl Consensus {
 		Some((hash, *at, height >= at + SWITCH))
 	}
 
+	/// The file in force before, while a change lasts: none, if nothing
+	/// was (init mode), or no change lasts.
+	pub fn before_file(&self) -> Option<&File> {
+		self.before.as_ref()?.0.as_ref().map(|(_, file)| file)
+	}
+
 	/// The votes of the window that runs now, and of the one that
 	/// decided what is in force; and what is lacking to know what is,
 	/// if anything is.
@@ -638,6 +664,10 @@ impl Consensus {
 			return looked;
 		}
 		self.counted = Some(key);
+		#[cfg(test)]
+		if self.forced {
+			return looked;
+		}
 		let height = chain.height();
 		let end = boundary(height);
 		self.running = votes(chain, aux, height, WINDOW);

@@ -697,13 +697,15 @@ impl Console {
 		// taken.
 		let slate = purse(wallet).begin(paid, fee).map_err(unable)?;
 		// Of the nodes it is reached at, those that are peers: which are
-		// all that can be asked.
+		// all that can be asked, but by ways, through relays.
 		let reachable = self.peers.reachable();
 		let peer = |node: &SocketAddr| reachable.iter().any(|(at, _)| at == node);
 		let begun = {
 			let mut guard = chained(&self.chain);
 			let mut nodes = guard.reached_at(&to);
-			nodes.retain(peer);
+			if !guard.by_ways() {
+				nodes.retain(peer);
+			}
 			let now = (self.now)();
 			match guard.online.as_mut() {
 				Some(online) => online.pay(to, slate, nodes, now),
@@ -1876,6 +1878,9 @@ mod test {
 			relay: None,
 			online: None,
 			seeds: Vec::new(),
+			routed: crate::routed::Routed::new(0),
+			relay_key: None,
+			resolved: std::collections::HashMap::new(),
 		};
 		Console {
 			chain: Arc::new(Mutex::new(chained)),

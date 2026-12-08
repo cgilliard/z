@@ -4472,7 +4472,9 @@ signs only what wallets say to each other, which is no block's.
 ML-KEM-768 ([`mlkem`](../src/mlkem.rs)), and announces it: its key that
 signs, the key to seal to, a number that only rises (the time, in
 milliseconds, at which it was made), the time it holds until (two
-hours), and its signature over the rest. It makes another every half
+hours), the number of the way that it is said along (nothing, of one
+said from an address: below, "Onion mode"), and its signature over the
+rest. It makes another every half
 hour, and keeps each key for as long as an announcement of it holds,
 so that what was sealed to one a while ago is still opened.
 
@@ -4511,8 +4513,8 @@ that a payer a block ahead or behind still finds it. While no
 consensus file names relays (init mode), those nodes are the seeds, in
 the order that they are built in: with two seeds, a wallet is reached
 at both. So the seeds are to be run with `--relay`. A file of onion
-mode will name the relays instead, which will be reached by ways
-through other relays: that is not built yet.
+mode in force names the relays instead, which are reached by ways
+through other relays (below, "Onion mode").
 
 **A payment** ([`online`](../src/online.rs)): `pay AMOUNT ID [FEE]`.
 
@@ -4546,6 +4548,98 @@ Announcements and sealed messages are more than a datagram, and are
 fetched as a consensus file is: with GET_PARTS, by their hash or id,
 and held to it when they have come whole. The messages that carry the
 rest are those of [`message`](../src/message.rs), kinds 16 to 21.
+
+### Onion mode
+
+While a consensus file of `mode onion` is in force
+([`consensus`](../src/consensus.rs): voted for by the miners in leaf 0,
+as above), the nodes that a wallet is reached at are relays of that
+file, chosen as the seeds are of init mode; and no wallet goes to one
+of them as itself. It goes by a **way** through relays, which none of
+them can follow ([`onion`](../src/onion.rs), [`way`](../src/way.rs),
+[`routed`](../src/routed.rs)), as the reference does.
+
+**A relay** is a node run with `--relay` and a wallet: the file lists
+it as `relay ID HOST:PORT`, ID being its wallet's id (`address` at its
+prompt), and it signs with its wallet's key that signs. A file of onion
+mode lists three relays at the least. The relays of the file in force
+are peers of every node, as the seeds are, and what goes along a way
+goes from one peer to the next.
+
+**A way** is of three relays: two drawn by chance from the file (the
+first a peer of the node that opens it), and the node that it goes
+to; or fewer, where there are not so many others. It is opened a relay
+at a time. Whoever opens it sends the first relay a key to seal to
+(ML-KEM-768) made for the purpose; the relay seals a secret to it and
+signs the exchange with its key, which whoever opened the way holds to
+the relay's id in the file, so that it is that relay and nobody who
+answers at its address. Of the secret both have four keys of their
+own, for the way alone. Whoever opened the way then tells the first,
+under those, to go on to the second, and agrees keys with the second
+through the first, which learns nothing of them; and so on to the
+last. What is said along the way is sealed for the last relay
+(ChaCha20-Poly1305) and wrapped once for each relay before it, each of
+which takes its wrapping off and passes on what is left, which is to it
+nothing that it was given; what comes back is sealed by the last and
+wrapped again by each relay nearer, and opened by whoever opened the
+way alone. So a relay knows who gave it a thing and whom it gives it
+to, and no more: not what it says, not where it began, not where it
+ends. What is said is filled out to one of six lengths (one datagram,
+8, 16, 32, 48 and 80 KiB), and saying that a wallet is there, asking
+after one and going on to another relay are all of the second, both
+ways, so that they look alike to the relays between. A relay passes
+nothing along a way twice, nor out of a way's count by more than 64;
+it holds 50,000 ways, 256 of a host that is not a relay of the file,
+of which it answers 8 a second; and it lets go of a way that nothing
+has passed along for 150 seconds.
+
+**Between two nodes of a way**, a step (STEP, 22) carries what is no
+more than 1,152 bytes in its own datagram; a longer one, and every
+opening and its answer, is told of (CARRY, 23) by its hash, and asked
+for with GET_PARTS as anything is that is more than a datagram: told
+of again every 400 ms until it is, and kept for 30 seconds.
+
+**Being reached.** A wallet keeps a way to each relay that it is
+reached at, and says there what it would say to a relay of init mode:
+that it is there, with its announcement (HERE), or still there (STILL),
+every thirty seconds; and the relay says what it holds of it (HELD).
+The announcement that it says along a way carries the way's own
+number, which the wallet and the relay at its end know and nobody else,
+under the wallet's signature: so that nobody who has the announcement,
+which anyone may ask for, can say it along a way of their own, to be
+taken for the wallet. (One said from an address carries none.) A relay
+holds the wallet's session at the end of its way, and passes what is
+for it down that way (TAKE), and the wallet says when it came (TAKEN).
+A way that is made anew, as when one goes nowhere any more (nothing
+said along it is answered in ten seconds), has the wallet say that it
+is there along the new one at once.
+
+**Paying.** The wallet that pays keeps a way to each relay that the
+wallet it pays is reached at, which is never the way it is reached by:
+the relay at the end of that would know who pays whom. It asks there
+what the other announces (ASK, answered ANNOUNCED or ABSENT), and gives
+the sealed slate (GIVE), and is told what became of it (NOTICE). The
+wallet paid answers along its own way (REPLY), and the relay passes the
+answer back along the way that the slate came by (ANSWER). The wallet
+online is as it is in init mode: what it would say to a relay is said
+along a way, and what comes back is what the relay would have said.
+A relay at the end of a way holds what it passes on as it does in init
+mode, with the end of a way where an address was, and the two meet:
+a wallet reached at an address is given a slate that came by a way,
+and the other way about.
+
+**When the file changes.** Both files stand for six blocks from the
+boundary at which the new one came into force: a wallet is reached at
+the relays of both (or at the seeds, where one of them is of init
+mode), and a relay goes on with ways of either. For the first two of
+those blocks, whoever pays goes by the relays of the file before; from
+then on, by the new one's.
+
+`server_paid_by_ways` runs three relays and two wallets as nodes over
+their sockets, with a file of onion mode put in force (for the test, as
+the votes of a window of blocks would): the wallet paid is reached at a
+relay at the end of a way, and is paid along ways, and has the payment
+when a block has it.
 
 ## 13. The order to build in
 

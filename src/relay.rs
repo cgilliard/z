@@ -35,6 +35,7 @@
 use crate::hash::Digest;
 use crate::sealed::{self, Announced, MAX_SEALED};
 use crate::sync::Object;
+use crate::way;
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
@@ -97,11 +98,30 @@ impl Notice {
 	}
 }
 
+/// Where a wallet is, or who gave a message: a node at an address, as
+/// before relays are in force; or the end of a way through this node,
+/// known by who is before it on the way and the number that the two
+/// know it by ([`crate::way`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Where {
+	Addr(SocketAddr),
+	Way(SocketAddr, u64),
+}
+
+impl Where {
+	/// The host that it is of, or that the way comes from.
+	fn host(&self) -> IpAddr {
+		match self {
+			Where::Addr(addr) | Where::Way(addr, _) => addr.ip(),
+		}
+	}
+}
+
 /// A wallet that a session is held for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Session {
-	/// Where it says it is from.
-	pub at: SocketAddr,
+	/// Where it says it is.
+	pub at: Where,
 	pub seq: u64,
 	/// What it announced, as it said it, and its hash.
 	pub announce: Arc<Vec<u8>>,
@@ -119,29 +139,49 @@ struct Asked {
 	at: u64,
 }
 
-/// A sealed message that was offered, and is being asked for or is
-/// kept to be taken.
+/// A sealed message that was offered or given, and is being asked for
+/// or is kept to be taken.
 #[derive(Clone, Debug)]
 struct Held {
-	/// Who offered it, and whom it is for: a wallet's id, or the id of
-	/// the message it answers.
-	from: SocketAddr,
+	/// Who gave it, and whom it is for: a wallet's id, or the id of the
+	/// message it answers.
+	from: Where,
 	to: Digest,
 	len: u32,
 	/// It, once it has come; and to whom it was passed on.
 	bytes: Option<Arc<Vec<u8>>>,
-	passed: Option<SocketAddr>,
+	passed: Option<Where>,
 	at: u64,
 }
 
 /// What is to be done: something to be asked for of a node (an
-/// announcement by its hash, or a sealed message by its id), or
-/// something to be said to one.
+/// announcement by its hash, or a sealed message by its id), something
+/// to be said to one, or something to be said down a way that ends at
+/// this node ([`crate::way`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Act {
 	Fetch(SocketAddr, Object, Digest),
 	Offer(SocketAddr, Digest, Digest, u32),
 	Notice(SocketAddr, Digest, Notice),
+	Say((SocketAddr, u64), Vec<u8>),
+}
+
+/// What is said, the first byte `code` and then `parts`.
+fn made(code: u8, parts: &[&[u8]]) -> Vec<u8> {
+	let mut bytes = vec![code];
+	parts.iter().for_each(|part| bytes.extend_from_slice(part));
+	bytes
+}
+
+/// What tells whoever is at `to` what became of the message `id`.
+fn notice(to: Where, id: &Digest, notice: Notice) -> Act {
+	match to {
+		Where::Addr(addr) => Act::Notice(addr, *id, notice),
+		Where::Way(before, circuit) => Act::Say(
+			(before, circuit),
+			made(way::NOTICE, &[id, &[notice.code()]]),
+		),
+	}
 }
 
 /// What a relay holds.
@@ -153,7 +193,7 @@ pub struct Relay {
 	held: HashMap<Digest, Held>,
 	/// Whom each message that was passed on came of, by its id: for its
 	/// answer to go back to.
-	routes: HashMap<Digest, (SocketAddr, u64)>,
+	routes: HashMap<Digest, (Where, u64)>,
 }
 
 impl Relay {
@@ -183,10 +223,19 @@ impl Relay {
 		self.sessions.get(id)
 	}
 
-	/// How many sessions are held of the host of `at`.
+	/// How many sessions are held of the host `at`.
 	fn of_host(&self, at: &IpAddr) -> usize {
-		let same = |session: &&Session| session.at.ip() == *at;
+		let same = |session: &&Session| session.at.host() == *at;
 		self.sessions.values().filter(same).count()
+	}
+
+	/// Whether there is no room for a session of a wallet that has none,
+	/// at `at`: so many in all, and so many of one host. (Of a way, the
+	/// host is the relay before this one, through which the ways of
+	/// everybody come: held to the number in all alone.)
+	fn full(&self, at: &Where) -> bool {
+		let of_host = matches!(at, Where::Addr(_)) && self.of_host(&at.host()) >= EACH_HOST;
+		self.sessions.len() >= self.most || of_host
 	}
 
 	/// The node at `from` says that the wallet `id` is there, and that
@@ -200,21 +249,20 @@ impl Relay {
 		(id, seq, hash): (Digest, u64, Digest),
 		now: u64,
 	) -> (u64, Option<Act>) {
+		let at = Where::Addr(from);
 		let held = self.sessions.get_mut(&id);
 		let held_seq = held.as_ref().map_or(0, |session| session.seq);
 		if let Some(session) = held
 			&& session.seq >= seq
 		{
 			// Seen again where it is: and from elsewhere, nothing.
-			if session.at == from && session.seq == seq {
+			if session.at == at && session.seq == seq {
 				session.seen = now;
 			}
 			return (session.seq, None);
 		}
 		// A later announcement: asked for, if there is room for it.
-		let new = held_seq == 0;
-		let full = self.sessions.len() >= self.most || self.of_host(&from.ip()) >= EACH_HOST;
-		if new && full {
+		if held_seq == 0 && self.full(&at) {
 			return (0, None);
 		}
 		if self
@@ -234,9 +282,10 @@ impl Relay {
 		(held_seq, Some(Act::Fetch(from, Object::Announce, hash)))
 	}
 
-	/// The announcement `bytes` came of `from`, whose hash is `hash`,
-	/// at the time `now` (in milliseconds): it is held, if it was asked
-	/// for of that node and is the wallet's, of that number, and holds.
+	/// The announcement `bytes` came of `from`, whose hash is `hash`, at
+	/// the time `now` (in milliseconds): it is held, if it was asked for
+	/// of that node and is the wallet's, of that number, said from an
+	/// address, and holds.
 	pub fn announced(&mut self, from: SocketAddr, hash: &Digest, bytes: Vec<u8>, now: u64) -> bool {
 		let Some(asked) = self.asked.get(hash).copied() else {
 			return false;
@@ -248,7 +297,7 @@ impl Relay {
 		let Some(read) = Announced::read(&bytes, now / 1000) else {
 			return false;
 		};
-		if read.id() != asked.id || read.seq() != asked.seq {
+		if read.id() != asked.id || read.seq() != asked.seq || read.bind() != 0 {
 			return false;
 		}
 		// Not of a lower number than one held since it was asked for.
@@ -260,7 +309,7 @@ impl Relay {
 			return false;
 		}
 		let session = Session {
-			at: from,
+			at: Where::Addr(from),
 			seq: asked.seq,
 			announce: Arc::new(bytes),
 			hash: *hash,
@@ -268,6 +317,69 @@ impl Relay {
 		};
 		self.sessions.insert(asked.id, session);
 		true
+	}
+
+	/// The wallet at the end of the way `way`, whose number is `bind`,
+	/// says that it is there, and what it announces, `bytes`, at the time
+	/// `now`: held, if it is the wallet's, said along this way, holds,
+	/// and is of a number higher than what is held, and there is room.
+	/// What is said back: the wallet's id, and the number of what is
+	/// held for it, if the announcement is one.
+	pub fn here(
+		&mut self,
+		way: (SocketAddr, u64),
+		bind: Option<u64>,
+		bytes: &[u8],
+		now: u64,
+	) -> Option<Vec<u8>> {
+		let at = Where::Way(way.0, way.1);
+		let read = Announced::read(bytes, now / 1000)?;
+		let id = read.id();
+		let bound = bind.is_some_and(|bind| bind == read.bind());
+		// (Of the same number, said along another way: the wallet's own,
+		// as nobody else has what is bound to it. Its way was made anew.)
+		let held = self.sessions.get(&id);
+		let later = held.is_none_or(|held| held.seq <= read.seq());
+		let room = held.is_some() || !self.full(&at);
+		if bound && later && room {
+			let session = Session {
+				at,
+				seq: read.seq(),
+				announce: Arc::new(bytes.to_vec()),
+				hash: sealed::announce_hash(bytes),
+				seen: now,
+			};
+			self.sessions.insert(id, session);
+		}
+		// (Said again, as when the answer to the first was lost: what is
+		// held is said again.)
+		let held = self.sessions.get(&id).map_or(0, |held| held.seq);
+		Some(made(way::HERE_HELD, &[&id, &held.to_le_bytes()]))
+	}
+
+	/// The wallet `id`, at the end of the way `way`, says that it is
+	/// still there, with what it announced of the number `seq`, at `now`:
+	/// what is said back, the number of what is held for it.
+	pub fn still(&mut self, way: (SocketAddr, u64), id: &Digest, seq: u64, now: u64) -> Vec<u8> {
+		let at = Where::Way(way.0, way.1);
+		let held = match self.sessions.get_mut(id) {
+			Some(session) if session.at == at && session.seq == seq => {
+				session.seen = now;
+				seq
+			}
+			Some(session) => session.seq,
+			None => 0,
+		};
+		made(way::HELD, &[id, &held.to_le_bytes()])
+	}
+
+	/// What is said back to whoever asks along a way what the wallet `id`
+	/// announced: the announcement, or its id, where none is held.
+	pub fn ask(&self, id: &Digest) -> Vec<u8> {
+		match self.sessions.get(id) {
+			Some(session) => made(way::ANNOUNCED, &[&session.announce]),
+			None => made(way::ABSENT, &[id]),
+		}
 	}
 
 	/// The announcement held for the wallet `id`: its hash and length.
@@ -309,7 +421,7 @@ impl Relay {
 			return Act::Notice(from, id, Notice::Refused);
 		}
 		let held = Held {
-			from,
+			from: Where::Addr(from),
 			to,
 			len,
 			bytes: None,
@@ -324,10 +436,33 @@ impl Relay {
 	/// is offered on, to whom it is for, if it was asked for of that
 	/// node and is for whom it was said to be.
 	pub fn came(&mut self, from: SocketAddr, id: &Digest, bytes: Vec<u8>, now: u64) -> Vec<Act> {
-		let Some(held) = self.held.get(id).filter(|held| held.from == from) else {
+		let Some(held) = self
+			.held
+			.get(id)
+			.filter(|held| held.from == Where::Addr(from))
+		else {
 			return Vec::new();
 		};
 		let (to, len) = (held.to, held.len);
+		if bytes.len() != len as usize {
+			self.held.remove(id);
+			return vec![Act::Notice(from, *id, Notice::Refused)];
+		}
+		self.held.remove(id);
+		self.pass(Where::Addr(from), (to, id, bytes), now)
+	}
+
+	/// The message `bytes`, of the id `id`, given by `from` for `to` (a
+	/// wallet's id, or the id of the message that it answers), is passed
+	/// on: to the wallet, where it is, or back to whoever gave the message
+	/// that it answers, by the way they gave it. Whoever gave it is told,
+	/// if it is not.
+	fn pass(
+		&mut self,
+		from: Where,
+		(to, id, bytes): (Digest, &Digest, Vec<u8>),
+		now: u64,
+	) -> Vec<Act> {
 		let sent_to = sealed::sealed_to(&bytes);
 		let answers = sealed::sealed_answers(&bytes);
 		let whom = match (sent_to, answers) {
@@ -337,39 +472,104 @@ impl Relay {
 			(None, Some(message)) if message == to => self.routes.get(&to).map(|route| route.0),
 			_ => None,
 		};
-		let fits = bytes.len() == len as usize;
-		let Some(whom) = whom.filter(|_| fits) else {
-			self.held.remove(id);
-			return vec![Act::Notice(from, *id, Notice::Refused)];
+		let Some(whom) = whom else {
+			let why = match self.sessions.contains_key(&to) || self.routes.contains_key(&to) {
+				true => Notice::Refused,
+				false => Notice::Offline,
+			};
+			return vec![notice(from, id, why)];
 		};
-		// A message for a wallet is remembered of whom it came: an
-		// answer to it goes back there.
+		if self.held.len() >= MOST_HELD {
+			return vec![notice(from, id, Notice::Refused)];
+		}
+		// A message for a wallet is remembered of whom it came: an answer
+		// to it goes back there.
 		if sent_to.is_some() {
 			self.routes.insert(*id, (from, now));
 		}
-		let held = self.held.get_mut(id).expect("a message that was found");
-		held.bytes = Some(Arc::new(bytes));
-		held.passed = Some(whom);
-		held.at = now;
-		vec![Act::Offer(whom, to, *id, len)]
+		let len = bytes.len() as u32;
+		match whom {
+			// Down a way, an answer is passed on there and then: and the
+			// way does not say that it came.
+			Where::Way(before, circuit) if answers.is_some() => {
+				let way = (before, circuit);
+				vec![
+					Act::Say(way, made(way::ANSWER, &[&bytes])),
+					notice(from, id, Notice::Passed),
+				]
+			}
+			// A message for a wallet down its way: whoever gave it is told
+			// when the wallet says that it came (TAKEN).
+			Where::Way(before, circuit) => {
+				let held = Held {
+					from,
+					to,
+					len,
+					bytes: None,
+					passed: Some(whom),
+					at: now,
+				};
+				self.held.insert(*id, held);
+				vec![Act::Say((before, circuit), made(way::TAKE, &[&bytes]))]
+			}
+			// To an address: offered there, to be asked for.
+			Where::Addr(addr) => {
+				let held = Held {
+					from,
+					to,
+					len,
+					bytes: Some(Arc::new(bytes)),
+					passed: Some(whom),
+					at: now,
+				};
+				self.held.insert(*id, held);
+				vec![Act::Offer(addr, to, *id, len)]
+			}
+		}
+	}
+
+	/// Whoever is at the end of the way `way` gives a sealed message,
+	/// `bytes`, at `now`: passed on to the wallet that it is for, or back
+	/// to whoever gave the message that it answers.
+	pub fn give(&mut self, way: (SocketAddr, u64), bytes: Vec<u8>, now: u64) -> Vec<Act> {
+		let from = Where::Way(way.0, way.1);
+		let id = sealed::sealed_id(&bytes);
+		let to = sealed::sealed_to(&bytes).or(sealed::sealed_answers(&bytes));
+		let Some(to) = to.filter(|_| bytes.len() <= MAX_SEALED) else {
+			return vec![notice(from, &id, Notice::Refused)];
+		};
+		if self.held.contains_key(&id) {
+			return vec![notice(from, &id, Notice::Refused)];
+		}
+		self.pass(from, (to, &id, bytes), now)
 	}
 
 	/// The node at `from` says what became of the message `id` that it
 	/// was offered: and if it took it, whoever offered it is told that
 	/// it was passed on.
-	pub fn noticed(&mut self, from: SocketAddr, id: &Digest, notice: Notice) -> Option<Act> {
+	pub fn noticed(&mut self, from: SocketAddr, id: &Digest, notice_of: Notice) -> Option<Act> {
+		self.taken(Where::Addr(from), id, notice_of)
+	}
+
+	/// The wallet at the end of the way `way` says that the message `id`
+	/// came: whoever gave it is told that it was passed on.
+	pub fn came_down(&mut self, way: (SocketAddr, u64), id: &Digest) -> Option<Act> {
+		self.taken(Where::Way(way.0, way.1), id, Notice::Taken)
+	}
+
+	fn taken(&mut self, by: Where, id: &Digest, said: Notice) -> Option<Act> {
 		let held = self.held.get(id)?;
-		if held.passed != Some(from) || notice != Notice::Taken {
+		if held.passed != Some(by) || said != Notice::Taken {
 			return None;
 		}
 		let held = self.held.remove(id)?;
-		Some(Act::Notice(held.from, *id, Notice::Passed))
+		Some(notice(held.from, id, Notice::Passed))
 	}
 
-	/// Forgets, at the time `now`, the wallets that have said nothing
-	/// for a while, what was asked for and has not come, the messages
-	/// that were not taken, and whom messages long passed on came of.
-	/// Whoever offered a message that was not taken is told.
+	/// Forgets, at the time `now`, the wallets that have said nothing for
+	/// a while, what was asked for and has not come, the messages that
+	/// were not taken, and whom messages long passed on came of. Whoever
+	/// gave a message that was not taken is told.
 	pub fn tick(&mut self, now: u64) -> Vec<Act> {
 		self.sessions
 			.retain(|_, session| now.saturating_sub(session.seen) < IDLE);
@@ -386,9 +586,17 @@ impl Relay {
 		let mut told = Vec::new();
 		for id in gone {
 			let held = self.held.remove(&id).expect("a message that was found");
-			told.push(Act::Notice(held.from, id, Notice::Offline));
+			told.push(notice(held.from, &id, Notice::Offline));
 		}
 		told
+	}
+
+	/// Forgets what was of the ways for which `gone` says so: sessions
+	/// at their ends, and what is held for them.
+	pub fn ways_gone(&mut self, gone: impl Fn(&(SocketAddr, u64)) -> bool) {
+		let of =
+			|at: &Where| matches!(at, Where::Way(before, circuit) if gone(&(*before, *circuit)));
+		self.sessions.retain(|_, session| !of(&session.at));
 	}
 }
 
@@ -397,7 +605,7 @@ mod test {
 	use crate::hash::Digest;
 	use crate::mldsa;
 	use crate::mlkem;
-	use crate::relay::{Act, EACH_HOST, IDLE, KEPT, Notice, Relay};
+	use crate::relay::{Act, EACH_HOST, IDLE, KEPT, Notice, Relay, Where};
 	use crate::sealed::{self, KIND_SLATE};
 	use crate::sync::Object;
 	use std::net::SocketAddr;
@@ -415,7 +623,7 @@ mod test {
 
 	fn announced(w: &(mldsa::SecretKey, mlkem::SecretKey, Digest), seq: u64) -> Vec<u8> {
 		let kyber = w.1.public_key().try_into().unwrap();
-		sealed::announce(&w.0, kyber, seq, 10_000)
+		sealed::announce(&w.0, kyber, (seq, 10_000), 0)
 	}
 
 	/// Has the relay hold a session for `w`, at `at`, of `seq`.
@@ -457,7 +665,7 @@ mod test {
 		// Said again from elsewhere, of the same number, it stays: and
 		// of a higher, it moves.
 		assert_eq!(relay.said(elsewhere, (alice.2, 5, hash), 2000), (5, None));
-		assert_eq!(relay.session(&alice.2).unwrap().at, at);
+		assert_eq!(relay.session(&alice.2).unwrap().at, Where::Addr(at));
 		let later = announced(&alice, 6);
 		let later_hash = sealed::announce_hash(&later);
 		let (_, asked) = relay.said(elsewhere, (alice.2, 6, later_hash), 2000);
@@ -466,7 +674,7 @@ mod test {
 			Some(Act::Fetch(elsewhere, Object::Announce, later_hash))
 		);
 		assert!(relay.announced(elsewhere, &later_hash, later, 2000));
-		assert_eq!(relay.session(&alice.2).unwrap().at, elsewhere);
+		assert_eq!(relay.session(&alice.2).unwrap().at, Where::Addr(elsewhere));
 		// One that is not the wallet's that was said, or not of the
 		// number said, or past its time, is not held.
 		let bob = wallet(2);

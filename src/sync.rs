@@ -679,6 +679,8 @@ pub enum Object {
 	File,
 	Announce,
 	Sealed,
+	/// A step of a way, that a neighbour told of ([`crate::routed`]).
+	Step,
 }
 
 impl Object {
@@ -688,6 +690,7 @@ impl Object {
 			Self::File => consensus::MOST,
 			Self::Announce => sealed::ANNOUNCE_LEN,
 			Self::Sealed => sealed::MAX_SEALED,
+			Self::Step => crate::way::MAX_STEP,
 		};
 		most as u32
 	}
@@ -698,6 +701,7 @@ impl Object {
 			Self::File => consensus::file_hash(bytes),
 			Self::Announce => sealed::announce_hash(bytes),
 			Self::Sealed => sealed::sealed_id(bytes),
+			Self::Step => crate::blake3::hash(bytes),
 		}
 	}
 
@@ -707,6 +711,7 @@ impl Object {
 			Self::File => "FILE",
 			Self::Announce => "ANNOUNCEMENT",
 			Self::Sealed => "SEALED",
+			Self::Step => "STEP",
 		}
 	}
 }

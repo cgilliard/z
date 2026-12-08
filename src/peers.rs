@@ -777,7 +777,9 @@ impl Peers {
 			| Message::GetAnnounce { .. }
 			| Message::Announce { .. }
 			| Message::Offer { .. }
-			| Message::Notice { .. } => {}
+			| Message::Notice { .. }
+			| Message::Step { .. }
+			| Message::Carry { .. } => {}
 		}
 		outcome
 	}

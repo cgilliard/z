@@ -161,10 +161,14 @@ pub struct Online {
 	/// The keys to seal to, the newest first, each with when it was
 	/// made.
 	keys: Vec<(mlkem::SecretKey, u64)>,
-	/// The last announcement, its hash and number.
+	/// The last announcement, its hash and number, and when it holds
+	/// until (in seconds since 1970); and the same, said along each way
+	/// that the wallet is reached by, by the way's number.
 	announce: Arc<Vec<u8>>,
 	hash: Digest,
 	seq: u64,
+	expires: u64,
+	bound: HashMap<u64, Arc<Vec<u8>>>,
 	points: HashMap<SocketAddr, Point>,
 	paying: Vec<Paying>,
 	/// What this wallet gives, to be asked for: by id, with when it
@@ -202,6 +206,8 @@ impl Online {
 			announce: Arc::new(Vec::new()),
 			hash: [0; 32],
 			seq: 0,
+			expires: 0,
+			bound: HashMap::new(),
 			points: HashMap::new(),
 			paying: Vec::new(),
 			giving: HashMap::new(),
@@ -240,12 +246,40 @@ impl Online {
 		let seq = now.max(self.seq + 1);
 		let kyber = key.public_key().try_into().expect("a key to seal to");
 		let expires = (now + LASTS) / 1000;
-		let announce = sealed::announce(&self.identity, kyber, seq, expires);
+		let announce = sealed::announce(&self.identity, kyber, (seq, expires), 0);
 		self.hash = sealed::announce_hash(&announce);
 		self.announce = Arc::new(announce);
-		self.seq = seq;
+		(self.seq, self.expires) = (seq, expires);
+		self.bound.clear();
 		self.keys.insert(0, (key, now));
 		Some(())
+	}
+
+	/// The wallet's key that signs: which, of a node that relays, is the
+	/// key that the consensus file knows it by ([`crate::onion`]).
+	pub fn identity(&self) -> &mldsa::SecretKey {
+		&self.identity
+	}
+
+	/// The last announcement, as it is said along the way of the number
+	/// `bind` ([`sealed::Announced::bind`]): made once for each way.
+	pub fn bound(&mut self, bind: u64) -> Arc<Vec<u8>> {
+		let (identity, seq, expires) = (&self.identity, self.seq, self.expires);
+		let kyber = self.keys.first().map(|(key, _)| key.public_key().to_vec());
+		let made = self.bound.entry(bind).or_insert_with(|| {
+			let kyber = kyber.as_deref().and_then(|kyber| kyber.try_into().ok());
+			let kyber = kyber.expect("a key to seal to");
+			Arc::new(sealed::announce(identity, kyber, (seq, expires), bind))
+		});
+		Arc::clone(made)
+	}
+
+	/// The node at `point` holds nothing of the wallet that it knows of,
+	/// as when the way that the wallet is reached there by is made anew:
+	/// it is told that the wallet is there at the next look, as a node it
+	/// was never told.
+	pub fn unreached(&mut self, point: &SocketAddr) {
+		self.points.remove(point);
 	}
 
 	/// What this wallet gives of what is asked for by `id`: its
@@ -753,6 +787,9 @@ mod test {
 								queue.extend(out.into_iter().map(|out| (to, out)));
 								events.extend(evs.into_iter().map(|event| (w, event)));
 							}
+							// (No ways here: every wallet is at an
+							// address.)
+							Act::Say(..) => unreachable!("no ways here"),
 						}
 					}
 				}
