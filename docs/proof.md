@@ -3306,7 +3306,7 @@ that it does not have is stopped by the system.
 | `block [HEIGHT]` | a block of the chain, the last unless a height is said: its id, when it was made, the block before it, how large its proof is, and each transaction as the pool tells of one |
 | `output POSITION` | the output there, if it is unspent: its amount, the block that made it, its commitment, its bytes |
 | `name NAME` | what a name is registered as: its owner and its value |
-| `mine [on\|off]` | whether the node mines: or has it mine, or stop |
+| `mine [on\|off]` | whether the node mines: or has it mine, or stop (a block found once it is to stop is let go) |
 | `address` | the wallet's address, `tab1…`: what a wallet that pays it online is given (its id, of its seed) |
 | `key` | a key of the wallet's for a name to be given to: its hash and its memo, as 104 digits, for `name-give` at the wallet that has the name. Another each time |
 | `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked) |
@@ -4721,7 +4721,9 @@ it when it sees it, and would learn from the node that first told of
 it whose node made it. The node pools it, and gives it along a way to
 a relay drawn by chance (PUBLISH), which pools it and tells of it to
 its peers as if it had made it, and says whether it took it
-(PUBLISHED). A relay that does not take it, or does not say in 45
+(PUBLISHED). Nor does the node mine it until a relay says it took it:
+a block of its own would be the first to have it, and say whose it
+is. A relay that does not take it, or does not say in 45
 seconds, has another given it, three relays at the most; then it is
 told of by nobody, and the main log says so (`resend` gives it again).
 One too long for a way, longer than a node takes of a peer unless it

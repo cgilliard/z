@@ -4263,7 +4263,11 @@ impl Listener {
 				// The transactions of the pool, as far as a block of
 				// this miner's has room.
 				let inputs = INPUTS_A_LEAF.saturating_mul(leaves);
-				let body = guard.pool.chosen(inputs, body::MOST - REWARD_ROOM);
+				let mut body = guard.pool.chosen(inputs, body::MOST - REWARD_ROOM);
+				// Not one of the wallet's own that no relay has told of yet
+				// ([`Publishing`]): a block of this node's would be the first
+				// that had it, and say whose it is.
+				body.retain(|transaction| !guard.publishing.contains_key(&transaction.id()));
 				let chain = &guard.chain;
 				let own = *guard.aux.own();
 				(chain.tip(), body, chain.held(&chain.best()), own)
@@ -4401,6 +4405,12 @@ impl Listener {
 			let given = proof.clone();
 			let taken = {
 				let mut guard = chained(&shared);
+				// A block found once the node was told to mine no more is
+				// let go: from then on, the chain has nothing more of this
+				// miner's.
+				if !guard.mining {
+					continue;
+				}
 				let Chained { chain, aux, .. } = &mut *guard;
 				if let Some(ahead) = ahead {
 					chain.ahead(ahead);
@@ -6892,6 +6902,11 @@ mod test {
 		};
 		let alices = alice.console().unwrap().wallet.unwrap();
 		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
+		// (Alice, who mines, mines no more until her payment is told of,
+		// so that the block that has it is one begun after: whenever it
+		// comes, on however slow a machine.)
+		let mining = |on: bool| chained(&alice.chain().unwrap()).mining = on;
+		mining(false);
 		let told = said(
 			&alice,
 			&format!("pay 3 {} 1", crate::address::encode(&bob_id)),
@@ -6915,25 +6930,26 @@ mod test {
 			payment, to
 		);
 		assert!(wait_long(|| log("alice").contains(&sent)), "{}", logs());
+		// The transaction goes out by a relay, which tells of it as its
+		// own, and says so to Alice: and then it is mined.
+		let alices_log = log("alice");
+		let at = alices_log.find(&sent).unwrap() + sent.len();
+		let transaction = alices_log[at..at + 16].to_string();
+		let along = format!("] Transaction {} taken along a way", transaction);
+		let relayed = ["relay0", "relay1", "relay2"];
+		let told_of = || relayed.iter().any(|name| log(name).contains(&along));
+		assert!(wait_long(told_of), "{}", logs());
+		let published = || chained(&alice.chain().unwrap()).publishing.is_empty();
+		assert!(wait_long(published), "{}", logs());
+		mining(true);
 		let bobs = bob.console().unwrap().wallet.unwrap();
 		let paid = || purse(&bobs).balance().spendable == 3 * COIN;
 		assert!(wait_long(paid), "{:?}\n{}", purse(&bobs).balance(), logs());
-		// The transaction went out by a relay, which told of it as its own:
-		// nobody had it first from Alice's node.
-		let alices_log = log("alice");
-		let at = alices_log.find(&sent).unwrap() + sent.len();
-		let transaction = &alices_log[at..at + 16];
+		// Nobody had it first from Alice's node.
 		let given = format!("] Transaction {} taken: ", transaction);
 		let given = alices_log.lines().find(|line| line.contains(&given));
 		assert!(
 			given.is_some_and(|line| line.contains(", given to the relay ")),
-			"{}",
-			logs()
-		);
-		let along = format!("] Transaction {} taken along a way", transaction);
-		let relayed = ["relay0", "relay1", "relay2"];
-		assert!(
-			relayed.iter().any(|name| log(name).contains(&along)),
 			"{}",
 			logs()
 		);
