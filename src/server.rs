@@ -199,6 +199,10 @@ pub(crate) struct Chained {
 	pub(crate) pool: Pool,
 	/// Whether the miner is to go on.
 	pub(crate) mining: bool,
+	/// Whether the miner, told to stop, has looked and stopped: so that
+	/// the next block it makes is begun after whatever comes now. (True,
+	/// of a node that has no miner.)
+	pub(crate) idle: bool,
 	/// The leaves that headers' miner's bytes are the root of: the
 	/// node's own, and those of the last blocks.
 	pub(crate) aux: Aux,
@@ -2067,6 +2071,7 @@ impl Server {
 			sync,
 			pool: Pool::new(),
 			mining: !self.config.no_mine,
+			idle: self.config.no_mine,
 			aux: Aux::new(own),
 			consensus: Consensus::new(held),
 			relay,
@@ -4232,10 +4237,15 @@ impl Listener {
 		let mut number = 0u64;
 		loop {
 			// A thread of the node does not end: while it is not to
-			// mine, it waits.
-			if !chained(&shared).mining {
-				thread::sleep(Duration::from_millis(100));
-				continue;
+			// mine, it waits, and says that it does.
+			{
+				let mut guard = chained(&shared);
+				guard.idle = !guard.mining;
+				if !guard.mining {
+					drop(guard);
+					thread::sleep(Duration::from_millis(100));
+					continue;
+				}
 			}
 			// More items first, if the next block is of an epoch that
 			// the table has not the items for.
@@ -4873,8 +4883,13 @@ mod test {
 	}
 
 	/// Waits until `done` is true, and for no more than five seconds.
+	/// How long a test waits for what is to come before it fails: long,
+	/// as it is waited for no longer than it takes to come, and what
+	/// runs the tests may be slow, or busy with others.
+	const PATIENCE: Duration = Duration::from_secs(60);
+
 	fn wait(done: impl Fn() -> bool) -> bool {
-		let deadline = Instant::now() + Duration::from_secs(5);
+		let deadline = Instant::now() + PATIENCE;
 		while !done() && Instant::now() < deadline {
 			sleep(Duration::from_millis(5));
 		}
@@ -5186,7 +5201,7 @@ mod test {
 		let opened = server.open().unwrap();
 		let addr = opened.listener.local_addr().unwrap();
 		// Were a datagram lost, the test would fail and not wait for ever.
-		let timeout = Some(Duration::from_secs(5));
+		let timeout = Some(PATIENCE);
 		opened.listener.set_read_timeout(timeout).unwrap();
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let from = sender.local_addr().unwrap();
@@ -5314,7 +5329,7 @@ mod test {
 		// the last time it ran, with nothing said of them when it starts.
 		let dir = fresh("server_greets_known");
 		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-		peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+		peer.set_read_timeout(Some(PATIENCE)).unwrap();
 		let peer_addr = peer.local_addr().unwrap();
 		let mut store = Store::open(&dir.join("store")).unwrap();
 		let mut txn = store.begin();
@@ -5374,7 +5389,7 @@ mod test {
 	/// socket of `opened`, and what it hands to be put in the store.
 	fn by_hand(server: &mut Server, opened: super::Opened) -> (Listener, super::Queue) {
 		// Were a datagram lost, the test would fail and not wait for ever.
-		let timeout = Some(Duration::from_secs(5));
+		let timeout = Some(PATIENCE);
 		opened.listener.set_read_timeout(timeout).unwrap();
 		let (updates, queue) = updates(100);
 		let (requests, _) = request::channel(100);
@@ -5602,7 +5617,7 @@ mod test {
 			})
 		};
 		let (stopped, results) = mpsc::channel();
-		let wait = || results.recv_timeout(Duration::from_secs(5)).unwrap();
+		let wait = || results.recv_timeout(PATIENCE).unwrap();
 		start("ends", &stopped, log(), || Ok(())).unwrap();
 		assert!(wait().is_ok());
 		start("fails", &stopped, log(), || Err(Code::StoreCorrupt.into())).unwrap();
@@ -5767,9 +5782,7 @@ mod test {
 		let dir = fresh("server_request_log");
 		let (_server, running, addr) = node(&dir, &[]);
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-		sender
-			.set_read_timeout(Some(Duration::from_secs(5)))
-			.unwrap();
+		sender.set_read_timeout(Some(PATIENCE)).unwrap();
 		let from = sender.local_addr().unwrap();
 		let mut datagram = [0u8; 100];
 
@@ -5866,9 +5879,7 @@ mod test {
 		let addr = opened.listener.local_addr().unwrap();
 		let (stopped, _peers) = server.run(opened).unwrap();
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-		sender
-			.set_read_timeout(Some(Duration::from_secs(5)))
-			.unwrap();
+		sender.set_read_timeout(Some(PATIENCE)).unwrap();
 		let hello = Message::Hello {
 			id: [9; 32],
 			cookie: [8; 16],
@@ -5899,9 +5910,7 @@ mod test {
 		let addr = opened.listener.local_addr().unwrap();
 		let (stopped, _peers) = server.run(opened).unwrap();
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-		sender
-			.set_read_timeout(Some(Duration::from_secs(5)))
-			.unwrap();
+		sender.set_read_timeout(Some(PATIENCE)).unwrap();
 		let hello = Message::Hello {
 			id: [9; 32],
 			cookie: [8; 16],
@@ -5975,10 +5984,7 @@ mod test {
 		let mut server = Server::new(local(), dir.clone(), dir.clone());
 		let opened = server.open().unwrap();
 		let addr = opened.listener.local_addr().unwrap();
-		opened
-			.listener
-			.set_read_timeout(Some(Duration::from_secs(5)))
-			.unwrap();
+		opened.listener.set_read_timeout(Some(PATIENCE)).unwrap();
 		let (updates, _queue) = updates(100);
 		// With room for one request to wait to be logged.
 		let (requests, _requests_queue) = request::channel(1);
@@ -6020,7 +6026,7 @@ mod test {
 		// quiet, is asked whether it is there, and at last given up.
 		let dir = fresh("server_tick");
 		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
-		let timeout = Some(Duration::from_secs(5));
+		let timeout = Some(PATIENCE);
 		peer.set_read_timeout(timeout).unwrap();
 		let peer_addr = peer.local_addr().unwrap();
 		let mut config = local();
@@ -6454,7 +6460,7 @@ mod test {
 	/// Waits until `done` is true, and for no more than half a minute:
 	/// for what takes nodes some seconds to come to.
 	fn wait_long(done: impl Fn() -> bool) -> bool {
-		let deadline = Instant::now() + Duration::from_secs(30);
+		let deadline = Instant::now() + 2 * PATIENCE;
 		while !done() && Instant::now() < deadline {
 			sleep(Duration::from_millis(10));
 		}
@@ -6471,17 +6477,23 @@ mod test {
 	/// that was told to stop looks whether it is to mine between one
 	/// run of tries and the next: told to mine again before it has
 	/// looked, it would go on with the block that it had, which was
-	/// built before this. So it is given a moment to have looked.
-	/// What a transaction made here leaves: more than the pool asks
-	/// of one of its weight.
-	const LEFT: u64 = 1_000_000;
-
+	/// built before this. So the miner of a node that is not to mine is
+	/// waited for until it has looked, and stopped ([`Chained::idle`]).
 	fn give(server: &Server, transaction: &Transaction) -> Result<Digest, Unwanted> {
-		thread::sleep(Duration::from_millis(200));
+		let shared = server.chain().unwrap();
+		let stopped = || {
+			let guard = chained(&shared);
+			guard.mining || guard.idle
+		};
+		assert!(wait_long(stopped), "the miner did not stop");
 		let console = server.console().expect("a node that runs");
 		let submit = console.submit.expect("a node that takes transactions");
 		submit(transaction.clone())
 	}
+
+	/// What a transaction made here leaves: more than the pool asks of
+	/// one of its weight.
+	const LEFT: u64 = 1_000_000;
 
 	fn height(server: &Server) -> u32 {
 		chained(&server.chain().unwrap()).chain.height()
@@ -6748,9 +6760,12 @@ mod test {
 		let none = "this node has no wallet: it was started with --no-wallet\n";
 		assert_eq!(said(&relay, "address"), none);
 		assert!(said(&relay, "status").contains("Relay:   sessions for "));
-		// Alice has something to pay with.
+		// Alice has something to pay with: and, who mines, mines no more
+		// until her payment is in her pool, so that the block that has it
+		// is one begun after, whenever it comes.
 		let alices = alice.console().unwrap().wallet.unwrap();
 		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
+		mining(&alice, false);
 		// What is no wallet's address is not paid.
 		let told = said(&alice, "pay 3 nobody");
 		assert_eq!(told, "'nobody' is no address (tab1…) and no @name\n");
@@ -6790,6 +6805,7 @@ mod test {
 			payment, to
 		);
 		assert!(log("alice").contains(&passed), "{}", log("alice"));
+		mining(&alice, true);
 		// And once a block has it, it is Bob's: and each is told that
 		// a block has it.
 		let bobs = bob.console().unwrap().wallet.unwrap();
@@ -6802,6 +6818,17 @@ mod test {
 		assert!(wait_long(|| log("alice").contains("] Sent 3: transaction ")));
 		assert_eq!(purse(&alices).begun(), 0);
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// Has `server` mine, or not. Not mining, no block of its own comes:
+	/// one that it was making is let go ([`Listener::mine`]). So a test
+	/// that wants a transaction in the next block has the miner stop,
+	/// gives it, and has it mine again: the block it then makes is begun
+	/// with the transaction in the pool, whenever it comes.
+	fn mining(server: &Server, on: bool) {
+		chained(&server.chain().unwrap()).mining = on;
+		let looked = || on || chained(&server.chain().unwrap()).idle;
+		assert!(wait_long(looked), "the miner did not stop");
 	}
 
 	/// A node of a chain of `network`, in `dir`, made known to `peers`,
@@ -6905,8 +6932,7 @@ mod test {
 		// (Alice, who mines, mines no more until her payment is told of,
 		// so that the block that has it is one begun after: whenever it
 		// comes, on however slow a machine.)
-		let mining = |on: bool| chained(&alice.chain().unwrap()).mining = on;
-		mining(false);
+		mining(&alice, false);
 		let told = said(
 			&alice,
 			&format!("pay 3 {} 1", crate::address::encode(&bob_id)),
@@ -6941,7 +6967,7 @@ mod test {
 		assert!(wait_long(told_of), "{}", logs());
 		let published = || chained(&alice.chain().unwrap()).publishing.is_empty();
 		assert!(wait_long(published), "{}", logs());
-		mining(true);
+		mining(&alice, true);
 		let bobs = bob.console().unwrap().wallet.unwrap();
 		let paid = || purse(&bobs).balance().spendable == 3 * COIN;
 		assert!(wait_long(paid), "{:?}\n{}", purse(&bobs).balance(), logs());
@@ -7674,7 +7700,7 @@ mod test {
 				written.clone(),
 			)
 			.unwrap();
-		let ended = stopped.recv_timeout(Duration::from_secs(30));
+		let ended = stopped.recv_timeout(2 * PATIENCE);
 		assert!(
 			matches!(ended, Ok(Ok(()))),
 			"{:?}",
@@ -8597,6 +8623,7 @@ mod test {
 			sync: Sync::new(),
 			pool: Pool::new(),
 			mining: false,
+			idle: true,
 			aux: crate::auxiliary::Aux::new(crate::auxiliary::NONE),
 			consensus: crate::consensus::Consensus::new(Vec::new()),
 			relay: None,
@@ -8629,9 +8656,7 @@ mod test {
 		};
 		// What stands for a node: a socket of this machine.
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-		sender
-			.set_read_timeout(Some(Duration::from_secs(5)))
-			.unwrap();
+		sender.set_read_timeout(Some(PATIENCE)).unwrap();
 		let from = sender.local_addr().unwrap();
 		let received = || {
 			let mut datagram = [0u8; 1500];

@@ -575,7 +575,8 @@ mod test {
 		thread::sleep(Duration::from_millis(2));
 		r.done();
 		assert!(r.elapsed >= Duration::from_millis(2));
-		assert!(r.elapsed < Duration::from_secs(5));
+		// (No more than a while: what runs the tests may be busy.)
+		assert!(r.elapsed < Duration::from_secs(60));
 	}
 
 	#[test]

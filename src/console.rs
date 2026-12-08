@@ -2121,6 +2121,7 @@ mod test {
 			sync: Sync::new(),
 			pool: Pool::new(),
 			mining: true,
+			idle: false,
 			aux: crate::auxiliary::Aux::new(crate::auxiliary::NONE),
 			consensus: crate::consensus::Consensus::new(Vec::new()),
 			relay: None,
