@@ -133,7 +133,7 @@ use crate::phrase;
 use crate::platform;
 use crate::policy::{self, Condition, Shown};
 use crate::pool::{DUST, REPLACEMENT_FEE_PER_UNIT, Weights};
-use crate::random;
+use crate::random::{self, Rng};
 use crate::sealed;
 use crate::signature::{PLAIN, Public, Secret, Signature};
 use crate::slate::Slate;
@@ -152,8 +152,9 @@ const _: () = assert!(TRAIL >= UNDO);
 /// keys were found again); its keys, by number; the blocks it went
 /// through, by height; its outputs, by position; the payments begun, by
 /// slate; the names, by name; what it answered, by key; what it is
-/// sending, by id; and its list, by row. Numbers that are keys are the
-/// greatest byte first, so that they are in their order.
+/// sending, by id; its list, by row; and the commitments to names that
+/// it found and knows no name of, by position. Numbers that are keys are
+/// the greatest byte first, so that they are in their order.
 const ONE: &str = "wallet";
 const KEYS: &str = "keys";
 const TRAIL_OF: &str = "trail";
@@ -163,8 +164,9 @@ const NAMES: &str = "names";
 const ANSWERED: &str = "answered";
 const SENDING: &str = "sending";
 const ROWS: &str = "rows";
-const TABLES: [&str; 9] = [
-	ONE, KEYS, TRAIL_OF, OUTPUTS, BEGUN, NAMES, ANSWERED, SENDING, ROWS,
+const UNNAMED: &str = "unnamed";
+const TABLES: [&str; 10] = [
+	ONE, KEYS, TRAIL_OF, OUTPUTS, BEGUN, NAMES, ANSWERED, SENDING, ROWS, UNNAMED,
 ];
 
 /// What the wallet's store holds, or is to: each table's keys and their
@@ -184,13 +186,6 @@ fn take<const N: usize>(left: &mut &[u8]) -> Option<[u8; N]> {
 	*left = rest;
 	taken.try_into().ok()
 }
-
-/// How many keys past the last that anything was paid to a wallet made
-/// again from its phrase makes, and looks for what was paid to: as the
-/// wallet that it was may have given out so many and been paid to none
-/// of them yet ([`Wallet::restore`]). (In a test, fewer: a key takes a
-/// while to make.)
-pub const GAP: u32 = if cfg!(test) { 4 } else { 20 };
 
 /// How many times a password is hashed for the key that the wallet's
 /// secret is locked under, so that each guess at it costs as much: about
@@ -276,11 +271,31 @@ fn open_secret(record: &[u8], password: &str) -> Result<Entropy, Error> {
 pub const ANSWERED_FOR: u32 = UNDO as u32;
 
 /// What the salt of a commitment to a name is made from, with the
-/// seed, the name and the number of the key that is to own it.
+/// seed, the name and the hash of the key that is to own it: so that a
+/// wallet made again from its phrase, which finds the commitment by
+/// its memo, makes the salt again when it is told the name.
 const SALT_LABEL: &[u8] = b"tabminer: the salt of a name";
 
-/// What a key is made from, with the seed and the key's number.
+/// What a key that is paid to is made from, with the seed and the key's
+/// nonce ([`Key`]).
 const KEY_LABEL: &[u8] = b"tabminer: a key of the wallet";
+/// What the tag of a memo is made from, with the seed and the nonce.
+const TAG_LABEL: &[u8] = b"tabminer: the tag of a memo";
+
+/// The bytes of a key's nonce: the first of its memo's.
+pub const NONCE: usize = 16;
+/// The bytes of a memo's tag: the rest of it.
+const TAG: usize = MEMO - NONCE;
+pub type Nonce = [u8; NONCE];
+
+/// How many one-time keys a key has of each half: those that the
+/// wallet that made it signs with, and those that a wallet that found
+/// it again does ([`Wallet::leaf`]).
+pub const HALF: u32 = 1 << (PLAIN - 1);
+
+/// How many of the keys last given to the miner are remembered: what a
+/// block pays to one of them is of the wallet's own making.
+const MINING: usize = 64;
 
 /// What the wallet follows: a chain, or as much of one as was copied
 /// out for it, so that it follows with the chain let go
@@ -360,16 +375,32 @@ impl Followed for Seen {
 	}
 }
 
+/// How a key is made, and found again.
+///
+/// Every key is made from the seed and a nonce that the wallet draws
+/// for it: a key to each output, each answer to a slate, what each
+/// payment pays back, each block that the miner makes, and each owner
+/// of a name, so that no two things are paid to, or own, one key. What
+/// is paid to a key has a memo, and so does the record of a name that
+/// it owns, in its first bytes, and the commitment to the name: the
+/// nonce, and a tag that only the seed makes ([`Wallet::memo`]), which
+/// look as random as each other to all but the wallet. A wallet made
+/// again from its phrase finds what is its own by those memos: so it
+/// looks for nothing past a gap, and its keys have nothing to do with
+/// those that any other wallet of the phrase makes.
 /// A key of the wallet, as it is kept: what all may know of it, which
-/// of its one-time keys have signed, a bit for each, and whether
-/// anything was ever paid to it, or it was given to be paid to by a
-/// slate.
+/// of its one-time keys have signed, a bit for each, whether anything
+/// was ever paid to it, or it was given out, what it is made from, and
+/// whether it was found again: with the one-time key of the second
+/// half that it is to sign with first.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Key {
 	public: Public,
 	hash: Digest,
 	used: u16,
 	paid: bool,
+	nonce: Nonce,
+	found: Option<u8>,
 }
 
 /// What has become of an output of the wallet's.
@@ -629,14 +660,24 @@ pub struct Wallet {
 	/// as it is. What is written is the secret ([`seal_secret`]).
 	seed: [u8; 32],
 	secret: Vec<u8>,
-	/// Of a wallet made again from its phrase: how many of its keys are
-	/// of the wallet that it was, as far as it has found, and a gap past
-	/// them ([`GAP`]). Those sign with their highest one-time key that
-	/// is left ([`Wallet::leaf`]), and are given out to be paid to no
-	/// more. Nothing, of any other.
-	restored_below: u32,
+	/// Whether it was made again from its phrase: it then reads all that
+	/// the chain has when it first follows it.
+	restored: bool,
+	/// Its keys, by their numbers: the order that it had them in, which
+	/// is its own. And the same, by hash, and by nonce.
 	keys: Vec<Key>,
 	by_hash: HashMap<Digest, u32>,
+	nonces: HashMap<Nonce, u32>,
+	/// The commitments to names that are the wallet's by their memos and
+	/// that it knows no name of, as a wallet made again from its phrase
+	/// finds them: by where each lies, with the height of the block that
+	/// made it, the key that is to own the name, and the commitment.
+	/// The name is said again to reveal it ([`Wallet::reveal`]).
+	unnamed: BTreeMap<u64, (u32, u32, Digest)>,
+	/// What it draws nonces from, and the nonces of the keys last given
+	/// to the miner ([`MINING`]). (Not kept in the file.)
+	chance: Rng,
+	mining: VecDeque<Nonce>,
 	/// The outputs that are the wallet's, by their positions: with
 	/// those that were spent of late, which a block taken back gives
 	/// back.
@@ -706,6 +747,34 @@ fn row_bytes(bytes: &mut Vec<u8>, row: &Row) {
 	bytes.extend(number.to_le_bytes());
 }
 
+/// A key as the wallet's file has it: what all may know of it; which of
+/// its one-time keys signed; whether it was paid to or given out;
+/// whether it was found again (0 if not, and if it was, one more than
+/// the one-time key of its half that it began with); and its nonce.
+fn key_bytes(key: &Key) -> Vec<u8> {
+	let mut bytes = [&key.public.root[..], &key.public.seed[..]].concat();
+	bytes.push(key.public.height as u8);
+	bytes.extend(key.used.to_le_bytes());
+	bytes.push(u8::from(key.paid));
+	bytes.push(key.found.map_or(0, |start| start + 1));
+	bytes.extend(key.nonce);
+	bytes
+}
+
+/// The memo of the wallet's that a name's record has, in its first
+/// bytes ([`Key`]).
+fn memo_in(record: &Digest) -> [u8; MEMO] {
+	record[..MEMO].try_into().expect("a memo")
+}
+
+/// A record's bytes for the owner: `memo` first, and the rest as they
+/// are in `rest`.
+fn with_memo(memo: &[u8; MEMO], rest: &Digest) -> Digest {
+	let mut bytes = *rest;
+	bytes[..MEMO].copy_from_slice(memo);
+	bytes
+}
+
 /// The kinds of rows, in the order of their numbers in the file.
 const KINDS: [Kind; 9] = [
 	Kind::Sent,
@@ -769,22 +838,31 @@ fn read_row(left: &mut &[u8]) -> Option<Row> {
 	})
 }
 
-/// The lowest one-time key of `used` that has not signed, if there is
-/// one.
-fn free(used: u16) -> Option<u32> {
-	(0..1u32 << PLAIN).find(|leaf| used >> leaf & 1 == 0)
+/// What a wallet draws its nonces from: the system's randomness, and
+/// the seed. (Were the system to give none, a wallet of the phrase made
+/// elsewhere might draw the same nonces: it gives some, wherever the
+/// node runs at all.)
+fn chance(seed: &[u8; 32]) -> Rng {
+	let mut chance = Rng::from_seed(&random::bytes().unwrap_or_default());
+	chance.mix(seed);
+	chance
 }
 
 impl Wallet {
 	/// A wallet of a phrase's `entropy`, with no password: with one key,
 	/// that has gone through no block, and is kept nowhere.
 	pub fn new(entropy: Entropy) -> Self {
+		let seed = phrase::seed(&entropy);
 		let mut wallet = Self {
-			seed: phrase::seed(&entropy),
+			seed,
 			secret: [&[0][..], &entropy].concat(),
-			restored_below: 0,
+			restored: false,
 			keys: Vec::new(),
 			by_hash: HashMap::new(),
+			nonces: HashMap::new(),
+			unnamed: BTreeMap::new(),
+			chance: chance(&seed),
+			mining: VecDeque::new(),
 			outputs: BTreeMap::new(),
 			trail: VecDeque::new(),
 			height: 0,
@@ -842,12 +920,11 @@ impl Wallet {
 	/// `password`, and kept in the file `path`, where there is none yet.
 	///
 	/// It has come to no block, and reads what the chain has when it
-	/// first follows it ([`Wallet::scan`]): what is paid to its keys,
-	/// and the names that they own, which it makes as many of as it
-	/// finds paid to, and [`GAP`] more. Those keys are the wallet's that
-	/// it was, and nothing in the chain says which of their one-time keys
-	/// signed: so they sign from the highest down, as it signed from the
-	/// lowest up ([`Wallet::leaf`]), and are not given out again.
+	/// first follows it ([`Wallet::scan`]): the outputs, the names and
+	/// the commitments to names whose memos are its own. What it finds
+	/// is the wallet's that it was, and nothing in the chain says which
+	/// of the keys' one-time keys signed: so they sign from the second
+	/// half ([`Wallet::leaf`]), and are not given out again.
 	pub fn restore(
 		path: &Path,
 		entropy: &[u8; phrase::ENTROPY_BYTES],
@@ -856,12 +933,19 @@ impl Wallet {
 		if path.exists() {
 			return Err(Code::WalletExists.into());
 		}
+		let mut wallet = Self::made_again(entropy, password)?;
+		wallet.keep_in(path)?;
+		Ok(wallet)
+	}
+
+	/// The same, kept nowhere.
+	fn made_again(entropy: &Entropy, password: &str) -> Result<Self, Error> {
 		let mut wallet = Self::of_phrase(entropy, password)?;
 		wallet.keys.clear();
 		wallet.by_hash.clear();
-		wallet.found_up_to(GAP);
+		wallet.nonces.clear();
+		wallet.restored = true;
 		wallet.current();
-		wallet.keep_in(path)?;
 		Ok(wallet)
 	}
 
@@ -896,84 +980,178 @@ impl Wallet {
 	}
 
 	/// The one-time key that the key of the number `key` is to sign with
-	/// next, if it has one left: the lowest, of a key of the wallet's own
-	/// making. Of a key that it found again when it was made again from
-	/// its phrase, the highest: the wallet that the phrase was of signed
-	/// from the lowest up, and nothing in the chain says which, so the
-	/// two meet only if the key signs more than sixteen times between
-	/// them.
+	/// next, if it has one left. A key that the wallet made signs from
+	/// the first half, the lowest first: once, and as many times again
+	/// as what it signed is replaced, the last of them its last. One
+	/// that it found again, as a wallet made again from its phrase,
+	/// signs from the second half, from a one-time key of it that was
+	/// drawn when it was found, and on, round: the wallet that made it
+	/// signed from the first, and two wallets made again from the phrase
+	/// meet only if they drew the same one-time key to begin with, and
+	/// both sign.
 	fn leaf(&self, key: u32) -> Option<u32> {
-		Self::leaf_of(self.keys[key as usize].used, key < self.restored_below)
+		let key = &self.keys[key as usize];
+		Self::leaf_of(key.used, key.found)
 	}
 
-	/// The same, of a key that has signed with `used`, and is or is not
-	/// one that was found again.
-	fn leaf_of(used: u16, found: bool) -> Option<u32> {
+	/// The same, of a key that has signed with `used`, and was found again
+	/// with `found` the one-time key of its half to begin with, or not.
+	fn leaf_of(used: u16, found: Option<u8>) -> Option<u32> {
+		let free = |leaf: &u32| used >> leaf & 1 == 0;
 		match found {
-			true => (0..1u32 << PLAIN).rev().find(|leaf| used >> leaf & 1 == 0),
-			false => free(used),
+			None => (0..HALF).find(free),
+			Some(start) => (0..HALF)
+				.map(|at| HALF + (u32::from(start) + at) % HALF)
+				.find(free),
 		}
 	}
 
-	/// Of a wallet made again from its phrase: has it have its keys up to
-	/// the number `below`, at the least, each of the wallet that it was,
-	/// and given out no more.
-	fn found_up_to(&mut self, below: u32) {
-		while (self.keys.len() as u32) < below {
-			self.derive();
-		}
-		self.restored_below = self.restored_below.max(below);
-		for key in &mut self.keys[..below as usize] {
-			key.paid = true;
-		}
+	/// A one-time key of the second half to begin with, drawn.
+	fn drawn(&mut self) -> Option<u8> {
+		Some(self.chance.bytes::<1>()[0] % HALF as u8)
 	}
 
-	/// Something was found paid to the key `key`, or owned by it: of a
-	/// wallet made again from its phrase, if it is one of the wallet that
-	/// it was, the keys past it are looked for too.
-	fn found(&mut self, key: u32) {
-		if key < self.restored_below {
-			self.found_up_to(key + 1 + GAP);
-		}
+	/// The secret that the key of `nonce` is made from.
+	fn secret_of(&self, nonce: &Nonce) -> Secret {
+		let of = [KEY_LABEL, &self.seed[..], nonce].concat();
+		Secret::new(&blake3::hash(&of), PLAIN)
 	}
 
 	/// The secret that the key of the number `number` is made from.
 	fn secret(&self, number: u32) -> Secret {
-		let of = [KEY_LABEL, &self.seed[..], &number.to_le_bytes()].concat();
-		Secret::new(&blake3::hash(&of), PLAIN)
+		self.secret_of(&self.keys[number as usize].nonce)
 	}
 
-	/// Makes the next key.
-	fn derive(&mut self) {
+	/// The memo of what is paid to the key of `nonce`: the nonce, and a
+	/// tag of it that only the seed makes.
+	fn memo(&self, nonce: &Nonce) -> [u8; MEMO] {
+		let tag = blake3::hash(&[TAG_LABEL, &self.seed[..], nonce].concat());
+		let mut memo = [0; MEMO];
+		memo[..NONCE].copy_from_slice(nonce);
+		memo[NONCE..].copy_from_slice(&tag[..TAG]);
+		memo
+	}
+
+	/// The memo of what is paid to the key of the number `key`, or of
+	/// what it owns.
+	fn memo_of(&self, key: u32) -> [u8; MEMO] {
+		self.memo(&self.keys[key as usize].nonce)
+	}
+
+	/// The nonce that `memo` has, if it is a memo of the wallet's.
+	fn nonce_in(&self, memo: &[u8; MEMO]) -> Option<Nonce> {
+		let nonce: Nonce = memo[..NONCE].try_into().expect("a nonce");
+		(self.memo(&nonce) == *memo).then_some(nonce)
+	}
+
+	/// Has the wallet have `key`: its number.
+	fn insert(&mut self, key: Key) -> u32 {
 		let number = self.keys.len() as u32;
-		let public = self.secret(number).public();
-		let hash = public.hash();
-		self.by_hash.insert(hash, number);
-		self.keys.push(Key {
+		self.by_hash.insert(key.hash, number);
+		self.nonces.insert(key.nonce, number);
+		self.keys.push(key);
+		number
+	}
+
+	/// The key of `nonce`, which nothing was paid to, and which the
+	/// wallet made, or found again with `found`.
+	fn key_of_nonce(&self, nonce: Nonce, found: Option<u8>) -> Key {
+		let public = self.secret_of(&nonce).public();
+		Key {
 			public,
-			hash,
+			hash: public.hash(),
 			used: 0,
 			paid: false,
-		});
-	}
-
-	/// The number of the current key: the first that nothing was ever
-	/// paid to, which is made if there is none.
-	fn current(&mut self) -> u32 {
-		if self.keys.last().is_none_or(|key| key.paid) {
-			self.derive();
+			nonce,
+			found,
 		}
-		let first = self.keys.iter().position(|key| !key.paid);
-		first.expect("a key that was just made") as u32
 	}
 
-	/// The hash of the current key: what the wallet is paid to.
+	/// Makes a key, of a nonce drawn for it: its number.
+	fn derive(&mut self) -> u32 {
+		let nonce = self.chance.bytes();
+		self.insert(self.key_of_nonce(nonce, None))
+	}
+
+	/// The key of what is paid with `memo`, if the memo is the wallet's
+	/// and what is paid is to the key of its nonce, which `paid` says of
+	/// a key's hash: its number. A key that the wallet has not is had:
+	/// made by the wallet, if it was given to the miner, and found again
+	/// if not.
+	fn by_memo(&mut self, memo: &[u8; MEMO], paid: impl Fn(&Digest) -> bool) -> Option<u32> {
+		let nonce = self.nonce_in(memo)?;
+		if let Some(number) = self.nonces.get(&nonce).copied() {
+			return paid(&self.keys[number as usize].hash).then_some(number);
+		}
+		let mined = self.mining.iter().position(|given| *given == nonce);
+		let found = match mined {
+			Some(_) => None,
+			None => self.drawn(),
+		};
+		let mut key = self.key_of_nonce(nonce, found);
+		if !paid(&key.hash) {
+			return None;
+		}
+		if let Some(at) = mined {
+			self.mining.remove(at);
+		}
+		key.paid = true;
+		Some(self.insert(key))
+	}
+
+	/// The number of the current key: the first that the wallet made to
+	/// be paid to and has not given out, which is made if there is none.
+	fn current(&mut self) -> u32 {
+		let free = |key: &Key| key.found.is_none() && !key.paid;
+		match self.keys.iter().position(free) {
+			Some(at) => at as u32,
+			None => self.derive(),
+		}
+	}
+
+	/// Whether a key of the wallet's that signed an input of
+	/// `transaction` can sign no more: so that nothing can take the
+	/// transaction's place, but by another key that spends its inputs.
+	pub fn last_signed(&self, transaction: &Transaction) -> bool {
+		let key = |input: &Input| self.by_hash.get(&input.key.hash()).copied();
+		let keys = transaction.inputs.iter().filter_map(key);
+		keys.into_iter().any(|key| self.leaf(key).is_none())
+	}
+
+	/// The hash of the current key.
 	pub fn address(&mut self) -> Digest {
 		let current = self.current();
 		self.keys[current as usize].hash
 	}
 
-	/// How many keys the wallet has made.
+	/// What the node's miner is to make a block pay: the hash of a key
+	/// made for that block alone, and its memo. The key is not kept
+	/// until a block pays it ([`Wallet::follow`]): a block that is not
+	/// found costs nothing.
+	pub fn mined_to(&mut self) -> (Digest, [u8; MEMO]) {
+		let nonce: Nonce = self.chance.bytes();
+		let hash = self.key_of_nonce(nonce, None).hash;
+		self.mining.push_back(nonce);
+		while self.mining.len() > MINING {
+			self.mining.pop_front();
+		}
+		(hash, self.memo(&nonce))
+	}
+
+	/// A key given out for a name to be given to ([`Wallet::update`],
+	/// at the wallet that has the name): its hash, and the memo for the
+	/// name's record to have, by which a wallet made again finds the
+	/// name. Another each time.
+	pub fn owner_key(&mut self) -> Result<(Digest, [u8; MEMO]), Unable> {
+		let key = self.give() as usize;
+		if self.save().is_err() {
+			self.keys[key].paid = false;
+			return Err(Unable::Unkept);
+		}
+		Ok((self.keys[key].hash, self.memo_of(key as u32)))
+	}
+
+	/// How many keys the wallet has.
 	pub fn keys(&self) -> usize {
 		self.keys.len()
 	}
@@ -1067,22 +1245,31 @@ impl Wallet {
 			// and has a position: which, of one of the wallet's own,
 			// is where it is to be revealed from.
 			if output.amount == 0 {
-				self.committed(&output.key, position, height);
+				self.committed(&output.key, &output.memo, position, height);
 				continue;
 			}
-			if let Some(key) = self.by_hash.get(&output.key) {
+			// Paid to a key that the wallet has, or with a memo of its
+			// own to a key that it has not yet: as the miner's is, or one
+			// of another wallet of the phrase.
+			let key = match self.by_hash.get(&output.key) {
+				Some(key) => Some(*key),
+				None => self.by_memo(&output.memo, |hash| *hash == output.key),
+			};
+			if let Some(key) = key {
 				let owned = Owned {
 					amount: output.amount,
 					memo: output.memo,
 					made: height,
-					key: *key,
+					key,
 					state: State::Unspent,
 				};
-				let key = *key;
 				self.outputs.insert(position, owned);
 				self.keys[key as usize].paid = true;
-				// A slate that it answered, paid.
-				if self.answered.remove(&key).is_some() {
+				// A slate that it answered, paid: by an output of what
+				// it was to be paid, and no other.
+				let answered = self.answered.get(&key);
+				if answered.is_some_and(|(amount, _)| *amount == output.amount) {
+					self.answered.remove(&key);
 					self.settled.push(Settled::Received(output.amount, height));
 					let row = self
 						.rows
@@ -1093,7 +1280,6 @@ impl Wallet {
 						self.staged(row, Stage::Confirmed(height));
 					}
 				}
-				self.found(key);
 			}
 		}
 		for (_, record) in &body.named {
@@ -1135,26 +1321,40 @@ impl Wallet {
 		self.height = height.saturating_sub(1);
 	}
 
-	/// The commitment `commit`, which the block of the height
-	/// `height` made at `position`: if it is the wallet's commitment
-	/// to a name, that is where it lies.
-	fn committed(&mut self, commit: &Digest, position: u64, height: u32) {
+	/// The commitment `commit`, with `memo`, which the block of the
+	/// height `height` made at `position`: if it is the wallet's
+	/// commitment to a name, that is where it lies. One whose memo is
+	/// the wallet's, and whose name it does not know, as a wallet made
+	/// again does not, is kept to be revealed when it is told the name.
+	fn committed(&mut self, commit: &Digest, memo: &[u8; MEMO], position: u64, height: u32) {
 		let own = |named: &&Named| self.commitment(named) == *commit;
 		let name = self.names.values().find(own).map(|named| named.name);
 		if let Some(named) = name.and_then(|name| self.names.get_mut(&name)) {
 			named.committed = Some((position, height));
+			return;
+		}
+		// (A commitment says nothing that the key could be checked
+		// against: the tag of its memo is the seed's all the same.)
+		if let Some(key) = self.by_memo(memo, |_| true) {
+			self.keys[key as usize].paid = true;
+			self.unnamed.insert(position, (height, key, *commit));
 		}
 	}
 
 	/// The record `record`, which a block gave a name: if its owner
-	/// is a key of the wallet's, the name is one that the wallet has
-	/// to do with, and that key is never what the wallet is paid to.
+	/// is a key of the wallet's, or of a memo of the wallet's, the name
+	/// is one that the wallet has to do with, and that key is never
+	/// given out.
 	fn owned(&mut self, record: &Record) {
-		let Some(key) = self.by_hash.get(&record.owner).copied() else {
+		let owner = |hash: &Digest| *hash == record.owner;
+		let key = match self.by_hash.get(&record.owner) {
+			Some(key) => Some(*key),
+			None => self.by_memo(&memo_in(&record.memo), owner),
+		};
+		let Some(key) = key else {
 			return;
 		};
 		self.keys[key as usize].paid = true;
-		self.found(key);
 		let named = Named {
 			name: record.name,
 			key,
@@ -1172,27 +1372,18 @@ impl Wallet {
 	/// How many outputs it found is given.
 	///
 	/// An output says what it is paid to only by its commitment, which
-	/// is of the key's hash and the amount: so each output is tried
-	/// against each key. A wallet of many keys on a chain of many
-	/// outputs is long about it. A wallet made again from its phrase
-	/// makes more keys as it finds what is paid to those it has
-	/// ([`GAP`]), and reads again until it makes no more.
+	/// is of the key's hash and the amount, and by its memo: so an
+	/// output with a memo of the wallet's is taken, as is one whose
+	/// commitment is of a key that the wallet has, each output tried
+	/// against each. A wallet of many keys on a chain of many outputs
+	/// is long about it. A name is the wallet's by its owner, or by the
+	/// memo of its record; a commitment to one by the memo of its
+	/// output ([`Wallet::committed`]).
 	pub fn scan(&mut self, chain: &impl Followed) -> usize {
-		loop {
-			let keys = self.keys.len();
-			let found = self.scan_once(chain);
-			if self.keys.len() == keys {
-				return found;
-			}
-		}
-	}
-
-	/// Reads every output and name that `chain` has, once, with the
-	/// keys that the wallet has ([`Wallet::scan`]).
-	fn scan_once(&mut self, chain: &impl Followed) -> usize {
 		/// How many positions are read at a time.
 		const AT_ONCE: u64 = 1 << 12;
 		self.outputs.clear();
+		self.unnamed.clear();
 		let mut commits: HashMap<Digest, Name> = HashMap::new();
 		for named in self.names.values_mut() {
 			named.committed = None;
@@ -1205,35 +1396,47 @@ impl Wallet {
 		while from < outputs.next() {
 			for (position, record) in outputs.range(from, from + AT_ONCE) {
 				// A commitment to a name is of no amount.
-				let commit = commits
-					.get(&record.commitment)
-					.filter(|_| record.amount == 0);
-				if let Some(named) = commit.and_then(|name| self.names.get_mut(name)) {
-					named.committed = Some((position, record.made));
+				if record.amount == 0 {
+					match commits.get(&record.commitment) {
+						Some(name) => {
+							let named = self.names.get_mut(name).expect("a name");
+							named.committed = Some((position, record.made));
+						}
+						None => {
+							self.committed(&record.commitment, &record.memo, position, record.made)
+						}
+					}
+					continue;
 				}
-				let own =
-					|key: &&Key| payment::commitment(&key.hash, record.amount) == record.commitment;
-				let paid = Some(()).filter(|()| record.amount > 0);
-				let Some(key) = paid.and_then(|()| self.keys.iter().position(|key| own(&key)))
-				else {
+				// Paid with a memo of the wallet's, or to a key that it
+				// has, under whatever memo.
+				let paid =
+					|hash: &Digest| payment::commitment(hash, record.amount) == record.commitment;
+				let key = match self.by_memo(&record.memo, paid) {
+					Some(key) => Some(key),
+					None => (self.keys.iter())
+						.position(|key| paid(&key.hash))
+						.map(|at| at as u32),
+				};
+				let Some(key) = key else {
 					continue;
 				};
 				let owned = Owned {
 					amount: record.amount,
 					memo: record.memo,
 					made: record.made,
-					key: key as u32,
+					key,
 					state: State::Unspent,
 				};
 				self.outputs.insert(position, owned);
-				self.keys[key].paid = true;
-				self.found(key as u32);
+				self.keys[key as usize].paid = true;
 			}
 			from += AT_ONCE;
 		}
 		let mut records = Vec::new();
 		let own = &mut |_, record: Record| {
-			if self.by_hash.contains_key(&record.owner) {
+			let memo = self.nonce_in(&memo_in(&record.memo)).is_some();
+			if memo || self.by_hash.contains_key(&record.owner) {
 				records.push(record);
 			}
 		};
@@ -1270,7 +1473,7 @@ impl Wallet {
 		// A wallet that has gone through no block begins at the chain's
 		// last: new, there is nothing before it, and made again from its
 		// phrase, it reads all that the chain has.
-		if self.trail.is_empty() && self.restored_below > 0 {
+		if self.trail.is_empty() && self.restored {
 			self.scan(chain);
 		}
 		if self.trail.is_empty() {
@@ -1329,6 +1532,8 @@ impl Wallet {
 			self.answered.remove(&key);
 			self.unexpected(key);
 		}
+		self.unnamed
+			.retain(|_, (made, _, _)| made.saturating_add(REVEAL_UNTIL) >= height);
 	}
 
 	/// The row of what was to be paid to the key `key`, and is not:
@@ -1411,12 +1616,12 @@ impl Wallet {
 			amount,
 			fee,
 			to: None,
+			memo: [0; MEMO],
 		})
 	}
 
-	/// Answers a slate that another wallet began: with the hash of
-	/// this wallet's current key, which is then held to be paid to,
-	/// so that the next thing is paid to another.
+	/// Answers a slate that another wallet began: with the hash of a
+	/// key that is given to nothing else ([`Wallet::give`]).
 	pub fn answer(&mut self, slate: &Slate) -> Result<Slate, Unable> {
 		if slate.to.is_some() {
 			return Err(Unable::Answered);
@@ -1424,8 +1629,7 @@ impl Wallet {
 		if slate.amount == 0 {
 			return Err(Unable::Amount);
 		}
-		let current = self.current() as usize;
-		self.keys[current].paid = true;
+		let current = self.give() as usize;
 		let answered = (slate.amount, self.height);
 		self.answered.insert(current as u32, answered);
 		let was = self.rows.len();
@@ -1440,6 +1644,7 @@ impl Wallet {
 		}
 		Ok(Slate {
 			to: Some(self.keys[current].hash),
+			memo: self.memo_of(current as u32),
 			..*slate
 		})
 	}
@@ -1463,7 +1668,7 @@ impl Wallet {
 		let paid = Output {
 			key: to,
 			amount: slate.amount,
-			memo: [0; MEMO],
+			memo: slate.memo,
 		};
 		let signing = Signing {
 			kind: Kind::Sent,
@@ -1514,6 +1719,13 @@ impl Wallet {
 		sealed::identity(&self.seed)
 	}
 
+	/// The wallet's address online: the id of its key on the message
+	/// layer, which is what a name of its stands for unless it is told
+	/// otherwise.
+	pub fn online_id(&self) -> Digest {
+		sealed::id_of(self.identity().public_key())
+	}
+
 	/// A transaction that pays `amount` to `to`, which is the hash of
 	/// a key or the root of a policy, and leaves `fee` for whoever
 	/// mines it: signed ([`Wallet::spend`]).
@@ -1545,7 +1757,7 @@ impl Wallet {
 	) -> Result<Chosen, Unable> {
 		let mut held: BTreeMap<u32, (u64, Vec<u64>)> = BTreeMap::new();
 		for (position, owned) in &self.outputs {
-			let signs = free(self.keys[owned.key as usize].used).is_some();
+			let signs = self.leaf(owned.key).is_some();
 			if owned.state == State::Unspent && signs {
 				let of_key = held.entry(owned.key).or_default();
 				of_key.0 = of_key.0.saturating_add(owned.amount);
@@ -1624,13 +1836,15 @@ impl Wallet {
 			.map(|operation| Weights::DEFAULT.of_operation(operation))
 			.sum();
 		let chosen = self.choose(made, outputs.len(), weighs, fee)?;
-		// What it makes besides: the rest, to the current key.
+		// What it makes besides: the rest, to a key given to nothing
+		// else: lest a slate that it answers before a block has this be
+		// answered with the same key, and the one taken for the other.
 		if chosen.change > 0 {
-			let current = self.current();
+			let current = self.give();
 			outputs.push(Output {
 				key: self.keys[current as usize].hash,
 				amount: chosen.change,
-				memo: [0; MEMO],
+				memo: self.memo_of(current),
 			});
 		}
 		let mut spends: Vec<(u64, u32)> = chosen
@@ -1682,7 +1896,7 @@ impl Wallet {
 				continue;
 			}
 			let of_key = &self.keys[*key as usize];
-			let Some(leaf) = Self::leaf_of(of_key.used, *key < self.restored_below) else {
+			let Some(leaf) = Self::leaf_of(of_key.used, of_key.found) else {
 				(self.keys, self.outputs, self.sending, self.rows) = was;
 				return Err(Unable::Worn);
 			};
@@ -1970,11 +2184,11 @@ impl Wallet {
 					.sum();
 				let back = total.checked_sub(fee).filter(|back| *back >= DUST);
 				let back = back.ok_or(Unable::Short(total))?;
-				let current = self.reserve();
+				let current = self.give();
 				let output = Output {
 					key: self.keys[current as usize].hash,
 					amount: back,
-					memo: [0; MEMO],
+					memo: self.memo_of(current),
 				};
 				let signing = Signing {
 					kind: Kind::Cancel,
@@ -1994,18 +2208,21 @@ impl Wallet {
 		}
 	}
 
-	/// Holds the current key for something other than being paid:
-	/// the next thing is paid to another. Its number is given.
-	fn reserve(&mut self) -> u32 {
+	/// Gives out a key to be paid to, which is then held as paid to,
+	/// so that nothing else is given it: the current key. Its number is
+	/// given.
+	fn give(&mut self) -> u32 {
 		let key = self.current();
 		self.keys[key as usize].paid = true;
+		// (And the next is made: the last key is never one paid to.)
+		self.current();
 		key
 	}
 
 	/// A key of the wallet's that is held to be one of a policy's:
 	/// its hash. It is kept as held before it is given.
 	pub fn hold(&mut self) -> Result<Digest, Unable> {
-		let key = self.reserve() as usize;
+		let key = self.give() as usize;
 		if self.save().is_err() {
 			self.keys[key].paid = false;
 			return Err(Unable::Unkept);
@@ -2087,7 +2304,7 @@ impl Wallet {
 	/// The salt of the wallet's commitment to a name: of the seed, the
 	/// name, and the number of the key that is to own it.
 	fn salt(&self, named: &Named) -> Digest {
-		let key = named.key.to_le_bytes();
+		let key = self.keys[named.key as usize].hash;
 		blake3::hash(&[SALT_LABEL, &self.seed[..], named.name.bytes(), &key[..]].concat())
 	}
 
@@ -2097,7 +2314,7 @@ impl Wallet {
 			name: named.name,
 			owner: self.keys[named.key as usize].hash,
 			value: named.value,
-			memo: [0; 32],
+			memo: with_memo(&self.memo_of(named.key), &[0; 32]),
 		}
 	}
 
@@ -2131,8 +2348,9 @@ impl Wallet {
 	/// A transaction that commits to `name`, and leaves `fee`
 	/// ([`Wallet::spend`]). The name is to be owned by a key of the
 	/// wallet's that is held for it, and to stand for `value`: with
-	/// none said, for the hash of another such key, so that what is
-	/// paid to the name is the wallet's.
+	/// none said, for the wallet's address online ([`Wallet::online_id`]),
+	/// so that what is paid to the name is paid to the wallet as what is
+	/// paid to the address is, by a slate.
 	///
 	/// Not while a commitment of the wallet's to that name is in a
 	/// block and may be revealed. One that is in no block is let go
@@ -2147,11 +2365,8 @@ impl Wallet {
 			return Err(Unable::Committed);
 		}
 		let before = self.names.get(&name).copied();
-		let mut held = vec![self.reserve()];
-		let value = value.unwrap_or_else(|| {
-			held.push(self.reserve());
-			self.keys[held[1] as usize].hash
-		});
+		let held = [self.give()];
+		let value = value.unwrap_or_else(|| self.online_id());
 		let named = Named {
 			name,
 			key: held[0],
@@ -2160,7 +2375,7 @@ impl Wallet {
 		};
 		let operation = Op::Commit {
 			commit: self.commitment(&named),
-			memo: [0; MEMO],
+			memo: self.memo_of(held[0]),
 		};
 		self.names.insert(name, named);
 		let made = self.spend(
@@ -2182,8 +2397,15 @@ impl Wallet {
 	}
 
 	/// A transaction that reveals `name`, which the wallet has
-	/// committed to in a block, not too long ago: and leaves `fee`.
+	/// committed to in a block, not too long ago: and leaves `fee`. A
+	/// commitment that the wallet found by its memo, and knows no name
+	/// of, is the name's if it is of the name, the key that is to own
+	/// it, and the salt of those: the name then stands for the wallet's
+	/// address.
 	pub fn reveal(&mut self, name: &Name, fee: Fee) -> Result<Transaction, Unable> {
+		if !self.names.contains_key(name) {
+			self.named_again(name);
+		}
 		let named = *self.names.get(name).ok_or(Unable::Unnamed)?;
 		let (position, _) = named.committed.ok_or(Unable::Uncommitted)?;
 		if !self.live(&named) {
@@ -2202,20 +2424,44 @@ impl Wallet {
 		)
 	}
 
+	/// Has a commitment that the wallet found, and knew no name of, be
+	/// the commitment to `name`, if it is.
+	fn named_again(&mut self, name: &Name) {
+		let value = self.online_id();
+		let found = self
+			.unnamed
+			.iter()
+			.find_map(|(position, (made, key, commit))| {
+				let named = Named {
+					name: *name,
+					key: *key,
+					value,
+					committed: Some((*position, *made)),
+				};
+				(self.commitment(&named) == *commit).then_some((*position, named))
+			});
+		if let Some((position, named)) = found {
+			self.unnamed.remove(&position);
+			self.names.insert(*name, named);
+		}
+	}
+
 	/// A transaction that gives the name whose record is `now`, as
 	/// the chain has it, another: and leaves `fee`. The owner that
 	/// the name has is a key of the wallet's, which signs what the
 	/// record is to become, with a one-time key that has not signed.
 	///
-	/// The name is put under `owner`, and stands for `value`. With no
-	/// owner said, under a key of the wallet's that is held for it:
-	/// with one, the name is given to whoever has that key. With no
-	/// value said, it stands for the owner that is said: or for the
-	/// hash of another key of the wallet's, held for that.
+	/// The name is put under `owner`, with its memo in the record
+	/// ([`Wallet::owner_key`]), and stands for `value`. With no owner
+	/// said, under a key of the wallet's that is held for it: with one,
+	/// the name is given to whoever has that key. With no
+	/// value said, a name given stands for what it stood for, until
+	/// whoever it is given to says otherwise: and one kept, for the
+	/// wallet's address online.
 	pub fn update(
 		&mut self,
 		now: &Record,
-		owner: Option<Digest>,
+		owner: Option<(Digest, [u8; MEMO])>,
 		value: Option<Digest>,
 		fee: Fee,
 	) -> Result<Transaction, Unable> {
@@ -2227,15 +2473,22 @@ impl Wallet {
 		let leaf = self.leaf(key).ok_or(Unable::Worn)?;
 		let before = self.names.get(&now.name).copied();
 		let mut held = Vec::new();
-		let mut fresh = |wallet: &mut Self| {
-			held.push(wallet.reserve());
-			wallet.keys[held[held.len() - 1] as usize].hash
+		let (owner, memo) = owner.unwrap_or_else(|| {
+			held.push(self.give());
+			(self.keys[held[0] as usize].hash, self.memo_of(held[0]))
+		});
+		// What it stands for: what is said, or, as it is given, what it
+		// stood for, and kept, the wallet's address.
+		let value = match (value, held.is_empty()) {
+			(Some(value), _) => value,
+			(None, true) => now.value,
+			(None, false) => self.online_id(),
 		};
 		let record = Record {
 			name: now.name,
-			owner: owner.unwrap_or_else(|| fresh(self)),
-			value: value.or(owner).unwrap_or_else(|| fresh(self)),
-			memo: now.memo,
+			owner,
+			value,
+			memo: with_memo(&memo, &now.memo),
 		};
 		// The one-time key is kept as used by the writing of the file
 		// that keeps what the transaction spends as sent: and signs
@@ -2306,13 +2559,9 @@ impl Wallet {
 		};
 		put(ONE, b"secret", self.secret.clone());
 		put(ONE, b"height", self.height.to_le_bytes().to_vec());
-		put(ONE, b"restored", self.restored_below.to_le_bytes().to_vec());
+		put(ONE, b"restored", vec![u8::from(self.restored)]);
 		for (number, key) in self.keys.iter().enumerate() {
-			let mut value = [&key.public.root[..], &key.public.seed[..]].concat();
-			value.push(key.public.height as u8);
-			value.extend(key.used.to_le_bytes());
-			value.push(u8::from(key.paid));
-			put(KEYS, &(number as u32).to_be_bytes(), value);
+			put(KEYS, &(number as u32).to_be_bytes(), key_bytes(key));
 		}
 		let first = (self.height + 1).saturating_sub(self.trail.len() as u32);
 		for (at, id) in self.trail.iter().enumerate() {
@@ -2356,6 +2605,10 @@ impl Wallet {
 			let value = [&amount.to_le_bytes()[..], &at.to_le_bytes()[..]].concat();
 			put(ANSWERED, &key.to_be_bytes(), value);
 		}
+		for (position, (made, key, commit)) in &self.unnamed {
+			let value = [&made.to_le_bytes()[..], &key.to_le_bytes()[..], commit].concat();
+			put(UNNAMED, &position.to_be_bytes(), value);
+		}
 		for (id, sending) in &self.sending {
 			let mut value = sending.paid.to_le_bytes().to_vec();
 			value.extend(sending.back.to_le_bytes());
@@ -2394,7 +2647,11 @@ impl Wallet {
 		};
 		let mut wallet = Self::new_kept(seed, secret);
 		wallet.height = number(one(b"height")?)?;
-		wallet.restored_below = number(one(b"restored")?)?;
+		wallet.restored = match one(b"restored")?.as_slice() {
+			[0] => false,
+			[1] => true,
+			_ => return None,
+		};
 		for (at, (key, value)) in of(KEYS).enumerate() {
 			let mut left = value;
 			let (root, seed) = (take(&mut left)?, take(&mut left)?);
@@ -2405,21 +2662,25 @@ impl Wallet {
 				height: usize::from(height),
 			};
 			let used = u16::from_le_bytes(take(&mut left)?);
-			let [paid] = take(&mut left)?;
-			if key != (at as u32).to_be_bytes() || !left.is_empty() {
+			let [paid, found] = take(&mut left)?;
+			let found = match found {
+				0 => None,
+				found if u32::from(found) <= HALF => Some(found - 1),
+				_ => return None,
+			};
+			let nonce = take(&mut left)?;
+			if key != (at as u32).to_be_bytes() || paid > 1 || !left.is_empty() {
 				return None;
 			}
-			let hash = public.hash();
-			wallet.by_hash.insert(hash, at as u32);
-			let paid = paid != 0;
-			wallet.keys.push(Key {
+			wallet.insert(Key {
 				public,
-				hash,
+				hash: public.hash(),
 				used,
-				paid,
+				paid: paid != 0,
+				nonce,
+				found,
 			});
 		}
-		let keys = wallet.keys.len() as u32;
 		let mut next = None;
 		for (key, value) in of(TRAIL_OF) {
 			let height = u32::from_be_bytes(key.try_into().ok()?);
@@ -2445,7 +2706,7 @@ impl Wallet {
 				[2] => State::Spent(u32::from_le_bytes(take(&mut left)?)),
 				_ => return None,
 			};
-			if key >= keys || !left.is_empty() {
+			if key as usize >= wallet.keys.len() || !left.is_empty() {
 				return None;
 			}
 			let owned = Owned {
@@ -2479,7 +2740,7 @@ impl Wallet {
 				1 => Some((position, made)),
 				_ => return None,
 			};
-			if key >= keys || !left.is_empty() {
+			if key as usize >= wallet.keys.len() || !left.is_empty() {
 				return None;
 			}
 			let named = Named {
@@ -2495,10 +2756,21 @@ impl Wallet {
 			let mut left = value;
 			let amount = u64::from_le_bytes(take(&mut left)?);
 			let at = u32::from_le_bytes(take(&mut left)?);
-			if key >= keys || !left.is_empty() {
+			if key as usize >= wallet.keys.len() || !left.is_empty() {
 				return None;
 			}
 			wallet.answered.insert(key, (amount, at));
+		}
+		for (position, value) in of(UNNAMED) {
+			let position = u64::from_be_bytes(position.try_into().ok()?);
+			let mut left = value;
+			let made = u32::from_le_bytes(take(&mut left)?);
+			let key = u32::from_le_bytes(take(&mut left)?);
+			let commit = take(&mut left)?;
+			if key as usize >= wallet.keys.len() || !left.is_empty() {
+				return None;
+			}
+			wallet.unnamed.insert(position, (made, key, commit));
 		}
 		for (key, value) in of(SENDING) {
 			let mut left = value;
@@ -2535,9 +2807,13 @@ impl Wallet {
 		Self {
 			seed,
 			secret,
-			restored_below: 0,
+			restored: false,
 			keys: Vec::new(),
 			by_hash: HashMap::new(),
+			nonces: HashMap::new(),
+			unnamed: BTreeMap::new(),
+			chance: chance(&seed),
+			mining: VecDeque::new(),
 			outputs: BTreeMap::new(),
 			trail: VecDeque::new(),
 			height: 0,
@@ -2657,8 +2933,8 @@ mod test {
 	use crate::target::{Schedule, Target};
 	use crate::testing::scratch;
 	use crate::wallet::{
-		ANSWERED_FOR, Ask, Balance, Fee, GAP, Kind, ONE, ROWS, Settled, Stage, State, Unable,
-		Wallet, free,
+		ANSWERED_FOR, Ask, Balance, Fee, HALF, Key, Kind, MEMO, NONCE, ONE, ROWS, Settled, Stage,
+		State, Unable, Wallet, memo_in,
 	};
 	use crate::work::Params;
 	use std::fs;
@@ -2692,14 +2968,19 @@ mod test {
 	/// that pays `to` what the block is given and what the others
 	/// leave. `tag` is in that output's bytes, so that two blocks of
 	/// one height are two blocks.
-	fn grow(chain: &mut Chain, to: &Digest, tag: u8, mut body: Vec<Transaction>) {
+	fn grow(chain: &mut Chain, to: &Digest, tag: u8, body: Vec<Transaction>) {
+		grow_paid(chain, (*to, [tag; MEMO]), body);
+	}
+
+	/// The same, paid to `to` with its memo.
+	fn grow_paid(chain: &mut Chain, to: (Digest, [u8; MEMO]), mut body: Vec<Transaction>) {
 		let height = chain.height() + 1;
 		let fees: u64 = body.iter().map(Transaction::fee).sum();
 		body.push(Transaction {
 			outputs: vec![Output {
-				key: *to,
+				key: to.0,
 				amount: subsidy(height) + fees,
-				memo: [tag; 20],
+				memo: to.1,
 			}],
 			..Transaction::default()
 		});
@@ -2711,27 +2992,70 @@ mod test {
 		chain.changes();
 	}
 
+	/// Has `wallet` have the keys that `other` has that it has not, each
+	/// as it was made: as a wallet whose file had them.
+	fn add_keys(wallet: &mut Wallet, other: &Wallet) {
+		for key in &other.keys[wallet.keys.len()..] {
+			wallet.insert(Key {
+				used: 0,
+				paid: false,
+				..key.clone()
+			});
+		}
+	}
+
+	/// The same, with none of its own.
+	fn same_keys(wallet: &mut Wallet, other: &Wallet) {
+		wallet.keys.clear();
+		wallet.by_hash.clear();
+		wallet.nonces.clear();
+		add_keys(wallet, other);
+	}
+
 	#[test]
 	fn wallet_keys() {
-		// Every key is made from the seed and its number: the same
-		// seed makes the same keys, and another makes others. The
-		// current key is the first that nothing was paid to.
+		// A key to be paid to is made from the seed and a nonce drawn
+		// for it: the same seed and nonce make the same key, and another
+		// seed or nonce others. The current key is the first that the
+		// wallet made and did not give out.
 		let mut wallet = Wallet::new([1; 16]);
 		assert_eq!(wallet.keys(), 1);
 		let first = wallet.address();
 		assert_eq!((wallet.address(), wallet.keys()), (first, 1));
 		assert_eq!(wallet.secret(0).public().hash(), first);
-		assert_ne!(wallet.secret(1).public().hash(), first);
-		assert_eq!(Wallet::new([1; 16]).address(), first);
-		assert_ne!(Wallet::new([2; 16]).address(), first);
+		let nonce = wallet.keys[0].nonce;
+		let mut same = Wallet::new([1; 16]);
+		assert_ne!(same.address(), first);
+		assert_eq!(same.secret_of(&nonce).public().hash(), first);
+		let other = Wallet::new([2; 16]);
+		assert_ne!(other.secret_of(&nonce).public().hash(), first);
 		assert_eq!(wallet.secret(0).public().height, PLAIN);
 		assert_eq!(wallet.balance(), Balance::default());
 		assert_eq!(wallet.at(), None);
-		// The lowest one-time key that has not signed.
-		assert_eq!(free(0), Some(0));
-		assert_eq!(free(0b1011), Some(2));
-		assert_eq!(free(u16::MAX >> 1), Some(15));
-		assert_eq!(free(u16::MAX), None);
+		// Given out, it is given out no more: the next is made.
+		assert_eq!((wallet.give(), wallet.keys()), (0, 2));
+		assert_ne!(wallet.address(), first);
+		// Its memo: its nonce, and a tag that only the seed makes.
+		let memo = wallet.memo(&nonce);
+		assert_eq!((&memo[..NONCE], wallet.memo_of(0)), (&nonce[..], memo));
+		assert_eq!(wallet.nonce_in(&memo), Some(nonce));
+		assert_eq!(other.nonce_in(&memo), None);
+		let mut wrong = memo;
+		wrong[NONCE] ^= 1;
+		assert_eq!(wallet.nonce_in(&wrong), None);
+		// The one-time keys that sign: of a key that the wallet made,
+		// the lowest of the first half; of one that it found again, of
+		// the second, from the one it drew, round.
+		assert_eq!(Wallet::leaf_of(0, None), Some(0));
+		assert_eq!(Wallet::leaf_of(0b1011, None), Some(2));
+		assert_eq!(Wallet::leaf_of(0x7f, None), Some(HALF - 1));
+		assert_eq!(Wallet::leaf_of(0xff, None), None);
+		assert_eq!(Wallet::leaf_of(0xff00, None), Some(0));
+		assert_eq!(Wallet::leaf_of(0, Some(0)), Some(HALF));
+		assert_eq!(Wallet::leaf_of(0, Some(5)), Some(13));
+		assert_eq!(Wallet::leaf_of(0xe000, Some(5)), Some(HALF));
+		assert_eq!(Wallet::leaf_of(0xff00, Some(3)), None);
+		assert_eq!(Wallet::leaf_of(0xff, Some(3)), Some(11));
 	}
 
 	#[test]
@@ -2935,6 +3259,31 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_last_replacement() {
+		// What the wallet sends is signed with the first one-time key of
+		// what it spends, and each that takes its place with the next:
+		// the eighth is the last, and is said to be, and nothing takes
+		// the place of that one.
+		let mut chain = Chain::new(network());
+		let mut wallet = Wallet::new([4; 16]);
+		wallet.follow(&chain);
+		let to = wallet.address();
+		grow(&mut chain, &to, 0, Vec::new());
+		wallet.follow(&chain);
+		let sent = wallet.pay(&[9; 32], COIN, Fee::PerUnit(30_000)).unwrap();
+		assert!(!wallet.last_signed(&sent));
+		let mut row = 1;
+		for leaf in 1..HALF {
+			let bumped = wallet.bump(row, None).unwrap();
+			assert_eq!(bumped.inputs[0].signature.leaf, leaf);
+			assert_eq!(wallet.last_signed(&bumped), leaf == HALF - 1, "{}", leaf);
+			row = wallet.rows.len() as u32;
+		}
+		assert_eq!(wallet.bump(row, None).err(), Some(Unable::Worn));
+		assert_eq!(wallet.cancel(row, None).err(), Some(Unable::Worn));
+	}
+
+	#[test]
 	fn wallet_replaces() {
 		// A payment in no block yet: sped up, from its change; taken back,
 		// all of it to the wallet; and given up, if the node does not take
@@ -3112,9 +3461,7 @@ mod test {
 		// one whose file has the keys and whose chain has moved on
 		// past what it can follow.
 		let mut scanned = Wallet::new([1; 16]);
-		while scanned.keys() < wallet.keys() {
-			scanned.derive();
-		}
+		same_keys(&mut scanned, &wallet);
 		assert_eq!(scanned.scan(&chain), 3);
 		assert_eq!((unspent(&scanned), scanned.balance()), (followed, balance));
 		assert_eq!(scanned.at(), Some((4, chain.best())));
@@ -3124,20 +3471,29 @@ mod test {
 		// kept, with that.)
 		assert_ne!(scanned.address(), wallet.address());
 		// A wallet of another seed finds nothing: and one that has
-		// not the keys that were paid, nothing of theirs.
+		// not the keys that were paid finds only what was paid with a
+		// memo of the seed's, which is what the payment paid back.
 		assert_eq!(Wallet::new([2; 16]).scan(&chain), 0);
-		assert_eq!(Wallet::new([1; 16]).scan(&chain), 0);
+		assert_eq!(Wallet::new([1; 16]).scan(&chain), 1);
 		// Following, from a block that the chain has not: it is
 		// taken back, with those before it, as far as the wallet
 		// remembers, and then every output is read.
 		let mut lost = Wallet::new([1; 16]);
-		while lost.keys() < wallet.keys() {
-			lost.derive();
-		}
+		same_keys(&mut lost, &wallet);
 		lost.trail.push_back([5; 32]);
 		lost.height = 2;
 		assert!(lost.follow(&chain));
 		assert_eq!((unspent(&lost), lost.at()), (unspent(&wallet), wallet.at()));
+		// What is paid with a memo of the seed's is found by a wallet
+		// of the seed that has none of the keys: found again, as a key
+		// that it did not make.
+		let mined = Wallet::new([1; 16]).mined_to();
+		grow_paid(&mut chain, mined, Vec::new());
+		let mut found = Wallet::new([1; 16]);
+		assert_eq!(found.scan(&chain), 2);
+		let key = &found.keys[found.key_of(&mined.0).unwrap() as usize];
+		assert!(key.found.is_some());
+		assert_eq!(Wallet::new([2; 16]).scan(&chain), 0);
 	}
 
 	#[test]
@@ -3261,6 +3617,7 @@ mod test {
 			answer,
 			Slate {
 				to: Some(key),
+				memo: paid.memo_of(paid.key_of(&key).unwrap()),
 				..slate
 			}
 		);
@@ -3320,6 +3677,86 @@ mod test {
 			(owned.len(), owned[0].1.amount, owned[0].1.key),
 			(1, 700, 0)
 		);
+	}
+
+	#[test]
+	fn wallet_keys_apart() {
+		// Nothing is paid to a key that something else is. The node's
+		// miner makes each block pay to a key of its own, which the
+		// wallet keeps once a block pays it, as one of its own making;
+		// a slate is answered with another, and what a payment pays back
+		// is to another, each given out once. And a slate answered is
+		// paid by an output of its amount, and by no other. (A miner that
+		// answered a slate while it made a block once had the block's
+		// pay taken for the slate's: the two were of one key.)
+		let mut chain = Chain::new(network());
+		let mut payer = Wallet::new([1; 16]);
+		let (mut paid, mut other) = (Wallet::new([2; 16]), Wallet::new([3; 16]));
+		for wallet in [&mut payer, &mut paid, &mut other] {
+			wallet.follow(&chain);
+		}
+		let to = payer.address();
+		grow(&mut chain, &to, 0, Vec::new());
+		let to = other.address();
+		grow(&mut chain, &to, 0, Vec::new());
+		for wallet in [&mut payer, &mut paid, &mut other] {
+			wallet.follow(&chain);
+		}
+		// Each block that the miner makes, another key: none kept.
+		let keys = paid.keys();
+		let mined = paid.mined_to();
+		let next = paid.mined_to();
+		assert!(mined.0 != next.0 && paid.keys() == keys);
+		let slate = payer.begin(700, Fee::Total(7)).unwrap();
+		let answered = paid.answer(&slate).unwrap();
+		let to = answered.to.unwrap();
+		assert!(to != mined.0 && to != next.0);
+		assert_eq!(answered.memo, paid.memo_of(paid.key_of(&to).unwrap()));
+		// The block that the miner made: what it pays is the wallet's,
+		// of its own making, and is no payment of the slate.
+		grow_paid(&mut chain, mined, Vec::new());
+		paid.follow(&chain);
+		assert!(paid.take_settled().is_empty());
+		assert_eq!(paid.balance().unverified, 700);
+		let key = paid.key_of(&mined.0).unwrap();
+		assert_eq!(paid.keys[key as usize].found, None);
+		assert_eq!(paid.outputs().next().unwrap().1.key, key);
+		// One that another wallet of the phrase mined: the wallet's
+		// too, found again.
+		let elsewhere = Wallet::new([2; 16]).mined_to();
+		grow_paid(&mut chain, elsewhere, Vec::new());
+		paid.follow(&chain);
+		let key = paid.key_of(&elsewhere.0).unwrap();
+		assert!(paid.keys[key as usize].found.is_some());
+		assert_eq!(paid.balance().outputs, 2);
+		// What a payment pays back is to a key that a slate answered
+		// before a block has the payment is not.
+		let payment = payer.finish(&answered).unwrap();
+		assert_eq!(payment.outputs[0].memo, answered.memo);
+		let begun = other.begin(100, Fee::Total(7)).unwrap();
+		let back = payer.answer(&begun).unwrap().to.unwrap();
+		assert_eq!(payment.outputs.len(), 2);
+		assert!(payment.outputs.iter().all(|output| output.key != back));
+		// The slate is paid by what it was to be: and told of so.
+		grow(&mut chain, &[8; 32], 0, vec![payment.clone()]);
+		paid.follow(&chain);
+		payer.follow(&chain);
+		assert_eq!(paid.take_settled(), [Settled::Received(700, 5)]);
+		assert_eq!(payer.take_settled(), [Settled::Sent(payment.id(), 700, 5)]);
+		// An output of another amount to the key that a slate was
+		// answered with is the wallet's, and pays no slate.
+		grow(&mut chain, &back, 0, Vec::new());
+		payer.follow(&chain);
+		assert!(payer.take_settled().is_empty());
+		assert_eq!(payer.balance().unverified, 100);
+		assert_eq!(payer.balance().outputs, 2);
+		// What was mined is spent as any output is: and kept, and read
+		// again, with what each key was made from.
+		let spent = paid.pay(&[9; 32], 10, Fee::Total(1)).unwrap();
+		assert!(spent.signed());
+		let read = Wallet::from_records(&paid.records()).unwrap();
+		assert_eq!(read.keys, paid.keys);
+		assert_eq!(read.balance(), paid.balance());
 	}
 
 	#[test]
@@ -3459,24 +3896,27 @@ mod test {
 
 	#[test]
 	fn wallet_restored() {
-		// A wallet made again from its phrase finds what was paid to its
-		// keys, past gaps of fewer than GAP keys, and has what the wallet
-		// that it was had. Its keys of that wallet sign from the highest
-		// one-time key down, and it is paid to keys of its own.
+		// A wallet made again from its phrase finds what was paid with
+		// the memos of its seed, however many keys were made and never
+		// paid between them, and has what the wallet that it was had.
+		// What it found signs from the second half of its one-time keys,
+		// and the wallet that it was from the first; and what it is paid
+		// to next is a key of its own making.
 		let dir = scratch("wallet_restored");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let entropy = [9; 16];
 		let mut first = Wallet::of_phrase(&entropy, "").unwrap();
-		while first.keys.len() < 12 {
-			first.derive();
-		}
 		let mut chain = Chain::new(network());
-		for key in [0, 3, 7] {
-			let to = first.keys[key].hash;
-			grow(&mut chain, &to, 0, Vec::new());
+		first.follow(&chain);
+		for _ in 0..3 {
+			for _ in 0..60 {
+				first.mined_to();
+			}
+			let to = first.mined_to();
+			grow_paid(&mut chain, to, Vec::new());
+			first.follow(&chain);
 		}
-		first.scan(&chain);
 		let had = first.balance();
 		assert_eq!(had.outputs, 3);
 		// Made again: where there is a wallet already, not.
@@ -3488,41 +3928,47 @@ mod test {
 		assert_eq!(there, Some(Code::WalletExists));
 		fs::remove_file(&path).unwrap();
 		let mut again = Wallet::restore(&path, &entropy, "pass").unwrap();
-		assert!(again.locked());
-		assert_eq!(again.restored_below, GAP);
+		assert!(again.locked() && again.restored);
 		again.follow(&chain);
 		assert_eq!(again.balance(), had);
-		assert_eq!(again.restored_below, 7 + 1 + GAP);
-		// What it is paid to is past all that was found.
+		let found = |wallet: &Wallet, owned: &super::Owned| wallet.keys[owned.key as usize].found;
+		assert!(
+			again
+				.outputs()
+				.all(|(_, owned)| found(&again, owned).is_some())
+		);
+		assert!(
+			first
+				.outputs()
+				.all(|(_, owned)| found(&first, owned).is_none())
+		);
+		// What it is paid to is of its own making.
 		let current = again.current();
-		assert_eq!(current, 7 + 1 + GAP);
-		assert!(again.keys[..current as usize].iter().all(|key| key.paid));
-		// Kept, with how many keys were found again.
+		assert_eq!(again.keys[current as usize].found, None);
+		// Kept, with what it found again.
 		again.save().unwrap();
-		let kept = (again.restored_below, again.keys.len());
+		let kept = (again.restored, again.keys.clone());
 		drop(again);
 		let mut again = Wallet::open_with(&path, &mut |_| Ok(String::from("pass")))
 			.unwrap()
 			.0;
-		assert_eq!((again.restored_below, again.keys.len()), kept);
-		// It spends: each key of the wallet that it was signs with its
-		// highest one-time key.
+		assert_eq!((again.restored, again.keys.clone()), kept);
+		// It spends: each key that it found again signs with the
+		// one-time key of the second half that it drew; the wallet
+		// that it was, with the first of the first.
 		let paid = again.pay(&[7; 32], subsidy(1) + 1, Fee::Total(0)).unwrap();
 		assert_eq!(paid.inputs.len(), 2);
 		for input in &paid.inputs {
-			let key = again.outputs[&input.position].key;
-			assert_eq!(again.keys[key as usize].used, 1 << 15);
+			let key = &again.keys[again.outputs[&input.position].key as usize];
+			let drawn = HALF + u32::from(key.found.unwrap());
+			assert_eq!(key.used, 1 << drawn);
 		}
-		assert_eq!(Wallet::leaf_of(0, false), Some(0));
-		assert_eq!(Wallet::leaf_of(0, true), Some(15));
-		assert_eq!(Wallet::leaf_of(1 << 15, true), Some(14));
-		assert_eq!(Wallet::leaf_of(u16::MAX, true), None);
-		// A block that pays the last key that it found again has the
-		// keys past it found too.
-		let past = again.keys[(again.restored_below - 1) as usize].hash;
-		grow(&mut chain, &past, 0, vec![paid]);
-		again.follow(&chain);
-		assert_eq!(again.restored_below, 7 + 1 + GAP + GAP);
+		let spent = first.pay(&[7; 32], subsidy(1) + 1, Fee::Total(0)).unwrap();
+		for input in &spent.inputs {
+			let key = &first.keys[first.outputs[&input.position].key as usize];
+			assert_eq!(key.used, 1);
+		}
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]
@@ -3580,10 +4026,10 @@ mod test {
 		assert_eq!(wallet.names().count(), 0);
 		// The commitment: a transaction that spends something of the
 		// wallet's, pays it back but for what it leaves, and commits.
-		// A key is held to own the name, and another to be what it
-		// stands for: neither is what the wallet is paid to.
-		let keys = wallet.keys() - 1;
-		assert_eq!(wallet.address(), wallet.keys[keys].hash);
+		// The current key is given out to own the name, which stands for
+		// the wallet's address online; what it pays back is to the next.
+		// The commitment's memo, and the record's, are the owner's.
+		let (keys, owner) = (wallet.keys(), wallet.address());
 		let commit = wallet.commit(alice, None, Fee::Total(7)).unwrap();
 		assert!(commit.signed());
 		assert!(matches!(commit.operations[..], [Op::Commit { .. }]));
@@ -3594,12 +4040,18 @@ mod test {
 		let named = *wallet.names().next().unwrap();
 		assert_eq!(
 			(named.name, named.key as usize, named.committed),
-			(alice, keys, None)
+			(alice, keys - 1, None)
 		);
-		let (owner, value) = (wallet.keys[keys].hash, wallet.keys[keys + 1].hash);
+		assert_eq!(wallet.keys[keys - 1].hash, owner);
+		let value = wallet.online_id();
 		assert_eq!(named.value, value);
-		assert_eq!(commit.outputs[0].key, wallet.keys[keys + 2].hash);
-		assert_eq!(wallet.address(), wallet.keys[keys + 2].hash);
+		let Op::Commit { memo, .. } = commit.operations[0] else {
+			panic!("no commit");
+		};
+		assert_eq!(memo, wallet.memo_of(keys as u32 - 1));
+		assert_eq!(memo_in(&wallet.record(&named).memo), memo);
+		assert_eq!(commit.outputs[0].key, wallet.keys[keys].hash);
+		assert_ne!(wallet.address(), wallet.keys[keys].hash);
 		// In no block yet, it is not to be revealed.
 		assert_eq!(
 			wallet.reveal(&alice, Fee::Total(0)).err(),
@@ -3662,11 +4114,10 @@ mod test {
 		);
 		assert_eq!(read.records(), wallet.records());
 
-		// Put under another key of the wallet's, with another value:
-		// the key that owned it signs, with a one-time key that is
-		// kept as used.
-		let keys = wallet.keys() - 1;
-		assert_eq!(wallet.address(), wallet.keys[keys].hash);
+		// Put under another key of the wallet's, standing for its
+		// address still: the key that owned it signs, with a one-time
+		// key that is kept as used.
+		let next = wallet.address();
 		let update = wallet.update(&record, None, None, Fee::Total(3)).unwrap();
 		assert!(update.signed());
 		let Op::Update {
@@ -3678,14 +4129,16 @@ mod test {
 			panic!("no update");
 		};
 		assert_eq!((key.hash(), update.fee()), (owner, 3));
-		assert_eq!(becomes.owner, wallet.keys[keys].hash);
-		assert_eq!(becomes.value, wallet.keys[keys + 1].hash);
+		let key = wallet.key_of(&next).unwrap();
+		assert_eq!(becomes.owner, next);
+		assert_eq!(memo_in(&becomes.memo), wallet.memo_of(key));
+		assert_eq!(becomes.value, wallet.online_id());
 		assert_eq!(wallet.keys[named.key as usize].used, 1);
-		assert!(wallet.keys[keys].paid && wallet.keys[keys + 1].paid);
+		assert!(wallet.keys[key as usize].paid);
 		grow(&mut chain, &[8; 32], 0, vec![update]);
 		wallet.follow(&chain);
 		let record = chain.names().record(&alice).unwrap();
-		assert_eq!(record.owner, wallet.keys[keys].hash);
+		assert_eq!(record.owner, next);
 		// With a value that is said.
 		let update = wallet
 			.update(&record, None, Some([7; 32]), Fee::Total(0))
@@ -3697,10 +4150,11 @@ mod test {
 		assert_eq!(record.value, [7; 32]);
 		assert!(record.owner != before && wallet.key_of(&record.owner).is_some());
 
-		// Given: to a key of another wallet's, which the name then
-		// stands for. That wallet has to do with the name when the
-		// block has it, and is not paid to that key again.
-		let to = other.address();
+		// Given: to a key of another wallet's that it gave out for
+		// that, the name standing for what it stood for. That wallet
+		// has to do with the name when the block has it, and gives that
+		// key out again for nothing.
+		let to = other.owner_key().unwrap();
 		let give = wallet
 			.update(&record, Some(to), None, Fee::Total(0))
 			.unwrap();
@@ -3708,16 +4162,17 @@ mod test {
 		wallet.follow(&chain);
 		assert!(other.follow(&chain));
 		let record = chain.names().record(&alice).unwrap();
-		assert_eq!((record.owner, record.value), (to, to));
+		assert_eq!((record.owner, record.value), (to.0, [7; 32]));
+		assert_eq!(memo_in(&record.memo), to.1);
 		let named: Vec<_> = other.names().map(|named| (named.name, named.key)).collect();
-		assert_eq!(named, [(alice, 0)]);
-		assert_ne!(other.address(), to);
+		assert_eq!(named, [(alice, other.key_of(&to.0).unwrap())]);
+		assert_ne!(other.owner_key().unwrap(), to);
 		// It is the first wallet's no longer.
 		assert_eq!(
 			wallet.update(&record, None, None, Fee::Total(0)).err(),
 			Some(Unable::Unowned)
 		);
-		assert_eq!((wallet.key_of(&to), other.key_of(&to)), (None, Some(0)));
+		assert!(wallet.key_of(&to.0).is_none() && other.key_of(&to.0).is_some());
 
 		// A wallet that has nothing to spend makes none of these: and
 		// nothing is held or used for it.
@@ -3754,7 +4209,7 @@ mod test {
 		// wallet own, and where its commitments lie.
 		let commit = wallet.commit(bob, Some([4; 32]), Fee::Total(0)).unwrap();
 		let next = chain.outputs().next();
-		grow(&mut chain, &to, 0, vec![commit]);
+		grow(&mut chain, &to.0, 0, vec![commit]);
 		wallet.follow(&chain);
 		other.follow(&chain);
 		let mut followed: Vec<_> = wallet.names().copied().collect();
@@ -3764,9 +4219,29 @@ mod test {
 		// and lies nowhere.)
 		followed[0].committed = None;
 		assert_eq!(wallet.names().copied().collect::<Vec<_>>(), followed);
-		let mut scanned = Wallet::new([2; 16]);
-		assert_eq!((scanned.scan(&chain), scanned.names().count()), (1, 1));
-		assert_eq!(scanned.names().next().unwrap().name, alice);
+		// A wallet made again from a phrase finds the names that are
+		// its own by their records' memos.
+		let mut scanned = Wallet::made_again(&[2; 16], "").unwrap();
+		scanned.scan(&chain);
+		let names: Vec<Name> = scanned.names().map(|named| named.name).collect();
+		assert_eq!(names, [alice]);
+		// And a commitment of its own by the commitment's memo: which
+		// it reveals once it is told the name, and only that name.
+		let mut again = Wallet::made_again(&[1; 16], "").unwrap();
+		again.scan(&chain);
+		assert_eq!((again.names().count(), again.unnamed.len()), (0, 1));
+		let carol = Name::new("carol").unwrap();
+		let fee = Fee::Total(1);
+		assert_eq!(again.reveal(&carol, fee).err(), Some(Unable::Unnamed));
+		let reveal = again.reveal(&bob, fee).unwrap();
+		let Op::Reveal { record, .. } = &reveal.operations[0] else {
+			panic!("no reveal");
+		};
+		assert_eq!((record.name, record.value), (bob, again.online_id()));
+		assert!(again.unnamed.is_empty());
+		// It is kept, unnamed or not.
+		let read = Wallet::from_records(&again.records()).unwrap();
+		assert_eq!(read.records(), again.records());
 	}
 
 	#[test]
@@ -3881,10 +4356,9 @@ mod test {
 		// The twin goes by the copy: and has the keys that the wallet
 		// has made, which it would have made by doing what the wallet
 		// does.
+		same_keys(&mut twin, &wallet);
 		let copied = |twin: &mut Wallet, wallet: &Wallet, chain: &Chain| {
-			while twin.keys() < wallet.keys() {
-				twin.derive();
-			}
+			add_keys(twin, wallet);
 			let (height, trail) = twin.trail();
 			let seen = chain.seen(height, &trail);
 			twin.follow(&seen)
@@ -3952,14 +4426,10 @@ mod test {
 		assert_eq!(twin.at(), Some((6, chain.best())));
 		// And every output read: from a copy of no blocks at all.
 		let mut scanned = Wallet::new([1; 16]);
-		while scanned.keys() < wallet.keys() {
-			scanned.derive();
-		}
+		same_keys(&mut scanned, &wallet);
 		let found = scanned.scan(&chain.seen(0, &[]));
 		let mut direct = Wallet::new([1; 16]);
-		while direct.keys() < wallet.keys() {
-			direct.derive();
-		}
+		same_keys(&mut direct, &wallet);
 		assert_eq!(found, direct.scan(&chain));
 		assert_eq!(scanned.outputs, direct.outputs);
 		assert_eq!(scanned.at(), Some((6, chain.best())));

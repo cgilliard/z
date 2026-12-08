@@ -164,6 +164,10 @@ pub enum Act {
 	Offer(SocketAddr, Digest, Digest, u32),
 	Notice(SocketAddr, Digest, Notice),
 	Say((SocketAddr, u64), Vec<u8>),
+	/// A transaction that came at the end of a way, to be pooled and told
+	/// of as the node's own ([`crate::way::PUBLISH`]): the node answers
+	/// down the way.
+	Publish((SocketAddr, u64), Vec<u8>),
 }
 
 /// What is said, the first byte `code` and then `parts`.

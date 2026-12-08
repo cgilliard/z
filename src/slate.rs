@@ -29,6 +29,7 @@
 
 use crate::blake3;
 use crate::hash::Digest;
+use crate::payment::MEMO;
 
 /// The lines that a slate begins and ends with, as text.
 pub const BEGIN: &str = "-----BEGIN TABMINER SLATE-----";
@@ -93,19 +94,27 @@ pub struct Slate {
 	pub fee: u64,
 	/// What is to be paid: none, until the slate is answered.
 	pub to: Option<Digest>,
+	/// The memo of what is paid, which the wallet that answered says,
+	/// so that it can find the output by it ([`crate::wallet`]): nothing,
+	/// until the slate is answered.
+	pub memo: [u8; MEMO],
 }
 
 impl Slate {
 	/// The slate as bytes: what they begin with; whether it is
 	/// answered; the id, the amount and the fee, numbers the lowest
-	/// byte first; and what is to be paid, if it is answered.
+	/// byte first; and what is to be paid, and its memo, if it is
+	/// answered.
 	pub fn to_bytes(&self) -> Vec<u8> {
 		let mut bytes = MAGIC.to_vec();
 		bytes.push(u8::from(self.to.is_some()));
 		bytes.extend(self.id);
 		bytes.extend(self.amount.to_le_bytes());
 		bytes.extend(self.fee.to_le_bytes());
-		bytes.extend(self.to.iter().flatten());
+		if let Some(to) = self.to {
+			bytes.extend(to);
+			bytes.extend(self.memo);
+		}
 		bytes
 	}
 
@@ -116,9 +125,12 @@ impl Slate {
 		let (id, rest) = rest.split_at_checked(16)?;
 		let (amount, rest) = rest.split_at_checked(8)?;
 		let (fee, rest) = rest.split_at_checked(8)?;
-		let to = match (answered, rest.len()) {
-			(0, 0) => None,
-			(1, 32) => Some(rest.try_into().ok()?),
+		let (to, memo) = match (answered, rest.len()) {
+			(0, 0) => (None, [0; MEMO]),
+			(1, 52) => {
+				let (to, memo) = rest.split_at(32);
+				(Some(to.try_into().ok()?), memo.try_into().ok()?)
+			}
 			_ => return None,
 		};
 		Some(Self {
@@ -126,6 +138,7 @@ impl Slate {
 			amount: u64::from_le_bytes(amount.try_into().ok()?),
 			fee: u64::from_le_bytes(fee.try_into().ok()?),
 			to,
+			memo,
 		})
 	}
 
@@ -143,6 +156,7 @@ impl Slate {
 
 #[cfg(test)]
 mod test {
+	use crate::payment::MEMO;
 	use crate::slate::{BEGIN, END, Slate, read, written};
 
 	#[test]
@@ -154,9 +168,11 @@ mod test {
 			amount: 1 << 40 | 5,
 			fee: 9,
 			to: None,
+			memo: [0; MEMO],
 		};
 		let answered = Slate {
 			to: Some([3; 32]),
+			memo: [6; MEMO],
 			..begun
 		};
 		for slate in [begun, answered] {
@@ -175,7 +191,10 @@ mod test {
 			assert!(text.ends_with('\n'));
 		}
 		assert_eq!(begun.to_bytes().len(), 4 + 1 + 16 + 8 + 8);
-		assert_eq!(answered.to_bytes().len(), begun.to_bytes().len() + 32);
+		assert_eq!(
+			answered.to_bytes().len(),
+			begun.to_bytes().len() + 32 + MEMO
+		);
 		// With what a letter has about it: words before and after,
 		// lines that end as another system ends them, spaces.
 		let text = answered.to_text();
@@ -199,6 +218,7 @@ mod test {
 			amount: 500,
 			fee: 1,
 			to: Some([3; 32]),
+			memo: [0; MEMO],
 		};
 		let bytes = slate.to_bytes();
 		for len in 0..bytes.len() {

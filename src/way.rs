@@ -71,6 +71,10 @@ const SAID: u8 = 0x80;
 ///   wallet: the answer to a message that came to it there, which the
 ///   node passes back to whoever gave the message, as ANSWER down their
 ///   way.
+/// - PUBLISH, from a wallet: a transaction of its own, which the node is
+///   to pool and tell its peers of as if it had made it, so that nobody
+///   learns from where it was first told of whose it is; answered
+///   PUBLISHED with its id and whether the node took it (0) or not (1).
 pub const PING: u8 = 1;
 pub const PONG: u8 = 2;
 pub const HERE: u8 = 3;
@@ -86,6 +90,8 @@ pub const HERE_HELD: u8 = 12;
 pub const TAKEN: u8 = 15;
 pub const REPLY: u8 = 16;
 pub const ANSWER: u8 = 17;
+pub const PUBLISH: u8 = 18;
+pub const PUBLISHED: u8 = 19;
 
 /// How many bytes of a step are carried in its own datagram, and not
 /// asked for in parts ([`crate::message::Message::Step`]).
@@ -95,17 +101,24 @@ pub const STEPPED: usize = 1152;
 /// whatever is said is filled out to the least of them that holds it,
 /// so that a relay that passes it on learns from its length only which
 /// of these few it is. The least is what one datagram holds; the next
-/// holds keys agreed, or what a wallet announces; the rest, sealed
-/// messages by their length.
-pub const SIZES: [usize; 6] = [
+/// holds keys agreed, or what a wallet announces; the next four, sealed
+/// messages by their length; and the last, a transaction as long as a
+/// node takes of a peer unless it is told otherwise, given to a relay to
+/// tell of ([`PUBLISH`]): so that what a wallet makes goes by a way,
+/// whatever it spends.
+pub const SIZES: [usize; 7] = [
 	STEPPED - onion::SEAL,
 	8 << 10,
 	16 << 10,
 	32 << 10,
 	48 << 10,
 	80 << 10,
+	264 << 10,
 ];
 const _: () = assert!(SIZES[5] >= crate::sealed::MAX_SEALED + 8);
+/// (A transaction given to a relay is said with two bytes before it, and
+/// filled out after four of its length.)
+const _: () = assert!(SIZES[6] >= crate::config::DEFAULT_MAX_TX_SIZE + 6);
 
 /// The length that going on to another relay, what a wallet announces,
 /// and what is asked and answered of one are all filled out to, both
@@ -113,7 +126,7 @@ const _: () = assert!(SIZES[5] >= crate::sealed::MAX_SEALED + 8);
 const MIDDLE: usize = SIZES[1];
 
 /// The longest step that goes along a way.
-pub const MAX_STEP: usize = SIZES[5] + onion::SEAL;
+pub const MAX_STEP: usize = SIZES[SIZES.len() - 1] + onion::SEAL;
 
 /// How long what is said along a way may go unanswered before the way is
 /// taken to go nowhere any more, a relay of it being gone: in
@@ -837,8 +850,8 @@ mod test {
 	use crate::sealed::{self, id_of};
 	use crate::way::{
 		ABSENT, ANNOUNCED, ASK, BACK, CLOSE, Came, FORWARD, GIVE, HELD, HERE, HERE_HELD, Limits,
-		MIDDLE, NOTICE, OPEN, OPENED, Out, PING, PONG, Purpose, Relayed, SIZES, STEPPED, STILL,
-		Step, Way, emptied, filled,
+		MIDDLE, NOTICE, OPEN, OPENED, Out, PING, PONG, PUBLISH, PUBLISHED, Purpose, Relayed, SIZES,
+		STEPPED, STILL, Step, Way, emptied, filled,
 	};
 	use std::net::SocketAddr;
 
@@ -1090,6 +1103,19 @@ mod test {
 		assert_eq!(
 			lengths(&message(sealed::MAX_BODY), &with(NOTICE, &[0; 34])).0,
 			SIZES[3]
+		);
+		// A transaction given to a relay to tell of, as long as a node
+		// takes of a peer unless told otherwise, goes in the longest; and
+		// its answer in the least.
+		let most = crate::config::DEFAULT_MAX_TX_SIZE;
+		let published = [&[PUBLISHED][..], &[0; 33]].concat();
+		assert_eq!(
+			lengths(&vec![PUBLISH; 1 + most], &published),
+			(SIZES[6], SIZES[0])
+		);
+		assert_eq!(
+			lengths(&vec![PUBLISH; 1 + (100 << 10)], &published).0,
+			SIZES[6]
 		);
 		// What is not of one of the lengths says nothing.
 		assert_eq!(emptied(&filled(b"abc", 0)), Some(&b"abc"[..]));

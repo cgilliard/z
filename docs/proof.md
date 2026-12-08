@@ -1994,8 +1994,9 @@ taken. A node starts with the chain that its store has.
 A network is told by three options, as there is none yet but those
 made to try the node out: when it began (`--began`), how many zero
 bits its first target has (`--work-zeros`), and what mined blocks
-pay (`--mine-to`). (The first two are options no longer: a network
-is built into the node, "The network is built in", below.)
+pay (`--mine-to`). (None of them is an option now: a network is built
+into the node, "The network is built in", below, and a node mines to
+its wallet, "The wallet".)
 
 Run as two processes on one machine, one mining and one not: 139
 blocks in half a minute at six zero bits, each taken by the other
@@ -3307,7 +3308,7 @@ that it does not have is stopped by the system.
 | `name NAME` | what a name is registered as: its owner and its value |
 | `mine [on\|off]` | whether the node mines: or has it mine, or stop |
 | `address` | the wallet's address: what a wallet that pays it online is given (its id, of its seed) |
-| `key` | the hash of the wallet's current key: what a block is mined to with `--mine-to`, and a name given with `name-give` |
+| `key` | a key of the wallet's for a name to be given to: its hash and its memo, as 104 digits, for `name-give` at the wallet that has the name. Another each time |
 | `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked) |
 | `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block |
 | `txs [ROW\|pending\|all]` | what the wallet did and was paid, a row each with a number that stays: payments sent and received, operations on names, and what took another's place; the last thirty, those in no block yet, all, or one with its ids. `ROW`, wherever a command takes one, is that number or the first digits of an id |
@@ -3323,10 +3324,10 @@ that it does not have is stopped by the system.
 | `relays` | the nodes that the wallet is reached at, and whether each has it (`status` says how many) |
 | `pay AMOUNT ADDRESS [FEE]` | pays a wallet online, by its address: a slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online") |
 | `names` | each name that the wallet has to do with: its own, with what it stands for; one that it has committed to, with where the commitment lies and until which block it may be revealed; one that is another's now |
-| `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: sixty-four digits, or `-` (or nothing) for a key of the wallet's |
+| `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: sixty-four digits, or `-` (or nothing) for the wallet's address |
 | `name-reveal NAME [FEE]` | takes a name that the wallet committed to, once a block has the commitment |
-| `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE`, under another key of the wallet's |
-| `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, the hash of a key: another wallet's `key`. The name then stands for that key |
+| `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE` (the wallet's address, if nothing is said), under another key of the wallet's |
+| `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, a key and its memo: what another wallet's `key` gives. The name stands for what it stood for, till its new owner says otherwise |
 | `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time |
 | `scan` | reads every output and every name of the chain, and finds the wallet's again |
 | `help`, `quit` | the commands; and stops the node |
@@ -3382,13 +3383,12 @@ What is not there:
 
 A node has a wallet ([`wallet`](../src/wallet.rs)), unless it is
 told to have none (`--no-wallet`): a file beside its store, made
-when the node first starts. What the node mines pays the wallet,
-unless it is told another key (`--mine-to`).
+when the node first starts. What the node mines pays the wallet; a
+node with no wallet mines to what nobody has the key of.
 
-**One seed, and every key from it.** A key is made from the seed and a
-number, and has sixteen one-time keys, as every key here has. Nothing
-else of the wallet is secret, and nothing else is needed to make its
-keys again.
+**One seed, and every key from it.** Every key is made from the seed,
+and has sixteen one-time keys, as every key here has. Nothing else of
+the wallet is secret, and nothing else is needed to find what it has.
 
 **The phrase** ([`phrase`](../src/phrase.rs)). The seed is of 16 bytes
 of entropy from the system, written as 12 words: the words of BIP39's
@@ -3425,34 +3425,68 @@ the wallet one, or another, or none. What is typed for a password is
 read as no line of the prompt is: it is not shown, not remembered, and
 kept by nothing.
 
+**A key to each thing paid** ([`wallet`](../src/wallet.rs), `Key`).
+Every key is made from the seed and a nonce of 16 bytes that the
+wallet draws for it: one to each answer to a slate, to what each
+payment pays back, to each block that the miner makes, and to each
+owner of a name, so that nothing is paid to, or owns, what anything
+else does. What is paid to
+it has the key's hash and a memo, of 20 bytes: the nonce, and a tag of
+4 bytes that only the seed makes (the hash of the seed and the nonce,
+in a domain of its own). To all but the wallet, a memo is as random as
+any other, and two say nothing of each other. A slate's answer says
+the memo, which the payer writes; the wallet writes its own on what
+it pays back, and the miner on what a block pays. The miner's keys are
+not kept until a block pays one: a block that is not found costs
+nothing, and the wallet knows the block that is found by its memo.
+
+A name's record has 32 bytes that are its owner's to fill: the wallet
+writes the owner key's memo in the first 20 of them, and keeps the
+rest as they were. A commitment to a name is an output of no amount,
+with a memo as any output has: the wallet writes the same memo there.
+`key` gives a key out for a name to be given to, its hash and its memo
+as 104 digits, another each time; `name-give` takes both, and writes
+the memo into the record that it gives.
+
 **Made again** (`--restore`). A node started with `--restore`, where
 there is no wallet, asks at the terminal for the 12 words (again, if
 they are no phrase) and a password, and makes the wallet again: its
-keys, and its id online, which is of its seed. It then reads what the
-chain has, and finds what was paid to its keys, and the names that
-they own, making as many keys as it finds paid to and twenty more,
-and reading again until it makes no more: so a gap of twenty keys that
-nothing was paid to is as far as it looks.
+id online, which is of its seed. It then reads every output that the
+chain has: one with a memo whose tag is the seed's has the key of its
+nonce made, and is the wallet's if that key's commitment is the
+output's. However many keys went unpaid between them, it finds them
+all. It reads every name too: one whose record's memo is the seed's,
+and whose owner is the key of its nonce, is the wallet's. And a
+commitment to a name whose memo is the seed's is the wallet's: it
+says nothing of the name, so the wallet keeps it, and reveals it when
+it is told the name (`name-reveal NAME`), if the commitment is of that
+name, the key and the salt that the seed makes of them. The name then
+stands for the wallet's address.
 
-What a key has signed is in the wallet's store, and in no block: a
-block has no signatures. So a key of the wallet that it was, which may
-have signed with some of its one-time keys, signs from the highest of
-them down, as that wallet signed from the lowest up; the two meet only
-if the key signs more than sixteen times between them. Those keys are
-given out to be paid to no more: what the wallet is paid to is a key
-past them. A wallet made again twice, from the same phrase, may sign
-with a one-time key twice: its outputs are to be moved to keys of its
-own before that.
+**Its one-time keys, by halves.** What a key has signed is in the
+wallet's store, and in no block: a block has no signatures. So a key
+signs from the first half of its one-time keys (0 to 7) if the
+wallet made it, the lowest first: the first spends what was paid to
+it, and each that takes the place of what that signed takes the next,
+seven at the most, the last told of as the last (`bump`, `cancel`).
+A key that a wallet made again finds signs from the second half (8 to
+15), from one that it draws for the key, and on, round: the wallet
+that made it signed from the first half, so the two never meet, and
+two wallets made again from one phrase meet only if they drew the same
+one-time key of a key that both spend. A wallet made again also finds
+what another wallet of the phrase is paid while it runs, by the
+memos, as found again; and the keys that it makes are of nonces of
+its own, which no other wallet of the phrase makes.
 
-**A key is paid to once**, where the wallet has the choosing. A key
-signs sixteen times and no more: one that every reward of a miner
-was paid to would have spent sixteen times and then held what could
-never be spent. So the wallet has a *current* key, the first that
-nothing was ever paid to: it is the address that the wallet gives,
-what its miner is paid to, and what takes the change of what it
-sends; and when something is paid to it, the next key is current. A
-key that is paid more than once all the same (an address given to
-two payers, or a reward and change in one block) has all that it
+**Nothing is paid to a key twice**, where the wallet has the choosing.
+A key signs eight times of its own and no more, and two things paid
+to one would be told apart by their key alone: a block takes a while
+to make, and a slate answered while it was made was once answered
+with the key that it paid, and what the block paid taken for the
+slate's. So each key that is paid to is given out once, and held as
+given; and a slate answered is held to be paid by an output of its
+amount, to its key, and by no other. A key that is paid more than once
+all the same (by a payer that pays an answer twice) has all that it
 holds spent together, by one signature.
 
 **A one-time key is kept as used before it signs.** The wallet's
@@ -3535,7 +3569,7 @@ passes it on, and what its miner puts in a block first.
 **Taken back, and sped up.** What takes another's place spends the
 same outputs, and so signs again, with a one-time key of each key
 that it spends that has not signed: a payment may be taken back or
-sped up as often as its keys have one-time keys left. A replacement
+sped up seven times, the last told of as the last. A replacement
 that the node does not take is given up, and the payment is as it
 was. What a block has is not taken back; a payment begun and not
 signed is given up, and one that was to come is waited for no
@@ -3570,9 +3604,9 @@ file between them ([`slate`](../src/slate.rs)), with no address
 given beforehand. Whoever pays begins it (`send`): the slate
 says the amount and what is to be left, and the wallet remembers
 that it began it. Whoever is paid answers (`receive`): the slate
-then has the hash of that wallet's current key, which the wallet
-holds from then on as paid to, so that each payment is to a key of
-its own. Whoever pays finishes it (`finalize`): the wallet pays that
+then has the hash of a key that the wallet makes for it, and the
+memo to pay it with, and the wallet holds the key from then on as
+given, so that each payment is to a key of its own. Whoever pays finishes it (`finalize`): the wallet pays that
 key, if the slate is one that it began and has not finished, of the
 amount and the fee that it began it with. So an answer pays once,
 and cannot be made to pay more than was meant. A slate's file is
@@ -3611,21 +3645,20 @@ and commits: the salt is of the seed, the name and that key's
 number, so that the file has all that the reveal wants. When a block
 has the commitment the wallet knows where it lies (it is an output,
 of no amount), and `name-reveal` registers the name. `name-update`
-puts the name under another key of the wallet's, with another value,
-and `name-give` under a key that another wallet said, which is how a
+puts the name under another key of the wallet's, and `name-give`
+under a key that another wallet gave out for it (`key`), which is how a
 name passes from one wallet to another: the key that owned the name
 signs, with a one-time key that is kept as used first, as for any
 signature. The wallet that is given a name sees the block put it
 under a key of its own, has to do with the name from then on, and is
-not paid to that key again.
+given that key out again.
 
-Unless another is said, a name stands for the hash of a second key
-that the wallet holds for it: what is paid to that key is the
-wallet's. That key signs sixteen times and no more, as any does: a
-name that is paid often is given another value now and then
-(`name-update NAME`). The prompt no longer pays what a name stands
-for (`send AMOUNT @NAME` was the command that paid a key's hash): a
-name is to stand for a wallet's id, to be paid online, later.
+Unless another is said, a name stands for the wallet's address online
+(`address`), and is paid as the address is: by a slate that passes
+through the relays, answered with a key made for it. A name is no key
+to be paid. One that is given stands for what it stood for until the
+wallet that it is given to says otherwise. (The prompt does not pay a
+name yet.)
 
 Whose a name is, the wallet does not keep: it keeps the names that it
 has to do with, and asks the chain. So a block that is taken back
@@ -3716,11 +3749,13 @@ for transactions any more.
 ([`store`](../src/store.rs)), and not in the chain's: so that a store
 of the chain that is taken away, to sync again, takes nothing of the
 wallet with it. Each thing of the wallet is a key of a table of it:
-its secret, the height it has come to and how many keys were found
-again; each key, by its number; the blocks it went through, by
+its secret, the height it has come to and whether it was made again;
+each key, by its number, with its nonce and, if it was found again,
+the one-time key it began with; the blocks it went through, by
 height; each output, by position; each payment begun, each name,
 each slate answered, each transaction being sent, each row of the
-list. When the wallet changes, what is other than it was is written,
+list, and each commitment to a name that it found and knows no name
+of. When the wallet changes, what is other than it was is written,
 in one transaction that is on the disk before the change is gone on
 with (before a signature of a one-time key that it keeps as used is
 made known): so what is written for a block a miner's wallet is paid
@@ -3761,17 +3796,15 @@ What is not there:
   wallet gives its own transactions to it again as the node starts,
   but what the pool saw go into blocks, which it says fees by, is
   gone, and it says the floor until it has seen enough again.
-- **Reading every output** tries each against every key: a wallet
-  of many keys, as a miner's is, is long about it on a long chain.
+- **Reading every output** tries each one's memo, and each against
+  every key that the wallet has: a wallet of many keys is long about
+  it on a long chain.
 - **A commitment that the wallet lets go** (it commits again to a
   name whose commitment is in no block yet) may be mined all the
   same: it is then nothing of the wallet's, and is swept in its
   time.
-- **A name's owner signs once for it**, and the wallet does not
-  keep a one-time key back for that: a key that was given a name
-  as an address, and is then paid to sixteen times and spent each
-  time, could not hand the name on. `name-update` puts a name under
-  a key that is held for it alone.
+- **The record of a name has 12 bytes for its owner**, of 32: the
+  first 20 are the wallet's memo, by which it finds the name again.
 - **Whoever signs a transaction from a file** is told what it
   spends and pays, and signs: there is no asking first.
 - **A policy's outputs are found by reading every output**, each
@@ -4425,8 +4458,12 @@ taken only if it is the file of that hash. What came and is no file
 is held all the same while it is voted for, so it is not asked for
 again and again.
 
-At the prompt, `vote FILE` reads a file, holds it if it is one, and
-sets leaf 0 to its hash; `vote none` clears it. `consensus` says what
+At the prompt, `leaf-file INDEX FILE` sets a leaf to the hash of a
+file (the hash above, whatever the leaf). Leaf 0 is the vote: there
+the file is to be a consensus file, and the node holds it. Any other
+leaf is the file's hash and no more; `leaf INDEX VALUE` sets a leaf
+to a hash as it is written, and `leaf 0 none` clears the vote.
+`consensus` says what
 is in force and since which boundary, the file before while a change
 lasts, what is lacking if anything is, and the votes of the last 144
 blocks: each file voted for, its votes, the last block that voted for
@@ -4584,10 +4621,13 @@ nothing that it was given; what comes back is sealed by the last and
 wrapped again by each relay nearer, and opened by whoever opened the
 way alone. So a relay knows who gave it a thing and whom it gives it
 to, and no more: not what it says, not where it began, not where it
-ends. What is said is filled out to one of six lengths (one datagram,
-8, 16, 32, 48 and 80 KiB), and saying that a wallet is there, asking
-after one and going on to another relay are all of the second, both
-ways, so that they look alike to the relays between. A relay passes
+ends. What is said is filled out to one of seven lengths (one
+datagram, 8, 16, 32, 48 and 80 KiB, and 264 KiB, which holds a
+transaction as long as a node takes of a peer unless it is told
+otherwise), and saying that a wallet is there, asking after one and
+going on to another relay are all of the second, both ways, so that
+they look alike to the relays between. What a node keeps to be asked
+for by the next along a way is 64 MiB at the most, and 4,096 things. A relay passes
 nothing along a way twice, nor out of a way's count by more than 64;
 it holds 50,000 ways, 256 of a host that is not a relay of the file,
 of which it answers 8 a second; and it lets go of a way that nothing
@@ -4628,6 +4668,22 @@ mode, with the end of a way where an address was, and the two meet:
 a wallet reached at an address is given a slate that came by a way,
 and the other way about.
 
+**Its transactions, by a relay.** A transaction that the wallet makes
+in onion mode (a payment, a cancellation, a bump, an operation on a
+name) is told of by none of its node's peers: whoever it pays knows
+it when it sees it, and would learn from the node that first told of
+it whose node made it. The node pools it, and gives it along a way to
+a relay drawn by chance (PUBLISH), which pools it and tells of it to
+its peers as if it had made it, and says whether it took it
+(PUBLISHED). A relay that does not take it, or does not say in 45
+seconds, has another given it, three relays at the most; then it is
+told of by nobody, and the main log says so (`resend` gives it again).
+One too long for a way, longer than a node takes of a peer unless it
+is told otherwise (256 KiB), is told of by the node, and the log says
+that too: none such goes from one node to another as things are. In init mode there are no relays to give it to, and
+the node tells of it as it always did: the seeds see whatever passes
+through them there.
+
 **When the file changes.** Both files stand for six blocks from the
 boundary at which the new one came into force: a wallet is reached at
 the relays of both (or at the seeds, where one of them is of init
@@ -4639,7 +4695,9 @@ then on, by the new one's.
 their sockets, with a file of onion mode put in force (for the test, as
 the votes of a window of blocks would): the wallet paid is reached at a
 relay at the end of a way, and is paid along ways, and has the payment
-when a block has it.
+when a block has it. The transaction goes out by a relay: the relay's
+log says it took it along a way, and no node had it first from the
+paying wallet's.
 
 ## 13. The order to build in
 

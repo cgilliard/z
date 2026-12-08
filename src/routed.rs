@@ -64,9 +64,12 @@ const SESSION_IDLE: u64 = 3 * online::SAY_EVERY;
 const SUSPECT_FOR: u64 = 60_000;
 
 /// How many things are told of to neighbours, and are being asked for of
-/// them, at the most.
+/// them, at the most: and how many bytes of what is told of are kept, at
+/// the most, so that what is kept is bounded by its bytes and not by the
+/// longest thing that may go along a way.
 const LEAVING: usize = 4096;
 const COMING: usize = 4096;
+const LEAVING_BYTES: usize = 64 << 20;
 
 /// How long what is to be said along a way that is not open yet waits
 /// for it.
@@ -157,6 +160,8 @@ pub struct Routed {
 	relayed: Relayed,
 	ways: Vec<Way>,
 	leaving: HashMap<Digest, Leaving>,
+	/// The bytes of what is told of and kept ([`LEAVING_BYTES`]).
+	leaving_bytes: usize,
 	coming: HashMap<Digest, Coming>,
 	/// What is to be said along a way that is not open yet: for what, to
 	/// which node, and since when.
@@ -195,6 +200,7 @@ impl Routed {
 			relayed: Relayed::new(Limits::default()),
 			ways: Vec::new(),
 			leaving: HashMap::new(),
+			leaving_bytes: 0,
 			coming: HashMap::new(),
 			waiting: Vec::new(),
 			suspect: HashMap::new(),
@@ -240,7 +246,8 @@ impl Routed {
 		if whole && step.bytes.len() <= way::STEPPED {
 			return Some(Sent::Whole(step));
 		}
-		if self.leaving.len() >= LEAVING {
+		let over = self.leaving_bytes + step.bytes.len() > LEAVING_BYTES;
+		if self.leaving.len() >= LEAVING || over {
 			return None;
 		}
 		let hash = blake3::hash(&step.bytes);
@@ -260,7 +267,10 @@ impl Routed {
 			asked: false,
 			since: now,
 		};
-		self.leaving.insert(hash, leaving);
+		self.leaving_bytes += leaving.bytes.len();
+		if let Some(was) = self.leaving.insert(hash, leaving) {
+			self.leaving_bytes -= was.bytes.len();
+		}
 		Some(sent)
 	}
 
@@ -477,6 +487,9 @@ impl Routed {
 			.retain(|_, coming| now.saturating_sub(coming.at) < KEPT);
 		self.leaving
 			.retain(|_, leaving| now.saturating_sub(leaving.since) < KEPT);
+		self.leaving_bytes = (self.leaving.values())
+			.map(|leaving| leaving.bytes.len())
+			.sum();
 		// Ways that go nowhere, or are for nothing.
 		let sessions: Vec<SocketAddr> = plan.sessions.iter().map(|point| point.1).collect();
 		let wanted: Vec<(Purpose, SocketAddr)> = self
@@ -734,6 +747,12 @@ impl Routed {
 				Ok(id) => online.announced_is(point, &id, &[0; 32], now),
 				Err(_) => return (Vec::new(), Vec::new(), Vec::new()),
 			},
+			// What became of a transaction that the wallet gave to be told
+			// of ([`way::PUBLISH`]).
+			(Purpose::Send, way::PUBLISHED) if rest.len() == 33 => {
+				let id: Digest = rest[..32].try_into().expect("32 bytes");
+				(Vec::new(), vec![Event::Published(id, rest[32] == 0)])
+			}
 			(_, way::NOTICE) if rest.len() == 33 => {
 				let id: Digest = rest[..32].try_into().expect("32 bytes");
 				match Notice::of(rest[32]) {
@@ -803,6 +822,7 @@ impl Routed {
 					acts.extend(relay.came_down(way, &id));
 				}
 			}
+			way::PUBLISH => acts.push(Act::Publish(way, rest.to_vec())),
 			_ => {}
 		}
 		self.down(acts, now)
@@ -829,7 +849,7 @@ impl Routed {
 mod test {
 	use crate::mldsa;
 	use crate::online::{Event, Online};
-	use crate::relay::Relay;
+	use crate::relay::{Act, Relay};
 	use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 	use crate::sealed::id_of;
 	use crate::slate::Slate;
@@ -1046,6 +1066,86 @@ mod test {
 	}
 
 	#[test]
+	fn routed_leaving_bytes() {
+		// What is told of to neighbours and kept for them is bounded by
+		// its bytes: steps of the longest a way carries are kept until
+		// they come to the bound, and then no more, until what is kept
+		// is old and let go.
+		let mut routed = Routed::new(1 << 32);
+		let step = |count: u64| Step {
+			to: at(2),
+			circuit: 7,
+			kind: way::FORWARD,
+			count,
+			bytes: vec![count as u8; way::MAX_STEP],
+		};
+		let fits = super::LEAVING_BYTES / way::MAX_STEP;
+		for count in 0..fits as u64 {
+			assert!(routed.carry(step(count), T).is_some(), "{}", count);
+		}
+		assert!(routed.carry(step(fits as u64), T).is_none());
+		assert_eq!(routed.leaving_bytes, fits * way::MAX_STEP);
+		// (One that is short goes whole, and is kept by nobody.)
+		let short = Step {
+			bytes: vec![0; way::STEPPED],
+			..step(0)
+		};
+		assert!(matches!(routed.carry(short, T), Some(Sent::Whole(_))));
+		// Old, they are let go: and there is room again.
+		let plan = Plan {
+			relays: &[],
+			sessions: &[],
+			peers: &[],
+			own: None,
+		};
+		let listed = |_: &SocketAddr| false;
+		let mut random = chance();
+		let mut ctx = Ctx {
+			identity: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		routed.keep(&plan, &mut ctx, T + super::KEPT);
+		assert_eq!(routed.leaving_bytes, 0);
+		assert!(routed.carry(step(fits as u64), T + super::KEPT).is_some());
+	}
+
+	#[test]
+	fn routed_publish() {
+		// A transaction given at the end of a way is the node's to tell
+		// of, and what became of it comes back to the wallet that gave it.
+		let mut routed = Routed::new(1 << 32);
+		let mut relay = Relay::new(10);
+		let way = (at(2), 7);
+		let given = [&[way::PUBLISH][..], b"a transaction"].concat();
+		let (moved, acts) = routed.at_point(&mut relay, way, &given, T);
+		assert!(moved.is_empty());
+		assert_eq!(acts, [Act::Publish(way, b"a transaction".to_vec())]);
+		let key = mldsa::keygen(&[3; 32]);
+		let mut online = Online::new(key, T, &mut chance()).unwrap();
+		let listed = |_: &SocketAddr| false;
+		let mut random = chance();
+		let mut ctx = Ctx {
+			identity: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		let onion = |_: &SocketAddr| None;
+		let said = [&[way::PUBLISHED][..], &[5; 32], &[0]].concat();
+		let point = (Purpose::Send, at(1), &said[..]);
+		let (_, _, events) = routed.from_point(&mut online, point, &onion, &mut ctx, T);
+		assert_eq!(events, [Event::Published([5; 32], true)]);
+		let said = [&[way::PUBLISHED][..], &[5; 32], &[1]].concat();
+		let point = (Purpose::Send, at(1), &said[..]);
+		let (_, _, events) = routed.from_point(&mut online, point, &onion, &mut ctx, T);
+		assert_eq!(events, [Event::Published([5; 32], false)]);
+		// Not from a way that the wallet sends by: nothing.
+		let point = (Purpose::Session, at(1), &said[..]);
+		let (_, _, events) = routed.from_point(&mut online, point, &onion, &mut ctx, T);
+		assert!(events.is_empty());
+	}
+
+	#[test]
 	fn routed_reached() {
 		// A wallet is reached at a relay by a way through two others: the
 		// relay holds its session, at the end of that way; and nobody
@@ -1118,6 +1218,7 @@ mod test {
 			amount: 5,
 			fee: 1,
 			to: None,
+			memo: [0; crate::payment::MEMO],
 		};
 		net.nodes
 			.get_mut(&payer)

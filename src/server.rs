@@ -35,6 +35,7 @@ use crate::target::Target;
 use crate::terminal;
 use crate::time::{self, Moment};
 use crate::wallet::{self, Ask, Wallet};
+use crate::way::{self, Purpose};
 use crate::work::{self, Params};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
@@ -223,7 +224,35 @@ pub(crate) struct Chained {
 	/// What the names of relays that are no addresses were looked up as:
 	/// none, of one that could not be.
 	pub(crate) resolved: HashMap<String, Option<SocketAddr>>,
+	/// The transactions of the node's wallet that were given to a relay
+	/// to be told of, in onion mode, and that it has not said it took
+	/// ([`Publishing`]): by their ids.
+	pub(crate) publishing: HashMap<Digest, Publishing>,
 }
+
+/// A transaction of the wallet's, given along a way to a relay to be
+/// told of as the relay's own ([`way::PUBLISH`]): so that nobody learns,
+/// from the node that first told of it, whose it is. Its bytes, the
+/// relay it was last given to, when, and how many it has been given to.
+#[derive(Clone, Debug)]
+pub(crate) struct Publishing {
+	bytes: Vec<u8>,
+	via: SocketAddr,
+	at: u64,
+	tries: u32,
+}
+
+/// How long a relay that was given a transaction to tell of is waited for
+/// to say that it took it, in milliseconds, before another is given it;
+/// and how many relays are given it before it is given up.
+const PUBLISH_WAIT: u64 = 45_000;
+const PUBLISH_TRIES: u32 = 3;
+
+/// The longest transaction that goes along a way, as its bytes: what
+/// goes along one is two bytes (that it is said, and that it is to be
+/// told of), the transaction, and four bytes of its length. As long as
+/// a node takes of a peer, unless it is told otherwise.
+const PUBLISH_MOST: usize = way::SIZES[way::SIZES.len() - 1] - 6;
 
 impl Chained {
 	/// The relays of `file`, where it is of onion mode, that are known
@@ -289,6 +318,19 @@ impl Chained {
 	/// of onion mode: and not to the seeds.
 	pub(crate) fn by_ways(&self) -> bool {
 		!self.sending().is_empty()
+	}
+
+	/// A relay to give a transaction of the wallet's to, to be told of
+	/// ([`Publishing`]): drawn by chance of those that whoever sends goes
+	/// by, and not the one at `but`, while there are others.
+	fn publisher(&self, but: Option<SocketAddr>) -> Option<Listed> {
+		let mut relays = self.sending();
+		if relays.iter().any(|relay| Some(relay.1) != but) {
+			relays.retain(|relay| Some(relay.1) != but);
+		}
+		let drawn = chance()?;
+		let at = u64::from_le_bytes(drawn[..8].try_into().expect("eight bytes"));
+		relays.get(at as usize % relays.len().max(1)).copied()
 	}
 
 	/// The relays that whoever sends goes by: those in force, or in the
@@ -449,6 +491,16 @@ fn said(
 	loop {
 		let (moved, rest) = routed.down(std::mem::take(&mut acts), now);
 		queue.extend(moved);
+		// A transaction to be told of, which came at the end of a way: the
+		// node's to do.
+		let (publish, rest): (Vec<Act>, Vec<Act>) = rest
+			.into_iter()
+			.partition(|act| matches!(act, Act::Publish(..)));
+		for act in publish {
+			if let Act::Publish(way, bytes) = act {
+				events.push(Event::Publish(way, bytes));
+			}
+		}
 		send.extend(carried(
 			sync,
 			reachable,
@@ -569,8 +621,9 @@ fn carried(
 				};
 				send.extend(sync::echo(reachable, &to).map(|echo| (to, say(echo))));
 			}
-			// (What is said down a way is the way's: [`said`].)
-			Act::Say(..) => {}
+			// (What is said down a way is the way's, and what is to be told
+			// of the node's: [`said`].)
+			Act::Say(..) | Act::Publish(..) => {}
 		}
 	}
 	send
@@ -1280,7 +1333,7 @@ fn worked(work: &Params, target: &Target, header: &Header) -> bool {
 fn filled(
 	chain: &Tip,
 	mut body: Vec<Transaction>,
-	to: [u8; 32],
+	(to, memo): ([u8; 32], [u8; MEMO]),
 	leaves: usize,
 ) -> (Vec<Transaction>, (u64, u64)) {
 	let before = Some(*chain.last());
@@ -1289,7 +1342,7 @@ fn filled(
 		let paid = Output {
 			key: to,
 			amount: given,
-			memo: [0; MEMO],
+			memo,
 		};
 		let sweep = |position: &u64| Op::Sweep {
 			position: *position,
@@ -1553,7 +1606,7 @@ impl Server {
 		Some(Console {
 			chain: Arc::clone(self.chain.get()?),
 			peers: Arc::clone(self.peers.get()?),
-			mine_to: self.config.mine_to,
+			mine_to: self.config.mine_to(),
 			wallet: self.wallet.get()?.clone(),
 			submit: self.submit.get().cloned(),
 			now: time::now,
@@ -1948,6 +2001,7 @@ impl Server {
 			routed: Routed::new(numbered),
 			relay_key,
 			resolved: HashMap::new(),
+			publishing: HashMap::new(),
 		}));
 		// What the wallet sent that no block has yet is in the pool
 		// again, as it was signed: the pool is not kept from one run to
@@ -2078,7 +2132,7 @@ impl Server {
 		});
 		let _ = self.submit.set(submit);
 		if !self.config.no_mine {
-			let to = self.config.mine_to;
+			let to = self.config.mine_to();
 			let table = self.config.pow_table_path(&self.data_path);
 			let leaves = self.config.max_block_leaves;
 			let miner = link(String::from("miner"), self.config.threads + 1)?;
@@ -2175,11 +2229,6 @@ impl Server {
 			),
 			("data_path", quoted(&self.data_path)),
 			("no_mine", c.no_mine.to_string()),
-			(
-				"mine_to",
-				c.mine_to
-					.map_or(String::from("none"), |key| display::hex(&key)),
-			),
 			("pow_table", quoted(&c.pow_table_path(&self.data_path))),
 			("sync_point", display::commas(c.sync_point as u64)),
 			("sync_behind", display::commas(c.sync_behind as u64)),
@@ -3205,6 +3254,17 @@ impl Listener {
 	) {
 		let now = time::now();
 		for event in events {
+			let event = match event {
+				Event::Publish(way, bytes) => {
+					self.publish(shared, reachable, (way, bytes), now);
+					continue;
+				}
+				Event::Published(id, took) => {
+					self.published(shared, &id, took);
+					continue;
+				}
+				event => event,
+			};
 			let Some(wallet) = self.wallet.clone() else {
 				return;
 			};
@@ -3255,11 +3315,12 @@ impl Listener {
 							Vec::new(),
 							now,
 						)
-						.0
 					};
+					let (send, more) = send;
 					for (to, message) in &send {
 						self.send(*to, message);
 					}
+					self.wallet_events(shared, reachable, more);
 					let told = format!(
 						"Payment {} received: {} to this wallet, unverified until a block has it",
 						payment, paid
@@ -3334,8 +3395,83 @@ impl Listener {
 					);
 					self.tell(&told);
 				}
+				Event::Publish(..) | Event::Published(..) => {}
 			}
 		}
+	}
+
+	/// A relay said what became of the transaction `id` of the wallet's
+	/// that it was given to tell of: taken, it is told of, and is given
+	/// to none other; not, another is given it at the next look
+	/// ([`Server::republish`]).
+	fn published(&mut self, shared: &Shared, id: &Digest, took: bool) {
+		let mut guard = chained(shared);
+		let via = match took {
+			true => guard.publishing.remove(id).map(|publishing| publishing.via),
+			false => guard.publishing.get_mut(id).map(|publishing| {
+				publishing.at = 0;
+				publishing.via
+			}),
+		};
+		drop(guard);
+		let Some(via) = via else {
+			return;
+		};
+		let short = display::hex(&id[..8]);
+		match took {
+			true => {
+				self.log_debug(|| format!("Transaction {} told of by the relay {}", short, via))
+			}
+			false => self.main_log.log(&format!(
+				"Transaction {} not taken by the relay {}: another is given it",
+				short, via
+			)),
+		}
+	}
+
+	/// Of the transactions of the wallet's given to relays to tell of
+	/// ([`Publishing`]), at `now`: one that a relay has not said it took
+	/// in a while is given to another, as many as [`PUBLISH_TRIES`]; then
+	/// it is given up, and told of. One that the pool has no longer is
+	/// forgotten. What is said along ways, and what is told of, are
+	/// given.
+	fn republish(guard: &mut Chained, now: u64) -> (Vec<Moved>, Vec<String>) {
+		let (mut moved, mut told) = (Vec::new(), Vec::new());
+		let late: Vec<Digest> = guard
+			.publishing
+			.iter()
+			.filter(|(_, publishing)| now.saturating_sub(publishing.at) >= PUBLISH_WAIT)
+			.map(|(id, _)| *id)
+			.collect();
+		for id in late {
+			let short = display::hex(&id[..8]);
+			let Some(publishing) = guard.publishing.get(&id).cloned() else {
+				continue;
+			};
+			if guard.pool.get(&id).is_none() {
+				guard.publishing.remove(&id);
+				continue;
+			}
+			let relay = guard.publisher(Some(publishing.via));
+			let Some(relay) = relay.filter(|_| publishing.tries < PUBLISH_TRIES) else {
+				guard.publishing.remove(&id);
+				told.push(format!(
+					"Transaction {} was taken by no relay, of {} given it: it is told of by nobody ('resend' gives it again)",
+					short, publishing.tries
+				));
+				continue;
+			};
+			let said = [&[way::PUBLISH][..], &publishing.bytes].concat();
+			moved.extend(guard.routed.say(Purpose::Send, relay, said, now));
+			let again = Publishing {
+				via: relay.1,
+				at: now,
+				tries: publishing.tries + 1,
+				..publishing
+			};
+			guard.publishing.insert(id, again);
+		}
+		(moved, told)
 	}
 
 	fn follow(
@@ -3466,10 +3602,18 @@ impl Listener {
 	/// Takes `transaction` into the pool, if it would hold in the
 	/// next block: one that is taken is told of to the peers. What
 	/// came of it is told of in the main log.
+	///
+	/// In onion mode it is told of by none of this node's peers: it is
+	/// given along a way to a relay, which tells of it as its own
+	/// ([`Publishing`]), so that whoever it pays does not learn from where
+	/// it was first told of whose it is. One that the pool has already
+	/// is given to a relay again (`resend`).
 	fn submit(&mut self, transaction: Transaction) -> Result<Digest, Unwanted> {
 		let Some(shared) = self.chain.clone() else {
 			return Err(Unwanted::Full);
 		};
+		let bytes = body::encode(std::slice::from_ref(&transaction));
+		let bytes_len = bytes.len();
 		let id = display::hex(&transaction.id()[..8]);
 		let (spends, makes, leaves) = (
 			transaction.inputs.len() + transaction.policies.len(),
@@ -3490,11 +3634,20 @@ impl Listener {
 		let tip = chained(&shared).chain.tip();
 		let state = (tip.outputs(), tip.names());
 		let held = pool::holds(&transaction, state, tip.height() + 1);
-		let seconds = time::now() / 1000;
-		let (taken, send) = {
+		let now = time::now();
+		let seconds = now / 1000;
+		let whole = transaction.id();
+		let (taken, send, moved, by, too_long) = {
 			let mut guard = chained(&shared);
+			let fits = bytes.len() <= PUBLISH_MOST;
+			let publisher = guard.by_ways().then(|| guard.publisher(None)).flatten();
 			let Chained {
-				chain, sync, pool, ..
+				chain,
+				sync,
+				pool,
+				routed,
+				publishing,
+				..
 			} = &mut *guard;
 			let taken = match (chain.best() == tip.best(), held) {
 				(true, Ok(())) => pool.take_checked(transaction, seconds),
@@ -3504,15 +3657,39 @@ impl Listener {
 					pool.take(transaction, state, chain.height() + 1, seconds)
 				}
 			};
-			let send = match &taken {
-				Ok(id) => sync.have(&[*id], &reachable, None),
-				Err(_) => Vec::new(),
+			// By a relay, in onion mode: one that the pool has already as
+			// well, given again.
+			let publish = match (&taken, publisher) {
+				(Ok(_) | Err(Unwanted::Known), Some(relay)) if fits => Some(relay),
+				_ => None,
 			};
-			(taken, send)
+			let (send, moved) = match (&taken, publish) {
+				(Ok(_) | Err(Unwanted::Known), Some(relay)) => {
+					let said = [&[way::PUBLISH][..], &bytes].concat();
+					let moved = routed.say(Purpose::Send, relay, said, now);
+					let publishing_it = Publishing {
+						bytes,
+						via: relay.1,
+						at: now,
+						tries: 1,
+					};
+					publishing.insert(whole, publishing_it);
+					(Vec::new(), moved)
+				}
+				(Ok(id), None) => (sync.have(&[*id], &reachable, None), Vec::new()),
+				_ => (Vec::new(), Vec::new()),
+			};
+			let taken = match (taken, publish) {
+				(Err(Unwanted::Known), Some(_)) => Ok(whole),
+				(taken, _) => taken,
+			};
+			let too_long = publisher.is_some() && !fits;
+			(taken, send, moved, publish, too_long)
 		};
 		for (to, message) in &send {
 			self.send(*to, message);
 		}
+		self.along(&shared, &reachable, (Vec::new(), moved), now);
 		let told = match &taken {
 			Ok(_) if named > 0 => format!(
 				"Transaction {} taken: spends {}, makes {}, {} on names, leaves {}",
@@ -3531,8 +3708,124 @@ impl Listener {
 			),
 			Err(unwanted) => format!("Transaction {} not taken: {}", id, unwanted),
 		};
-		self.main_log.log(&told);
+		// How it goes out: by a relay, or, too long for a way, told of by
+		// this node.
+		let how = match (&taken, by) {
+			(Ok(_), Some(relay)) => format!(", given to the relay {} to tell of", relay.1),
+			(Ok(_), None) if too_long => format!(
+				", told of by this node: {} bytes, longer than a way carries ({})",
+				display::commas(bytes_len as u64),
+				display::commas(PUBLISH_MOST as u64)
+			),
+			_ => String::new(),
+		};
+		self.main_log.log(&(told + &how));
 		taken
+	}
+
+	/// What is said along ways, `moved`, and what a relay is to do of
+	/// what came to it, `acts`: done, sent, and what comes of it for the
+	/// wallet and the node done as well ([`said`]).
+	fn along(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		(acts, moved): (Vec<Act>, Vec<Moved>),
+		now: u64,
+	) {
+		if acts.is_empty() && moved.is_empty() {
+			return;
+		}
+		let (send, events) = {
+			let mut guard = chained(shared);
+			let relays = guard.onion_relays();
+			let Chained {
+				online,
+				sync,
+				relay,
+				routed,
+				relay_key,
+				..
+			} = &mut *guard;
+			let through = Through {
+				sync,
+				relay,
+				online,
+				routed,
+				relay_key,
+				relays: &relays,
+			};
+			said(through, reachable, (Vec::new(), acts), moved, now)
+		};
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+		self.wallet_events(shared, reachable, events);
+	}
+
+	/// A transaction that came at the end of the way `way` through this
+	/// node, as `bytes`, to be told of as the node's own
+	/// ([`way::PUBLISH`]): pooled, if the pool takes it, and told of to
+	/// the peers; and what became of it said back down the way.
+	fn publish(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		(way, bytes): ((SocketAddr, u64), Vec<u8>),
+		now: u64,
+	) {
+		let Some(transaction) = body::decode(&bytes).and_then(|mut all| match all.len() {
+			1 => all.pop(),
+			_ => None,
+		}) else {
+			return;
+		};
+		let id = transaction.id();
+		// Held to the rules of the next block with the chain let go, as
+		// one that came from a peer is.
+		let tip = chained(shared).chain.tip();
+		let state = (tip.outputs(), tip.names());
+		let held = pool::holds(&transaction, state, tip.height() + 1);
+		let (taken, send) = {
+			let mut guard = chained(shared);
+			let Chained {
+				chain, sync, pool, ..
+			} = &mut *guard;
+			let seconds = now / 1000;
+			let taken = match (chain.best() == tip.best(), held) {
+				(true, Ok(())) => pool.take_checked(transaction, seconds),
+				(true, Err(refused)) => Err(Unwanted::Refused(refused)),
+				(false, _) => {
+					let state = (chain.outputs(), chain.names());
+					pool.take(transaction, state, chain.height() + 1, seconds)
+				}
+			};
+			let send = match &taken {
+				Ok(id) => sync.have(&[*id], reachable, None),
+				Err(_) => Vec::new(),
+			};
+			(taken, send)
+		};
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+		let short = display::hex(&id[..8]);
+		match &taken {
+			Ok(_) => self
+				.main_log
+				.log(&format!("Transaction {} taken along a way", short)),
+			Err(unwanted) => self
+				.log_debug(|| format!("Transaction {} not taken along a way: {}", short, unwanted)),
+		}
+		// Taken, or had already: the relay has it, and tells of it.
+		let took = matches!(taken, Ok(_) | Err(Unwanted::Known));
+		let said = [&[way::PUBLISHED][..], &id, &[u8::from(!took)]].concat();
+		self.along(
+			shared,
+			reachable,
+			(vec![Act::Say(way, said)], Vec::new()),
+			now,
+		);
 	}
 
 	/// The miner's table of the work, as the file `kept` has it: as
@@ -3693,13 +3986,14 @@ impl Listener {
 				anew = false;
 				continue;
 			}
-			// What the block pays: the key that the node was told, or
-			// the wallet's current one, or with neither, what nobody
-			// has the key of, which is the node's own id.
+			// What the block pays: a key of the wallet's made for this
+			// block alone, and its memo; or with no wallet, what nobody
+			// has the key of, which is the node's own id. (Or the key
+			// that a test holds the secret of.)
 			let to = match (&to, &self.wallet) {
-				(Some(to), _) => *to,
-				(None, Some(wallet)) => purse(wallet).address(),
-				(None, None) => *self.peers.id(),
+				(Some(to), _) => (*to, [0; MEMO]),
+				(None, Some(wallet)) => purse(wallet).mined_to(),
+				(None, None) => (*self.peers.id(), [0; MEMO]),
 			};
 			// The chain is held for as long as it takes to copy out
 			// its last block, with what the pool has for the next:
@@ -4103,6 +4397,7 @@ impl Listener {
 				// are peers now, which are all that can be told, and to the
 				// relays it is reached at, by ways.
 				let peers: Vec<SocketAddr> = reachable.iter().map(|(at, _)| *at).collect();
+				let (republished, given_up) = Self::republish(&mut guard, now);
 				let relays = guard.onion_relays();
 				let unresolved = guard.unresolved();
 				let (by_ways, direct) = match guard.online.as_ref().map(Online::id) {
@@ -4147,7 +4442,8 @@ impl Listener {
 					listed: &listed,
 					chance: &mut random,
 				};
-				let moved = routed.keep(&plan, &mut ctx, now);
+				let mut moved = routed.keep(&plan, &mut ctx, now);
+				moved.extend(republished);
 				let (outs, mut events) = match online.as_mut() {
 					Some(online) => online.tick(&nodes, now, &mut chance),
 					None => (Vec::new(), Vec::new()),
@@ -4163,6 +4459,9 @@ impl Listener {
 				let (wallets, more) = said(through, &reachable, (outs, acts), moved, now);
 				events.extend(more);
 				drop(guard);
+				for told in given_up {
+					self.tell(&told);
+				}
 				// The relays are to be peers, as the seeds are: what goes
 				// along a way goes from one peer to the next. And a relay
 				// known by a name is looked up, once.
@@ -4360,7 +4659,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 44);
+		assert_eq!(lines.len(), 43);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -4385,7 +4684,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[43], "-".repeat(100));
+		assert_eq!(lines[42], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -5076,7 +5375,7 @@ mod test {
 		assert!(lines[31].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:             '{}'", table.display());
-		assert!(lines[33].ends_with(&table), "{}", s);
+		assert!(lines[32].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -5084,35 +5383,35 @@ mod test {
 			"{}",
 			s
 		);
-		assert!(lines[34].ends_with("] sync_point:            144"), "{}", s);
+		assert!(lines[33].ends_with("] sync_point:            144"), "{}", s);
 		assert!(
-			lines[35].ends_with("] sync_behind:           1,008"),
+			lines[34].ends_with("] sync_behind:           1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[36].ends_with("] max_undo_blocks:       1,008"),
+			lines[35].ends_with("] max_undo_blocks:       1,008"),
 			"{}",
 			s
 		);
-		assert!(lines[37].ends_with("] max_block_leaves:      4"), "{}", s);
+		assert!(lines[36].ends_with("] max_block_leaves:      4"), "{}", s);
 		assert!(
-			lines[38].ends_with("] max_tx_size:           256 KiB"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[39].ends_with("] no_prompt:             false"),
+			lines[37].ends_with("] max_tx_size:           256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[40].ends_with("] no_wallet:             true"),
+			lines[38].ends_with("] no_prompt:             false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[39].ends_with("] no_wallet:             true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[43..46], all);
+		assert_eq!(lines[42..45], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -5132,7 +5431,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[46], "-".repeat(100));
+		assert_eq!(lines[45], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -6046,7 +6345,7 @@ mod test {
 		let told = miner
 			.console()
 			.unwrap()
-			.run(&format!("vote {}", path.display()));
+			.run(&format!("leaf-file 0 {}", path.display()));
 		assert!(
 			matches!(&told, console::Reply::Said(said) if said.contains("with 40 relays")),
 			"{:?}",
@@ -6256,7 +6555,8 @@ mod test {
 			addrs.push(node.2);
 			relays.push(node);
 		}
-		let (alice, _mining, _) = onion_node(&dir.join("alice"), &addrs, network, (true, false));
+		let (alice, _mining, alice_at) =
+			onion_node(&dir.join("alice"), &addrs, network, (true, false));
 		let (bob, _following, _) = onion_node(&dir.join("bob"), &addrs, network, (false, false));
 		let id_of = |server: &Server| {
 			chained(&server.chain().unwrap())
@@ -6328,6 +6628,32 @@ mod test {
 		let bobs = bob.console().unwrap().wallet.unwrap();
 		let paid = || purse(&bobs).balance().spendable == 3 * COIN;
 		assert!(wait_long(paid), "{:?}\n{}", purse(&bobs).balance(), logs());
+		// The transaction went out by a relay, which told of it as its own:
+		// nobody had it first from Alice's node.
+		let alices_log = log("alice");
+		let at = alices_log.find(&sent).unwrap() + sent.len();
+		let transaction = &alices_log[at..at + 16];
+		let given = format!("] Transaction {} taken: ", transaction);
+		let given = alices_log.lines().find(|line| line.contains(&given));
+		assert!(
+			given.is_some_and(|line| line.contains(", given to the relay ")),
+			"{}",
+			logs()
+		);
+		let along = format!("] Transaction {} taken along a way", transaction);
+		let relayed = ["relay0", "relay1", "relay2"];
+		assert!(
+			relayed.iter().any(|name| log(name).contains(&along)),
+			"{}",
+			logs()
+		);
+		let from_alice = format!("taken from {}", alice_at);
+		let names = ["bob", "relay0", "relay1", "relay2"];
+		assert!(
+			!names.iter().any(|name| log(name).contains(&from_alice)),
+			"{}",
+			logs()
+		);
 		// Ways passed through the relays, and none of the wallets' nodes
 		// is a relay of them.
 		let through: usize = relays
@@ -7100,18 +7426,18 @@ mod test {
 		let all: u64 = (1..=mined).map(chain::subsidy).sum();
 		let balance = purse(&wallet).balance();
 		assert_eq!((balance.spendable, balance.outputs), (all, mined as usize));
-		// Each block paid another key: and each output is where the
-		// wallet says, paid to that key.
+		// Each block paid another key, made for it alone: and each
+		// output is where the wallet says.
 		let owned: Vec<(u64, crate::wallet::Owned)> = (purse(&wallet).outputs())
 			.map(|(position, owned)| (position, *owned))
 			.collect();
 		for (at, (position, owned)) in owned.iter().enumerate() {
-			assert_eq!(
-				(*position, owned.key, owned.made),
-				(at as u64, at as u32, at as u32 + 1)
-			);
+			assert_eq!((*position, owned.made), (at as u64, at as u32 + 1));
 			assert!(chained(&shared).chain.outputs().record(*position).is_some());
 		}
+		let keys: std::collections::HashSet<u32> =
+			owned.iter().map(|(_, owned)| owned.key).collect();
+		assert_eq!(keys.len(), owned.len());
 		assert!(said("status").contains("Mining:  off\n"));
 		assert!(said("status").contains(&format!("in {} outputs\n", mined)));
 		// A payment, with something left for whoever mines it: which
@@ -7409,27 +7735,27 @@ mod test {
 		// Until neither is past its time, nothing is swept: though a
 		// block has an operation on names.
 		while chain.height() < 288 {
-			let (body, _) = filled(&chain.tip(), Vec::new(), to, 4);
+			let (body, _) = filled(&chain.tip(), Vec::new(), (to, [0; MEMO]), 4);
 			assert_eq!((body.len(), swept(&body)), (1, Vec::new()));
 			grow(&mut chain, body);
 		}
 		let named = spending(3, 4, vec![commit(3)]);
-		let (body, _) = filled(&chain.tip(), vec![named.clone()], to, 4);
+		let (body, _) = filled(&chain.tip(), vec![named.clone()], (to, [0; MEMO]), 4);
 		assert_eq!((body.len(), swept(&body)), (2, Vec::new()));
-		let (body, _) = filled(&chain.tip(), Vec::new(), to, 4);
+		let (body, _) = filled(&chain.tip(), Vec::new(), (to, [0; MEMO]), 4);
 		grow(&mut chain, body);
 		// The block of the height 290 may sweep the first. A block
 		// that is one leaf without it does not: it would be two.
 		assert_eq!(chain.height(), 289);
 		let next = chain.outputs().next();
-		let (body, pays) = filled(&chain.tip(), Vec::new(), to, 4);
+		let (body, pays) = filled(&chain.tip(), Vec::new(), (to, [0; MEMO]), 4);
 		assert_eq!((body.len(), swept(&body)), (1, Vec::new()));
 		assert_eq!(pays, (chain::subsidy(290), next));
 		// A block that has an operation on names is two leaves, and
 		// is the same two with the sweep: so it has it. What the
 		// miner is paid lies after the commitment that the block
 		// makes.
-		let (body, pays) = filled(&chain.tip(), vec![named.clone()], to, 4);
+		let (body, pays) = filled(&chain.tip(), vec![named.clone()], (to, [0; MEMO]), 4);
 		assert_eq!((body[0].clone(), swept(&body)), (named, vec![1]));
 		assert_eq!(pays, (chain::subsidy(290) + chain::subsidy(3), next + 1));
 		grow(&mut chain, body);
@@ -7442,21 +7768,26 @@ mod test {
 		// are last: and the one that is swept now is the second.
 		let (first, second) = (spending(4, 5, vec![commit(4)]), spending(5, 6, Vec::new()));
 		let pooled = vec![first.clone(), second.clone()];
-		let (body, _) = filled(&chain.tip(), pooled, to, 4);
+		let (body, _) = filled(&chain.tip(), pooled, (to, [0; MEMO]), 4);
 		assert_eq!(body[..2], [second.clone(), first]);
 		assert_eq!(swept(&body), [3]);
 		assert!(chain.build(body, time::now() / 1000, [0; 32]).is_ok());
 		// One that a transaction of the pool sweeps is not swept by
 		// the miner too.
 		let sweeper = spending(4, 5, vec![Op::Sweep { position: 3 }]);
-		let (body, _) = filled(&chain.tip(), vec![second, sweeper.clone()], to, 4);
+		let (body, _) = filled(
+			&chain.tip(),
+			vec![second, sweeper.clone()],
+			(to, [0; MEMO]),
+			4,
+		);
 		assert_eq!((body[1].clone(), swept(&body)), (sweeper, Vec::new()));
 		assert!(chain.build(body, time::now() / 1000, [0; 32]).is_ok());
 		// No more of the pool's than whoever proves says there is
 		// room for.
 		stamped.room.store(1, Ordering::Relaxed);
 		let pooled = vec![spending(5, 6, Vec::new()), spending(6, 7, Vec::new())];
-		let (body, _) = filled(&chain.tip(), pooled.clone(), to, 4);
+		let (body, _) = filled(&chain.tip(), pooled.clone(), (to, [0; MEMO]), 4);
 		assert_eq!((body.len(), &body[0]), (2, &pooled[0]));
 	}
 
@@ -7967,6 +8298,7 @@ mod test {
 			routed: crate::routed::Routed::new(0),
 			relay_key: None,
 			resolved: std::collections::HashMap::new(),
+			publishing: std::collections::HashMap::new(),
 		}));
 		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);

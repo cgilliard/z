@@ -102,6 +102,13 @@ pub enum Event {
 	/// Another node has announced this wallet at a node, since this
 	/// one did: two copies of one wallet are running.
 	Twin(SocketAddr),
+	/// (Of the node, not the wallet: given along ways.) A transaction
+	/// that came at the end of a way through this node, to be pooled and
+	/// told of as its own, and answered down the way ([`crate::way::PUBLISH`]).
+	Publish((SocketAddr, u64), Vec<u8>),
+	/// What became of a transaction of the wallet's that it gave to a
+	/// relay to be told of: its id, and whether the relay took it.
+	Published(Digest, bool),
 }
 
 /// A slate that came, and how its answer goes back.
@@ -664,6 +671,7 @@ mod test {
 			amount,
 			fee: 1,
 			to: None,
+			memo: [0; crate::payment::MEMO],
 		}
 	}
 
@@ -789,7 +797,7 @@ mod test {
 							}
 							// (No ways here: every wallet is at an
 							// address.)
-							Act::Say(..) => unreachable!("no ways here"),
+							Act::Say(..) | Act::Publish(..) => unreachable!("no ways here"),
 						}
 					}
 				}

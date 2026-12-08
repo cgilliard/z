@@ -25,7 +25,7 @@ use crate::consensus;
 use crate::display;
 use crate::hash::Digest;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
-use crate::payment::Transaction;
+use crate::payment::{MEMO, Transaction};
 use crate::peers::Peers;
 use crate::pool;
 use crate::server::{Purse, Shared, Submit, chained, purse};
@@ -51,13 +51,15 @@ Commands:
                     not read, but what is built over it may
   leaf INDEX VALUE  Make the node's blocks with leaf INDEX (0 to 15) set to VALUE (64 digits),
                     or to nothing with 'none'
-  consensus         The consensus file in force, which the miners vote for in their blocks'
-                    leaves: and the votes of the last blocks
-  vote FILE         Have the node's blocks vote for the consensus file FILE, which it then holds
-                    and gives to its peers: or for none, with 'none'
+  leaf-file INDEX FILE
+                    Make the node's blocks with leaf INDEX set to the hash of the file FILE. Leaf
+                    0 is the vote for the consensus file: FILE is to be one there, and the node
+                    holds it and gives it to its peers
+  consensus         The consensus file in force, which the miners vote for with leaf 0 of their
+                    blocks' leaves: and the votes of the last blocks
   address           The wallet's address: what a wallet that pays it online is given
-  key               The hash of the wallet's current key: what a block is mined to with
-                    --mine-to, and a name given with 'name-give'
+  key               A key of the wallet's for a name to be given to: its hash and its memo, for
+                    'name-give' at the wallet that has the name. Another each time
   balance           What the wallet has to spend, and what it has sent that is in no block yet
   outputs           Each output of the wallet's: where it lies, its amount, and what became of it
   txs [ROW|pending|all]
@@ -91,15 +93,17 @@ Commands:
   names             The names that the wallet has, and those that it has committed to
   name-commit NAME [VALUE [FEE]]
                     Begin to take a name: commit to it, which says nothing of what name it is.
-                    VALUE is what the name is to stand for: 64 digits, or - for a key of this
-                    wallet's, so that the name is paid by (which it is, if nothing is said)
+                    VALUE is what the name is to stand for: 64 digits, or - for the wallet's
+                    address (which it is, if nothing is said)
   name-reveal NAME [FEE]
                     Take a name that the wallet committed to, once a block has the commitment
   name-update NAME [VALUE [FEE]]
-                    Have a name of the wallet's stand for VALUE, under another key of its own
+                    Have a name of the wallet's stand for VALUE (the wallet's address, if
+                    nothing is said), under another key of its own
   name-give NAME TO [FEE]
-                    Give a name of the wallet's to TO, the hash of a key: another wallet's
-                    'key'. The name then stands for that key too
+                    Give a name of the wallet's to TO, a key and its memo: what another
+                    wallet's 'key' gives. It stands for what it stood for, till its new owner
+                    says otherwise
   sweep POSITION [FEE]
                     Take out a commitment to a name that was not revealed in its time
   scan              Find the wallet's outputs and names again, by reading all that the chain has
@@ -234,6 +238,18 @@ pub fn hash_of(text: &str) -> Option<Digest> {
 	bytes?.try_into().ok()
 }
 
+/// The key that `text` is, as 'key' gives it: its hash and its memo, as
+/// 104 digits of base sixteen.
+fn key_given(text: &str) -> Option<(Digest, [u8; MEMO])> {
+	if text.len() != 2 * (32 + MEMO) || !text.is_ascii() {
+		return None;
+	}
+	let (key, memo) = text.split_at(64);
+	let byte = |at: usize| u8::from_str_radix(&memo[2 * at..2 * at + 2], 16).ok();
+	let memo: Option<Vec<u8>> = (0..MEMO).map(byte).collect();
+	Some((hash_of(key)?, memo?.try_into().ok()?))
+}
+
 /// The first eight bytes of a hash, as it is told of: enough to know
 /// one by.
 pub(crate) fn short(hash: &Digest) -> String {
@@ -311,9 +327,8 @@ impl Console {
 			("leaves", []) => Ok(self.leaves()),
 			("leaves", [height]) => self.leaves_of(height),
 			("leaf", [index, value]) => self.leaf(index, value),
+			("leaf-file", [index, file]) => self.leaf_file(index, file),
 			("consensus", []) => Ok(self.consensus()),
-			("vote", ["none"]) => Ok(self.vote_none()),
-			("vote", [file]) => self.vote(file),
 			("address", []) => self.address(),
 			("key", []) => self.key(),
 			("balance", []) => self.balance(),
@@ -516,7 +531,8 @@ impl Console {
 	/// something is paid to it.
 	fn key(&self) -> Result<String, String> {
 		let mut wallet = purse(self.wallet()?);
-		Ok(format!("{}\n", display::hex(&wallet.address())))
+		let (key, memo) = wallet.owner_key().map_err(unable)?;
+		Ok(format!("{}{}\n", display::hex(&key), display::hex(&memo)))
 	}
 
 	fn balance(&self) -> Result<String, String> {
@@ -862,7 +878,12 @@ impl Console {
 	fn replaced(&self, wallet: &mut Wallet, transaction: Transaction) -> Result<String, String> {
 		let submit = self.submit()?;
 		let id = transaction.id();
-		let line = format!("  transaction {}\n", transaction_line(&transaction));
+		let mut line = format!("  transaction {}\n", transaction_line(&transaction));
+		// What it spends can be signed for no more: it is the last that
+		// takes the place of what was sent.
+		if wallet.last_signed(&transaction) {
+			line += "  the last that can take its place: what it spends is signed for no more\n";
+		}
 		if let Err(unwanted) = submit(transaction) {
 			wallet.unreplace(&id);
 			return Err(format!("the pool did not take it: {}", unwanted));
@@ -909,6 +930,9 @@ impl Console {
 				(Some(record), _) => match wallet.key_of(&record.owner) {
 					Some(key) => {
 						let paid = match wallet.key_of(&record.value) {
+							_ if record.value == wallet.online_id() => {
+								String::from(", this wallet's address")
+							}
 							Some(key) => format!(", this wallet's key {}", key),
 							None => String::new(),
 						};
@@ -1007,7 +1031,7 @@ impl Console {
 	fn name_put(
 		&self,
 		name: &str,
-		owner: Option<Digest>,
+		owner: Option<(Digest, [u8; MEMO])>,
 		value: Option<Digest>,
 		fee: Option<&str>,
 	) -> Result<String, String> {
@@ -1061,8 +1085,8 @@ impl Console {
 	}
 
 	fn name_give(&self, name: &str, to: &str, fee: Option<&str>) -> Result<String, String> {
-		let none = format!("'{}' is no key's hash: sixty-four digits", to);
-		let to = hash_of(to).ok_or(none)?;
+		let none = format!("'{}' is no key: 104 digits, as 'key' gives them", to);
+		let to = key_given(to).ok_or(none)?;
 		self.name_put(name, Some(to), None, fee)
 	}
 
@@ -1327,8 +1351,7 @@ impl Console {
 	}
 
 	fn leaf(&self, index: &str, value: &str) -> Result<String, String> {
-		let index = index.parse::<usize>().ok().filter(|index| *index < LEAVES);
-		let index = index.ok_or_else(|| format!("a leaf is 0 to {}", LEAVES - 1))?;
+		let index = leaf_index(index)?;
 		let value = match value {
 			"none" => [0; 32],
 			value => hash_of(value)
@@ -1431,26 +1454,51 @@ impl Console {
 		)
 	}
 
-	fn vote(&self, path: &str) -> Result<String, String> {
+	/// Sets leaf `index` to the hash of the file at `path`. Leaf
+	/// [`consensus::VOTE`] is a vote: the file is to be a consensus
+	/// file, which the node then holds and gives to its peers. (Any
+	/// other is the file's hash, and no more: the node holds nothing
+	/// of it.)
+	fn leaf_file(&self, index: &str, path: &str) -> Result<String, String> {
+		let index = leaf_index(index)?;
 		let bytes =
 			std::fs::read(path).map_err(|err| format!("'{}' cannot be read: {}", path, err))?;
 		let mut guard = chained(&self.chain);
-		let held = guard.consensus.hold(bytes);
-		let (hash, file) =
-			held.map_err(|invalid| format!("'{}' is no consensus file: {}", path, invalid))?;
-		guard.aux.set(consensus::VOTE, hash);
+		let (hash, vote) = match index == consensus::VOTE {
+			true => {
+				let held = guard.consensus.hold(bytes).map_err(|invalid| {
+					format!(
+						"'{}' is no consensus file, which leaf {} is a vote for: {}",
+						path,
+						consensus::VOTE,
+						invalid
+					)
+				})?;
+				let (hash, file) = held;
+				let relays = counted(file.relays.len(), "relay", "relays");
+				let said = format!(
+					"\nA vote for it as the consensus file ({} mode, with {}): the node holds it and gives it to its peers.",
+					file.mode, relays
+				);
+				(hash, said)
+			}
+			false => (consensus::file_hash(&bytes), String::new()),
+		};
+		guard.aux.set(index, hash);
 		Ok(format!(
-			"The node's blocks vote for {} now: {} mode, with {}\n",
+			"The node's blocks are made with leaf {} set to the hash of '{}': {}.{}\n",
+			index,
+			path,
 			display::hex(&hash),
-			file.mode,
-			counted(file.relays.len(), "relay", "relays")
+			vote
 		))
 	}
+}
 
-	fn vote_none(&self) -> String {
-		chained(&self.chain).aux.set(consensus::VOTE, [0; 32]);
-		String::from("The node's blocks vote for no consensus file now\n")
-	}
+/// The leaf that `index` says, if it says one.
+fn leaf_index(index: &str) -> Result<usize, String> {
+	let index = index.parse::<usize>().ok().filter(|index| *index < LEAVES);
+	index.ok_or_else(|| format!("a leaf is 0 to {}", LEAVES - 1))
 }
 
 /// Each leaf of `leaves` that is not zero, a line each, with its place.
@@ -1674,7 +1722,7 @@ fn is_of(line: &str, command: &str) -> bool {
 
 /// The commands that take a file: for which tab finishes the names
 /// of files.
-const OF_FILES: [&str; 4] = ["send", "receive", "finalize", "vote"];
+const OF_FILES: [&str; 4] = ["send", "receive", "finalize", "leaf-file"];
 
 /// What a word begun at the prompt could be, for tab
 /// ([`crate::terminal`]): of `before`, the line up to the cursor, where
@@ -1818,7 +1866,8 @@ mod test {
 	use crate::chain::{COIN, Chain, Network, Proofs, subsidy};
 	use crate::consensus;
 	use crate::console::{
-		Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, prompt, shown_phrase,
+		Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, key_given, prompt,
+		shown_phrase,
 	};
 	use crate::display;
 	use crate::message::Message;
@@ -1881,6 +1930,7 @@ mod test {
 			routed: crate::routed::Routed::new(0),
 			relay_key: None,
 			resolved: std::collections::HashMap::new(),
+			publishing: std::collections::HashMap::new(),
 		};
 		Console {
 			chain: Arc::new(Mutex::new(chained)),
@@ -1984,7 +2034,7 @@ mod test {
 			"name",
 			"mine maybe",
 			"leaf 1",
-			"vote",
+			"leaf-file 1",
 			"quit now",
 		] {
 			let command = line.split(' ').next().unwrap();
@@ -2012,12 +2062,13 @@ mod test {
 	}
 
 	#[test]
-	fn console_vote() {
-		// The node's blocks vote for a consensus file, which it then
-		// holds: and what is in force, and the votes, are told of.
+	fn console_leaf_file() {
+		// The node's blocks vote for a consensus file, with leaf 0 set
+		// to its hash, which it then holds: and what is in force, and
+		// the votes, are told of.
 		let key = Secret::new(&[5; 32], PLAIN);
 		let console = console(&key);
-		let dir = crate::testing::scratch("console_vote");
+		let dir = crate::testing::scratch("console_leaf_file");
 		let _ = std::fs::remove_dir_all(&dir);
 		std::fs::create_dir_all(&dir).unwrap();
 		let relay = |at: u8| format!("relay {} 10.0.0.{}:3737\n", display::hex(&[at; 32]), at);
@@ -2025,9 +2076,10 @@ mod test {
 		let path = dir.join("consensus.txt");
 		std::fs::write(&path, &text).unwrap();
 		let hash = consensus::file_hash(text.as_bytes());
-		let told = said(&console, &format!("vote {}", path.display()));
+		let told = said(&console, &format!("leaf-file 0 {}", path.display()));
 		let voted = format!(
-			"The node's blocks vote for {} now: onion mode, with 3 relays\n",
+			"The node's blocks are made with leaf 0 set to the hash of '{}': {}.\nA vote for it as the consensus file (onion mode, with 3 relays): the node holds it and gives it to its peers.\n",
+			path.display(),
 			display::hex(&hash)
 		);
 		assert_eq!(told, voted);
@@ -2059,24 +2111,38 @@ mod test {
 			String::from("Held:      1 file\n"),
 		];
 		assert_eq!(said(&console, "consensus"), status.concat());
-		// What is no file is not voted for, nor what is not there.
+		// What is no consensus file is not voted for, nor what is not
+		// there, nor a leaf that there is not.
 		let wrong = dir.join("wrong.txt");
 		std::fs::write(&wrong, "relay x y\n").unwrap();
-		let told = said(&console, &format!("vote {}", wrong.display()));
-		let no_file =
-			"is no consensus file: the first directive is to be 'mode init' or 'mode onion'\n";
+		let told = said(&console, &format!("leaf-file 0 {}", wrong.display()));
+		let no_file = "is no consensus file, which leaf 0 is a vote for: the first directive is to be 'mode init' or 'mode onion'\n";
 		assert!(told.ends_with(no_file), "{}", told);
 		let missing = dir.join("missing.txt");
-		let told = said(&console, &format!("vote {}", missing.display()));
+		let told = said(&console, &format!("leaf-file 0 {}", missing.display()));
 		assert!(
 			told.starts_with(&format!("'{}' cannot be read: ", missing.display())),
 			"{}",
 			told
 		);
+		let told = said(&console, &format!("leaf-file 16 {}", path.display()));
+		assert_eq!(told, "a leaf is 0 to 15\n");
 		assert_eq!(chained(&console.chain).aux.own()[consensus::VOTE], hash);
-		// And none.
-		let none = "The node's blocks vote for no consensus file now\n";
-		assert_eq!(said(&console, "vote none"), none);
+		// Any other leaf is any file's hash: and the node holds nothing
+		// more for it.
+		let told = said(&console, &format!("leaf-file 3 {}", wrong.display()));
+		let wrong_hash = consensus::file_hash(b"relay x y\n");
+		let set = format!(
+			"The node's blocks are made with leaf 3 set to the hash of '{}': {}.\n",
+			wrong.display(),
+			display::hex(&wrong_hash)
+		);
+		assert_eq!(told, set);
+		let own = *chained(&console.chain).aux.own();
+		assert_eq!((own[3], own[consensus::VOTE]), (wrong_hash, hash));
+		assert!(said(&console, "consensus").ends_with("Held:      1 file\n"));
+		// And no vote.
+		said(&console, "leaf 0 none");
 		assert_eq!(chained(&console.chain).aux.own()[consensus::VOTE], [0; 32]);
 		let _ = std::fs::remove_dir_all(&dir);
 	}
@@ -2608,13 +2674,12 @@ mod test {
 		// What it is paid to: the hash of its current key, which is
 		// another once something is paid to it.
 		let first = purse(&wallet).address();
-		assert_eq!(said(&console, "key"), format!("{}\n", display::hex(&first)));
 		for _ in 0..3 {
 			let to = purse(&wallet).address();
 			grow_to(&console, &to, Vec::new());
 			follow(&console, &wallet);
 		}
-		assert_ne!(said(&console, "key"), format!("{}\n", display::hex(&first)));
+		assert_ne!(purse(&wallet).address(), first);
 		assert_eq!(
 			said(&console, "balance"),
 			"spendable   4,500  (in 3 outputs)\n"
@@ -2651,7 +2716,8 @@ mod test {
 		assert_eq!(said(&console, "pool"), line);
 		// The block that has it: with what it leaves paid to the
 		// wallet, which mines. What it spent is spent, and what it
-		// paid back is the wallet's.
+		// paid back is the wallet's: to a key of its own, which the
+		// block's pay is not.
 		let current = purse(&wallet).address();
 		grow_to(&console, &current, vec![payment]);
 		{
@@ -2670,7 +2736,7 @@ mod test {
 			told
 		);
 		assert!(
-			told.contains("position 5: 1,500.25, made in block 4, key 3: unspent\n"),
+			told.contains("position 5: 1,500.25, made in block 4, key 4: unspent\n"),
 			"{}",
 			told
 		);
@@ -2925,7 +2991,9 @@ mod test {
 			let to = purse(paid).address();
 			mine(&first, &to, &both);
 		}
-		let pays = purse(&wallet).address();
+		// (What is mined after pays nobody: so that nothing is paid to a
+		// key that the wallet gives out.)
+		let pays = [8; 32];
 		let no_wallet = "this node has no wallet: it was started with --no-wallet\n";
 		assert_eq!(said(&console(&key), "names"), no_wallet);
 		assert_eq!(said(&console(&key), "name-commit alice"), no_wallet);
@@ -3018,9 +3086,9 @@ mod test {
 			.record(&Name::new("alice").unwrap());
 		let record = record.unwrap();
 		assert_eq!(purse(&wallet).key_of(&record.owner), Some(1));
-		assert_eq!(purse(&wallet).key_of(&record.value), Some(2));
+		assert_eq!(record.value, purse(&wallet).online_id());
 		let listed = format!(
-			"alice: this wallet's, under its key 1: stands for {}, this wallet's key 2\n",
+			"alice: this wallet's, under its key 1: stands for {}, this wallet's address\n",
 			display::hex(&record.value[..8])
 		);
 		assert_eq!(said(&first, "names"), listed);
@@ -3040,27 +3108,8 @@ mod test {
 			"no commitment to a name is at that position\n"
 		);
 
-		// Paid to what it stands for, from the other node's wallet: to
-		// that key.
-		let others = other.wallet.clone().unwrap();
-		let payment = purse(&others).pay(
-			&record.value,
-			5 * COIN,
-			Fee::PerUnit(pool::MIN_FEE_PER_UNIT),
-		);
-		let payment = payment.unwrap();
-		assert!(other.submit.clone().unwrap()(payment).is_ok());
-		mine(&first, &pays, &both);
-		let paid = |owned: (u64, &crate::wallet::Owned)| (owned.1.key, owned.1.amount);
-		assert!(
-			purse(&wallet)
-				.outputs()
-				.map(paid)
-				.any(|paid| paid == (2, 5 * COIN))
-		);
-
-		// Under another key, with another value: one of the
-		// wallet's own, or one that is said.
+		// Under another key, standing for the wallet's address still,
+		// or for what is said.
 		let told = said(&first, "name-update alice");
 		let lines: Vec<&str> = told.lines().collect();
 		assert!(
@@ -3070,16 +3119,15 @@ mod test {
 		);
 		assert!(lines[0].contains(", under this wallet's key "), "{}", told);
 		assert!(
-			lines[1].ends_with(", makes 1, on names: update, leaves 0.000015"),
+			lines[1].ends_with(", makes 1, on names: update, leaves 0.0000125"),
 			"{}",
 			told
 		);
 		mine(&first, &pays, &both);
 		let alice = Name::new("alice").unwrap();
 		let updated = chained(&first.chain).chain.names().record(&alice).unwrap();
-		assert!(updated.owner != record.owner && updated.value != record.value);
+		assert!(updated.owner != record.owner && updated.value == record.value);
 		assert!(purse(&wallet).key_of(&updated.owner).is_some());
-		assert!(purse(&wallet).key_of(&updated.value).is_some());
 		let seven = display::hex(&[7; 32]);
 		let told = said(&first, &format!("name-update alice {} 0.25", seven));
 		assert!(told.starts_with("The name 'alice' is to stand for 0707070707070707, under"));
@@ -3088,22 +3136,27 @@ mod test {
 		let told = said(&first, "name alice");
 		assert!(told.contains(&format!("  value {}\n", seven)), "{}", told);
 
-		// Given to the other node's wallet: by what that wallet
-		// says it is paid to.
-		let to = purse(&other_wallet).address();
-		assert_eq!(said(&other, "key"), format!("{}\n", display::hex(&to)));
+		// Given to the other node's wallet: to a key that it gives out
+		// for that, another each time.
+		let token = said(&other, "key");
+		let (to, memo) = key_given(token.trim()).unwrap();
+		assert_eq!(purse(&other_wallet).key_of(&to).map(|_| ()), Some(()));
 		let told = said(&first, "name-give alice x");
-		assert_eq!(told, "'x' is no key's hash: sixty-four digits\n");
-		let told = said(&first, &format!("name-give bob {}", display::hex(&to)));
-		assert_eq!(told, "the name 'bob' is not registered\n");
+		assert_eq!(told, "'x' is no key: 104 digits, as 'key' gives them\n");
 		let told = said(&first, &format!("name-give alice {}", display::hex(&to)));
+		assert!(told.ends_with(" is no key: 104 digits, as 'key' gives them\n"));
+		let told = said(&first, &format!("name-give bob {}", token.trim()));
+		assert_eq!(told, "the name 'bob' is not registered\n");
+		let told = said(&first, &format!("name-give alice {}", token.trim()));
 		let given = format!(
 			"The name 'alice' is given to the key {}, and is to stand for {}\n",
 			display::hex(&to[..8]),
-			display::hex(&to[..8])
+			&seven[..16]
 		);
 		assert!(told.starts_with(&given), "{}", told);
 		mine(&first, &pays, &both);
+		let given = chained(&first.chain).chain.names().record(&alice).unwrap();
+		assert_eq!(given.memo[..memo.len()], memo);
 		let listed = format!(
 			"alice: another's: its owner is {}\n",
 			display::hex(&to[..8])
@@ -3111,13 +3164,12 @@ mod test {
 		assert_eq!(said(&first, "names"), listed);
 		let key = purse(&other_wallet).key_of(&to).unwrap();
 		let listed = format!(
-			"alice: this wallet's, under its key {}: stands for {}, this wallet's key {}\n",
+			"alice: this wallet's, under its key {}: stands for {}\n",
 			key,
-			display::hex(&to[..8]),
-			key
+			&seven[..16]
 		);
 		assert_eq!(said(&other, "names"), listed);
-		// That key is what the other wallet is paid to no longer.
+		// That key is given out no more.
 		assert_ne!(said(&other, "key"), format!("{}\n", display::hex(&to)));
 		let told = said(&first, "name-update alice");
 		let not_ours = format!(

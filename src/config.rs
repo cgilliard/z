@@ -201,7 +201,6 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-unconfirmed-peers"
 		| "--sync-point"
 		| "--sync-behind" => "a whole number, 1,048,576 at the most",
-		"--mine-to" => "the hash of a key, as 64 digits of base sixteen",
 		"--max-tx-size" => "a whole number of bytes from 1 to 75,497,472",
 		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
 			"a whole number of milliseconds"
@@ -294,9 +293,11 @@ pub struct NodeConfig {
 	pub data_path: Option<PathBuf>,
 	/// Whether the node runs without mining.
 	pub no_mine: bool,
-	/// What the blocks that the node mines pay: the hash of a key.
-	/// With none, they pay what nobody has the key of, which is for
-	/// trying the node out and for nothing else.
+	/// What the blocks that the node mines pay, in a test: the hash of
+	/// a key whose secret the test holds. A node mines to its wallet, a
+	/// key for each block ([`crate::wallet::Wallet::mined_to`]), or with
+	/// none, to what nobody has the key of.
+	#[cfg(test)]
 	pub mine_to: Option<[u8; 32]>,
 	/// The file that the miner's table of the work is kept in: with
 	/// none, it is `pow.table` in the directory of the data.
@@ -350,7 +351,7 @@ pub struct NodeConfig {
 	/// terminal: it has none anyway where it is not.
 	pub no_prompt: bool,
 	/// Whether the node has no wallet: it makes no key, keeps no seed,
-	/// and what it mines pays what `mine_to` says, or nobody.
+	/// and what it mines pays nobody.
 	pub no_wallet: bool,
 	/// Whether each datagram that is received or sent is logged, with the
 	/// thread that takes it, in the main log and on the standard error.
@@ -387,6 +388,7 @@ impl Default for NodeConfig {
 			max_peers_per_network: DEFAULT_MAX_PEERS_PER_NETWORK,
 			data_path: None,
 			no_mine: false,
+			#[cfg(test)]
 			mine_to: None,
 			pow_table: None,
 			no_proofs: false,
@@ -481,19 +483,6 @@ fn node_addr(
 	}
 }
 
-/// The hash that follows the flag `name`: 32 bytes, as 64 digits of
-/// base sixteen.
-fn hash(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<[u8; 32], Usage> {
-	let v = value(args, name)?;
-	let digits = v.to_str().filter(|s| s.len() == 64 && s.is_ascii());
-	let byte = |at: usize| digits.and_then(|s| u8::from_str_radix(&s[2 * at..2 * at + 2], 16).ok());
-	let bytes: Option<Vec<u8>> = (0..32).map(byte).collect();
-	match bytes.map(<[u8; 32]>::try_from) {
-		Some(Ok(hash)) => Ok(hash),
-		_ => Err(invalid(name, &v)),
-	}
-}
-
 /// The count that follows the flag `name`: a whole number, `least` at
 /// the least and `most` at the most.
 fn count(
@@ -510,6 +499,15 @@ fn count(
 }
 
 impl NodeConfig {
+	/// What the blocks that the node mines pay, if it is told: only a
+	/// test tells it ([`NodeConfig::mine_to`]).
+	pub fn mine_to(&self) -> Option<[u8; 32]> {
+		#[cfg(test)]
+		return self.mine_to;
+		#[cfg(not(test))]
+		None
+	}
+
 	/// The configuration given on the command line of this process.
 	pub fn from_env() -> Result<Self, Usage> {
 		Self::parse(std::env::args_os().skip(1))
@@ -654,7 +652,6 @@ impl NodeConfig {
 				Some("--data-path") => config.data_path = Some(path(a, "--data-path")?),
 				Some("--verbose-request-log") => config.verbose_request_log = true,
 				Some("--no-mine") => config.no_mine = true,
-				Some("--mine-to") => config.mine_to = Some(hash(a, "--mine-to")?),
 				Some("--pow-table") => config.pow_table = Some(path(a, "--pow-table")?),
 				Some("--no-proofs") => config.no_proofs = true,
 				Some("--no-prompt") => config.no_prompt = true,
@@ -901,7 +898,6 @@ Debugging options:
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
-  --mine-to <hex>                 Hash of the key that mined blocks pay [default: the wallet's]
   --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]
   --no-proofs                     Take blocks without their proofs, and mine without proving
   --sync-point <n>                Blocks under the best header to sync at; 0: never [default: {point}]
@@ -1573,61 +1569,60 @@ mod test {
 		assert_eq!(lines[39], "General node configuration options:");
 		assert!(lines[40].starts_with("  --data-path <dir> "));
 		assert!(lines[41].starts_with("  --no-mine "));
-		assert!(lines[42].starts_with("  --mine-to <hex> "));
 		assert_eq!(
-			lines[43],
+			lines[42],
 			"  --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]"
 		);
 		assert_eq!(
-			lines[44],
+			lines[43],
 			"  --no-proofs                     Take blocks without their proofs, and mine without proving"
 		);
 		assert_eq!(
-			lines[45],
+			lines[44],
 			"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
 		);
 		assert_eq!(
-			lines[46],
+			lines[45],
 			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 1,008]"
 		);
 		assert_eq!(
-			lines[47],
+			lines[46],
 			"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
 		);
 		assert_eq!(
-			lines[48],
+			lines[47],
 			"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
 		);
 		assert_eq!(
-			lines[49],
+			lines[48],
 			"  --max-tx-size <bytes>           Largest transaction taken from a peer [default: 256 KiB]"
 		);
 		assert_eq!(
-			lines[50],
+			lines[49],
 			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
 		);
 		assert_eq!(
-			lines[51],
+			lines[50],
 			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
 		);
 		assert_eq!(
-			lines[52],
+			lines[51],
 			"  --restore                       Make the wallet again from its 12 words, asked for at the terminal"
 		);
 		assert_eq!(
-			lines[53],
+			lines[52],
 			"  --password-file <file>          The wallet's password: the first line of this file"
 		);
 		assert_eq!(
-			lines[54],
+			lines[53],
 			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
 		);
 		assert_eq!(
-			lines[55],
+			lines[54],
 			"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
 		);
-		assert!(lines[56].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 58);
+		assert!(lines[55].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 57);
 		assert_eq!(
 			lines[27],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1659,7 +1654,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 44);
+		assert_eq!(flags.len(), 43);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -2016,49 +2011,21 @@ mod test {
 
 	#[test]
 	fn config_chain() {
-		// What the node mines to. The network that it is of is no
-		// setting: it is the network's (`crate::genesis`), and there
-		// is no option for it.
+		// What the node mines to is its wallet's, and no option: nor is
+		// the network that it is of, which is the network's
+		// (`crate::genesis`).
 		let c = parse(&[]).unwrap();
 		// Blocks have proofs, unless the node is told that they do not.
 		assert!(!c.no_proofs);
 		assert!(parse(&["--no-proofs"]).unwrap().no_proofs);
-		assert_eq!(c.mine_to, None);
-		let key = "00ff".repeat(16);
-		let c = parse(&["--mine-to", &key]).unwrap();
-		let mut hash = [0u8; 32];
-		hash.iter_mut()
-			.skip(1)
-			.step_by(2)
-			.for_each(|byte| *byte = 0xff);
-		assert_eq!(c.mine_to, Some(hash));
-		for gone in ["--began", "--work-zeros"] {
+		assert_eq!(c.mine_to(), None);
+		for gone in ["--began", "--work-zeros", "--mine-to"] {
 			assert!(
 				matches!(parse(&[gone, "6"]), Err(Usage::UnknownArg(_))),
 				"{}",
 				gone
 			);
 		}
-		// A key's hash is 64 digits of base sixteen, and nothing else.
-		for value in [
-			"",
-			"00ff",
-			&"0".repeat(63),
-			&"0".repeat(65),
-			&"g".repeat(64),
-			&"é".repeat(32),
-		] {
-			let told = parse(&["--mine-to", value]).unwrap_err().to_string();
-			let expected = format!(
-				"invalid value '{}' for --mine-to: it takes the hash of a key, as 64 digits of base sixteen",
-				value
-			);
-			assert_eq!(told, expected);
-		}
-		assert!(matches!(
-			parse(&["--mine-to"]),
-			Err(Usage::MissingValue("--mine-to"))
-		));
 	}
 
 	#[test]
