@@ -1699,13 +1699,16 @@ impl Wallet {
 			.map(|(key, leaf)| (*key, self.secret(*key).sign(*leaf, &id)))
 			.collect();
 		for operation in &mut operations {
-			if let Op::Update {
+			let Op::Update {
 				record,
 				key,
 				signature,
-			} = operation && signature.chains.is_empty()
-				&& let Some(signer) = self.by_hash.get(&key.hash()).copied()
-			{
+			} = operation
+			else {
+				continue;
+			};
+			let signer = self.by_hash.get(&key.hash()).copied();
+			if let Some(signer) = signer.filter(|_| signature.chains.is_empty()) {
 				*signature = self.secret(signer).sign(signature.leaf, &record.to_sign());
 			}
 		}
@@ -3408,12 +3411,15 @@ mod test {
 		let entropy = phrase::entropy(&words).unwrap();
 		assert!(wallet.locked());
 		assert_eq!(wallet.seed, phrase::seed(&entropy));
-		let bytes = fs::read(&path).unwrap();
-		for secret in [&entropy[..], &wallet.seed[..]] {
-			assert!(!bytes.windows(secret.len()).any(|window| window == secret));
-		}
+		// (The store is read with the wallet let go: where the system
+		// holds a lock on a file to all, as Windows does, it is not read
+		// while the wallet has it.)
 		let (seed, keys) = (wallet.seed, wallet.keys.clone());
 		drop(wallet);
+		let bytes = fs::read(&path).unwrap();
+		for secret in [&entropy[..], &seed[..]] {
+			assert!(!bytes.windows(secret.len()).any(|window| window == secret));
+		}
 		// Opened again: with the password, and not with another or none.
 		let wrong = Wallet::open_with(&path, &mut |_| Ok(String::from("wrong")));
 		assert_eq!(

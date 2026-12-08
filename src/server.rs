@@ -6308,26 +6308,26 @@ mod test {
 		let told = said(&alice, &format!("pay 3 {} 1", display::hex(&bob_id)));
 		assert!(told.starts_with("Payment "), "{}", told);
 		let payment = &told["Payment ".len()..][..8];
+		// (What each node told of, if this does not come to pass: to see
+		// where it stopped.)
 		let log =
 			|name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap_or_default();
+		let logs = || {
+			let names = ["alice", "bob", "relay0", "relay1", "relay2"];
+			let told = |name: &&str| format!("--- {}\n{}", name, log(name));
+			names.iter().map(told).collect::<Vec<_>>().join("\n")
+		};
 		let received = format!("] Payment {} received: 3 to this wallet", payment);
-		assert!(
-			wait_long(|| log("bob").contains(&received)),
-			"{}",
-			log("bob")
+		assert!(wait_long(|| log("bob").contains(&received)), "{}", logs());
+		let to = display::hex(&bob_id[..8]);
+		let sent = format!(
+			"] Payment {} answered by wallet {}: signed and sent, transaction ",
+			payment, to
 		);
-		let answered = format!("] Payment {} answered by wallet ", payment);
-		assert!(
-			wait_long(|| log("alice").contains(&answered)),
-			"{}",
-			log("alice")
-		);
+		assert!(wait_long(|| log("alice").contains(&sent)), "{}", logs());
 		let bobs = bob.console().unwrap().wallet.unwrap();
-		assert!(
-			wait_long(|| purse(&bobs).balance().spendable == 3 * COIN),
-			"{:?}",
-			purse(&bobs).balance()
-		);
+		let paid = || purse(&bobs).balance().spendable == 3 * COIN;
+		assert!(wait_long(paid), "{:?}\n{}", purse(&bobs).balance(), logs());
 		// Ways passed through the relays, and none of the wallets' nodes
 		// is a relay of them.
 		let through: usize = relays

@@ -569,11 +569,9 @@ impl Routed {
 			others.retain(|relay| !self.suspect.contains_key(&relay.1));
 		}
 		let draw = |at: usize, of: usize| {
-			u64::from_le_bytes(
-				chance[64 + 8 * at..72 + 8 * at]
-					.try_into()
-					.expect("eight bytes"),
-			) as usize % of
+			let bytes = chance[64 + 8 * at..72 + 8 * at].try_into();
+			let drawn = u64::from_le_bytes(bytes.expect("eight bytes")) as usize;
+			drawn % of
 		};
 		let mut path = Vec::with_capacity(3);
 		// The first: a peer, which can be told.
