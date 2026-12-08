@@ -479,14 +479,11 @@ impl Console {
 		let wallet = purse(wallet);
 		let unlocked = !wallet.locked();
 		match wallet.phrase(password) {
-			Ok(Some(words)) if unlocked => format!(
+			Ok(words) if unlocked => format!(
 				"{}This wallet has no password: 'password' gives it one, which this then asks for.\n",
 				shown_phrase(&words)
 			),
-			Ok(Some(words)) => shown_phrase(&words),
-			Ok(None) => String::from(
-				"This wallet was made before there were phrases, and has none: its file is what keeps it.\n",
-			),
+			Ok(words) => shown_phrase(&words),
 			Err(err) => format!("{}\n", err),
 		}
 	}
@@ -1507,9 +1504,6 @@ pub(crate) fn unable(unable: Unable) -> String {
 		Unable::NoChange => {
 			String::from("that payment has no change to pay a higher fee from: 'cancel' it instead")
 		}
-		Unable::Forgotten => String::from(
-			"that payment was sent by a wallet of before, which did not keep it: 'cancel' it, or wait",
-		),
 	}
 }
 
@@ -2422,17 +2416,7 @@ mod test {
 		let mut written = Vec::new();
 		let ended = prompt(&at, Cursor::new("password\n"), &mut written);
 		assert_eq!(ended, Ended::Closed);
-		// A wallet of before there were phrases, and a node with none.
-		let old = Console {
-			wallet: Some(Arc::new(Mutex::new(Wallet::new([1; 32])))),
-			..console(&key)
-		};
-		let told = said(&old, "seed");
-		assert!(
-			told.starts_with("This wallet was made before there were phrases"),
-			"{}",
-			told
-		);
+		// A node with no wallet.
 		let none = console(&key);
 		let told = "this node has no wallet: it was started with --no-wallet\n";
 		assert_eq!(said(&none, "seed"), told);
@@ -2476,7 +2460,7 @@ mod test {
 	/// node mines to: and what gives a transaction to the node takes
 	/// it into the pool.
 	fn walleted(key: &Secret) -> (Console, Purse) {
-		let wallet: Purse = Arc::new(Mutex::new(Wallet::new([1; 32])));
+		let wallet: Purse = Arc::new(Mutex::new(Wallet::new([1; 16])));
 		let console = console(key);
 		let chain = Arc::clone(&console.chain);
 		let submit: Submit = Arc::new(move |transaction| {
@@ -2747,7 +2731,7 @@ mod test {
 		let key = Secret::new(&[5; 32], PLAIN);
 		let (payer, wallet) = walleted(&key);
 		// The other node has the same chain, and a wallet of its own.
-		let paid_wallet: Purse = Arc::new(Mutex::new(Wallet::new([2; 32])));
+		let paid_wallet: Purse = Arc::new(Mutex::new(Wallet::new([2; 16])));
 		let paid = Console {
 			chain: Arc::clone(&payer.chain),
 			peers: Arc::clone(&payer.peers),
@@ -2919,7 +2903,7 @@ mod test {
 		// put under another key, and given to another node's wallet.
 		let key = Secret::new(&[5; 32], PLAIN);
 		let (first, wallet) = walleted(&key);
-		let other_wallet: Purse = Arc::new(Mutex::new(Wallet::new([2; 32])));
+		let other_wallet: Purse = Arc::new(Mutex::new(Wallet::new([2; 16])));
 		let other = Console {
 			chain: Arc::clone(&first.chain),
 			peers: Arc::clone(&first.peers),

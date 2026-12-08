@@ -5757,7 +5757,7 @@ mod test {
 			let mut server = Server::new(config.clone(), dir.clone(), dir.clone());
 			let wallet = server.open().unwrap().wallet.unwrap();
 			assert!(wallet.locked());
-			wallet.phrase("correct horse").unwrap().unwrap()
+			wallet.phrase("correct horse").unwrap()
 		};
 		{
 			let mut again = Server::new(config.clone(), dir.clone(), dir.clone());

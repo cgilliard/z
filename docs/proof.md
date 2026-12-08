@@ -3409,12 +3409,12 @@ where the node is started at a terminal, and nowhere else: not in the
 main log, and not where the standard output is a file (the log then
 says that `seed` shows it). `seed` at the prompt shows it again.
 
-**The password.** The wallet's secret (the entropy, or of a wallet made
-before there were phrases, the seed) is kept in its file plain, or
+**The password.** The wallet's secret, the entropy of its phrase, is
+kept in its store plain, or
 locked under a password: with ChaCha20-Poly1305 ([`aead`](../src/aead.rs)),
 under a key that is the password and a salt hashed a million times
 with BLAKE3, in a domain of its own (the number is kept with it). The
-rest of the file is as it was: what all may know of the keys, the
+rest of the store is as it was: what all may know of the keys, the
 outputs, and so on. A node asks for a new wallet's password as it
 starts, twice and not seen as it is typed, nothing being none; and for
 the password of a wallet that has one, three times at the most.
@@ -3727,10 +3727,14 @@ made known): so what is written for a block a miner's wallet is paid
 by is that output, and not all the wallet. A store is one node's
 while it runs: the file is locked, and a second node that would open
 it is refused. It is made for its owner alone to read (0600), under
-another name, and given its own once all of the wallet is in it. A
-file of the wallet as it was kept before, which was one file written
-whole, is not read: before the chain begins, a wallet is made again.
-The wallet and the chain are two things that threads share: a thread
+another name, and given its own once all of the wallet is in it.
+
+**Every form is the first.** What the node keeps and sends is of one
+form, numbered 1 where it has a number (a store's layout, the table of
+the work, the protocol): until the network begins, a change of one is
+made by making the network again, with its stores, tables and wallets
+made anew, and nothing is read of a form that was before. The
+wallet and the chain are two things that threads share: a thread
 that has both takes the wallet first.
 
 Run as two processes at terminals, with the prover. A node that

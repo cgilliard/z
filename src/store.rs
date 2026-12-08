@@ -51,10 +51,9 @@ pub const FIRST_CELL: u64 = HEADER_LEN / CELL_LEN as u64;
 
 /// What a meta begins with.
 const MAGIC: [u8; 8] = *b"tabstore";
-/// The version of the layout of the file: 2 since the cells that are free
-/// are listed by their lengths, in blocks of the store itself, and 3 since
-/// the hash of a leaf is of the length of its value too.
-const VERSION: u32 = 3;
+/// The version of the layout of the file: a store of another is not
+/// read ([`Code::StoreVersion`]).
+const VERSION: u32 = 1;
 const META_LEN: usize = 128;
 /// How far apart the two metas are: at least a sector of any disk.
 const META_SPACING: u64 = 4096;
@@ -1157,7 +1156,7 @@ mod test {
 		};
 		let bytes = meta.encode();
 		assert_eq!(&bytes[0..8], b"tabstore");
-		assert_eq!(bytes[8..12], [0, 0, 0, 3]);
+		assert_eq!(bytes[8..12], [0, 0, 0, 1]);
 		assert_eq!(bytes[12..16], [0, 0, 0, 64]);
 		assert_eq!(bytes[16..24], [1, 2, 3, 4, 5, 6, 7, 8]);
 		assert_eq!(bytes[80..96], [0; 16]);
@@ -1398,9 +1397,9 @@ mod test {
 		let (dir, path) = fresh("store_version");
 		drop(Store::open(&path).unwrap());
 
-		// A whole meta, of a version that is not known: one that is
-		// yet to be, and those before this.
-		for version in [4u32, 2, 1] {
+		// A whole meta, of a version that is not known: any other than
+		// this one.
+		for version in [2u32, 0, u32::MAX] {
 			let mut bytes = Meta::new().encode();
 			bytes[8..12].copy_from_slice(&version.to_be_bytes());
 			let checksum = blake3::keyed_hash(CHECKSUM_KEY, &bytes[..CHECKSUM_AT]);

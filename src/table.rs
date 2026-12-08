@@ -46,7 +46,7 @@ pub const ITEM: usize = 64;
 /// What a file of a table begins with: and how many bytes come before
 /// its items, which are this, the number of steps, and the size of
 /// the cache as a power of two.
-const MARK: &[u8; 8] = b"tabpow 2";
+const MARK: &[u8; 8] = b"tabpow 1";
 pub const HEAD: usize = 16;
 /// How many items are made at once, and then given to be kept.
 pub const RUN: usize = 1 << 16;
@@ -503,7 +503,7 @@ mod test {
 		let mut file = keep(&path, &table, false).unwrap();
 		assert_eq!(
 			fs::read(&path).unwrap(),
-			[&b"tabpow 2"[..], &[5, 0, 0, 0, 6, 0, 0, 0]].concat()
+			[&b"tabpow 1"[..], &[5, 0, 0, 0, 6, 0, 0, 0]].concat()
 		);
 		table.grow(6, |run, _| file.write_all(run)).unwrap();
 		drop(file);
