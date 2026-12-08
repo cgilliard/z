@@ -48,6 +48,12 @@ pub enum Code {
 	StoreValueLen,
 	/// A file that is not a wallet's, or is one that is not whole.
 	WalletCorrupt,
+	/// A wallet whose password was not the one given, or none was.
+	WalletPassword,
+	/// A wallet that is there already, where one is to be made.
+	WalletExists,
+	/// What is to be typed at a terminal, where there is none.
+	NoTerminal,
 }
 
 impl fmt::Display for Code {
@@ -67,6 +73,12 @@ impl fmt::Display for Code {
 			Code::StoreKeyLen => write!(f, "the key is too long"),
 			Code::StoreValueLen => write!(f, "the value is too long"),
 			Code::WalletCorrupt => write!(f, "not a wallet, or not whole"),
+			Code::WalletPassword => write!(f, "that is not the wallet's password"),
+			Code::WalletExists => write!(f, "there is a wallet there already"),
+			Code::NoTerminal => write!(
+				f,
+				"it is to be typed at a terminal, and there is none (a password may be given with --password-file)"
+			),
 		}
 	}
 }

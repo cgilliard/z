@@ -18,6 +18,7 @@ use crate::online::{Event, Online, Out};
 use crate::outputs::Outputs;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::peers::{self, Limits, Outcome, Peer, Peers};
+use crate::phrase;
 use crate::pool::{self, Pool, Settled, Unwanted};
 use crate::random;
 use crate::relay::{Act, Notice, Relay};
@@ -31,10 +32,10 @@ use crate::table::{self, Table};
 use crate::target::Target;
 use crate::terminal;
 use crate::time::{self, Moment};
-use crate::wallet::{self, Wallet};
+use crate::wallet::{self, Ask, Wallet};
 use crate::work::{self, Params};
 use std::collections::{BTreeMap, HashSet, VecDeque};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
@@ -553,6 +554,10 @@ pub struct Server {
 	/// Whether someone is at the prompt, to be told of what comes of
 	/// the wallet as it comes ([`Listener::tell`]).
 	aloud: Arc<AtomicBool>,
+	/// Whether the wallet's password and phrase may be asked for at the
+	/// terminal, if there is one: as the node is started
+	/// ([`Server::start`]), and not by whoever opens it otherwise.
+	asking: bool,
 	/// The wallet, once the server runs: none, for a node that has
 	/// none. And what gives a transaction to the node.
 	wallet: OnceLock<Option<Purse>>,
@@ -1148,8 +1153,12 @@ fn names_lines(body: &Body, next: u64, before: &Named) -> Vec<String> {
 	told
 }
 
-/// What is told of the chain that the store has, as the node starts.
-fn chain_line(loaded: &chain::Loaded) -> String {
+/// What is told of the chain that the store has, as the node starts:
+/// nothing, of a store that has none, and had nothing to pass over.
+fn chain_line(loaded: &chain::Loaded) -> Option<String> {
+	if loaded.headers == 0 && loaded.bodies == 0 && loaded.strays == 0 && loaded.bad.is_empty() {
+		return None;
+	}
 	let count = |count: usize| display::commas(count as u64);
 	let height = display::commas(u64::from(loaded.chain.height()));
 	let (headers, bodies) = (count(loaded.headers), count(loaded.bodies));
@@ -1179,7 +1188,7 @@ fn chain_line(loaded: &chain::Loaded) -> String {
 			strays, bad
 		);
 	}
-	told
+	Some(told)
 }
 
 /// What is told when there was no room for `count` of what was to be
@@ -1206,6 +1215,7 @@ impl Server {
 			updates: OnceLock::new(),
 			quit: Arc::new(AtomicBool::new(false)),
 			aloud: Arc::new(AtomicBool::new(false)),
+			asking: false,
 			wallet: OnceLock::new(),
 			submit: OnceLock::new(),
 		}
@@ -1239,6 +1249,7 @@ impl Server {
 	/// main log and on the standard error: what could not be done, with
 	/// what, and why. The error itself says only why.
 	pub fn start(&mut self) -> Result<(), Error> {
+		self.asking = !self.config.no_prompt;
 		let opened = self.open()?;
 		let running = match self.run(opened) {
 			Ok(running) => running,
@@ -1458,25 +1469,14 @@ impl Server {
 				.and_then(|()| txn.commit())
 				.map_err(|err| main_log.failed(&of_store("Cannot write to"), err))?;
 		}
-		main_log.log_all(&chain_line(&loaded));
-		// The wallet: read from its file, or made, with a seed of its
-		// own, if there is none.
+		if let Some(line) = chain_line(&loaded) {
+			main_log.log_all(&line);
+		}
+		// The wallet: read from its file, or made, of a phrase of its
+		// own, if there is none; or made again from its phrase.
 		let wallet = match self.config.no_wallet {
 			true => None,
-			false => {
-				let path = self.data_path.join(WALLET_FILE);
-				let new = !path.exists();
-				let what = format!("Cannot open the wallet '{}'", path.display());
-				let wallet = Wallet::open(&path).map_err(|err| main_log.failed(&what, err))?;
-				if new {
-					let made = format!(
-						"Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
-						path.display()
-					);
-					main_log.log_all(&made);
-				}
-				Some(wallet)
-			}
+			false => Some(self.open_wallet(&mut main_log)?),
 		};
 		self.main_log = Some(main_log);
 		Ok(Opened {
@@ -1486,6 +1486,117 @@ impl Server {
 			chain: loaded.chain,
 			wallet,
 		})
+	}
+
+	/// The wallet, as the node opens: read from its file, with its
+	/// password if it has one; or made, of a new phrase, which is shown
+	/// once; or made again from its phrase (`--restore`). Neither the
+	/// phrase nor the password is written anywhere but the terminal.
+	fn open_wallet(&self, main_log: &mut MainLog) -> Result<Wallet, Error> {
+		let path = self.data_path.join(WALLET_FILE);
+		if self.config.restore {
+			let what = format!(
+				"Cannot make the wallet again from its phrase, in '{}'",
+				path.display()
+			);
+			let wallet = self
+				.restore(&path)
+				.map_err(|err| main_log.failed(&what, err))?;
+			let made = format!(
+				"Wallet made again from its phrase, kept in '{}': it finds what was paid to it as it reads the chain",
+				path.display()
+			);
+			main_log.log_all(&made);
+			return Ok(wallet);
+		}
+		let new = !path.exists();
+		let what = format!("Cannot open the wallet '{}'", path.display());
+		// A password that is typed wrong is asked for again: three times
+		// in all.
+		let mut tries = 0;
+		let (wallet, phrase) = loop {
+			match Wallet::open_with(&path, &mut |asked| self.password(asked)) {
+				Err(err)
+					if err.code() == Code::WalletPassword && self.at_terminal() && tries < 2 =>
+				{
+					tries += 1;
+					eprintln!("That is not the wallet's password.");
+				}
+				opened => break opened.map_err(|err| main_log.failed(&what, err))?,
+			}
+		};
+		if new {
+			let made = format!(
+				"Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
+				path.display()
+			);
+			main_log.log_all(&made);
+		}
+		if let Some(words) = phrase {
+			// Shown where it is not kept: the terminal, and not a file
+			// that what the node writes goes to.
+			match (self.asking, io::stdout().is_terminal()) {
+				(true, true) => print!("{}", console::shown_phrase(&words)),
+				(true, false) => main_log.log_all(
+					"The wallet's phrase is not shown here, where it could be kept: 'seed' at the prompt shows it",
+				),
+				(false, _) => {}
+			}
+		}
+		Ok(wallet)
+	}
+
+	/// Whether the wallet's password and phrase may be asked for: as the
+	/// node starts, at a terminal.
+	fn at_terminal(&self) -> bool {
+		self.asking && io::stdin().is_terminal()
+	}
+
+	/// The wallet's password, as opening it asks: from the file that the
+	/// configuration names, or typed at the terminal; or, where there is
+	/// neither, none for a new wallet.
+	fn password(&self, asked: Ask) -> Result<String, Error> {
+		if let Some(file) = &self.config.password_file {
+			let text = fs::read_to_string(file)?;
+			return Ok(String::from(text.lines().next().unwrap_or("")));
+		}
+		let secret = |asking: &str| -> Result<String, Error> {
+			Ok(terminal::ask_secret(asking)?.unwrap_or_default())
+		};
+		match (asked, self.at_terminal()) {
+			(Ask::Unlock, true) => secret("Wallet password: "),
+			(Ask::New, true) => loop {
+				let first = secret("A password for the wallet (nothing, for none): ")?;
+				if first.is_empty() || secret("The same again: ")? == first {
+					return Ok(first);
+				}
+				eprintln!("They are not the same.");
+			},
+			(Ask::New, false) => Ok(String::new()),
+			(Ask::Unlock, false) => Err(Code::NoTerminal.into()),
+		}
+	}
+
+	/// The wallet, made again from its phrase, typed at the terminal: in
+	/// `path`, where there is no wallet.
+	fn restore(&self, path: &Path) -> Result<Wallet, Error> {
+		if !self.at_terminal() {
+			return Err(Code::NoTerminal.into());
+		}
+		if path.exists() {
+			return Err(Code::WalletExists.into());
+		}
+		let entropy = loop {
+			let Some(words) = terminal::ask_line("The wallet's 12 words: ")? else {
+				return Err(Code::NoTerminal.into());
+			};
+			match phrase::entropy(&words) {
+				Ok(entropy) => break entropy,
+				Err(why) => eprintln!("{}: type them again.", why),
+			}
+		};
+		let password = self.password(Ask::New)?;
+		Wallet::restore(path, &entropy, &password)
 	}
 
 	/// Sets the threads of the server to work: one that writes to the
@@ -1804,6 +1915,14 @@ impl Server {
 			),
 			("no_prompt", c.no_prompt.to_string()),
 			("no_wallet", c.no_wallet.to_string()),
+			("restore", c.restore.to_string()),
+			// Where the password is, and never what it is.
+			(
+				"password_file",
+				c.password_file
+					.as_deref()
+					.map_or(String::from("none"), quoted),
+			),
 		]
 	}
 
@@ -3749,21 +3868,17 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 43);
-		// The chain that the store has is told of: none yet. And the
-		// wallet, which is made, there being none: with where it is
-		// kept, and what that file is to whoever has it.
-		assert!(
-			lines[41].ends_with("] Chain is at height 0: 0 headers and 0 blocks kept"),
-			"{}",
-			s
-		);
+		assert_eq!(lines.len(), 44);
+		// The chain that the store has is not told of, there being none
+		// yet. The wallet is, which is made, there being none: with
+		// where it is kept, and what that file is to whoever has it.
+		assert!(!s.contains("Chain is at height"), "{}", s);
 		let wallet = data.join(crate::server::WALLET_FILE);
 		let made = format!(
 			"] Wallet made, kept in '{}': whoever has that file can spend what the wallet has",
 			wallet.display()
 		);
-		assert!(lines[42].ends_with(&made), "{}", s);
+		assert!(lines[43].ends_with(&made), "{}", s);
 		assert!(wallet.is_file() && opened.wallet.is_some());
 		// With the time, which is that of the line, and that it is UTC.
 		let (header, told) = lines[0].split_once("] ").unwrap();
@@ -3783,7 +3898,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[40], "-".repeat(100));
+		assert_eq!(lines[42], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -4504,7 +4619,7 @@ mod test {
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[40..43], all);
+		assert_eq!(lines[42..45], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -4524,7 +4639,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[43], "-".repeat(100));
+		assert_eq!(lines[45], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -5539,17 +5654,22 @@ mod test {
 			console::Reply::Said(said) => said,
 			other => panic!("{:?}", other),
 		};
-		let told = said(&bob, "id");
-		assert!(told.starts_with(&display::hex(&bob_id)), "{}", told);
-		let has = || said(&bob, "id").contains(&format!("Reached at {}, which has it", at));
-		assert!(wait_long(has), "{}", said(&bob, "id"));
-		assert_eq!(said(&relay, "id"), "the node has no wallet\n");
+		assert_eq!(
+			said(&bob, "address"),
+			format!("{}\n", display::hex(&bob_id))
+		);
+		let has = || said(&bob, "relays").contains(&format!("{}, which has it", at));
+		assert!(wait_long(has), "{}", said(&bob, "relays"));
+		assert!(said(&bob, "status").contains("Online:  reached at 1 of "));
+		let none = "this node has no wallet: it was started with --no-wallet\n";
+		assert_eq!(said(&relay, "address"), none);
+		assert!(said(&relay, "status").contains("Relay:   sessions for "));
 		// Alice has something to pay with.
 		let alices = alice.console().unwrap().wallet.unwrap();
 		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
-		// What is no wallet's id is not paid.
+		// What is no wallet's address is not paid.
 		let told = said(&alice, "pay 3 nobody");
-		assert_eq!(told, "'nobody' is no wallet's id: sixty-four digits\n");
+		assert_eq!(told, "'nobody' is no wallet's address: sixty-four digits\n");
 		let told = said(&alice, &format!("pay 3 {} 1", display::hex(&bob_id)));
 		let to = display::hex(&bob_id[..8]);
 		assert!(told.starts_with("Payment "), "{}", told);
@@ -5594,6 +5714,60 @@ mod test {
 		));
 		assert!(wait_long(|| log("alice").contains("] Sent 3: transaction ")));
 		assert_eq!(purse(&alices).begun(), 0);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_wallet_password() {
+		// A node whose wallet has a password is given it in a file: a new
+		// wallet is locked under it, and the node opens it again with it,
+		// and not with another. Nothing of its phrase is in the log.
+		let dir = fresh("server_wallet_password");
+		let file = dir.join("pass");
+		fs::write(&file, "correct horse\nnot this line\n").unwrap();
+		let mut config = local();
+		config.no_wallet = false;
+		config.password_file = Some(file.clone());
+		let words = {
+			let mut server = Server::new(config.clone(), dir.clone(), dir.clone());
+			let wallet = server.open().unwrap().wallet.unwrap();
+			assert!(wallet.locked());
+			wallet.phrase("correct horse").unwrap().unwrap()
+		};
+		{
+			let mut again = Server::new(config.clone(), dir.clone(), dir.clone());
+			assert!(again.open().unwrap().wallet.unwrap().locked());
+		}
+		fs::write(&file, "wrong\n").unwrap();
+		let mut wrong = Server::new(config.clone(), dir.clone(), dir.clone());
+		let told = wrong.open().err().map(|err| err.code());
+		assert_eq!(told, Some(Code::WalletPassword));
+		drop(wrong);
+		// With no file, and no terminal to ask at: not opened.
+		config.password_file = None;
+		let mut none = Server::new(config.clone(), dir.clone(), dir.clone());
+		assert_eq!(
+			none.open().err().map(|err| err.code()),
+			Some(Code::NoTerminal)
+		);
+		drop(none);
+		// Nor is a wallet made again from its words, which are asked for
+		// at the terminal.
+		config.restore = true;
+		let elsewhere = dir.join("elsewhere");
+		fs::create_dir_all(&elsewhere).unwrap();
+		let mut restoring = Server::new(config, elsewhere.clone(), elsewhere.clone());
+		let told = restoring.open().err().map(|err| err.code());
+		assert_eq!(told, Some(Code::NoTerminal));
+		assert!(!elsewhere.join(super::WALLET_FILE).exists());
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(
+			!log.contains(&words) && !log.contains("correct horse"),
+			"{}",
+			log
+		);
+		let first = words.split(' ').take(3).collect::<Vec<_>>().join(" ");
+		assert!(!log.contains(&first), "{}", log);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

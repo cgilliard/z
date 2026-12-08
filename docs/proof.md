@@ -3303,19 +3303,22 @@ that it does not have is stopped by the system.
 | `output POSITION` | the output there, if it is unspent: its amount, the block that made it, its commitment, its bytes |
 | `name NAME` | what a name is registered as: its owner and its value |
 | `mine [on\|off]` | whether the node mines: or has it mine, or stop |
-| `address` | what the wallet is paid to now: the hash of its current key |
+| `address` | the wallet's address: what a wallet that pays it online is given (its id, of its seed) |
+| `key` | the hash of the wallet's current key: what a block is mined to with `--mine-to`, and a name given with `name-give` |
 | `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked) |
 | `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block |
 | `send AMOUNT [FEE] FILE` | begins a payment by file: writes a slate, for the wallet that is to be paid |
 | `receive FILE [OUT]` | answers a slate, with a key of this wallet's to be paid: written to `OUT`, or to the file's name with `.answer` after it |
 | `finalize FILE` | makes the payment that an answered slate is of, and gives it to the node |
-| `id` | the wallet's id, which a wallet that pays it online is given; and the nodes it is reached at, and whether each has it |
-| `pay AMOUNT ID [FEE]` | pays a wallet online, by its id: a slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online") |
+| `seed` | the wallet's phrase, its 12 words: asked for with its password, if it has one |
+| `password` | gives the wallet a password, changes it, or takes it away: the one it has asked for first |
+| `relays` | the nodes that the wallet is reached at, and whether each has it (`status` says how many) |
+| `pay AMOUNT ADDRESS [FEE]` | pays a wallet online, by its address: a slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online") |
 | `names` | each name that the wallet has to do with: its own, with what it stands for; one that it has committed to, with where the commitment lies and until which block it may be revealed; one that is another's now |
 | `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: sixty-four digits, or `-` (or nothing) for a key of the wallet's |
 | `name-reveal NAME [FEE]` | takes a name that the wallet committed to, once a block has the commitment |
 | `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE`, under another key of the wallet's |
-| `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, the hash of a key: another wallet's `address`. The name then stands for that key |
+| `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, the hash of a key: another wallet's `key`. The name then stands for that key |
 | `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time |
 | `scan` | reads every output and every name of the chain, and finds the wallet's again |
 | `help`, `quit` | the commands; and stops the node |
@@ -3370,11 +3373,64 @@ told to have none (`--no-wallet`): a file beside its store, made
 when the node first starts. What the node mines pays the wallet,
 unless it is told another key (`--mine-to`).
 
-**One seed, and every key from it.** The seed is thirty-two bytes
-from the system. A key is made from the seed and a number, and has
-sixteen one-time keys, as every key here has. Nothing else of the
-wallet is secret, and nothing else is needed to make its keys
-again.
+**One seed, and every key from it.** A key is made from the seed and a
+number, and has sixteen one-time keys, as every key here has. Nothing
+else of the wallet is secret, and nothing else is needed to make its
+keys again.
+
+**The phrase** ([`phrase`](../src/phrase.rs)). The seed is of 16 bytes
+of entropy from the system, written as 12 words: the words of BIP39's
+English list, eleven bits each, but with BLAKE3 where BIP39 has
+SHA-256 and SHA-512. The words are the entropy and a check of four
+bits, the first of its hash; the seed is the hash of the entropy, in
+a domain of its own, with no stretching and no passphrase, as the
+entropy is as random as a seed. 128 bits: whoever searches for a
+phrase with a quantum computer has 64 bits of work for each wallet,
+each a hash and the making of a key, one after another; less than for
+the rest of what keeps the chain, for words few enough to be written
+down. Another wallet's BIP39 takes most of these phrases for none,
+which is as well: it would make other keys of them.
+
+A wallet that is made shows its phrase once, on the standard output,
+on one line (`Recovery phrase: ` and the words, to be copied whole),
+where the node is started at a terminal, and nowhere else: not in the
+main log, and not where the standard output is a file (the log then
+says that `seed` shows it). `seed` at the prompt shows it again.
+
+**The password.** The wallet's secret (the entropy, or of a wallet made
+before there were phrases, the seed) is kept in its file plain, or
+locked under a password: with ChaCha20-Poly1305 ([`aead`](../src/aead.rs)),
+under a key that is the password and a salt hashed a million times
+with BLAKE3, in a domain of its own (the number is kept with it). The
+rest of the file is as it was: what all may know of the keys, the
+outputs, and so on. A node asks for a new wallet's password as it
+starts, twice and not seen as it is typed, nothing being none; and for
+the password of a wallet that has one, three times at the most.
+`--password-file` gives it instead, the first line of a file, for a
+node that is not at a terminal; a node with neither opens no wallet
+that has one. `seed` asks for it, where there is one; `password` gives
+the wallet one, or another, or none. What is typed for a password is
+read as no line of the prompt is: it is not shown, not remembered, and
+kept by nothing.
+
+**Made again** (`--restore`). A node started with `--restore`, where
+there is no wallet, asks at the terminal for the 12 words (again, if
+they are no phrase) and a password, and makes the wallet again: its
+keys, and its id online, which is of its seed. It then reads what the
+chain has, and finds what was paid to its keys, and the names that
+they own, making as many keys as it finds paid to and twenty more,
+and reading again until it makes no more: so a gap of twenty keys that
+nothing was paid to is as far as it looks.
+
+What a key has signed is in the wallet's file, and in no block: a
+block has no signatures. So a key of the wallet that it was, which may
+have signed with some of its one-time keys, signs from the highest of
+them down, as that wallet signed from the lowest up; the two meet only
+if the key signs more than sixteen times between them. Those keys are
+given out to be paid to no more: what the wallet is paid to is a key
+past them. A wallet made again twice, from the same phrase, may sign
+with a one-time key twice: its outputs are to be moved to keys of its
+own before that.
 
 **A key is paid to once**, where the wallet has the choosing. A key
 signs sixteen times and no more: one that every reward of a miner
@@ -3576,7 +3632,10 @@ it to its node, and a block later that wallet had 349 and the first
 had the 149.5 that was over. Neither data directory has a directory
 for transactions any more.
 
-**The file** is written whole each time the wallet changes, to
+**The file** is of a fifth form, with the secret where the seed was,
+and how many keys were found again at its end: a file of a form before
+is read, as a wallet with its seed as it is and no phrase. It is
+written whole each time the wallet changes, to
 another name and then given its own, with the hash of all of it at
 its end: it is what it was or what it is to be, and a file that is
 not whole is no wallet, and the node does not start on it. The
@@ -4283,7 +4342,7 @@ once a consensus file names relays, which nodes those are.
 signs, ML-DSA-65 ([`mldsa`](../src/mldsa.rs)), made from its seed, so
 that a wallet made again from its seed has the same one. Its id is the
 hash of that key ([`sealed`](../src/sealed.rs), `id_of`). It is what a
-wallet that pays it is given (`id` at the prompt), and it has nothing
+wallet that pays it is given (`address` at the prompt), and it has nothing
 to do with the keys that outputs are paid to: those are made anew for
 each payment, as for one by file. The chain's own signatures stay
 those of hashes alone ([`signature`](../src/signature.rs)): ML-DSA

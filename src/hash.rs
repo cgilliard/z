@@ -182,6 +182,12 @@ pub enum Domain {
 	Announced = 58,
 	Sealed = 59,
 	Point = 60,
+	/// A wallet's phrase: the check of its words, and the seed that it
+	/// is ([`crate::phrase`]); and the key that a wallet's secret is
+	/// locked under, of its password ([`crate::wallet`]).
+	Phrase = 61,
+	Seed = 62,
+	Password = 63,
 }
 
 impl Domain {

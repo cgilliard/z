@@ -54,7 +54,9 @@ Commands:
                     leaves: and the votes of the last blocks
   vote FILE         Have the node's blocks vote for the consensus file FILE, which it then holds
                     and gives to its peers: or for none, with 'none'
-  address           What the wallet is paid to now: the hash of its current key
+  address           The wallet's address: what a wallet that pays it online is given
+  key               The hash of the wallet's current key: what a block is mined to with
+                    --mine-to, and a name given with 'name-give'
   balance           What the wallet has to spend, and what it has sent that is in no block yet
   outputs           Each output of the wallet's: where it lies, its amount, and what became of it
   send AMOUNT [FEE] FILE
@@ -64,10 +66,11 @@ Commands:
                     Answer a slate: say what is to be paid, a key of this wallet's. Written to
                     OUT, or to FILE with '.answer' after it
   finalize FILE     Make the payment that an answered slate is of, and give it to the node
-  id                The wallet's id, which is what a wallet that pays it online is given: and
-                    the nodes it is reached at, and whether each has it
-  pay AMOUNT ID [FEE]
-                    Pay AMOUNT coins online to the wallet of ID (64 digits): a slate goes to it
+  seed              The wallet's phrase, its 12 words: asked for with its password, if it has one
+  password          Give the wallet a password, or change it, or take it away
+  relays            The nodes that the wallet is reached at, and whether each has it
+  pay AMOUNT ADDRESS [FEE]
+                    Pay AMOUNT coins online to the wallet of ADDRESS (64 digits): a slate goes to it
                     through the nodes it is reached at, and its answer back. What comes of it
                     is told here as it comes
   names             The names that the wallet has, and those that it has committed to
@@ -81,7 +84,7 @@ Commands:
                     Have a name of the wallet's stand for VALUE, under another key of its own
   name-give NAME TO [FEE]
                     Give a name of the wallet's to TO, the hash of a key: another wallet's
-                    'address'. The name then stands for that key too
+                    'key'. The name then stands for that key too
   sweep POSITION [FEE]
                     Take out a commitment to a name that was not revealed in its time
   scan              Find the wallet's outputs and names again, by reading all that the chain has
@@ -90,7 +93,7 @@ Commands:
 ";
 
 /// What the prompt shows before each line.
-pub const PROMPT: &str = "tabminer> ";
+pub const PROMPT: &str = "> ";
 
 /// What is said before the first prompt, and when there is no more to
 /// read though the node was not told to stop.
@@ -106,6 +109,51 @@ pub enum Reply {
 	Nothing,
 	/// The node is to stop.
 	Quit,
+	/// What is to be asked for, not seen as it is typed, before the
+	/// command is done ([`asked`]).
+	Ask(Asking),
+}
+
+/// What a command asks for at the prompt, which is no part of the
+/// command, is not seen as it is typed, and is kept by nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Asking {
+	/// The wallet's password, to say its phrase ([`Console::phrase`]).
+	Phrase,
+	/// The password that the wallet has, if it has one, and a new one,
+	/// twice ([`Console::new_password`]).
+	Password,
+}
+
+/// Does what `asking` is for, with what `read` gives for each thing
+/// that it asks, after the words that ask for it: and what is to be
+/// said of it. None, if nothing more could be read.
+pub fn asked(
+	console: &Console,
+	asking: Asking,
+	read: &mut dyn FnMut(&str) -> Option<String>,
+) -> Option<String> {
+	Some(match asking {
+		Asking::Phrase => console.phrase(&read("Wallet password: ")?),
+		Asking::Password => {
+			let old = match console.locked() {
+				true => read("Wallet password: ")?,
+				false => String::new(),
+			};
+			let new = read("A new password (nothing, for none): ")?;
+			let again = match new.is_empty() {
+				true => String::new(),
+				false => read("The same again: ")?,
+			};
+			console.new_password(&old, &new, &again)
+		}
+	})
+}
+
+/// The wallet's phrase as it is shown: its words on a line, as they are
+/// typed, to be copied whole.
+pub fn shown_phrase(words: &str) -> String {
+	format!("Recovery phrase: {}\n", words)
 }
 
 /// The node, as its prompt has it.
@@ -229,6 +277,11 @@ impl Console {
 		};
 		let said = match (*command, args) {
 			("quit" | "exit", []) => return Reply::Quit,
+			("seed", []) => return self.seed(),
+			("password", []) => match self.wallet() {
+				Ok(_) => return Reply::Ask(Asking::Password),
+				Err(why) => Err(why),
+			},
 			("help", []) => Ok(String::from(HELP)),
 			("status", []) => Ok(self.status()),
 			("peers", []) => Ok(self.peers()),
@@ -247,6 +300,7 @@ impl Console {
 			("vote", ["none"]) => Ok(self.vote_none()),
 			("vote", [file]) => self.vote(file),
 			("address", []) => self.address(),
+			("key", []) => self.key(),
 			("balance", []) => self.balance(),
 			("outputs", []) => self.outputs(),
 			("send", [amount, file]) => self.send(amount, None, file),
@@ -254,7 +308,7 @@ impl Console {
 			("receive", [file]) => self.receive(file, None),
 			("receive", [file, out]) => self.receive(file, Some(out)),
 			("finalize", [file]) => self.finalize(file),
-			("id", []) => self.id(),
+			("relays", []) => self.relays(),
 			("pay", [amount, to]) => self.pay(amount, to, None),
 			("pay", [amount, to, fee]) => self.pay(amount, to, Some(fee)),
 			("names", []) => self.names(),
@@ -334,6 +388,31 @@ impl Console {
 			true => format!("Mining:  on, {}\n", to),
 			false => String::from("Mining:  off\n"),
 		};
+		// Where the wallet is reached online, and what passes through
+		// this node, if it is a relay.
+		if let Some(online) = &guard.online {
+			let nodes = guard.reached_at(&online.id());
+			let has = nodes
+				.iter()
+				.filter(|node| {
+					let point = online.points().get(node);
+					point.is_some_and(|point| point.held == online.seq())
+				})
+				.count();
+			told += &format!("Online:  reached at {} of {} nodes", has, nodes.len());
+			if online.paying() > 0 {
+				let paying = counted(online.paying(), "payment", "payments");
+				told += &format!(", {} being made", paying);
+			}
+			told.push('\n');
+		}
+		if let Some(relay) = &guard.relay {
+			told += &format!(
+				"Relay:   sessions for {}, passing on {}\n",
+				counted(relay.sessions(), "wallet", "wallets"),
+				counted(relay.held(), "message", "messages")
+			);
+		}
 		drop(guard);
 		if let Some(wallet) = &self.wallet {
 			let balance = purse(wallet).balance();
@@ -352,7 +431,70 @@ impl Console {
 		self.wallet.as_ref().ok_or_else(|| String::from(none))
 	}
 
+	/// The wallet's phrase: asked for with its password, if it has one,
+	/// and said at once if it has none.
+	fn seed(&self) -> Reply {
+		match self.wallet().map(|wallet| purse(wallet).locked()) {
+			Ok(true) => Reply::Ask(Asking::Phrase),
+			Ok(false) => Reply::Said(self.phrase("")),
+			Err(why) => Reply::Said(format!("{}\n", why)),
+		}
+	}
+
+	/// Whether the wallet's secret is locked under a password.
+	pub fn locked(&self) -> bool {
+		self.wallet
+			.as_ref()
+			.is_some_and(|wallet| purse(wallet).locked())
+	}
+
+	/// What is said of the wallet's phrase, with `password`.
+	pub fn phrase(&self, password: &str) -> String {
+		let Ok(wallet) = self.wallet() else {
+			return String::from("this node has no wallet: it was started with --no-wallet\n");
+		};
+		let wallet = purse(wallet);
+		let unlocked = !wallet.locked();
+		match wallet.phrase(password) {
+			Ok(Some(words)) if unlocked => format!(
+				"{}This wallet has no password: 'password' gives it one, which this then asks for.\n",
+				shown_phrase(&words)
+			),
+			Ok(Some(words)) => shown_phrase(&words),
+			Ok(None) => String::from(
+				"This wallet was made before there were phrases, and has none: its file is what keeps it.\n",
+			),
+			Err(err) => format!("{}\n", err),
+		}
+	}
+
+	/// What is said of the wallet's password, changed from `old` to
+	/// `new`, which was typed `again`.
+	pub fn new_password(&self, old: &str, new: &str, again: &str) -> String {
+		let Ok(wallet) = self.wallet() else {
+			return String::from("this node has no wallet: it was started with --no-wallet\n");
+		};
+		if new != again {
+			return String::from("The two are not the same: the password is as it was.\n");
+		}
+		match (purse(wallet).set_password(old, new), new.is_empty()) {
+			(Ok(()), false) => String::from("The wallet's password is changed.\n"),
+			(Ok(()), true) => String::from("The wallet has no password now.\n"),
+			(Err(err), _) => format!("{}: the password is as it was\n", err),
+		}
+	}
+
+	/// The wallet's address: its id online, which is of its seed.
 	fn address(&self) -> Result<String, String> {
+		self.wallet()?;
+		let guard = chained(&self.chain);
+		let online = guard.online.as_ref().ok_or("the node has no wallet")?;
+		Ok(format!("{}\n", display::hex(&online.id())))
+	}
+
+	/// The hash of the wallet's current key: which is another once
+	/// something is paid to it.
+	fn key(&self) -> Result<String, String> {
 		let mut wallet = purse(self.wallet()?);
 		Ok(format!("{}\n", display::hex(&wallet.address())))
 	}
@@ -490,33 +632,26 @@ impl Console {
 		Ok(sent(slate.amount, slate.fee, &to, &id, (spends, makes)))
 	}
 
-	fn id(&self) -> Result<String, String> {
+	/// The nodes that the wallet is reached at, and whether each has
+	/// what it last announced.
+	fn relays(&self) -> Result<String, String> {
+		self.wallet()?;
 		let guard = chained(&self.chain);
 		let online = guard.online.as_ref().ok_or("the node has no wallet")?;
-		let id = online.id();
-		let mut told = format!("{}\n", display::hex(&id));
-		let nodes = guard.reached_at(&id);
+		let nodes = guard.reached_at(&online.id());
 		if nodes.is_empty() {
-			told += "  Reached at no node: none that wallets are reached at is looked up yet\n";
+			return Ok(String::from(
+				"Reached at no node: none that wallets are reached at is looked up yet\n",
+			));
 		}
+		let mut told = String::new();
 		for node in nodes {
 			let state = match online.points().get(&node) {
 				Some(point) if point.held == online.seq() => "has it",
 				Some(point) if point.answered => "is told of it again",
 				_ => "is being told of it",
 			};
-			told += &format!("  Reached at {}, which {}\n", node, state);
-		}
-		if online.paying() > 0 {
-			let paying = counted(online.paying(), "payment", "payments");
-			told += &format!("  {} being made online\n", paying);
-		}
-		if let Some(relay) = &guard.relay {
-			told += &format!(
-				"This node is a relay: it holds sessions for {}, and passes on {}\n",
-				counted(relay.sessions(), "wallet", "wallets"),
-				counted(relay.held(), "message", "messages")
-			);
+			told += &format!("{}, which {}\n", node, state);
 		}
 		Ok(told)
 	}
@@ -524,7 +659,7 @@ impl Console {
 	fn pay(&self, sum: &str, to: &str, fee: Option<&str>) -> Result<String, String> {
 		let wallet = self.wallet()?;
 		let (paid, fee) = Self::amounts(sum, fee)?;
-		let none = || format!("'{}' is no wallet's id: sixty-four digits", to);
+		let none = || format!("'{}' is no wallet's address: sixty-four digits", to);
 		let to = hash_of(to).ok_or_else(none)?;
 		// The wallet first, and then the chain: as wherever both are
 		// taken.
@@ -1318,9 +1453,20 @@ pub fn prompt_edited(console: &Console, edited: &mut Prompt, mut output: impl Wr
 			Ok(Some(line)) => line,
 			Ok(None) | Err(_) => return Ended::Closed,
 		};
-		match console.run(&line) {
+		let reply = match console.run(&line) {
+			// What is asked for is not seen as it is typed.
+			Reply::Ask(asking) => {
+				let mut read = |asking: &str| edited.read_secret(asking).ok().flatten();
+				match asked(console, asking, &mut read) {
+					Some(said) => Reply::Said(said),
+					None => return Ended::Closed,
+				}
+			}
+			reply => reply,
+		};
+		match reply {
 			Reply::Quit => return Ended::Quit,
-			Reply::Nothing => {}
+			Reply::Nothing | Reply::Ask(_) => {}
 			Reply::Said(said) => {
 				let written = write!(output, "{}", said).and_then(|()| output.flush());
 				if written.is_err() {
@@ -1354,9 +1500,30 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 			Ok(0) | Err(_) => return Ended::Closed,
 			Ok(_) => {}
 		}
-		match console.run(&line) {
+		let reply = match console.run(&line) {
+			// What is asked for is read as any line is: where the line is
+			// not edited here, it cannot be hidden either.
+			Reply::Ask(asking) => {
+				let mut read = |asking: &str| {
+					write!(output, "{}", asking)
+						.and_then(|()| output.flush())
+						.ok()?;
+					let mut typed = String::new();
+					match input.read_line(&mut typed) {
+						Ok(0) | Err(_) => None,
+						Ok(_) => Some(String::from(typed.trim_end_matches(['\n', '\r']))),
+					}
+				};
+				match asked(console, asking, &mut read) {
+					Some(said) => Reply::Said(said),
+					None => return Ended::Closed,
+				}
+			}
+			reply => reply,
+		};
+		match reply {
 			Reply::Quit => return Ended::Quit,
-			Reply::Nothing => {}
+			Reply::Nothing | Reply::Ask(_) => {}
 			Reply::Said(said) => {
 				if write!(output, "{}", said).is_err() {
 					return Ended::Closed;
@@ -1372,7 +1539,9 @@ mod test {
 	use crate::chain::test::Stamped;
 	use crate::chain::{COIN, Chain, Network, Proofs, subsidy};
 	use crate::consensus;
-	use crate::console::{Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, prompt};
+	use crate::console::{
+		Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, prompt, shown_phrase,
+	};
 	use crate::display;
 	use crate::message::Message;
 	use crate::name::{Name, Op, Record};
@@ -1544,7 +1713,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 28);
+		assert_eq!(commands.len(), 31);
 		assert!(commands.contains(&"send") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
@@ -1909,6 +2078,86 @@ mod test {
 	}
 
 	#[test]
+	fn console_phrase() {
+		// The wallet's phrase is said at the prompt: at once, of a wallet
+		// that has no password, and with its password, of one that has.
+		// What is typed for a password is read as a line is, and said
+		// nowhere.
+		let key = Secret::new(&[5; 32], PLAIN);
+		let entropy = [6; 16];
+		let wallet = Wallet::of_phrase(&entropy, "").unwrap();
+		let words = crate::phrase::phrase(&entropy);
+		let wallet: Purse = Arc::new(Mutex::new(wallet));
+		let at = Console {
+			wallet: Some(Arc::clone(&wallet)),
+			..console(&key)
+		};
+		let run = |typed: &str| {
+			let mut written = Vec::new();
+			prompt(&at, Cursor::new(typed), &mut written);
+			String::from_utf8(written).unwrap()
+		};
+		let told = run("seed\n");
+		assert!(told.contains(&shown_phrase(&words)), "{}", told);
+		assert!(told.contains("This wallet has no password: 'password' gives it one"));
+		// On a line of its own, as it is typed.
+		let line = format!("Recovery phrase: {}\n", words);
+		assert_eq!(shown_phrase(&words), line);
+		// A password: typed twice, the same.
+		let told = run("password\nnew\nold\n");
+		let not_same = "The same again: The two are not the same: the password is as it was.\n";
+		assert!(told.contains(not_same), "{}", told);
+		assert!(!purse(&wallet).locked());
+		let told = run("password\nnew\nnew\n");
+		assert!(
+			told.contains("The wallet's password is changed.\n"),
+			"{}",
+			told
+		);
+		assert!(purse(&wallet).locked() && at.locked());
+		// The phrase, with it: and not with another.
+		let told = run("seed\nwrong\n");
+		assert!(
+			told.contains("Wallet password: that is not the wallet's password\n"),
+			"{}",
+			told
+		);
+		assert!(!told.contains(&words));
+		let told = run("seed\nnew\n");
+		assert!(told.contains(&shown_phrase(&words)), "{}", told);
+		assert!(!told.contains("no password"));
+		// Changed: with the one it has, first.
+		let told = run("password\nwrong\nother\nother\n");
+		assert!(told.contains("that is not the wallet's password: the password is as it was"));
+		let told = run("password\nnew\n\n");
+		assert!(
+			told.contains("The wallet has no password now.\n"),
+			"{}",
+			told
+		);
+		assert!(!purse(&wallet).locked());
+		// Nothing more to read, while it is asked for: the prompt ends.
+		let mut written = Vec::new();
+		let ended = prompt(&at, Cursor::new("password\n"), &mut written);
+		assert_eq!(ended, Ended::Closed);
+		// A wallet of before there were phrases, and a node with none.
+		let old = Console {
+			wallet: Some(Arc::new(Mutex::new(Wallet::new([1; 32])))),
+			..console(&key)
+		};
+		let told = said(&old, "seed");
+		assert!(
+			told.starts_with("This wallet was made before there were phrases"),
+			"{}",
+			told
+		);
+		let none = console(&key);
+		let told = "this node has no wallet: it was started with --no-wallet\n";
+		assert_eq!(said(&none, "seed"), told);
+		assert_eq!(said(&none, "password"), told);
+	}
+
+	#[test]
 	fn console_prompt() {
 		// The prompt reads a line at a time, and says what the console
 		// says of each: until it is told to stop, or there is no more
@@ -1990,19 +2239,13 @@ mod test {
 		// What it is paid to: the hash of its current key, which is
 		// another once something is paid to it.
 		let first = purse(&wallet).address();
-		assert_eq!(
-			said(&console, "address"),
-			format!("{}\n", display::hex(&first))
-		);
+		assert_eq!(said(&console, "key"), format!("{}\n", display::hex(&first)));
 		for _ in 0..3 {
 			let to = purse(&wallet).address();
 			grow_to(&console, &to, Vec::new());
 			follow(&console, &wallet);
 		}
-		assert_ne!(
-			said(&console, "address"),
-			format!("{}\n", display::hex(&first))
-		);
+		assert_ne!(said(&console, "key"), format!("{}\n", display::hex(&first)));
 		assert_eq!(
 			said(&console, "balance"),
 			"spendable   4,500  (in 3 outputs)\n"
@@ -2074,7 +2317,7 @@ mod test {
 		let bad_fee = said(&console, &format!("send 1 -1 {}", nowhere));
 		assert_eq!(bad_fee, "'-1' is no amount of coins\n");
 		let told = said(&console, "pay 1 abab");
-		assert_eq!(told, "'abab' is no wallet's id: sixty-four digits\n");
+		assert_eq!(told, "'abab' is no wallet's address: sixty-four digits\n");
 		let id = "cd".repeat(32);
 		let told = said(&console, &format!("pay 5900 {}", id));
 		assert_eq!(told, "the wallet has 5,899.5 to spend\n");
@@ -2446,7 +2689,7 @@ mod test {
 		// Given to the other node's wallet: by what that wallet
 		// says it is paid to.
 		let to = purse(&other_wallet).address();
-		assert_eq!(said(&other, "address"), format!("{}\n", display::hex(&to)));
+		assert_eq!(said(&other, "key"), format!("{}\n", display::hex(&to)));
 		let told = said(&first, "name-give alice x");
 		assert_eq!(told, "'x' is no key's hash: sixty-four digits\n");
 		let told = said(&first, &format!("name-give bob {}", display::hex(&to)));
@@ -2473,7 +2716,7 @@ mod test {
 		);
 		assert_eq!(said(&other, "names"), listed);
 		// That key is what the other wallet is paid to no longer.
-		assert_ne!(said(&other, "address"), format!("{}\n", display::hex(&to)));
+		assert_ne!(said(&other, "key"), format!("{}\n", display::hex(&to)));
 		let told = said(&first, "name-update alice");
 		let not_ours = format!(
 			"the name 'alice' is not this wallet's: its owner is {}\n",

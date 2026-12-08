@@ -98,6 +98,8 @@ pub enum Usage {
 	/// The same: the first is less than twice the second, and may not
 	/// be.
 	NotTwice(&'static str, usize, &'static str, usize),
+	/// Two flags that cannot both be given.
+	Clash(&'static str, &'static str),
 	/// A file of configuration that could not be read, and why.
 	ConfigFile(PathBuf, std::io::Error),
 	/// A file of configuration, the number of a line of it, and what is
@@ -131,6 +133,7 @@ impl fmt::Display for Usage {
 					None => Ok(()),
 				}
 			}
+			Usage::Clash(one, other) => write!(f, "{} and {} cannot both be given", one, other),
 			Usage::TooMany(flag, value, most_flag, most) => write!(
 				f,
 				"{} is {}, which is more than {}, which is {}",
@@ -323,6 +326,13 @@ pub struct NodeConfig {
 	/// most.
 	pub relay: bool,
 	pub max_sessions: usize,
+	/// Whether the wallet is to be made again from its phrase, which is
+	/// asked for at the terminal ([`crate::phrase`]): there being none.
+	pub restore: bool,
+	/// A file whose first line is the wallet's password: for a node that
+	/// is not started at a terminal, where it would be asked for. A new
+	/// wallet is locked under it.
+	pub password_file: Option<PathBuf>,
 	/// Whether the node has no prompt, though it is started at a
 	/// terminal: it has none anyway where it is not.
 	pub no_prompt: bool,
@@ -373,6 +383,8 @@ impl Default for NodeConfig {
 			max_block_leaves: DEFAULT_MAX_BLOCK_LEAVES,
 			relay: false,
 			max_sessions: relay::DEFAULT_MOST,
+			restore: false,
+			password_file: None,
 			no_prompt: false,
 			no_wallet: false,
 			debug: false,
@@ -644,6 +656,8 @@ impl NodeConfig {
 					config.max_block_leaves = count(a, "--max-block-leaves", 1, MAX_COUNT)?
 				}
 				Some("--relay") => config.relay = true,
+				Some("--restore") => config.restore = true,
+				Some("--password-file") => config.password_file = Some(path(a, "--password-file")?),
 				Some("--max-sessions") => {
 					config.max_sessions = count(a, "--max-sessions", 1, MAX_COUNT)?
 				}
@@ -762,6 +776,9 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	// The table of the work is made if it is not there, as a log is:
 	// in a directory that is.
 	check_log("--pow-table", &config.pow_table)?;
+	if config.restore && config.no_wallet {
+		return Err(Usage::Clash("--restore", "--no-wallet"));
+	}
 	// The peers that the node seeks are among those it has at once: with
 	// as many of the one as of the other, none that come are taken.
 	if config.max_outbound_peers > config.max_live_peers {
@@ -875,6 +892,8 @@ General node configuration options:
   --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
   --no-prompt                     Run the node with no prompt, though it is started at a terminal
   --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key
+  --restore                       Make the wallet again from its 12 words, asked for at the terminal
+  --password-file <file>          The wallet's password: the first line of this file
   --relay                         Stand between wallets: hold their sessions, pass on what they seal
   --max-sessions <n>              With --relay: most wallets held a session for [default: {sessions}]
   --help, -h                      Print this message and exit
@@ -1570,14 +1589,22 @@ mod test {
 		);
 		assert_eq!(
 			lines[51],
-			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
+			"  --restore                       Make the wallet again from its 12 words, asked for at the terminal"
 		);
 		assert_eq!(
 			lines[52],
+			"  --password-file <file>          The wallet's password: the first line of this file"
+		);
+		assert_eq!(
+			lines[53],
+			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
+		);
+		assert_eq!(
+			lines[54],
 			"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
 		);
-		assert!(lines[53].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 55);
+		assert!(lines[55].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 57);
 		assert_eq!(
 			lines[27],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1609,7 +1636,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 41);
+		assert_eq!(flags.len(), 43);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1823,6 +1850,15 @@ mod test {
 		assert_eq!((c.relay, c.max_sessions), (false, 10_000));
 		let c = parse(&["--relay", "--max-sessions", "5"]).unwrap();
 		assert_eq!((c.relay, c.max_sessions), (true, 5));
+		let c = parse(&[]).unwrap();
+		assert_eq!((c.restore, c.password_file), (false, None));
+		let c = parse(&["--restore", "--password-file", "/etc/pass"]).unwrap();
+		let given = (c.restore, c.password_file.clone());
+		assert_eq!(given, (true, Some(PathBuf::from("/etc/pass"))));
+		assert!(check_config(&c).is_ok());
+		let both = parse(&["--restore", "--no-wallet"]).unwrap();
+		let told = check_config(&both).unwrap_err().to_string();
+		assert_eq!(told, "--restore and --no-wallet cannot both be given");
 		assert!(parse(&["--max-sessions", "0"]).is_err());
 	}
 

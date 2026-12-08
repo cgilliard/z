@@ -118,18 +118,21 @@
 //! read the file can spend what the wallet has: it is the file, and no
 //! word, that is to be kept from others.
 
+use crate::aead;
 use crate::blake3;
 use crate::body::Body;
 use crate::chain::{Chain, Seen, UNDO};
 use crate::error::{Code, Error};
-use crate::hash::Digest;
+use crate::hash::{Digest, Domain, hash_in};
 use crate::mldsa;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
 use crate::names::Names;
 use crate::outputs::Outputs;
 use crate::payment::{self, Input, MEMO, Output, Transaction};
+use crate::phrase;
 use crate::platform;
 use crate::policy::{self, Condition, Shown};
+use crate::random;
 use crate::sealed;
 use crate::signature::{PLAIN, Public, Secret, Signature};
 use crate::slate::Slate;
@@ -147,8 +150,130 @@ const _: () = assert!(TRAIL >= UNDO);
 /// form. The forms before this one are still read: the first had
 /// nothing of slates or of names, the second nothing of names, and
 /// the third nothing of what was answered or is being sent.
-const MAGIC: &[u8; 8] = b"tabwall\x04";
-const MAGIC_BEFORE: [&[u8; 8]; 3] = [b"tabwall\x01", b"tabwall\x02", b"tabwall\x03"];
+const MAGIC: &[u8; 8] = b"tabwall\x05";
+const MAGIC_BEFORE: [&[u8; 8]; 4] = [
+	b"tabwall\x01",
+	b"tabwall\x02",
+	b"tabwall\x03",
+	b"tabwall\x04",
+];
+
+/// How many keys past the last that anything was paid to a wallet made
+/// again from its phrase makes, and looks for what was paid to: as the
+/// wallet that it was may have given out so many and been paid to none
+/// of them yet ([`Wallet::restore`]). (In a test, fewer: a key takes a
+/// while to make.)
+pub const GAP: u32 = if cfg!(test) { 4 } else { 20 };
+
+/// How many times a password is hashed for the key that the wallet's
+/// secret is locked under, so that each guess at it costs as much: about
+/// a quarter of a second. (A test's wallet, a few times.) The number is
+/// kept with what is locked, so that it can change.
+const ROUNDS: u32 = if cfg!(test) { 16 } else { 1 << 20 };
+
+/// What [`Wallet::open_with`] asks for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Ask {
+	/// A password for a wallet that is being made: none, for none.
+	New,
+	/// The password of a wallet that has one.
+	Unlock,
+}
+
+/// What a wallet's keys are made from: the entropy of its phrase
+/// ([`crate::phrase`]), or the seed as it is, of a wallet made before
+/// there were phrases.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root {
+	Phrase([u8; phrase::ENTROPY_BYTES]),
+	Seed([u8; 32]),
+}
+
+impl Root {
+	/// As it is kept: which it is, and its bytes.
+	fn to_bytes(self) -> Vec<u8> {
+		match self {
+			Root::Phrase(entropy) => [&[1][..], &entropy].concat(),
+			Root::Seed(seed) => [&[0][..], &seed].concat(),
+		}
+	}
+
+	/// What `bytes` say, if they are one.
+	fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		match bytes.split_first()? {
+			(1, entropy) => entropy.try_into().ok().map(Root::Phrase),
+			(0, seed) => seed.try_into().ok().map(Root::Seed),
+			_ => None,
+		}
+	}
+
+	/// The seed: of a phrase's entropy, or the seed itself.
+	fn seed(self) -> [u8; 32] {
+		match self {
+			Root::Phrase(entropy) => phrase::seed(&entropy),
+			Root::Seed(seed) => seed,
+		}
+	}
+}
+
+/// The wallet's secret, as it is kept: its [`Root`], plain or locked
+/// under a password:
+///
+/// ```text
+/// 0 | root: 1 | entropy (16), or 0 | seed (32)                 no password
+/// 1 | rounds (4) | salt (16) | nonce (12) | sealed: the root, and the tag (16)
+/// ```
+///
+/// Locked with ChaCha20-Poly1305 ([`crate::aead`]), under a key that is
+/// the password and the salt hashed `rounds` times; what is before what
+/// is sealed is what the seal is of besides.
+fn seal_secret(root: Root, password: &str) -> Result<Vec<u8>, Error> {
+	let plain = root.to_bytes();
+	if password.is_empty() {
+		return Ok([&[0][..], &plain].concat());
+	}
+	let salt: [u8; 16] = random::bytes()?;
+	let nonce: [u8; aead::NONCE_LEN] = random::bytes()?;
+	let mut out = vec![1];
+	out.extend(ROUNDS.to_le_bytes());
+	out.extend(salt);
+	out.extend(nonce);
+	let key = password_key(password, &salt, ROUNDS);
+	let sealed = aead::seal(&key, &nonce, &out, &plain);
+	out.extend(sealed);
+	Ok(out)
+}
+
+/// The key that a secret is locked under, of `password`.
+fn password_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
+	let mut key = hash_in(Domain::Password, &[salt, password.as_bytes()]);
+	for _ in 0..rounds {
+		key = hash_in(Domain::Password, &[&key]);
+	}
+	key
+}
+
+/// Whether the secret `record` is locked.
+fn locked(record: &[u8]) -> bool {
+	record.first() == Some(&1)
+}
+
+/// What the secret `record` is, opened with `password` if it is locked.
+fn open_secret(record: &[u8], password: &str) -> Result<Root, Error> {
+	const HEADER: usize = 1 + 4 + 16 + aead::NONCE_LEN;
+	let plain = match record.first() {
+		Some(0) => record[1..].to_vec(),
+		Some(1) if record.len() > HEADER => {
+			let rounds = u32::from_le_bytes(record[1..5].try_into().expect("four bytes"));
+			let nonce = record[21..HEADER].try_into().expect("a nonce");
+			let key = password_key(password, &record[5..21], rounds);
+			let opened = aead::open(&key, &nonce, &record[..HEADER], &record[HEADER..]);
+			opened.ok_or(Code::WalletPassword)?
+		}
+		_ => return Err(Code::WalletCorrupt.into()),
+	};
+	Ok(Root::from_bytes(&plain).ok_or(Code::WalletCorrupt)?)
+}
 
 /// For how many blocks a slate that the wallet answered is counted as
 /// to be paid to it, if no block pays it: as long as a block can be
@@ -368,7 +493,16 @@ pub enum Settled {
 
 /// The wallet.
 pub struct Wallet {
+	/// The seed that each key is made from: in mind, and never written
+	/// as it is. What is written is the secret ([`seal_secret`]).
 	seed: [u8; 32],
+	secret: Vec<u8>,
+	/// Of a wallet made again from its phrase: how many of its keys are
+	/// of the wallet that it was, as far as it has found, and a gap past
+	/// them ([`GAP`]). Those sign with their highest one-time key that
+	/// is left ([`Wallet::leaf`]), and are given out to be paid to no
+	/// more. Nothing, of any other.
+	restored_below: u32,
 	keys: Vec<Key>,
 	by_hash: HashMap<Digest, u32>,
 	/// The outputs that are the wallet's, by their positions: with
@@ -412,6 +546,8 @@ impl Wallet {
 	pub fn new(seed: [u8; 32]) -> Self {
 		let mut wallet = Self {
 			seed,
+			secret: [&[0, 0][..], &seed].concat(),
+			restored_below: 0,
 			keys: Vec::new(),
 			by_hash: HashMap::new(),
 			outputs: BTreeMap::new(),
@@ -428,18 +564,153 @@ impl Wallet {
 		wallet
 	}
 
-	/// The wallet that the file `path` is: or, if there is no such
-	/// file, a new one, of a seed that the system gives, which is
-	/// written there.
+	/// A wallet of a phrase's `entropy`, its secret locked under
+	/// `password` (none, if that is empty): with one key, that has gone
+	/// through no block, and is kept nowhere.
+	pub fn of_phrase(entropy: &[u8; phrase::ENTROPY_BYTES], password: &str) -> Result<Self, Error> {
+		let root = Root::Phrase(*entropy);
+		let mut wallet = Self::new(root.seed());
+		wallet.secret = seal_secret(root, password)?;
+		Ok(wallet)
+	}
+
+	/// The wallet that the file `path` is, with no password: or, if there
+	/// is no such file, a new one ([`Wallet::open_with`]).
 	pub fn open(path: &Path) -> Result<Self, Error> {
-		let mut wallet = match fs::read(path) {
-			Ok(bytes) => Self::from_bytes(&bytes).ok_or(Code::WalletCorrupt)?,
-			Err(err) if err.kind() == std::io::ErrorKind::NotFound => Self::new(platform::seed()?),
+		Self::open_with(path, &mut |_| Ok(String::new())).map(|(wallet, _)| wallet)
+	}
+
+	/// The wallet that the file `path` is: its password asked of `ask`,
+	/// if it has one. Or, if there is no such file, a new one, of a
+	/// phrase of entropy that the system gives, under the password that
+	/// `ask` gives for it: which is written there, and its phrase given
+	/// back, to be shown once.
+	pub fn open_with(
+		path: &Path,
+		ask: &mut dyn FnMut(Ask) -> Result<String, Error>,
+	) -> Result<(Self, Option<String>), Error> {
+		let (mut wallet, made) = match fs::read(path) {
+			Ok(bytes) => {
+				let mut wallet = Self::from_bytes(&bytes).ok_or(Code::WalletCorrupt)?;
+				if wallet.locked() {
+					wallet.unlock(&ask(Ask::Unlock)?)?;
+				}
+				(wallet, None)
+			}
+			Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+				let entropy: [u8; phrase::ENTROPY_BYTES] = random::bytes()?;
+				let wallet = Self::of_phrase(&entropy, &ask(Ask::New)?)?;
+				(wallet, Some(phrase::phrase(&entropy)))
+			}
 			Err(err) => return Err(err.into()),
 		};
 		wallet.path = Some(path.to_path_buf());
 		wallet.save()?;
+		Ok((wallet, made))
+	}
+
+	/// A wallet made again from the `entropy` of its phrase, under
+	/// `password`, and kept in the file `path`, where there is none yet.
+	///
+	/// It has come to no block, and reads what the chain has when it
+	/// first follows it ([`Wallet::scan`]): what is paid to its keys,
+	/// and the names that they own, which it makes as many of as it
+	/// finds paid to, and [`GAP`] more. Those keys are the wallet's that
+	/// it was, and nothing in the chain says which of their one-time keys
+	/// signed: so they sign from the highest down, as it signed from the
+	/// lowest up ([`Wallet::leaf`]), and are not given out again.
+	pub fn restore(
+		path: &Path,
+		entropy: &[u8; phrase::ENTROPY_BYTES],
+		password: &str,
+	) -> Result<Self, Error> {
+		if path.exists() {
+			return Err(Code::WalletExists.into());
+		}
+		let mut wallet = Self::of_phrase(entropy, password)?;
+		wallet.keys.clear();
+		wallet.by_hash.clear();
+		wallet.found_up_to(GAP);
+		wallet.current();
+		wallet.path = Some(path.to_path_buf());
+		wallet.save()?;
 		Ok(wallet)
+	}
+
+	/// Whether the wallet's secret is locked under a password.
+	pub fn locked(&self) -> bool {
+		locked(&self.secret)
+	}
+
+	/// Opens the wallet's secret with `password`: its keys can then be
+	/// made, and sign.
+	fn unlock(&mut self, password: &str) -> Result<(), Error> {
+		self.seed = open_secret(&self.secret, password)?.seed();
+		Ok(())
+	}
+
+	/// The wallet's phrase, if it has one, with `password`, which is held
+	/// to its own if it has one: none, of a wallet made before there
+	/// were phrases.
+	pub fn phrase(&self, password: &str) -> Result<Option<String>, Error> {
+		Ok(match open_secret(&self.secret, password)? {
+			Root::Phrase(entropy) => Some(phrase::phrase(&entropy)),
+			Root::Seed(_) => None,
+		})
+	}
+
+	/// Locks the wallet's secret under `new`, where it was under `old`
+	/// (either of which may be nothing, for no password): and keeps it.
+	pub fn set_password(&mut self, old: &str, new: &str) -> Result<(), Error> {
+		let root = open_secret(&self.secret, old)?;
+		let was = std::mem::replace(&mut self.secret, seal_secret(root, new)?);
+		if let Err(err) = self.save() {
+			self.secret = was;
+			return Err(err);
+		}
+		Ok(())
+	}
+
+	/// The one-time key that the key of the number `key` is to sign with
+	/// next, if it has one left: the lowest, of a key of the wallet's own
+	/// making. Of a key that it found again when it was made again from
+	/// its phrase, the highest: the wallet that the phrase was of signed
+	/// from the lowest up, and nothing in the chain says which, so the
+	/// two meet only if the key signs more than sixteen times between
+	/// them.
+	fn leaf(&self, key: u32) -> Option<u32> {
+		Self::leaf_of(self.keys[key as usize].used, key < self.restored_below)
+	}
+
+	/// The same, of a key that has signed with `used`, and is or is not
+	/// one that was found again.
+	fn leaf_of(used: u16, found: bool) -> Option<u32> {
+		match found {
+			true => (0..1u32 << PLAIN).rev().find(|leaf| used >> leaf & 1 == 0),
+			false => free(used),
+		}
+	}
+
+	/// Of a wallet made again from its phrase: has it have its keys up to
+	/// the number `below`, at the least, each of the wallet that it was,
+	/// and given out no more.
+	fn found_up_to(&mut self, below: u32) {
+		while (self.keys.len() as u32) < below {
+			self.derive();
+		}
+		self.restored_below = self.restored_below.max(below);
+		for key in &mut self.keys[..below as usize] {
+			key.paid = true;
+		}
+	}
+
+	/// Something was found paid to the key `key`, or owned by it: of a
+	/// wallet made again from its phrase, if it is one of the wallet that
+	/// it was, the keys past it are looked for too.
+	fn found(&mut self, key: u32) {
+		if key < self.restored_below {
+			self.found_up_to(key + 1 + GAP);
+		}
 	}
 
 	/// The secret that the key of the number `number` is made from.
@@ -581,12 +852,14 @@ impl Wallet {
 					key: *key,
 					state: State::Unspent,
 				};
+				let key = *key;
 				self.outputs.insert(position, owned);
-				self.keys[*key as usize].paid = true;
+				self.keys[key as usize].paid = true;
 				// A slate that it answered, paid.
-				if self.answered.remove(key).is_some() {
+				if self.answered.remove(&key).is_some() {
 					self.settled.push(Settled::Received(output.amount, height));
 				}
+				self.found(key);
 			}
 		}
 		for (_, record) in &body.named {
@@ -642,6 +915,7 @@ impl Wallet {
 			return;
 		};
 		self.keys[key as usize].paid = true;
+		self.found(key);
 		let named = Named {
 			name: record.name,
 			key,
@@ -661,8 +935,22 @@ impl Wallet {
 	/// An output says what it is paid to only by its commitment, which
 	/// is of the key's hash and the amount: so each output is tried
 	/// against each key. A wallet of many keys on a chain of many
-	/// outputs is long about it.
+	/// outputs is long about it. A wallet made again from its phrase
+	/// makes more keys as it finds what is paid to those it has
+	/// ([`GAP`]), and reads again until it makes no more.
 	pub fn scan(&mut self, chain: &impl Followed) -> usize {
+		loop {
+			let keys = self.keys.len();
+			let found = self.scan_once(chain);
+			if self.keys.len() == keys {
+				return found;
+			}
+		}
+	}
+
+	/// Reads every output and name that `chain` has, once, with the
+	/// keys that the wallet has ([`Wallet::scan`]).
+	fn scan_once(&mut self, chain: &impl Followed) -> usize {
 		/// How many positions are read at a time.
 		const AT_ONCE: u64 = 1 << 12;
 		self.outputs.clear();
@@ -700,6 +988,7 @@ impl Wallet {
 				};
 				self.outputs.insert(position, owned);
 				self.keys[key].paid = true;
+				self.found(key as u32);
 			}
 			from += AT_ONCE;
 		}
@@ -734,6 +1023,12 @@ impl Wallet {
 		let kept = |wallet: &Self| (wallet.at(), wallet.outputs.clone(), wallet.keys.clone());
 		let more = |wallet: &Self| (wallet.answered.clone(), wallet.sending.clone());
 		let before = (kept(self), self.names.clone(), more(self));
+		// A wallet that has gone through no block begins at the chain's
+		// last: new, there is nothing before it, and made again from its
+		// phrase, it reads all that the chain has.
+		if self.trail.is_empty() && self.restored_below > 0 {
+			self.scan(chain);
+		}
 		if self.trail.is_empty() {
 			self.trail = VecDeque::from([chain.best()]);
 			self.height = chain.height();
@@ -1001,7 +1296,8 @@ impl Wallet {
 		let mut leaves = HashMap::new();
 		for (key, _) in &chosen {
 			let of_key = &mut self.keys[*key as usize];
-			let leaf = free(of_key.used).expect("a key that has one left");
+			let leaf = Self::leaf_of(of_key.used, *key < self.restored_below);
+			let leaf = leaf.expect("a key that has one left");
 			of_key.used |= 1 << leaf;
 			leaves.insert(*key, leaf);
 		}
@@ -1097,7 +1393,7 @@ impl Wallet {
 					};
 					let used = self.keys[key as usize].used;
 					let leaf = match with {
-						None => free(used),
+						None => self.leaf(key),
 						Some(state) => Some(state)
 							.filter(|state| *state < 1 << PLAIN && used >> state & 1 == 0),
 					};
@@ -1254,7 +1550,7 @@ impl Wallet {
 		fee: u64,
 	) -> Result<Transaction, Unable> {
 		let key = *self.by_hash.get(&now.owner).ok_or(Unable::Unowned)?;
-		let leaf = free(self.keys[key as usize].used).ok_or(Unable::Worn)?;
+		let leaf = self.leaf(key).ok_or(Unable::Worn)?;
 		let before = self.names.get(&now.name).copied();
 		let mut held = Vec::new();
 		let mut fresh = |wallet: &mut Self| {
@@ -1330,15 +1626,17 @@ impl Wallet {
 		self.sending.remove(id);
 	}
 
-	/// The wallet as it is kept: what the file begins with; the seed;
-	/// each key; the blocks that it has gone through; each output;
+	/// The wallet as it is kept: what the file begins with; the secret,
+	/// with how long it is; each key; the blocks that it has gone through; each output;
 	/// each payment by slate that is begun; each name; each slate that
 	/// it answered and no block has paid; each of its transactions in
-	/// no block yet; and the hash of all of that. Numbers are the
-	/// lowest byte first.
+	/// no block yet; how many of its keys were found again, of one made
+	/// again from its phrase; and the hash of all of that. Numbers are
+	/// the lowest byte first.
 	fn to_bytes(&self) -> Vec<u8> {
 		let mut bytes = MAGIC.to_vec();
-		bytes.extend(self.seed);
+		bytes.extend((self.secret.len() as u32).to_le_bytes());
+		bytes.extend(&self.secret);
 		bytes.extend((self.keys.len() as u32).to_le_bytes());
 		for key in &self.keys {
 			bytes.extend(key.public.root);
@@ -1397,6 +1695,7 @@ impl Wallet {
 			bytes.extend(paid.to_le_bytes());
 			bytes.extend(back.to_le_bytes());
 		}
+		bytes.extend(self.restored_below.to_le_bytes());
 		let hash = blake3::hash(&bytes);
 		bytes.extend(hash);
 		bytes
@@ -1409,9 +1708,14 @@ impl Wallet {
 		if blake3::hash(bytes)[..] != *hash {
 			return None;
 		}
-		// Which form it is of: the first, the second, the third, or
-		// this one.
-		let forms = [MAGIC_BEFORE[0], MAGIC_BEFORE[1], MAGIC_BEFORE[2], MAGIC];
+		// Which form it is of: one of those before, or this one.
+		let forms = [
+			MAGIC_BEFORE[0],
+			MAGIC_BEFORE[1],
+			MAGIC_BEFORE[2],
+			MAGIC_BEFORE[3],
+			MAGIC,
+		];
 		let form = forms
 			.iter()
 			.position(|magic| bytes.starts_with(&magic[..]))?;
@@ -1421,9 +1725,26 @@ impl Wallet {
 			*left = rest;
 			taken.try_into().ok()
 		}
-		let seed = take(&mut left)?;
+		// The secret: of a form before this one, the seed as it is.
+		let secret = match form {
+			0..=3 => [&[0, 0][..], &take::<32>(&mut left)?].concat(),
+			_ => {
+				let len = u32::from_le_bytes(take(&mut left)?) as usize;
+				let (secret, rest) = left.split_at_checked(len)?;
+				left = rest;
+				secret.to_vec()
+			}
+		};
+		// The seed is had of it now, if it is not locked: and when it is
+		// opened, if it is ([`Wallet::unlock`]).
+		let seed = match locked(&secret) {
+			true => [0; 32],
+			false => open_secret(&secret, "").ok()?.seed(),
+		};
 		let mut wallet = Self {
 			seed,
+			secret,
+			restored_below: 0,
 			keys: Vec::new(),
 			by_hash: HashMap::new(),
 			outputs: BTreeMap::new(),
@@ -1546,6 +1867,10 @@ impl Wallet {
 			let back = u64::from_le_bytes(take(&mut left)?);
 			wallet.sending.insert(id, (paid, back));
 		}
+		// And one of the fourth, here.
+		if form >= 4 {
+			wallet.restored_below = u32::from_le_bytes(take(&mut left)?);
+		}
 		(left.is_empty() && !wallet.keys.is_empty()).then_some(wallet)
 	}
 
@@ -1576,12 +1901,13 @@ mod test {
 	use crate::hash::Digest;
 	use crate::name::{Name, Op, REVEAL_UNTIL};
 	use crate::payment::{Output, Transaction, commitment};
+	use crate::phrase;
 	use crate::signature::PLAIN;
 	use crate::slate::Slate;
 	use crate::target::{Schedule, Target};
 	use crate::testing::scratch;
 	use crate::wallet::{
-		ANSWERED_FOR, Balance, MAGIC_BEFORE, Settled, State, Unable, Wallet, free,
+		ANSWERED_FOR, Ask, Balance, GAP, MAGIC_BEFORE, Settled, State, Unable, Wallet, free,
 	};
 	use crate::work::Params;
 	use std::fs;
@@ -2148,6 +2474,140 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_password() {
+		// A wallet's secret is the entropy of its phrase, locked under
+		// its password: the file has neither as it is, and is opened
+		// with the password alone. The phrase is said with it.
+		let dir = scratch("wallet_password");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("wallet");
+		let mut asked = Vec::new();
+		let mut ask = |what: Ask| {
+			asked.push(what);
+			Ok(String::from("correct horse"))
+		};
+		let (wallet, made) = Wallet::open_with(&path, &mut ask).unwrap();
+		assert_eq!(asked, [Ask::New]);
+		let words = made.unwrap();
+		let entropy = phrase::entropy(&words).unwrap();
+		assert!(wallet.locked());
+		assert_eq!(wallet.seed, phrase::seed(&entropy));
+		let bytes = fs::read(&path).unwrap();
+		for secret in [&entropy[..], &wallet.seed[..]] {
+			assert!(!bytes.windows(secret.len()).any(|window| window == secret));
+		}
+		// Opened again: with the password, and not with another or none.
+		let wrong = Wallet::open_with(&path, &mut |_| Ok(String::from("wrong")));
+		assert_eq!(
+			wrong.err().map(|err| err.code()),
+			Some(Code::WalletPassword)
+		);
+		let none = Wallet::open(&path);
+		assert_eq!(none.err().map(|err| err.code()), Some(Code::WalletPassword));
+		let mut asked = Vec::new();
+		let mut ask = |what: Ask| {
+			asked.push(what);
+			Ok(String::from("correct horse"))
+		};
+		let (read, made) = Wallet::open_with(&path, &mut ask).unwrap();
+		assert_eq!((asked, made), (vec![Ask::Unlock], None));
+		assert_eq!(
+			(read.seed, read.keys.clone()),
+			(wallet.seed, wallet.keys.clone())
+		);
+		// The phrase, with the password.
+		let told = read.phrase("wrong").err().map(|err| err.code());
+		assert_eq!(told, Some(Code::WalletPassword));
+		assert_eq!(read.phrase("correct horse").unwrap(), Some(words.clone()));
+		// The password changed, and then taken away: with the one it has.
+		let mut read = read;
+		let changed = read
+			.set_password("wrong", "new")
+			.err()
+			.map(|err| err.code());
+		assert_eq!(changed, Some(Code::WalletPassword));
+		read.set_password("correct horse", "new").unwrap();
+		assert!(Wallet::open_with(&path, &mut |_| Ok(String::from("new"))).is_ok());
+		read.set_password("new", "").unwrap();
+		assert!(!read.locked());
+		let open = Wallet::open(&path).unwrap();
+		assert_eq!(
+			(open.seed, open.phrase("").unwrap()),
+			(wallet.seed, Some(words))
+		);
+		// A wallet of before there were phrases has none.
+		assert_eq!(Wallet::new([3; 32]).phrase("").unwrap(), None);
+	}
+
+	#[test]
+	fn wallet_restored() {
+		// A wallet made again from its phrase finds what was paid to its
+		// keys, past gaps of fewer than GAP keys, and has what the wallet
+		// that it was had. Its keys of that wallet sign from the highest
+		// one-time key down, and it is paid to keys of its own.
+		let dir = scratch("wallet_restored");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let entropy = [9; 16];
+		let mut first = Wallet::of_phrase(&entropy, "").unwrap();
+		while first.keys.len() < 12 {
+			first.derive();
+		}
+		let mut chain = Chain::new(network());
+		for key in [0, 3, 7] {
+			let to = first.keys[key].hash;
+			grow(&mut chain, &to, 0, Vec::new());
+		}
+		first.scan(&chain);
+		let had = first.balance();
+		assert_eq!(had.outputs, 3);
+		// Made again: where there is a wallet already, not.
+		let path = dir.join("wallet");
+		fs::write(&path, b"there").unwrap();
+		let there = Wallet::restore(&path, &entropy, "")
+			.err()
+			.map(|err| err.code());
+		assert_eq!(there, Some(Code::WalletExists));
+		fs::remove_file(&path).unwrap();
+		let mut again = Wallet::restore(&path, &entropy, "pass").unwrap();
+		assert!(again.locked());
+		assert_eq!(again.restored_below, GAP);
+		again.follow(&chain, &none);
+		assert_eq!(again.balance(), had);
+		assert_eq!(again.restored_below, 7 + 1 + GAP);
+		// What it is paid to is past all that was found.
+		let current = again.current();
+		assert_eq!(current, 7 + 1 + GAP);
+		assert!(again.keys[..current as usize].iter().all(|key| key.paid));
+		// Kept, with how many keys were found again.
+		again.save().unwrap();
+		let read = Wallet::open_with(&path, &mut |_| Ok(String::from("pass")))
+			.unwrap()
+			.0;
+		let kept = (read.restored_below, read.keys.len());
+		assert_eq!(kept, (again.restored_below, again.keys.len()));
+		// It spends: each key of the wallet that it was signs with its
+		// highest one-time key.
+		let paid = again.pay(&[7; 32], subsidy(1) + 1, 0).unwrap();
+		assert_eq!(paid.inputs.len(), 2);
+		for input in &paid.inputs {
+			let key = again.outputs[&input.position].key;
+			assert_eq!(again.keys[key as usize].used, 1 << 15);
+		}
+		assert_eq!(Wallet::leaf_of(0, false), Some(0));
+		assert_eq!(Wallet::leaf_of(0, true), Some(15));
+		assert_eq!(Wallet::leaf_of(1 << 15, true), Some(14));
+		assert_eq!(Wallet::leaf_of(u16::MAX, true), None);
+		// A block that pays the last key that it found again has the
+		// keys past it found too.
+		let past = again.keys[(again.restored_below - 1) as usize].hash;
+		grow(&mut chain, &past, 0, vec![paid]);
+		again.follow(&chain, &none);
+		assert_eq!(again.restored_below, 7 + 1 + GAP + GAP);
+	}
+
+	#[test]
 	fn wallet_slates_kept() {
 		// What is begun is kept with the wallet: and a file of the
 		// form before there were slates is read, as one with none.
@@ -2155,21 +2615,27 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("wallet");
-		let mut wallet = Wallet::open(&path).unwrap();
+		// (Of a seed as it is, as the forms before phrases had.)
+		let mut wallet = Wallet::new([4; 32]);
+		wallet.path = Some(path.clone());
 		let mut chain = Chain::new(network());
 		wallet.follow(&chain, &none);
 		let to = wallet.address();
 		grow(&mut chain, &to, 0, Vec::new());
 		wallet.follow(&chain, &none);
 		wallet.save().unwrap();
-		// As it was before: the same bytes, without how many slates
-		// were answered and how many transactions are being sent, and
-		// without how many names there are, or how many slates are
-		// begun either, under the mark of that form.
+		// As it was before: the same bytes, with the seed as it is for
+		// the secret, and without how many keys were found again; and
+		// without how many slates were answered and how many
+		// transactions are being sent, and without how many names
+		// there are, or how many slates are begun either, under the
+		// mark of that form.
 		let bytes = fs::read(&path).unwrap();
-		for (form, less) in [(0, 16), (1, 12), (2, 8)] {
+		let secret = 8 + 4 + 2 + 32;
+		for (form, less) in [(0, 20), (1, 16), (2, 12), (3, 4)] {
 			let mut before = MAGIC_BEFORE[form].to_vec();
-			before.extend(&bytes[8..bytes.len() - 32 - less]);
+			before.extend([4; 32]);
+			before.extend(&bytes[secret..bytes.len() - 32 - less]);
 			let hash = crate::blake3::hash(&before);
 			before.extend(hash);
 			let read = Wallet::from_bytes(&before).unwrap();

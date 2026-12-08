@@ -54,6 +54,7 @@ pub mod par;
 pub mod payment;
 pub mod payments;
 pub mod peers;
+pub mod phrase;
 pub mod platform;
 pub mod policy;
 pub mod pool;

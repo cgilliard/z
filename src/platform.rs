@@ -312,11 +312,22 @@ pub mod terminal {
 	}
 
 	/// The terminal giving keys one at a time, with nothing shown of
-	/// them, for as long as this is kept.
+	/// them, for as long as this is kept: or whole lines, with nothing
+	/// shown of them, for a password ([`Raw::hidden`]).
 	pub struct Raw;
 
 	impl Raw {
 		pub fn enter() -> io::Result<Raw> {
+			Self::with(at::ECHO | at::ICANON)
+		}
+
+		/// Whole lines, as the system edits them, and nothing shown.
+		pub fn hidden() -> io::Result<Raw> {
+			Self::with(at::ECHO)
+		}
+
+		/// The terminal with the flags `off` off.
+		fn with(off: u64) -> io::Result<Raw> {
 			let mut now = Settings([0; 256]);
 			// SAFETY: room for more than the system writes.
 			if unsafe { tcgetattr(0, now.0.as_mut_ptr()) } != 0 {
@@ -338,10 +349,13 @@ pub mod terminal {
 			let mut flags = [0u8; 8];
 			let local = at::LOCAL..at::LOCAL + at::FLAG_BYTES;
 			flags[..at::FLAG_BYTES].copy_from_slice(&now.0[local.clone()]);
-			let flags = (u64::from_ne_bytes(flags) & !(at::ECHO | at::ICANON)).to_ne_bytes();
+			let flags = (u64::from_ne_bytes(flags) & !off).to_ne_bytes();
 			now.0[local].copy_from_slice(&flags[..at::FLAG_BYTES]);
-			// (A read returns as soon as there is a byte.)
-			(now.0[at::VMIN], now.0[at::VTIME]) = (1, 0);
+			// (A read of keys one at a time returns as soon as there is
+			// a byte.)
+			if off & at::ICANON != 0 {
+				(now.0[at::VMIN], now.0[at::VTIME]) = (1, 0);
+			}
 			CHANGED.store(true, Ordering::SeqCst);
 			// SAFETY: the settings the system gave, changed in place.
 			if unsafe { tcsetattr(0, 0, now.0.as_ptr()) } != 0 {
@@ -382,6 +396,10 @@ pub mod terminal {
 
 	impl Raw {
 		pub fn enter() -> io::Result<Raw> {
+			Ok(Raw)
+		}
+
+		pub fn hidden() -> io::Result<Raw> {
 			Ok(Raw)
 		}
 	}

@@ -383,6 +383,76 @@ fn key(bytes: &[u8]) -> Option<(Option<Key>, usize)> {
 	Some((key, used))
 }
 
+impl Prompt {
+	/// Reads a line that is not to be seen as it is typed, nor
+	/// remembered: a password, after `prompt`. Where lines are not
+	/// edited here it is read as any line is, and is seen.
+	pub fn read_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
+		print!("{}", prompt);
+		io::stdout().flush()?;
+		// What was read already, as keys, and not yet taken is the
+		// beginning of it: all of it, if it has the end of a line in it.
+		let end = self.pending.iter().position(|b| *b == b'\r' || *b == b'\n');
+		let mut line = String::new();
+		let read = match end {
+			Some(end) => {
+				line = String::from_utf8_lossy(&self.pending[..end]).into_owned();
+				self.pending.drain(..=end);
+				line.len() + 1
+			}
+			None => {
+				let begun = String::from_utf8_lossy(&self.pending).into_owned();
+				self.pending.clear();
+				let hidden = match self.edited {
+					true => Some(Raw::hidden()?),
+					false => None,
+				};
+				let read = io::stdin().read_line(&mut line)?;
+				drop(hidden);
+				line.insert_str(0, &begun);
+				read + begun.len()
+			}
+		};
+		// (The end of the line was not shown either.)
+		if self.edited {
+			println!();
+		}
+		Ok((read > 0).then(|| String::from(line.trim_end_matches(['\n', '\r']))))
+	}
+}
+
+/// Asks at the terminal, before there is a prompt, for a line that is
+/// not to be seen as it is typed: a password, as the node starts.
+/// `asking` is written where errors are, so that it is not among what
+/// the node writes as it starts. Where what is typed is no terminal's,
+/// or the system's terminal is not one that this knows how to set, it
+/// is read as any line is. None, when there is nothing more to read.
+pub fn ask_secret(asking: &str) -> io::Result<Option<String>> {
+	ask(asking, true)
+}
+
+/// The same, of a line that is seen as it is typed.
+pub fn ask_line(asking: &str) -> io::Result<Option<String>> {
+	ask(asking, false)
+}
+
+fn ask(asking: &str, hide: bool) -> io::Result<Option<String>> {
+	eprint!("{}", asking);
+	io::stderr().flush()?;
+	let hidden = hide && sys::CAN && io::stdin().is_terminal();
+	let raw = match hidden {
+		true => Some(Raw::hidden()?),
+		false => None,
+	};
+	let mut line = String::new();
+	let read = io::stdin().read_line(&mut line)?;
+	drop(raw);
+	if hidden {
+		eprintln!();
+	}
+	Ok((read > 0).then(|| String::from(line.trim_end_matches(['\n', '\r']))))
+}
+
 /// What the terminal shows of a line being typed, for whoever writes
 /// above it ([`say`]): the prompt, the line, and how it was last drawn.
 struct Shown {
