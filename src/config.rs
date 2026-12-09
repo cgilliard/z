@@ -51,9 +51,11 @@ pub const POW_TABLE_FILE: &str = "pow.table";
 /// How many blocks under the best header a node begins from, when it
 /// takes the chain by its proof: a day of them.
 pub const DEFAULT_SYNC_POINT: usize = 144;
-/// How many blocks behind a node is to be, to take the chain so: a
-/// week of them.
-pub const DEFAULT_SYNC_BEHIND: usize = 1008;
+/// How many blocks behind a node is to be, to take the chain so: two
+/// days of them. No fewer than twice [`DEFAULT_SYNC_POINT`], so that a
+/// node that has just taken it, which is that far under the best header,
+/// is not at once so far behind as to take it again.
+pub const DEFAULT_SYNC_BEHIND: usize = 2 * DEFAULT_SYNC_POINT;
 /// How many blocks can be taken back: a week of them.
 pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
 /// How many leaves the proof of a block that is mined here is made of,
@@ -1673,7 +1675,7 @@ mod test {
 		);
 		assert_eq!(
 			lines[50],
-			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 1,008]"
+			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 288]"
 		);
 		assert_eq!(
 			lines[51],
@@ -2042,7 +2044,7 @@ mod test {
 		let c = parse(&[]).unwrap();
 		assert_eq!(
 			(c.sync_point, c.sync_behind, c.max_undo_blocks),
-			(144, 1008, 1008)
+			(144, 288, 1008)
 		);
 		assert!(check_config(&c).is_ok());
 		let given = |args: &[&str]| {
@@ -2060,7 +2062,7 @@ mod test {
 		];
 		assert_eq!(given(&args), ((10, 20, 11), None));
 		// Never: and only when it cannot go over another way.
-		assert_eq!(given(&["--sync-point", "0"]), ((0, 1008, 1008), None));
+		assert_eq!(given(&["--sync-point", "0"]), ((0, 288, 1008), None));
 		assert_eq!(given(&["--sync-behind", "0"]), ((144, 0, 1008), None));
 		assert_eq!(given(&["--sync-point", "0", "--sync-behind", "1"]).1, None);
 		assert_eq!(
@@ -2083,7 +2085,7 @@ mod test {
 		// begin again.
 		let told = "--sync-behind is 200, which is less than twice --sync-point, which is 144";
 		assert_eq!(given(&["--sync-behind", "200"]).1.as_deref(), Some(told));
-		let told = "--sync-behind is 1,008, which is less than twice --sync-point, which is 600";
+		let told = "--sync-behind is 288, which is less than twice --sync-point, which is 600";
 		assert_eq!(given(&["--sync-point", "600"]).1.as_deref(), Some(told));
 		assert_eq!(given(&["--sync-behind", "288"]).1, None);
 		// What each takes.

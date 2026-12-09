@@ -100,6 +100,9 @@ jobs:
           - chained::test::chained_policies
           - chained::test::chained_built_in
           - server::test::server_load
+          - server::scenarios::scenario_caught_up_by_blocks
+          - server::scenarios::scenario_caught_up_by_proof
+          - server::scenarios::scenario_reorganised
           - table::test::table_main
           - chain::test::chain_full
     steps:

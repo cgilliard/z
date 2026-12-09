@@ -115,8 +115,10 @@
 //! that block in its chain and can still go back to it.
 //!
 //! A node does this when it is more blocks behind the best header
-//! than it is set to catch up from by applying them (a week, unless
-//! told); and when the best chain parted from its own before the
+//! than it is set to catch up from by applying them (two days, unless
+//! told: twice the sync point at the least, so that a node that has
+//! just begun so is not at once so far behind as to begin again); and
+//! when the best chain parted from its own before the
 //! lowest block that it can go back to, which it cannot go over to
 //! any other way. It then begins from a block above where they
 //! parted.
@@ -237,6 +239,11 @@ const SEEN_MOST: usize = 4096;
 /// The most bytes that a transaction is, as it is asked for, unless
 /// the node is told otherwise ([`Sync::loose_most`]).
 pub const LOOSE_MOST: u32 = 1 << 18;
+
+/// How long headers that were asked for are waited for at the least,
+/// before they are asked for again: the work of each is done before it
+/// is taken, which may take a while of a full message of them.
+pub const HEADERS_LEAST: u64 = 500;
 
 /// How long headers are waited for, after some that were not known
 /// came of the same peer, before blocks are asked for without them: in
@@ -2873,23 +2880,7 @@ impl Sync {
 			});
 			outcome.send.extend(told);
 		}
-		// Headers that have not come.
-		let late = |asked: u64| now.saturating_sub(asked) >= ASK_AGAIN;
-		let seeking: Vec<SocketAddr> = self
-			.seeks
-			.iter()
-			.filter(|(_, seek)| late(seek.asked))
-			.map(|(peer, _)| *peer)
-			.collect();
-		for peer in seeking {
-			let seek = self.seeks.get_mut(&peer).expect("a seek that was found");
-			seek.tries += 1;
-			match seek.tries > ASKS {
-				true => drop(self.seeks.remove(&peer)),
-				false => self.ask_headers(peers, peer, now, outcome),
-			}
-		}
-		// And parts.
+		// Parts, and headers that have not come.
 		self.links.retain(|peer, _| echo(peers, peer).is_some());
 		self.paced(peers, now, outcome);
 		self.pursue_loose(peers, now, outcome);
@@ -2909,6 +2900,11 @@ impl Sync {
 		if self.quick_to.is_some() {
 			self.begin(chain, now, &mut outcome);
 			self.kept(chain, &mut outcome);
+			// Begun: the blocks after it are asked for now, and not at the
+			// next tick.
+			if self.quick_to.is_none() {
+				self.pursue(chain, peers, now, &mut outcome);
+			}
 		}
 		outcome
 	}
@@ -2950,6 +2946,29 @@ impl Sync {
 	}
 
 	fn paced(&mut self, peers: &[(SocketAddr, Cookie)], now: u64, outcome: &mut Outcome) {
+		// Headers that have not come: asked for again once the peer has
+		// taken as long as it takes to answer ([`Link::quiet`]), as parts
+		// are, and not a moment that is long to wait for every time one
+		// answer of many is lost. Of a peer that nothing is known of yet,
+		// after [`ASK_AGAIN`].
+		let links = &self.links;
+		let wait = |peer: &SocketAddr| {
+			let quiet = |link: &Link| link.quiet().max(HEADERS_LEAST);
+			links.get(peer).map_or(ASK_AGAIN, quiet)
+		};
+		let late = |peer: &SocketAddr, seek: &Seek| now.saturating_sub(seek.asked) >= wait(peer);
+		let seeking: Vec<SocketAddr> = (self.seeks.iter())
+			.filter(|(peer, seek)| late(peer, seek))
+			.map(|(peer, _)| *peer)
+			.collect();
+		for peer in seeking {
+			let seek = self.seeks.get_mut(&peer).expect("a seek that was found");
+			seek.tries += 1;
+			match seek.tries > ASKS {
+				true => drop(self.seeks.remove(&peer)),
+				false => self.ask_headers(peers, peer, now, outcome),
+			}
+		}
 		// Blocks: one that a peer sends nothing of is asked of
 		// another.
 		for (id, _, came) in self.overdue(&self.fetches, now) {

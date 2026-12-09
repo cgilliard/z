@@ -2372,7 +2372,7 @@ Three numbers set this, as the prototype has them:
 | setting | default | what it is |
 |---|---|---|
 | `--sync-point` | 144 | how many blocks under the best header the block is that a node begins from; 0: it never does |
-| `--sync-behind` | 1,008 | how many blocks behind a node is to be, to begin so though it could apply the blocks; 0: only when it is cut off (below) |
+| `--sync-behind` | 288 | how many blocks behind a node is to be, to begin so though it could apply the blocks; 0: only when it is cut off (below) |
 | `--max-undo-blocks` | 1,008 | how many blocks can be taken back: what each did is kept for so many, and the outputs after each of those are given |
 
 The sync point is to be under the blocks that can be undone, and
@@ -3520,6 +3520,57 @@ began again from a proof, past where the wallet had come to), it
 reads every output of the chain, and takes each that is paid to one
 of its keys: an output says what it is paid to only by its
 commitment, so each output is tried against each key.
+
+What it says of itself follows, of itself, with nothing asked of the
+user:
+
+- **A block taken back that had a payment of the wallet's** has the
+  payment be sent again (as the node pools it again from its shelf,
+  if it still holds): its row says "sent", and what it spends is held
+  by it, not the wallet's to spend twice. When a block of the chain
+  that is kept has it, its row says that block. One whose inputs went
+  with the blocks taken back can never be: its row says "given up".
+  (The wallet remembers what landed for as many blocks as it can take
+  back, in its file.)
+- **A block taken back that paid a slate the wallet answered** has the
+  slate be waited for again: its row says "in a block that was taken
+  back", and then the block that has it again.
+- **What the blocks taken back paid it**, as a miner's blocks do, is
+  gone from `balance` and `outputs`.
+- **Read from every output** (a node that began from the chain's
+  proof, or `scan`): each payment that it sent and each slate it
+  answered is found in the block that made what it made, as following
+  the blocks would have found it; what it sends that no block has is
+  still sent.
+
+A block has no transaction whole, its signatures being in its proof:
+so a payment of a block taken back is had whole by the wallet that made
+it, and nobody else. The node gives it to its pool again as soon as its
+wallet comes to the chain that is kept ("Transaction …, of a block taken
+back, is given again"), and tells of it as of any.
+
+This is held to in scenarios that run as a node is run: a node away
+for fewer blocks than the proof is taken for, and for more, stopped as
+it comes back and started again; and two that part, each mining, and
+come together. Each is slow, and runs apart from the quick tests
+(`server::scenarios`, in [`scenarios.rs`](../src/scenarios.rs)); each says how long its node took to come
+back, and the longest that its chain stood still meanwhile, which is to
+be under two seconds. As run here: 200 blocks in 1.2 s; 400 blocks, by
+the proof, in 1.4 s, standing still 0.6 s at the most.
+
+What they found, besides what is above, is fixed:
+
+- **Headers that one answer of many did not bring** were asked for
+  again a second at a time, after two seconds. They are asked for again
+  as parts are, once the peer has taken as long as it takes to answer
+  (twice the time, half a second at the least), looked at every
+  hundredth of a second. A node that was to begin from the proof waited
+  on that.
+- **The blocks after the one begun from** were asked for at the next
+  second. They are asked for as soon as it is begun.
+- **A node told to stop** at its prompt stops all its threads, which let
+  go of its store and its wallet: what it is to keep is kept first, and
+  that it has stopped is told once it is.
 
 **Paying.** The wallet spends all that is unspent of as many of its
 keys as it must, those that hold the most first, each by one

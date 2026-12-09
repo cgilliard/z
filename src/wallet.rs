@@ -172,8 +172,10 @@ const GIVEN: &str = "given";
 const HELD: &str = "held";
 const PAYMENTS: &str = "payments";
 const NOTES: &str = "notes";
-const TABLES: [&str; 12] = [
+const LANDED: &str = "landed";
+const TABLES: [&str; 15] = [
 	ONE, KEYS, TRAIL_OF, OUTPUTS, BEGUN, NAMES, ANSWERED, SENDING, ROWS, UNNAMED, GIVEN, HELD,
+	PAYMENTS, NOTES, LANDED,
 ];
 
 /// What the wallet's store holds, or is to: each table's keys and their
@@ -842,6 +844,16 @@ pub struct Wallet {
 	/// The wallet's transactions that are in no block yet, by their
 	/// ids ([`Sending`]).
 	sending: BTreeMap<Digest, Sending>,
+	/// Those that a block has, of late: by their ids, with the height of
+	/// that block. A block taken back has them be sent again
+	/// ([`Wallet::back`]), as the node pools them again.
+	landed: BTreeMap<Digest, (u32, Sending)>,
+	/// Those that a block taken back had, which are sent again: to be
+	/// given to the node again ([`Wallet::take_again`]). A block has no
+	/// transaction whole, its signatures being in its proof: so only
+	/// the wallet that made one can give it again. (Not kept in the
+	/// file: a node that starts gives all that is sent again.)
+	again: Vec<Digest>,
 	/// What the wallet did and was paid, a row each, the first first:
 	/// row `n` is at `n - 1`.
 	rows: Vec<Row>,
@@ -908,6 +920,37 @@ fn row_bytes(bytes: &mut Vec<u8>, row: &Row) {
 /// has room for ([`crate::pool::BLOCK_INPUTS`]), so that it is mined
 /// beside others.
 pub const ALL_INPUTS: usize = crate::pool::BLOCK_INPUTS / 2;
+
+/// A transaction that the wallet sends, as its file has it: what it pays
+/// to others, pays back, and leaves (eight bytes each, the lowest first),
+/// its row (four), and the transaction as a block has it.
+fn sending_bytes(sending: &Sending) -> Vec<u8> {
+	let mut value = sending.paid.to_le_bytes().to_vec();
+	value.extend(sending.back.to_le_bytes());
+	value.extend(sending.fee.to_le_bytes());
+	value.extend(sending.row.to_le_bytes());
+	value.extend(crate::body::encode(std::slice::from_ref(
+		&sending.transaction,
+	)));
+	value
+}
+
+/// The transaction that `value` is, as [`sending_bytes`] writes it.
+fn read_sending(mut left: &[u8]) -> Option<Sending> {
+	let paid = u64::from_le_bytes(take(&mut left)?);
+	let back = u64::from_le_bytes(take(&mut left)?);
+	let fee = u64::from_le_bytes(take(&mut left)?);
+	let row = u32::from_le_bytes(take(&mut left)?);
+	let mut transactions = crate::body::decode(left)?;
+	let transaction = transactions.pop().filter(|_| transactions.is_empty())?;
+	Some(Sending {
+		transaction,
+		paid,
+		back,
+		fee,
+		row,
+	})
+}
 
 /// A key as the wallet's file has it: what all may know of it; which of
 /// its one-time keys signed; whether it was paid to or given out;
@@ -1055,6 +1098,8 @@ impl Wallet {
 			given: BTreeMap::new(),
 			held: BTreeMap::new(),
 			sending: BTreeMap::new(),
+			landed: BTreeMap::new(),
+			again: Vec::new(),
 			rows: Vec::new(),
 			replaced: None,
 			settled: Vec::new(),
@@ -1427,6 +1472,19 @@ impl Wallet {
 		balance
 	}
 
+	/// The transactions of the wallet's that blocks taken back had, and
+	/// that are sent still: to be given to the node again, which tells of
+	/// them as it does any. Each once.
+	pub fn take_again(&mut self) -> Vec<Transaction> {
+		let again = std::mem::take(&mut self.again);
+		let sent = |id: &Digest| {
+			self.sending
+				.get(id)
+				.map(|sending| sending.transaction.clone())
+		};
+		again.iter().filter_map(sent).collect()
+	}
+
 	/// What blocks settled of the wallet's since this was last asked:
 	/// slates that it answered, paid, and its transactions, in blocks.
 	pub fn take_settled(&mut self) -> Vec<Settled> {
@@ -1478,6 +1536,7 @@ impl Wallet {
 			{
 				self.settled.push(Settled::Sent(sent, sending.paid, height));
 				self.staged(sending.row, Stage::Confirmed(height));
+				self.landed.insert(sent, (height, sending));
 			}
 		}
 		for (position, output) in (next..).zip(&body.made) {
@@ -1506,37 +1565,7 @@ impl Wallet {
 				};
 				self.outputs.insert(position, owned);
 				self.keys[key as usize].paid = true;
-				let recoverable = self.recoverable(key, &output.memo);
-				if !recoverable {
-					let told = Settled::Unrecoverable(position, output.amount, height);
-					self.settled.push(told);
-				}
-				// A slate that it answered, paid: by an output of what
-				// it was to be paid, and no other. As it was answered (to
-				// the memo of that key), or otherwise.
-				let answered = self.answered.get(&key);
-				if answered.is_some_and(|(amount, _)| *amount == output.amount) {
-					self.answered.remove(&key);
-					let (told, stage) = match recoverable {
-						true => (
-							Settled::Received(output.amount, height),
-							Stage::Confirmed(height),
-						),
-						false => (
-							Settled::Otherwise(output.amount, height),
-							Stage::Otherwise(height),
-						),
-					};
-					self.settled.push(told);
-					let row = self
-						.rows
-						.iter()
-						.rev()
-						.find(|row| row.key == Some(key) && row.stage == Stage::Begun);
-					if let Some(row) = row.map(|row| row.number) {
-						self.staged(row, stage);
-					}
-				}
+				self.paid_to(key, position, (output.amount, &output.memo), height);
 			}
 		}
 		for (_, record) in &body.named {
@@ -1548,10 +1577,46 @@ impl Wallet {
 			self.trail.pop_front();
 		}
 		// What was spent longer ago than can be taken back is kept no
-		// longer.
+		// longer: nor what was sent and landed so long ago.
 		let kept = height.saturating_sub(TRAIL as u32);
+		self.landed.retain(|_, (landed, _)| *landed > kept);
 		self.outputs
 			.retain(|_, owned| !matches!(owned.state, State::Spent(spent) if spent <= kept));
+	}
+
+	/// The output at `position`, of `amount` under `memo`, which the
+	/// block of the height `height` made, is paid to the wallet's key
+	/// `key`: told of, if it is not found again from the seed; and if a
+	/// slate that the wallet answered was to be paid so, that slate is
+	/// paid, as it was answered (to the memo of that key) or otherwise.
+	fn paid_to(
+		&mut self,
+		key: u32,
+		position: u64,
+		(amount, memo): (u64, &[u8; MEMO]),
+		height: u32,
+	) {
+		let recoverable = self.recoverable(key, memo);
+		if !recoverable {
+			let told = Settled::Unrecoverable(position, amount, height);
+			self.settled.push(told);
+		}
+		let answered = self.answered.get(&key);
+		if answered.is_none_or(|(owed, _)| *owed != amount) {
+			return;
+		}
+		self.answered.remove(&key);
+		let (told, stage) = match recoverable {
+			true => (Settled::Received(amount, height), Stage::Confirmed(height)),
+			false => (Settled::Otherwise(amount, height), Stage::Otherwise(height)),
+		};
+		self.settled.push(told);
+		// (Or of a block taken back, paid again.)
+		let waits = |row: &&Row| matches!(row.stage, Stage::Begun | Stage::Orphaned);
+		let row = (self.rows.iter().rev()).find(|row| row.key == Some(key) && waits(row));
+		if let Some(row) = row.map(|row| row.number) {
+			self.staged(row, stage);
+		}
 	}
 
 	/// Takes back the last block that the wallet went through: what
@@ -1564,6 +1629,27 @@ impl Wallet {
 			}
 		}
 		self.outputs.retain(|_, owned| owned.made != height);
+		// What the wallet sent that this block had is sent again: the
+		// node pools it again, if it still holds ([`crate::pool`]). What
+		// it spent is spent by it, and not the wallet's to spend.
+		let again: Vec<Digest> = (self.landed.iter())
+			.filter(|(_, (landed, _))| *landed == height)
+			.map(|(id, _)| *id)
+			.collect();
+		let mut resent = Vec::new();
+		for id in again {
+			let (_, sending) = self.landed.remove(&id).expect("one that landed");
+			for position in sending.transaction.spends() {
+				if let Some(owned) = self.outputs.get_mut(&position)
+					&& owned.state == State::Spent(height)
+				{
+					owned.state = State::Sent(id);
+				}
+			}
+			resent.push(sending.row);
+			self.sending.insert(id, sending);
+			self.again.push(id);
+		}
 		for owned in self.outputs.values_mut() {
 			if owned.state == State::Spent(height) {
 				owned.state = State::Unspent;
@@ -1571,7 +1657,15 @@ impl Wallet {
 		}
 		for row in &mut self.rows {
 			if matches!(row.stage, Stage::Confirmed(at) | Stage::Otherwise(at) if at == height) {
-				row.stage = Stage::Orphaned;
+				row.stage = match resent.contains(&row.number) {
+					true => Stage::Sent,
+					false => Stage::Orphaned,
+				};
+				// What was to be paid to the wallet, which this block paid,
+				// is to be paid again: as the payer's node pools it again.
+				if let (Kind::Received, Some(key)) = (row.kind, row.key) {
+					self.answered.insert(key, (row.amount, height));
+				}
 			}
 		}
 		// A payment's output that this block made is in no block: and a
@@ -1735,6 +1829,19 @@ impl Wallet {
 	pub fn scan(&mut self, chain: &impl Followed) -> usize {
 		/// How many positions are read at a time.
 		const AT_ONCE: u64 = 1 << 12;
+		// What it sends: each found again by what it makes, if a block
+		// has it, at the height of the block that made that.
+		let made_by: HashMap<(Digest, [u8; MEMO], u64), Digest> = (self.sending.iter())
+			.flat_map(|(id, sending)| {
+				let item = |output: &Output| (output.commitment(), output.memo, output.amount);
+				sending
+					.transaction
+					.outputs
+					.iter()
+					.map(move |output| (item(output), *id))
+			})
+			.collect();
+		let mut mined: HashMap<Digest, u32> = HashMap::new();
 		self.outputs.clear();
 		self.unnamed.clear();
 		let mut commits: HashMap<Digest, Name> = HashMap::new();
@@ -1755,6 +1862,10 @@ impl Wallet {
 				});
 				if let Some(output) = paid {
 					self.landed(&output, record.made, position);
+				}
+				if let Some(id) = made_by.get(&(record.commitment, record.memo, record.amount)) {
+					let at = mined.entry(*id).or_insert(record.made);
+					*at = (*at).min(record.made);
 				}
 				// A commitment to a name is of no amount.
 				if record.amount == 0 {
@@ -1791,8 +1902,36 @@ impl Wallet {
 				};
 				self.outputs.insert(position, owned);
 				self.keys[key as usize].paid = true;
+				self.paid_to(key, position, (record.amount, &record.memo), record.made);
 			}
 			from += AT_ONCE;
+		}
+		// What it sends, as the chain has it: in a block, if a block made
+		// what it makes; still sent, if what it spends is unspent, and
+		// that not the wallet's to spend again; else in a block of no
+		// later than now, what it made being spent since.
+		let ids: Vec<Digest> = self.sending.keys().copied().collect();
+		for id in ids {
+			let spends: Vec<u64> = self.sending[&id].transaction.spends().collect();
+			let unspent = spends
+				.iter()
+				.any(|position| self.outputs.contains_key(position));
+			let height = match (mined.get(&id), unspent) {
+				(Some(made), _) => *made,
+				(None, true) => {
+					for position in spends {
+						if let Some(owned) = self.outputs.get_mut(&position) {
+							owned.state = State::Sent(id);
+						}
+					}
+					continue;
+				}
+				(None, false) => chain.height(),
+			};
+			let sending = self.sending.remove(&id).expect("one that is sent");
+			self.settled.push(Settled::Sent(id, sending.paid, height));
+			self.staged(sending.row, Stage::Confirmed(height));
+			self.landed.insert(id, (height, sending));
 		}
 		let mut records = Vec::new();
 		let own = &mut |_, record: Record| {
@@ -1883,7 +2022,20 @@ impl Wallet {
 				.values()
 				.any(|owned| owned.state == State::Sent(*id))
 		};
+		// One of which nothing is sent any longer, and which no block
+		// has: what it spent is gone, with a block taken back that made
+		// it. It is given up, and is not to be sent again.
+		let gone: Vec<u32> = (self.sending.iter())
+			.filter(|(id, _)| !sent(id))
+			.map(|(_, sending)| sending.row)
+			.collect();
 		self.sending.retain(|id, _| sent(id));
+		for row in gone {
+			let stage = self.rows.get(row as usize - 1).map(|row| row.stage);
+			if stage == Some(Stage::Sent) {
+				self.staged(row, Stage::Cancelled);
+			}
+		}
 		let height = self.height;
 		let late: Vec<u32> = self
 			.answered
@@ -3398,14 +3550,12 @@ impl Wallet {
 			put(HELD, point, value);
 		}
 		for (id, sending) in &self.sending {
-			let mut value = sending.paid.to_le_bytes().to_vec();
-			value.extend(sending.back.to_le_bytes());
-			value.extend(sending.fee.to_le_bytes());
-			value.extend(sending.row.to_le_bytes());
-			value.extend(crate::body::encode(std::slice::from_ref(
-				&sending.transaction,
-			)));
-			put(SENDING, id, value);
+			put(SENDING, id, sending_bytes(sending));
+		}
+		// Of what landed: the height of the block, and what was sent.
+		for (id, (height, sending)) in &self.landed {
+			let value = [&height.to_le_bytes()[..], &sending_bytes(sending)].concat();
+			put(LANDED, id, value);
 		}
 		for row in &self.rows {
 			let mut value = Vec::new();
@@ -3613,21 +3763,15 @@ impl Wallet {
 			wallet.unnamed.insert(position, (made, key, commit));
 		}
 		for (key, value) in of(SENDING) {
+			wallet
+				.sending
+				.insert(key.try_into().ok()?, read_sending(value)?);
+		}
+		for (key, value) in of(LANDED) {
 			let mut left = value;
-			let paid = u64::from_le_bytes(take(&mut left)?);
-			let back = u64::from_le_bytes(take(&mut left)?);
-			let fee = u64::from_le_bytes(take(&mut left)?);
-			let row = u32::from_le_bytes(take(&mut left)?);
-			let mut transactions = crate::body::decode(left)?;
-			let transaction = transactions.pop().filter(|_| transactions.is_empty())?;
-			let sending = Sending {
-				transaction,
-				paid,
-				back,
-				fee,
-				row,
-			};
-			wallet.sending.insert(key.try_into().ok()?, sending);
+			let height = u32::from_le_bytes(take(&mut left)?);
+			let landed = (height, read_sending(left)?);
+			wallet.landed.insert(key.try_into().ok()?, landed);
 		}
 		for (at, (key, value)) in of(ROWS).enumerate() {
 			let mut left = value;
@@ -3665,6 +3809,8 @@ impl Wallet {
 			given: BTreeMap::new(),
 			held: BTreeMap::new(),
 			sending: BTreeMap::new(),
+			landed: BTreeMap::new(),
+			again: Vec::new(),
 			rows: Vec::new(),
 			replaced: None,
 			settled: Vec::new(),
@@ -4268,12 +4414,24 @@ mod test {
 		assert_eq!(chain.best(), other.best());
 		assert!(wallet.follow(&chain));
 		assert_eq!(wallet.at(), Some((4, chain.best())));
-		// What the first block paid is unspent again: and nothing
-		// else is the wallet's.
+		// What the first block paid is the wallet's still, and nothing
+		// else: spent by the payment that the lost block had, which is
+		// sent again, as the node pools it again. It is not the wallet's
+		// to spend twice.
 		let owned: Vec<_> = wallet.outputs().collect();
 		assert_eq!(owned.len(), 1);
-		assert_eq!((owned[0].0, owned[0].1.state), (0, State::Unspent));
-		assert_eq!(wallet.balance().spendable, subsidy(1));
+		assert_eq!(
+			(owned[0].0, owned[0].1.state),
+			(0, State::Sent(payment.id()))
+		);
+		let balance = wallet.balance();
+		assert_eq!((balance.spendable, balance.locked), (0, subsidy(1)));
+		assert_eq!(wallet.rows().last().unwrap().stage, Stage::Sent);
+		assert_eq!(wallet.sent(), [payment.id()]);
+		// And it is to be given to the node again, once: nobody else has
+		// it whole.
+		assert_eq!(wallet.take_again(), std::slice::from_ref(&payment));
+		assert!(wallet.take_again().is_empty());
 		// The key that the lost block paid was paid to, all the same:
 		// it is not the current one again.
 		assert!(wallet.address() != first && wallet.address() != second);
@@ -4379,20 +4537,29 @@ mod test {
 		// A payment keeps the one-time key as used, and what it
 		// spends as sent, before it is signed: the store has both.
 		let payment = wallet.pay(&[9; 32], 5, Fee::Total(0)).unwrap();
+		// And a burn, which is a payment to be proven, with what it is
+		// for: kept in the store too.
+		let beneficiary = crate::proofs::Beneficiary::Address([3; 32]);
+		let burned = wallet.burn(7, "kept", beneficiary, Fee::Total(0)).unwrap();
+		let burn_row = wallet.rows().last().unwrap().number;
+		let payments = wallet.payments().clone();
 		let (keys, at) = (wallet.keys.clone(), wallet.at());
 		drop(wallet);
 		let mut wallet = Wallet::open(&path).unwrap();
 		assert_eq!(wallet.keys, keys);
-		assert_eq!(wallet.keys.iter().filter(|key| key.used == 1).count(), 1);
+		assert_eq!(wallet.keys.iter().filter(|key| key.used == 1).count(), 2);
 		let sent = wallet
 			.outputs()
 			.filter(|(_, owned)| owned.state == State::Sent(payment.id()));
 		assert_eq!(sent.count(), 1);
+		assert_eq!(wallet.payments(), &payments);
+		assert_eq!(wallet.note(burn_row), Some(&b"kept"[..]));
 		// And where it had come to, with the rest.
 		assert_eq!(wallet.at(), at);
-		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		grow(&mut chain, &[8; 32], 0, vec![payment, burned]);
 		wallet.follow(&chain);
 		wallet.save().unwrap();
+		assert!(wallet.payments()[&burn_row].proven);
 		let records = wallet.records();
 		let (balance, outputs) = (wallet.balance(), wallet.outputs.clone());
 		let (address, held) = (wallet.address(), wallet.keys());
@@ -4882,6 +5049,54 @@ mod test {
 		let each = subsidy(chain.height());
 		let (amount, fee) = many.all(Fee::Total(0)).unwrap();
 		assert_eq!((amount, fee), (each * ALL_INPUTS as u64, 0));
+	}
+
+	#[test]
+	fn wallet_scanned_rows() {
+		// A wallet that goes through none of the blocks that had what it
+		// sent and was paid, and reads every output instead, as a node
+		// that begins from the chain's proof has it: its rows say what
+		// the chain has, each in the block that made what it made. What
+		// it sends that no block has is still sent, and not its to spend.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		paid.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let slate = payer.begin(COIN, Fee::Total(10), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
+		let payment = payer.finish(&answer, None).unwrap();
+		let pending = payer.pay(&[9; 32], COIN, Fee::Total(10)).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		grow(&mut chain, &[8; 32], 0, Vec::new());
+		payer.scan(&chain);
+		paid.scan(&chain);
+		let stages = |wallet: &Wallet| {
+			wallet
+				.rows()
+				.iter()
+				.map(|row| row.stage)
+				.collect::<Vec<_>>()
+		};
+		assert_eq!(stages(&payer), [Stage::Confirmed(3), Stage::Sent]);
+		assert_eq!(stages(&paid), [Stage::Confirmed(3)]);
+		assert_eq!(payer.sent(), [pending.id()]);
+		let held = payer
+			.outputs()
+			.filter(|(_, owned)| owned.state == State::Sent(pending.id()));
+		assert_eq!(held.count(), 1);
+		assert_eq!(paid.balance().unverified, 0);
+		// And told of, as following them would have.
+		assert!(
+			payer
+				.take_settled()
+				.iter()
+				.any(|settled| matches!(settled, Settled::Sent(_, _, 3)))
+		);
+		assert!(paid.take_settled().contains(&Settled::Received(COIN, 3)));
 	}
 
 	#[test]
@@ -5609,6 +5824,7 @@ mod test {
 		assert!(seen.at(4).is_none() && seen.body(&chain.best()).is_none());
 		// A block that it has not: with its transactions.
 		let payment = wallet.pay(&[9; 32], 5, Fee::Total(0)).unwrap();
+		let lost = payment.id();
 		let to = wallet.address();
 		grow(&mut chain, &to, 0, vec![payment]);
 		let seen = chain.seen(height, &trail);
@@ -5641,7 +5857,16 @@ mod test {
 		assert_eq!(chain.best(), other.best());
 		assert!(wallet.follow(&chain));
 		assert!(copied(&mut twin, &wallet, &chain));
-		same(&twin, &wallet);
+		// (The payment that the lost block had is sent again by the
+		// wallet that sent it, of which the twin knows nothing: what it
+		// spends is unspent to the twin.)
+		let mut unsent = wallet.outputs.clone();
+		for owned in unsent.values_mut() {
+			if matches!(owned.state, State::Sent(_)) {
+				owned.state = State::Unspent;
+			}
+		}
+		assert_eq!((&twin.outputs, &twin.trail), (&unsent, &wallet.trail));
 		assert_eq!(twin.at(), Some((6, chain.best())));
 		// And every output read: from a copy of no blocks at all.
 		let mut scanned = Wallet::new([1; 16]);
@@ -5652,9 +5877,14 @@ mod test {
 		assert_eq!(found, direct.scan(&chain));
 		assert_eq!(scanned.outputs, direct.outputs);
 		assert_eq!(scanned.at(), Some((6, chain.best())));
-		// The transactions of the wallet's that are in no block yet.
-		assert!(wallet.sent().is_empty());
+		// The transactions of the wallet's that are in no block yet: that
+		// of the lost block, and another.
+		assert_eq!(wallet.sent(), [lost]);
 		let payment = wallet.pay(&[9; 32], 5, Fee::Total(0)).unwrap();
-		assert_eq!(wallet.sent(), [payment.id()]);
+		let mut sent = wallet.sent();
+		sent.sort();
+		let mut both = vec![lost, payment.id()];
+		both.sort();
+		assert_eq!(sent, both);
 	}
 }

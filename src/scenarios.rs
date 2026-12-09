@@ -1,0 +1,420 @@
+//! (A module of the server's tests, [`crate::server`]: kept in a file of
+//! its own.)
+//!
+//! Long scenarios of nodes as they are run: a node that was away and
+//! comes back, by the blocks or by the chain's proof; and chains that
+//! part and come together, as a user's wallet sees them. Each is slow,
+//! and is run apart from the quick tests (`--ignored`): what is held to
+//! is what the prompt says, and that the node is not idle while it is
+//! behind.
+
+use super::test::{LEFT, Running, Written, block_at, height, local, mining};
+use super::{chained, purse};
+use crate::chain::test::Stamped;
+use crate::chain::{COIN, Network};
+use crate::console::{self, Reply};
+use crate::server::Server;
+use crate::wallet::Fee;
+use std::fs;
+use std::io;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::thread::sleep;
+use std::time::{Duration, Instant};
+
+/// How long a scenario waits for what is to come, at the most: long, as
+/// hundreds of blocks are made and taken.
+const LONG: Duration = Duration::from_secs(600);
+
+/// A directory of its own for the scenario `name`, emptied.
+fn fresh(name: &str) -> PathBuf {
+	let dir = crate::testing::scratch(name);
+	let _ = fs::remove_dir_all(&dir);
+	fs::create_dir_all(&dir).unwrap();
+	dir
+}
+
+/// A network whose blocks may be made as fast as a node can make them,
+/// for so many as `blocks`: it began that many blocks' time ago.
+fn network(blocks: u64) -> Network {
+	super::test::network(crate::time::now() / 1000 - blocks * 600)
+}
+
+/// A node of `network`, with a wallet, that runs in `dir`, makes itself
+/// known to `seeds`, and mines if `mine` is set: with proofs stood in
+/// for, and the sync point and how far behind a node is to begin from it
+/// as they are by default.
+fn start(
+	dir: &Path,
+	seeds: &[SocketAddr],
+	network: Network,
+	mine: bool,
+) -> (Server, Running, SocketAddr) {
+	fs::create_dir_all(dir).unwrap();
+	let mut config = local();
+	config.peers = seeds.to_vec();
+	(config.no_mine, config.no_wallet) = (!mine, false);
+	config.sync_point = crate::config::DEFAULT_SYNC_POINT;
+	config.sync_behind = crate::config::DEFAULT_SYNC_BEHIND;
+	// (With SCENARIO_DEBUG set, each node logs what it sends and takes.)
+	config.debug = std::env::var("SCENARIO_DEBUG").is_ok();
+	let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
+	server.network = Some(network);
+	server.proofs = Some(Stamped::new(true));
+	// (What a node that was stopped let go of may be let go of a moment
+	// after: its store is waited for.)
+	let begun = Instant::now();
+	let opened = loop {
+		match server.open() {
+			Ok(opened) => break opened,
+			Err(err) if begun.elapsed() < Duration::from_secs(10) => {
+				let _ = err;
+				sleep(Duration::from_millis(100));
+			}
+			Err(err) => panic!("{:?}", err),
+		}
+	};
+	let addr = opened.listener.local_addr().unwrap();
+	let (stopped, peers) = server.run(opened).unwrap();
+	(server, Running { stopped, peers }, addr)
+}
+
+/// Has the node `server` stop, as its prompt is told to: and waits until
+/// it has, and its threads have ended, letting go of its store and its
+/// wallet, so that a node may start again with them.
+fn stop(server: Server, running: Running) {
+	server
+		.prompt(
+			|console, output| console::prompt(console, io::Cursor::new("quit\n"), output),
+			Written::default(),
+		)
+		.unwrap();
+	let ended = running.stopped.recv_timeout(LONG);
+	assert!(matches!(ended, Ok(Ok(()))), "the node did not stop");
+	while running.stopped.recv_timeout(Duration::from_secs(2)).is_ok() {}
+	drop(server);
+}
+
+/// What the prompt of `server` says to `line`.
+fn said(server: &Server, line: &str) -> String {
+	match server.console().unwrap().run(line) {
+		Reply::Said(said) => said,
+		other => panic!("{:?}", other),
+	}
+}
+
+/// Waits until `done` is true, for no longer than [`LONG`].
+fn until(done: impl Fn() -> bool) -> bool {
+	let deadline = Instant::now() + LONG;
+	while !done() && Instant::now() < deadline {
+		sleep(Duration::from_millis(10));
+	}
+	done()
+}
+
+/// Has `server` mine until its chain is at `to`, and stop.
+fn mine_to(server: &Server, to: u32) {
+	mining(server, true);
+	assert!(
+		until(|| height(server) >= to),
+		"{} of {}",
+		height(server),
+		to
+	);
+	mining(server, false);
+}
+
+/// Waits for `server` to come to the block that `other` is at: how long
+/// it took, and the longest that its chain stood still meanwhile (which
+/// is told of, with the height it stood at and when, from the start).
+fn caught_up(server: &Server, other: &Server) -> (Duration, Duration) {
+	let (to, block) = (height(other), block_at(other, height(other)));
+	let begun = Instant::now();
+	let (mut moved, mut was) = (Instant::now(), height(server));
+	let mut stood = (Duration::ZERO, was, Duration::ZERO);
+	while block_at(server, to) != block || height(server) < to {
+		assert!(begun.elapsed() < LONG, "at {} of {}", height(server), to);
+		sleep(Duration::from_millis(5));
+		let now = height(server);
+		if now != was {
+			if moved.elapsed() > stood.0 {
+				stood = (moved.elapsed(), was, moved - begun);
+			}
+			(moved, was) = (Instant::now(), now);
+		}
+	}
+	if moved.elapsed() > stood.0 {
+		stood = (moved.elapsed(), was, moved - begun);
+	}
+	println!(
+		"to {}: stood still {:?} at the most, at {}, {:?} from the start",
+		to, stood.0, stood.1, stood.2
+	);
+	(begun.elapsed(), stood.0)
+}
+
+/// The wallet of `server`.
+fn wallet(server: &Server) -> crate::server::Purse {
+	server.console().unwrap().wallet.unwrap()
+}
+
+/// A payment of `amount` by the wallet of `from` to that of `to`, by a
+/// slate passed between them: signed, not yet given to a node.
+fn paid(from: &Server, to: &Server, amount: u64) -> crate::payment::Transaction {
+	let (payer, payee) = (wallet(from), wallet(to));
+	let slate = purse(&payer)
+		.begin(amount, Fee::Total(LEFT), b"", b"")
+		.unwrap();
+	let answer = purse(&payee).answer(&slate, &|_| None, 0).unwrap();
+	purse(&payer).finish(&answer, None).unwrap()
+}
+
+/// Gives `transaction` to the node of `server`.
+fn given(server: &Server, transaction: crate::payment::Transaction) {
+	let submit = server.console().unwrap().submit.unwrap();
+	submit(transaction).unwrap();
+}
+
+/// The lines of `txs` that the prompt of `server` says.
+fn txs(server: &Server) -> Vec<String> {
+	said(server, "txs all").lines().map(String::from).collect()
+}
+
+/// Alice, a node that mines, and Bob, who follows her: each with a
+/// wallet. Alice's blocks have leaves, which those who follow ask for.
+/// Bob is paid by Alice, and a block has it.
+fn alice_and_bob(
+	dir: &Path,
+	network: Network,
+) -> ((Server, Running, SocketAddr), (Server, Running)) {
+	let (alice, alices, at) = start(&dir.join("alice"), &[], network, true);
+	mining(&alice, false);
+	said(&alice, &format!("leaf 1 {}", "ab".repeat(32)));
+	let (bob, bobs, _) = start(&dir.join("bob"), &[at], network, false);
+	mine_to(&alice, height(&alice) + 10);
+	given(&alice, paid(&alice, &bob, 50 * COIN));
+	mine_to(&alice, height(&alice) + 1);
+	let paid = || height(&bob) == height(&alice) && purse(&wallet(&bob)).balance().spendable > 0;
+	assert!(until(paid));
+	((alice, alices, at), (bob, bobs))
+}
+
+/// Bob pays Alice, and his payment is in her pool; and she pays him
+/// again, which he answers: and he goes away. Her payment she gives to
+/// her node then.
+fn bob_goes(alice: &Server, bob: Server, bobs: Running) {
+	given(&bob, paid(&bob, alice, 20 * COIN));
+	let pooled = || chained(&alice.chain().unwrap()).pool.len() == 1;
+	assert!(until(pooled));
+	let later = paid(alice, &bob, 7 * COIN);
+	stop(bob, bobs);
+	given(alice, later);
+}
+
+/// What the prompt of Bob, back, says of what his wallet did while he
+/// was away: paid twice, and his payment in a block, each so; and his
+/// balance what that comes to.
+fn bob_as_he_was(bob: &Server) {
+	let confirmed = || {
+		txs(bob)
+			.iter()
+			.filter(|row| row.contains("in block"))
+			.count()
+	};
+	assert!(until(|| confirmed() == 3), "{:?}", txs(bob));
+	let balance = purse(&wallet(bob)).balance();
+	let expected = 57 * COIN - 20 * COIN - LEFT;
+	let had = (
+		balance.spendable + balance.young,
+		balance.pending,
+		balance.unverified,
+	);
+	assert_eq!(had, (expected, 0, 0), "{:?}", balance);
+	assert!(
+		!said(bob, "outputs").contains("sent, in"),
+		"{}",
+		said(bob, "outputs")
+	);
+}
+
+#[test]
+#[ignore]
+fn scenario_caught_up_by_blocks() {
+	// A node that was away for fewer blocks than it takes the chain's
+	// proof for comes back by the blocks: soon, and never standing still
+	// for long. Stopped as it comes back, it comes back the rest of the
+	// way when it starts again. What its wallet was paid and paid while
+	// it was away is in the blocks it had then, as its prompt says. And
+	// the votes of the blocks it came back by are had soon after.
+	let dir = fresh("scenario_caught_up_by_blocks");
+	let network = network(2000);
+	let ((alice, _alices, at), (bob, bobs)) = alice_and_bob(&dir, network);
+	let was = height(&bob);
+	bob_goes(&alice, bob, bobs);
+	// Two hundred blocks while he is away: fewer than it takes the proof.
+	mine_to(&alice, was + 200);
+	// Back: and stopped as he comes back, and back again.
+	let (bob, bobs, _) = start(&dir.join("bob"), &[at], network, false);
+	assert!(until(|| height(&bob) > was + 50));
+	stop(bob, bobs);
+	let (bob, _bobs, _) = start(&dir.join("bob"), &[at], network, false);
+	let (took, stood) = caught_up(&bob, &alice);
+	let log = fs::read_to_string(dir.join("bob").join("main.log")).unwrap();
+	assert!(!log.contains("Chain begun from the proof"), "{}", log);
+	assert!(
+		stood < Duration::from_secs(2),
+		"stood still for {:?}",
+		stood
+	);
+	assert!(took < Duration::from_secs(60), "took {:?}", took);
+	let known = || !said(&bob, "consensus").contains("Not known");
+	assert!(until(known), "{}", said(&bob, "consensus"));
+	bob_as_he_was(&bob);
+	println!(
+		"caught up by the blocks in {:?}, standing still {:?} at the most",
+		took, stood
+	);
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn scenario_caught_up_by_proof() {
+	// A node that was away for more blocks than it takes the chain's
+	// proof for begins from it: soon, and never standing still for long.
+	// What its wallet was paid and paid while it was away, it finds,
+	// though it went through no block of that time: as its prompt says.
+	let dir = fresh("scenario_caught_up_by_proof");
+	let network = network(2000);
+	let ((alice, _alices, at), (bob, bobs)) = alice_and_bob(&dir, network);
+	let was = height(&bob);
+	bob_goes(&alice, bob, bobs);
+	// Four hundred blocks while he is away: more than it takes the proof.
+	mine_to(&alice, was + 400);
+	let (bob, _bobs, _) = start(&dir.join("bob"), &[at], network, false);
+	let (took, stood) = caught_up(&bob, &alice);
+	let log = || fs::read_to_string(dir.join("bob").join("main.log")).unwrap();
+	assert!(
+		until(|| log().contains("Chain begun from the proof of block")),
+		"{}",
+		log()
+	);
+	assert!(
+		stood < Duration::from_secs(2),
+		"stood still for {:?}",
+		stood
+	);
+	assert!(took < Duration::from_secs(60), "took {:?}", took);
+	let known = || !said(&bob, "consensus").contains("Not known");
+	assert!(until(known), "{}", said(&bob, "consensus"));
+	bob_as_he_was(&bob);
+	let payments = said(&bob, "payments");
+	assert!(payments.contains("proof ready"), "{}", payments);
+	println!(
+		"caught up by the proof in {:?}, standing still {:?} at the most",
+		took, stood
+	);
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn scenario_reorganised() {
+	// Two nodes that part: each mines on its own, and one pays the other
+	// in blocks of its own chain. When they come together the longer
+	// chain is kept, and the wallet of the other says what that chain
+	// says, of itself: what its own blocks paid it is gone; a payment of
+	// what the two chains have both, in a block taken back, is in the
+	// pool again, and then in a block of the chain that is kept; one of
+	// what its own blocks paid it can never be, and is given up. Nothing
+	// that never happened on the chain that is kept is told of.
+	let dir = fresh("scenario_reorganised");
+	let network = network(2000);
+	let ((alice, alices, _), (bob, bobs)) = alice_and_bob(&dir, network);
+	let parted = height(&bob);
+	// Bob pays Alice of what she paid him: signed now, given to a node
+	// when he is alone. And she answers another, which he signs then.
+	let (bobs_wallet, alices_wallet) = (wallet(&bob), wallet(&alice));
+	// (Both begun while he has what to pay them with: a slate sets
+	// nothing aside.)
+	let first = purse(&bobs_wallet)
+		.begin(20 * COIN, Fee::Total(LEFT), b"", b"")
+		.unwrap();
+	let second = purse(&bobs_wallet)
+		.begin(5 * COIN, Fee::Total(LEFT), b"", b"")
+		.unwrap();
+	let first = purse(&alices_wallet).answer(&first, &|_| None, 0).unwrap();
+	let second = purse(&alices_wallet).answer(&second, &|_| None, 0).unwrap();
+	let shared = purse(&bobs_wallet).finish(&first, None).unwrap().id();
+	drop((bobs_wallet, alices_wallet));
+	stop(alice, alices);
+	stop(bob, bobs);
+	// Bob, alone, mines a chain of his own: his node gives the first
+	// payment to its pool as it starts, and a block has it; and then the
+	// second, of what his blocks paid him.
+	let (bob, bobs, _) = start(&dir.join("bob"), &[], network, true);
+	mine_to(&bob, parted + 3);
+	let own = purse(&wallet(&bob)).finish(&second, None).unwrap();
+	given(&bob, own);
+	mine_to(&bob, parted + 7);
+	let rows = txs(&bob);
+	let landed = |rows: &[String]| {
+		rows.iter()
+			.filter(|row| row.contains("sent") && row.contains("in block"))
+			.count()
+	};
+	assert_eq!(landed(&rows), 2, "{:?}", rows);
+	let mined = purse(&wallet(&bob)).balance();
+	stop(bob, bobs);
+	// Alice, alone, mines a longer one from where they parted.
+	let (alice, _alices, at) = start(&dir.join("alice"), &[], network, true);
+	mine_to(&alice, parted + 14);
+	// Together: Bob goes over to her chain.
+	let (bob, _bobs, _) = start(&dir.join("bob"), &[at], network, false);
+	caught_up(&bob, &alice);
+	let top = height(&alice);
+	assert_eq!(block_at(&bob, top), block_at(&alice, top));
+	let follows = || purse(&wallet(&bob)).at().map(|(height, _)| height) == Some(top);
+	assert!(until(follows));
+	// What his own blocks paid him is gone, of itself.
+	let balance = purse(&wallet(&bob)).balance();
+	assert!(balance.spendable + balance.young < mined.spendable + mined.young);
+	// The first payment is in the pool again, and the wallet says so:
+	// what it spends is not to be spent again. The second is given up.
+	let pooled = || chained(&alice.chain().unwrap()).pool.get(&shared).is_some();
+	assert!(until(pooled), "{:?}", txs(&bob));
+	let rows = txs(&bob);
+	let row = |amount: &str| {
+		rows.iter()
+			.find(|row| row.contains("sent") && row.contains(amount))
+			.cloned()
+			.unwrap()
+	};
+	assert!(row(" 20 ").contains("sent, in the pool"), "{:?}", rows);
+	assert!(row(" 5 ").contains("given up"), "{:?}", rows);
+	let balance = purse(&wallet(&bob)).balance();
+	assert_eq!(balance.spendable + balance.young, 0, "{:?}", balance);
+	// In a block of the chain that is kept: and only that.
+	mine_to(&alice, top + 1);
+	let again = height(&alice);
+	assert!(until(|| height(&bob) == again));
+	let in_hers = format!("in block {}", again);
+	let confirmed = || {
+		txs(&bob)
+			.iter()
+			.any(|row| row.contains(" 20 ") && row.contains(&in_hers))
+	};
+	assert!(until(confirmed), "{:?}", txs(&bob));
+	let balance = purse(&wallet(&bob)).balance();
+	let expected = 50 * COIN - 20 * COIN - LEFT;
+	assert_eq!(balance.spendable + balance.young, expected, "{:?}", balance);
+	let outputs = said(&bob, "outputs");
+	assert!(!outputs.contains("sent, in"), "{}", outputs);
+	let payments = said(&bob, "payments");
+	assert!(
+		payments.contains(&in_hers) && payments.contains("proof ready"),
+		"{}",
+		payments
+	);
+	let _ = fs::remove_dir_all(&dir);
+}

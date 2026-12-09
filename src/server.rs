@@ -1111,8 +1111,33 @@ type Running = (Receiver<Result<(), Error>>, Arc<Peers>);
 fn start(
 	name: &str,
 	stopped: &Sender<Result<(), Error>>,
+	log: MainLog,
+	work: impl FnOnce() -> Result<(), Error> + Send + 'static,
+) -> Result<(), Error> {
+	spawned(name, stopped, log, work, true)
+}
+
+/// The same, of a thread that runs until the node is to stop
+/// ([`Listener::quit`]): which tells `stopped` of nothing when it then
+/// ends, but if it failed. That the node has stopped is told by the
+/// thread that writes, once what the store is to have, it has: and a
+/// node is not to be taken to have stopped before that, as another
+/// ends.
+fn start_until_quit(
+	name: &str,
+	stopped: &Sender<Result<(), Error>>,
+	log: MainLog,
+	work: impl FnOnce() -> Result<(), Error> + Send + 'static,
+) -> Result<(), Error> {
+	spawned(name, stopped, log, work, false)
+}
+
+fn spawned(
+	name: &str,
+	stopped: &Sender<Result<(), Error>>,
 	mut log: MainLog,
 	work: impl FnOnce() -> Result<(), Error> + Send + 'static,
+	tells_end: bool,
 ) -> Result<(), Error> {
 	let stopped = stopped.clone();
 	let thread = String::from(name);
@@ -1125,10 +1150,16 @@ fn start(
 				Err(log.failed(&what, err))
 			}
 		};
-		let _ = stopped.send(ended);
+		if tells_end || ended.is_err() {
+			let _ = stopped.send(ended);
+		}
 	})?;
 	Ok(())
 }
+
+/// How long a thread that listens waits for a datagram at a time, before
+/// it looks whether the node is to stop.
+const LISTEN_AT_ONCE: Duration = Duration::from_millis(250);
 
 /// How long a seed that cannot be looked up is waited for before it is
 /// looked up again.
@@ -2056,6 +2087,9 @@ impl Server {
 			None => None,
 		};
 		let _ = self.wallet.set(wallet.clone());
+		// The threads that listen wait a while at a time, and no longer,
+		// so that each looks whether the node is to stop.
+		listener.set_read_timeout(Some(LISTEN_AT_ONCE))?;
 		let (listener, peers) = (Arc::new(listener), Arc::new(peers));
 		// The leaves that the node's miner gives its blocks, and the
 		// consensus files that it holds.
@@ -2209,7 +2243,7 @@ impl Server {
 		});
 		// What it cannot write, it tells of in the main log.
 		let mut main_log = log()?;
-		start("request-log", &stopped, log()?, move || {
+		start_until_quit("request-log", &stopped, log()?, move || {
 			queue.write(request_log, |told| main_log.log(&told));
 			Ok(())
 		})?;
@@ -2261,18 +2295,19 @@ impl Server {
 				served: Arc::clone(&served),
 				aloud: Arc::clone(&self.aloud),
 				serving: Some(Arc::clone(&serving)),
+				quit: Arc::clone(&self.quit),
 			})
 		};
 		for thread in 0..self.config.threads {
 			let listener = link(format!("thread {}", thread), thread)?;
 			let name = format!("listener-{}", thread);
-			start(&name, &stopped, log()?, move || listener.receive())?;
+			start_until_quit(&name, &stopped, log()?, move || listener.receive())?;
 		}
 		// One more keeps the time: every second it does what is to be
 		// done every so often, and first of all, now, makes the node
 		// known to the peers it was told of and to those of the store.
 		let keeper = link(String::from("tick"), self.config.threads)?;
-		start("tick", &stopped, log()?, move || {
+		start_until_quit("tick", &stopped, log()?, move || {
 			keeper.keep_time();
 			Ok(())
 		})?;
@@ -2282,7 +2317,7 @@ impl Server {
 		// What the prompt gives a transaction to the node by: which
 		// is how one that the wallet made comes to the node.
 		let pacer = link(String::from("serve"), self.config.threads + 3)?;
-		start("serve", &stopped, log()?, move || {
+		start_until_quit("serve", &stopped, log()?, move || {
 			pacer.serve_parts();
 			Ok(())
 		})?;
@@ -2297,7 +2332,7 @@ impl Server {
 			let table = self.config.pow_table_path(&self.data_path);
 			let leaves = self.config.max_block_leaves;
 			let miner = link(String::from("miner"), self.config.threads + 1)?;
-			start("miner", &stopped, log()?, move || {
+			start_until_quit("miner", &stopped, log()?, move || {
 				miner.mine(to, &table, leaves);
 				Ok(())
 			})?;
@@ -2610,6 +2645,9 @@ fn came(received: io::Result<(usize, SocketAddr)>) -> Result<Option<(usize, Sock
 		// And a wait that the system broke off, for something else that
 		// it had to tell the process of, is begun again.
 		Err(err) if err.kind() == ErrorKind::Interrupted => Ok(None),
+		// And one that waited as long as it is to, with nothing come: so
+		// that the thread looks whether the node is to stop.
+		Err(err) if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(None),
 		Err(err) => Err(err.into()),
 	}
 }
@@ -2648,6 +2686,9 @@ struct Listener {
 	/// Where the parts that peers ask for wait their turn to be sent
 	/// ([`crate::serve`]): none, where each is sent as it is made.
 	serving: Option<Arc<Serving>>,
+	/// Whether the node is to stop: each thread that runs for ever looks,
+	/// and ends, letting go of all it holds ([`Server::quit`]).
+	quit: Arc<AtomicBool>,
 }
 
 /// The parts that wait to be sent ([`Serve`]), and what wakes the thread
@@ -2664,6 +2705,9 @@ impl Listener {
 	fn receive(mut self) -> Result<(), Error> {
 		let mut datagram = [0u8; 65_535];
 		loop {
+			if self.quit.load(Ordering::Relaxed) {
+				return Ok(());
+			}
 			if let Err(err) = self.receive_one(&mut datagram) {
 				let what = format!("{}: cannot receive", self.name);
 				return Err(self.main_log.failed(&what, err));
@@ -4035,7 +4079,21 @@ impl Listener {
 			false => Ok(()),
 		};
 		let settled = wallet.take_settled();
+		let again = wallet.take_again();
 		drop(wallet);
+		// What blocks taken back had of the wallet's is given to the
+		// pool again, and told of: nobody else has it whole.
+		for transaction in again {
+			let id = console::short(&transaction.id());
+			let told = match self.submit(transaction) {
+				Ok(_) => format!("Transaction {}, of a block taken back, is given again", id),
+				Err(why) => format!(
+					"Transaction {}, of a block taken back, is not taken again: {}",
+					id, why
+				),
+			};
+			self.tell(&told);
+		}
 		if let Err(err) = kept {
 			self.main_log
 				.log(&format!("Cannot write the wallet: {}", err));
@@ -4451,7 +4509,7 @@ impl Listener {
 		let mut number = 0u64;
 		let spacing = chained(&shared).chain.network().schedule.spacing;
 		let mut hold_off = sync::HoldOff::new(spacing);
-		loop {
+		while !self.quit.load(Ordering::Relaxed) {
 			// A thread of the node does not end: while it is not to
 			// mine, it waits, and says that it does.
 			let behind = {
@@ -4817,7 +4875,7 @@ impl Listener {
 			return;
 		};
 		let started = Instant::now();
-		loop {
+		while !self.quit.load(Ordering::Relaxed) {
 			let mut serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
 			let now = started.elapsed().as_micros() as u64;
 			match serve.next(now) {
@@ -4845,7 +4903,7 @@ impl Listener {
 		// the node began: one that was missed, the work having taken
 		// too long, is passed over.
 		let mut second = 0;
-		loop {
+		while !self.quit.load(Ordering::Relaxed) {
 			let elapsed = started.elapsed();
 			match elapsed.as_secs() >= second {
 				true => {
@@ -5096,6 +5154,11 @@ impl Listener {
 	}
 }
 
+/// The long scenarios of nodes as they are run, in a file of their own.
+#[cfg(test)]
+#[path = "scenarios.rs"]
+mod scenarios;
+
 #[cfg(test)]
 mod test {
 	use crate::auxiliary;
@@ -5136,7 +5199,7 @@ mod test {
 	use std::io::{self, ErrorKind, Write};
 	use std::net::{SocketAddr, UdpSocket};
 	use std::path::{Path, PathBuf};
-	use std::sync::atomic::Ordering;
+	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::sync::mpsc;
 	use std::sync::{Arc, Mutex};
 	use std::thread::{self, sleep};
@@ -5162,7 +5225,7 @@ mod test {
 
 	/// A configuration that listens on a port of this machine that is
 	/// free.
-	fn local() -> NodeConfig {
+	pub(super) fn local() -> NodeConfig {
 		let mut config = NodeConfig::default();
 		config.listener = "127.0.0.1:0".parse().unwrap();
 		config.threads = 2;
@@ -5198,9 +5261,9 @@ mod test {
 	}
 
 	/// A server that runs, for the tests to ask.
-	struct Running {
-		stopped: mpsc::Receiver<Result<(), Error>>,
-		peers: Arc<Peers>,
+	pub(super) struct Running {
+		pub(super) stopped: mpsc::Receiver<Result<(), Error>>,
+		pub(super) peers: Arc<Peers>,
 	}
 
 	/// A node that runs with its logs and its store in `dir` and makes
@@ -5533,6 +5596,7 @@ mod test {
 			served: Arc::default(),
 			aloud: Arc::default(),
 			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
 		};
 		let hello = Message::Hello {
 			id: [9; 32],
@@ -5714,6 +5778,7 @@ mod test {
 			served: Arc::default(),
 			aloud: Arc::default(),
 			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
 		};
 		(listener, queue)
 	}
@@ -5994,7 +6059,7 @@ mod test {
 			s
 		);
 		assert!(
-			lines[41].ends_with("] sync_behind:             1,008"),
+			lines[41].ends_with("] sync_behind:             288"),
 			"{}",
 			s
 		);
@@ -6315,6 +6380,7 @@ mod test {
 			served: Arc::default(),
 			aloud: Arc::default(),
 			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let mut datagram = [0u8; 100];
@@ -6363,6 +6429,7 @@ mod test {
 			served: Arc::default(),
 			aloud: Arc::default(),
 			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
 		};
 		let mut datagram = [0u8; 100];
 		let mut received = |peer: &UdpSocket| {
@@ -6725,7 +6792,7 @@ mod test {
 	/// A network for the tests, which began at `began`: its work is
 	/// quick, and each block is twice the work of the one before, so
 	/// that a node that mines is soon slow to find another.
-	fn network(began: u64) -> Network {
+	pub(super) fn network(began: u64) -> Network {
 		let first = Target::of_zeros(4);
 		Network {
 			began,
@@ -6805,9 +6872,9 @@ mod test {
 
 	/// What a transaction made here leaves: more than the pool asks of
 	/// one of its weight.
-	const LEFT: u64 = 1_000_000;
+	pub(super) const LEFT: u64 = 1_000_000;
 
-	fn height(server: &Server) -> u32 {
+	pub(super) fn height(server: &Server) -> u32 {
 		chained(&server.chain().unwrap()).chain.height()
 	}
 
@@ -6832,7 +6899,7 @@ mod test {
 		stored.copy_file(to).ok()
 	}
 
-	fn block_at(server: &Server, height: u32) -> Option<[u8; 32]> {
+	pub(super) fn block_at(server: &Server, height: u32) -> Option<[u8; 32]> {
 		chained(&server.chain().unwrap()).chain.at(height)
 	}
 
@@ -7167,7 +7234,7 @@ mod test {
 	/// that wants a transaction in the next block has the miner stop,
 	/// gives it, and has it mine again: the block it then makes is begun
 	/// with the transaction in the pool, whenever it comes.
-	fn mining(server: &Server, on: bool) {
+	pub(super) fn mining(server: &Server, on: bool) {
 		chained(&server.chain().unwrap()).mining = on;
 		let looked = || on || chained(&server.chain().unwrap()).idle;
 		assert!(wait_long(looked), "the miner did not stop");
@@ -8053,7 +8120,7 @@ mod test {
 
 	/// What a prompt writes, kept for a test to read.
 	#[derive(Clone, Default)]
-	struct Written(Arc<Mutex<Vec<u8>>>);
+	pub(super) struct Written(Arc<Mutex<Vec<u8>>>);
 
 	impl Write for Written {
 		fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
@@ -9075,6 +9142,7 @@ mod test {
 			served: Arc::default(),
 			aloud: Arc::default(),
 			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
 		};
 		// What stands for a node: a socket of this machine.
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
