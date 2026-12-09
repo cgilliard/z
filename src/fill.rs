@@ -22,6 +22,7 @@ use crate::names::Names;
 use crate::outputs::Record;
 use crate::pagereceive::{Receiving, Target};
 use crate::pagestate::State;
+use crate::par;
 use crate::payment::{self, MEMO};
 use crate::sync::{self, PIECE};
 
@@ -78,11 +79,15 @@ impl Fill {
 	}
 }
 
+/// How few pieces a thread is begun for, where they are made on
+/// threads: a piece is hundreds of outputs, each hashed.
+const LEAST: usize = 16;
+
 /// The root of each piece of the outputs of `fill`, made a piece at a
-/// time.
-fn roots(fill: &Fill) -> Vec<Digest> {
-	let root = |piece: u64| sync::piece_root(&fill.piece(piece));
-	(0..fill.pieces()).map(root).collect()
+/// time, on as many threads as there are.
+pub fn roots(fill: &Fill) -> Vec<Digest> {
+	let root = |piece: usize| sync::piece_root(&fill.piece(piece as u64));
+	par::made(fill.pieces() as usize, LEAST, root)
 }
 
 /// The root of the outputs of `fill`: made, and nothing kept.
@@ -101,36 +106,41 @@ pub fn write<B: Backend + 'static>(
 	first: &Digest,
 	keep: usize,
 ) -> Result<(State<B>, Digest), Error> {
-	/// How many pieces are put at a time.
-	const AT_ONCE: usize = 256;
-	let roots = roots(fill);
+	write_by(backend, fill, &roots(fill), first, keep)
+}
+
+/// The same, where the roots of the pieces of the outputs of `fill` are
+/// made already, and are `roots` ([`roots`]): as they are by whoever
+/// must know the root before the first header, which says it.
+pub fn write_by<B: Backend + 'static>(
+	backend: B,
+	fill: &Fill,
+	roots: &[Digest],
+	first: &Digest,
+	keep: usize,
+) -> Result<(State<B>, Digest), Error> {
+	/// How many pieces are put at a time: each made on a thread of its
+	/// own, and put one after another.
+	const AT_ONCE: u64 = 256;
 	let target = Target {
 		height: 0,
 		id: *first,
 		next: fill.next(),
-		outputs: sync::top_root(&roots),
+		outputs: sync::top_root(roots),
 		names: Names::new().root(),
 	};
-	let mut receiving = Receiving::create(backend, target, &roots, &[])?;
-	let mut waiting: Vec<(u32, Vec<(u64, Record)>)> = Vec::with_capacity(AT_ONCE);
-	let put = |receiving: &mut Receiving<B>, waiting: &mut Vec<(u32, Vec<(u64, Record)>)>| {
-		let some: Vec<(u32, &[(u64, Record)])> =
-			waiting.iter().map(|(at, r)| (*at, &r[..])).collect();
-		receiving.put_pieces(&some)?;
-		waiting.clear();
-		Ok::<(), Error>(())
-	};
-	for piece in 0..fill.pieces() {
-		let records = fill.piece(piece);
+	let mut receiving = Receiving::create(backend, target, roots, &[])?;
+	for from in (0..fill.pieces()).step_by(AT_ONCE as usize) {
+		let count = AT_ONCE.min(fill.pieces() - from) as usize;
+		let made = par::made(count, LEAST, |at| fill.piece(from + at as u64));
 		// A piece with nothing in it is not wanted: its root says so.
-		if !records.is_empty() {
-			waiting.push((piece as u32, records));
-		}
-		if waiting.len() >= AT_ONCE {
-			put(&mut receiving, &mut waiting)?;
-		}
+		let some: Vec<(u32, &[(u64, Record)])> = (from..)
+			.zip(&made)
+			.filter(|(_, records)| !records.is_empty())
+			.map(|(piece, records)| (piece as u32, &records[..]))
+			.collect();
+		receiving.put_pieces(&some)?;
 	}
-	put(&mut receiving, &mut waiting)?;
 	Ok((receiving.finish(keep)?, target.outputs))
 }
 

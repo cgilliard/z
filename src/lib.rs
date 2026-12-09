@@ -29,6 +29,8 @@ pub mod config;
 pub mod consensus;
 pub mod console;
 pub mod crc32c;
+#[cfg(any(test, feature = "dev"))]
+pub mod dev;
 pub mod display;
 pub mod error;
 pub mod field;

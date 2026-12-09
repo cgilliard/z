@@ -1,0 +1,627 @@
+//! The node at the size of a chain that has run for years: what it needs,
+//! measured. Built only with the `dev` feature, as it runs nodes of a dev
+//! network (`tabminer::dev`), and run by hand:
+//!
+//! ```text
+//! cargo test --release --features dev --test scale -- --ignored --nocapture --test-threads 1
+//! ```
+//!
+//! A state of `TABMINER_SCALE_OUTPUTS` unspent outputs, one each
+//! `TABMINER_SCALE_SPACING` positions (2,000,000 and 5, where nothing is
+//! said), is made at once behind the chain's first block
+//! (`--debug-fill-outputs`): and full blocks, each of two million bytes
+//! with thirty thousand spends of that state and as many new outputs, are
+//! made and applied on it; and a new node, which has only the root of the
+//! state (`--debug-genesis-outputs`), takes the state from the one that
+//! has it, by the chain's proof, and then the blocks after it. Every push
+//! runs it at 2,000,000 outputs; every night, at 180,000,000, somewhat
+//! more than Bitcoin's (`.github/workflows/scale.yml`).
+//!
+//! A third test is of the chain's length, not the state's size: a chain
+//! of a year of blocks (`TABMINER_SCALE_BLOCKS`, or 144 x 365 = 52,560)
+//! is made at once (`--debug-blocks`), of empty blocks, and a new node
+//! takes its headers. It is of the network of the main network's work
+//! (`--network dev-main-work`), at a target that every result meets: so
+//! the work of every header is done again in full, from the seed's text,
+//! as on the main network, and what that costs is what is measured.
+//!
+//! The nodes listen on ports of 37379 to 37399 of this machine, and keep
+//! what they keep under the system's directory for what is passing
+//! (`TMPDIR`, or `TMP` on Windows): which needs room for the state, twice
+//! over for the second test, some 75 bytes an output each time. It is
+//! taken away after, unless `TABMINER_SCALE_KEEP` is set.
+//!
+//! Each test prints what it measured as `SCALE` lines, a thing a line, to
+//! be read and compared between runs: `SCALE <test> <what> <value>`. The
+//! last of them say what the machine had left, of disk and of memory: so
+//! that a run on a machine with little says so. What is not measured here
+//! is proving, which a dev network has none of.
+
+#![cfg(feature = "dev")]
+
+use std::collections::HashSet;
+use std::fs;
+use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+const TABMINER: &str = env!("CARGO_BIN_EXE_tabminer");
+
+/// How many blocks a node of these tests can take back, and keeps the
+/// states after: how far under the last block a new node begins from,
+/// and how far behind it is to be to begin so.
+const KEPT: &str = "8";
+const SYNC_POINT: &str = "4";
+const SYNC_BEHIND: &str = "8";
+
+/// The ports that the nodes of these tests listen on.
+const PORTS: std::ops::RangeInclusive<u16> = 37379..=37399;
+
+/// The most outputs and spends a block mined here is to have: more than
+/// fit, so that every block is full.
+const FULL: &str = "100000,100000";
+
+fn number(name: &str, or: u64) -> u64 {
+	let set = std::env::var(name).ok();
+	set.and_then(|value| value.replace(',', "").parse().ok())
+		.unwrap_or(or)
+}
+
+/// The size of the state: `TABMINER_SCALE_OUTPUTS`, or 2,000,000.
+fn outputs() -> u64 {
+	number("TABMINER_SCALE_OUTPUTS", 2_000_000)
+}
+
+/// One output each this many positions: `TABMINER_SCALE_SPACING`, or 5,
+/// the positions between as if their outputs were spent long ago.
+fn spacing() -> u64 {
+	number("TABMINER_SCALE_SPACING", 5)
+}
+
+/// How long a step that grows with the state may take: an hour, and a
+/// minute for every million outputs.
+fn scaled(n: u64) -> Duration {
+	Duration::from_secs(3600 + 60 * (n / 1_000_000))
+}
+
+/// The longest that a full block may take to be applied, on a state of
+/// `n` outputs: half a minute, and half a second more for every million.
+fn apply_bound(n: u64) -> f64 {
+	30.0 + 0.5 * (n / 1_000_000) as f64
+}
+
+fn report(test: &str, what: &str, value: impl std::fmt::Display) {
+	println!("SCALE {} {} {}", test, what, value);
+}
+
+/// A port of [`PORTS`] that nothing listens on, and that no other node of
+/// these tests was given.
+fn free_port() -> u16 {
+	static GIVEN: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
+	let mut given = GIVEN
+		.lock()
+		.unwrap_or_else(|poisoned| poisoned.into_inner());
+	let given = given.get_or_insert_with(HashSet::new);
+	for port in PORTS {
+		if !given.contains(&port) && UdpSocket::bind(("127.0.0.1", port)).is_ok() {
+			given.insert(port);
+			return port;
+		}
+	}
+	panic!("no port of {:?} is free", PORTS);
+}
+
+/// The number that the log says, with commas, as a number.
+fn said(text: &str) -> Option<u64> {
+	text.replace(',', "").parse().ok()
+}
+
+/// A number as the log says it: in threes, with commas.
+fn commas(n: u64) -> String {
+	let digits = n.to_string();
+	let mut out = String::new();
+	for (at, digit) in digits.chars().enumerate() {
+		if at > 0 && (digits.len() - at).is_multiple_of(3) {
+			out.push(',');
+		}
+		out.push(digit);
+	}
+	out
+}
+
+/// The word of `line` before `label`, as a number: `1,980,010 bytes`.
+fn before(line: &str, label: &str) -> Option<u64> {
+	said(line[..line.find(label)?].split_whitespace().last()?)
+}
+
+/// The seconds that `line` says after `label`: `applied in 0.427 s`.
+fn secs_after(line: &str, label: &str) -> Option<f64> {
+	let rest = &line[line.find(label)? + label.len()..];
+	let mut digits = rest.split(|c: char| !(c.is_ascii_digit() || c == '.'));
+	digits.find(|digits| !digits.is_empty())?.parse().ok()
+}
+
+/// The median and the greatest of `secs`.
+fn spread(mut secs: Vec<f64>) -> (f64, f64) {
+	secs.sort_by(f64::total_cmp);
+	match secs.last() {
+		Some(most) => (secs[secs.len() / 2], *most),
+		None => (0.0, 0.0),
+	}
+}
+
+/// The bytes on disk of what is under `dir`: as the blocks of a file are,
+/// where that is known, so that a file with holes in it counts as what it
+/// holds.
+fn dir_size(dir: &Path) -> u64 {
+	let Ok(entries) = fs::read_dir(dir) else {
+		return 0;
+	};
+	let size = |entry: fs::DirEntry| match entry.metadata() {
+		Ok(meta) if meta.is_dir() => dir_size(&entry.path()),
+		#[cfg(unix)]
+		Ok(meta) => std::os::unix::fs::MetadataExt::blocks(&meta) * 512,
+		#[cfg(not(unix))]
+		Ok(meta) => meta.len(),
+		Err(_) => 0,
+	};
+	entries.flatten().map(size).sum()
+}
+
+/// A node that a test runs: ended with the test, however that ends, and
+/// its directory taken away.
+struct Node {
+	name: &'static str,
+	child: Child,
+	dir: PathBuf,
+	listen: String,
+	/// The most memory that it was seen to have, in megabytes: all of it,
+	/// and what of it is its own (not the files that it maps). Linux only.
+	resident: Arc<AtomicU64>,
+	own: Arc<AtomicU64>,
+	/// How many lines of its main log have been shown.
+	shown: usize,
+}
+
+impl Drop for Node {
+	fn drop(&mut self) {
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+		if std::env::var_os("TABMINER_SCALE_KEEP").is_none() {
+			let _ = fs::remove_dir_all(&self.dir);
+		}
+	}
+}
+
+impl Node {
+	/// A node called `name` of the test `test`, on the network `network`,
+	/// told `args` besides what every node of these tests is told.
+	fn start(network: &str, name: &'static str, test: &str, args: &[&str]) -> Node {
+		let dir = std::env::temp_dir().join(format!(
+			"tabminer-scale-{}-{}-{}",
+			test,
+			name,
+			std::process::id()
+		));
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let listen = format!("127.0.0.1:{}", free_port());
+		let child = Command::new(TABMINER)
+			.args([
+				"--network",
+				network,
+				"--no-prompt",
+				"--no-wallet",
+				"--no-seeds",
+			])
+			.args(["--max-undo-blocks", KEPT, "--sync-point", SYNC_POINT])
+			.args(["--sync-behind", SYNC_BEHIND, "--main-log-max-size", "0"])
+			.args([
+				"--data-path",
+				&dir.display().to_string(),
+				"--listener",
+				&listen,
+			])
+			.args(args)
+			.stdin(Stdio::null())
+			.stdout(Stdio::null())
+			.stderr(Stdio::null())
+			.spawn()
+			.unwrap();
+		// Its memory as the system sees it, every second while it runs:
+		// on Linux, which says.
+		let (resident, own) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
+		let (all, anon) = (Arc::clone(&resident), Arc::clone(&own));
+		let status = format!("/proc/{}/status", child.id());
+		thread::spawn(move || {
+			while let Ok(status) = fs::read_to_string(&status) {
+				let kb = |what: &str| {
+					let line = status.lines().find(|line| line.starts_with(what))?;
+					line.split_whitespace().nth(1)?.parse::<u64>().ok()
+				};
+				let (Some(peak), Some(own)) = (kb("VmHWM:"), kb("RssAnon:")) else {
+					break;
+				};
+				all.fetch_max(peak / 1000, Ordering::Relaxed);
+				anon.fetch_max(own / 1000, Ordering::Relaxed);
+				thread::sleep(Duration::from_secs(1));
+			}
+		});
+		Node {
+			name,
+			child,
+			dir,
+			listen,
+			resident,
+			own,
+			shown: 0,
+		}
+	}
+
+	fn log(&self) -> String {
+		fs::read_to_string(self.dir.join("main.log")).unwrap_or_default()
+	}
+
+	/// The lines of its main log that have `text` in them.
+	fn lines(&self, text: &str) -> Vec<String> {
+		let log = self.log();
+		log.lines()
+			.filter(|line| line.contains(text))
+			.map(str::to_string)
+			.collect()
+	}
+
+	/// Shows what its main log has said since it was last shown, after
+	/// the node's name: but its configuration, which is long.
+	fn show(&mut self) {
+		let log = self.log();
+		// (Not a last line that is still being written.)
+		let whole = log.matches('\n').count();
+		for line in log.lines().take(whole).skip(self.shown) {
+			let setting = line.starts_with('[')
+				&& line.split("] ").nth(1).is_some_and(|rest| {
+					let name = rest.split(':').next().unwrap_or("");
+					!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+				});
+			if !setting && !line.starts_with("---") {
+				println!("{:>6} | {}", self.name, line);
+			}
+		}
+		self.shown = self.shown.max(whole);
+	}
+
+	/// The last lines of its main log, to be shown with a failure.
+	fn tail(&self) -> String {
+		let log = self.log();
+		let lines: Vec<&str> = log.lines().collect();
+		lines[lines.len().saturating_sub(40)..].join("\n")
+	}
+
+	/// Fails the test with `why`, and the last lines of the node's log.
+	fn fail(&self, why: &str) -> ! {
+		panic!(
+			"{}: {}\n--- the last of its log:\n{}",
+			self.name,
+			why,
+			self.tail()
+		)
+	}
+
+	/// Waits until its main log has `count` lines with `text` in them, and
+	/// gives them: the test fails if `within` passes first, or the node
+	/// ends, or says that something cannot be done.
+	fn wait(&mut self, text: &str, count: usize, within: Duration) -> Vec<String> {
+		let began = Instant::now();
+		loop {
+			self.show();
+			let lines = self.lines(text);
+			if lines.len() >= count {
+				return lines;
+			}
+			for wrong in ["Cannot ", "was not taken", "is not made", "does not hold"] {
+				if let Some(line) = self.lines(wrong).first() {
+					self.fail(line);
+				}
+			}
+			if let Ok(Some(ended)) = self.child.try_wait() {
+				let why = format!(
+					"ended ({}) before it said '{}' {} times",
+					ended, text, count
+				);
+				self.fail(&why);
+			}
+			if began.elapsed() > within {
+				let why = format!(
+					"said '{}' {} of {} times in {:?}",
+					text,
+					lines.len(),
+					count,
+					within
+				);
+				self.fail(&why);
+			}
+			thread::sleep(Duration::from_millis(200));
+		}
+	}
+
+	/// Says what the node used: memory, and disk.
+	fn report(&self, test: &str, who: &str) {
+		let seen = [
+			("peak_resident_mb", &self.resident),
+			("peak_own_memory_mb", &self.own),
+		];
+		for (what, seen) in seen {
+			if seen.load(Ordering::Relaxed) > 0 {
+				report(
+					test,
+					&format!("{}_{}", who, what),
+					seen.load(Ordering::Relaxed),
+				);
+			}
+		}
+		let mb = |bytes: u64| bytes / 1_000_000;
+		report(test, &format!("{}_disk_mb", who), mb(dir_size(&self.dir)));
+		let file = |name: &str| fs::metadata(self.dir.join(name)).map_or(0, |meta| meta.len());
+		report(test, &format!("{}_state_mb", who), mb(file("state")));
+		report(test, &format!("{}_store_mb", who), mb(file("store")));
+	}
+}
+
+/// Says what the machine has left, of disk where the nodes' directories
+/// were and of memory: so that a run on a machine with little says so.
+fn report_left(test: &str) {
+	#[cfg(unix)]
+	let free = Command::new("df")
+		.arg("-Pk")
+		.arg(std::env::temp_dir())
+		.output()
+		.ok()
+		.and_then(|out| {
+			let text = String::from_utf8_lossy(&out.stdout).into_owned();
+			text.lines()
+				.nth(1)?
+				.split_whitespace()
+				.nth(3)?
+				.parse::<u64>()
+				.ok()
+		});
+	#[cfg(not(unix))]
+	let free = {
+		let ask = format!(
+			"(Get-Item '{}').PSDrive.Free",
+			std::env::temp_dir().display()
+		);
+		let said = Command::new("powershell")
+			.args(["-NoProfile", "-Command", &ask])
+			.output();
+		let said = said
+			.ok()
+			.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+		said.and_then(|bytes| bytes.parse::<u64>().ok())
+			.map(|bytes| bytes / 1000)
+	};
+	if let Some(kb) = free {
+		report(test, "machine_disk_available_mb", kb / 1000);
+	}
+	let meminfo = fs::read_to_string("/proc/meminfo").unwrap_or_default();
+	let kb = |what: &str| {
+		let line = meminfo.lines().find(|line| line.starts_with(what))?;
+		line.split_whitespace().nth(1)?.parse::<u64>().ok()
+	};
+	if let (Some(total), Some(available)) = (kb("MemTotal:"), kb("MemAvailable:")) {
+		report(test, "machine_memory_mb", total / 1000);
+		report(test, "machine_memory_available_mb", available / 1000);
+	}
+}
+
+/// A node that has the state of `n` outputs, making full blocks on it up
+/// to the height `blocks`: and how long it took until it was ready, which
+/// is how long the state took to make and write.
+fn filled(test: &'static str, n: u64, blocks: u64) -> (Node, Duration) {
+	let began = Instant::now();
+	let (state, blocks) = (format!("{},{}", n, spacing()), blocks.to_string());
+	let args = [
+		"--debug-fill-outputs",
+		&state,
+		"--debug-fill",
+		FULL,
+		"--blocks",
+		&blocks,
+	];
+	// (Served as fast as it is asked: what is measured is the node, and
+	// not the pace that it keeps for a network of many.)
+	let args = [&args[..], &["--serve-chunks-per-second", "1048576"]].concat();
+	let mut node = Node::start("dev", "server", test, &args);
+	node.wait("Server is ready!", 1, scaled(n));
+	(node, began.elapsed())
+}
+
+/// Full blocks, each of two million bytes with thirty thousand spends,
+/// are made and applied on a state of `TABMINER_SCALE_OUTPUTS`: how long
+/// making and applying each takes, and what the node needed.
+#[test]
+#[ignore = "slow: run by .github/workflows/ci.yml, and nightly at full size by scale.yml"]
+fn a_full_block_applies_on_a_large_state() {
+	const T: &str = "full-block";
+	let (n, blocks) = (outputs(), 10);
+	let (mut node, ready) = filled(T, n, blocks);
+	report(T, "outputs", n);
+	report(T, "spacing", spacing());
+	report(T, "fill_secs", format!("{:.1}", ready.as_secs_f64()));
+	report(T, "filled_disk_mb", dir_size(&node.dir) / 1_000_000);
+	let built = node.wait(", built in ", blocks as usize, scaled(n));
+	node.wait(&format!("Chain is at height {}: ", blocks), 1, scaled(n));
+	// Every one of them full: within a part in a hundred of the most that
+	// a body may be, where there are outputs enough to spend.
+	for line in &built {
+		let (bytes, spends) = (before(line, " bytes"), before(line, " spends"));
+		let full = n < blocks * 31_000 || bytes.is_some_and(|bytes| bytes > 1_980_000);
+		if !full || spends.is_none_or(|spends| spends == 0) {
+			node.fail(&format!("not a full block: {}", line));
+		}
+	}
+	let first = &built[0];
+	report(T, "block_bytes", before(first, " bytes").unwrap());
+	report(T, "block_spends", before(first, " spends").unwrap());
+	report(T, "block_outputs", before(first, " outputs").unwrap());
+	let mut most = 0.0;
+	for (what, label) in [("build", "built in "), ("apply", "applied in ")] {
+		let secs: Vec<f64> = built
+			.iter()
+			.filter_map(|line| secs_after(line, label))
+			.collect();
+		let (median, max) = spread(secs);
+		report(
+			T,
+			&format!("{}_median_secs", what),
+			format!("{:.3}", median),
+		);
+		report(T, &format!("{}_max_secs", what), format!("{:.3}", max));
+		most = max;
+	}
+	node.show();
+	node.report(T, "node");
+	report_left(T);
+	assert!(
+		most < apply_bound(n),
+		"a block took {:.1} s to apply, more than {:.1} s",
+		most,
+		apply_bound(n)
+	);
+}
+
+/// A new node takes a state of `TABMINER_SCALE_OUTPUTS` from the one node
+/// that has it, by the chain's proof, and the full blocks after it: how
+/// long it takes, and what both needed.
+#[test]
+#[ignore = "slow: run by .github/workflows/ci.yml, and nightly at full size by scale.yml"]
+fn a_fresh_node_fast_syncs_a_large_state() {
+	const T: &str = "fast-sync";
+	// More blocks than a node takes back: the first of them can no longer
+	// be had as blocks, and the new node is to take the state.
+	let (n, blocks) = (outputs(), 12u64);
+	let (mut server, ready) = filled(T, n, blocks);
+	report(T, "outputs", n);
+	report(T, "spacing", spacing());
+	report(T, "fill_secs", format!("{:.1}", ready.as_secs_f64()));
+	let last = server.wait(&format!("Mined block {}: ", blocks), 1, scaled(n));
+	let tip = last[0].rsplit(": ").next().unwrap().to_string();
+	server.wait(&format!("Chain is at height {}: ", blocks), 1, scaled(n));
+	let point = blocks - SYNC_POINT.parse::<u64>().unwrap();
+	let from = server.lines(&format!("Mined block {}: ", point));
+	let from = from[0].rsplit(": ").next().unwrap().to_string();
+
+	let began = Instant::now();
+	let state = format!("{},{}", n, spacing());
+	let args = [
+		"--no-mine",
+		"--debug-genesis-outputs",
+		&state,
+		"--peer",
+		&server.listen,
+	];
+	let mut new = Node::start("dev", "new", T, &args);
+	new.wait("Server is ready!", 1, scaled(n));
+	let ready = began.elapsed();
+	let begun = new.wait("Chain begun from the proof of block ", 1, scaled(n));
+	let taken = began.elapsed();
+	// Begun from the block that far under the last, once.
+	if begun.len() != 1 || !begun[0].ends_with(&from) {
+		new.fail(&format!(
+			"begun from another than block {} ({}): {:?}",
+			point, from, begun
+		));
+	}
+	// And then the blocks after it, full ones, to the same last block.
+	new.wait(
+		&format!("Chain is at height {}: block {}", blocks, tip),
+		1,
+		scaled(n),
+	);
+	let synced = began.elapsed();
+	// (Each line of those that it applied together, and how long it took
+	// for each.)
+	let applied = new.lines("debug apply: ");
+	let each =
+		|line: &String| Some(secs_after(line, "applied in ")? / before(line, " blocks")? as f64);
+	let (median, max) = spread(applied.iter().filter_map(each).collect());
+
+	// The first is what only a node of these tests does: making the root
+	// of a state that it is to take. The rest are counted from when it was
+	// ready, as for a node of a network.
+	report(T, "root_secs", format!("{:.1}", ready.as_secs_f64()));
+	report(
+		T,
+		"state_taken_secs",
+		format!("{:.1}", (taken - ready).as_secs_f64()),
+	);
+	report(
+		T,
+		"synced_secs",
+		format!("{:.1}", (synced - ready).as_secs_f64()),
+	);
+	// How long the new node took to apply each of the full blocks that it
+	// was sent: a node that did not make them, and had read none of what
+	// they spend.
+	report(T, "apply_median_secs", format!("{:.3}", median));
+	report(T, "apply_max_secs", format!("{:.3}", max));
+	server.show();
+	new.show();
+	server.report(T, "server");
+	new.report(T, "new");
+	report_left(T);
+}
+
+/// A new node takes the headers of a chain a year long (52,560 blocks, or
+/// `TABMINER_SCALE_BLOCKS`) from the one node that has it, every header's
+/// work done again in full, and then joins it: how long that takes, and
+/// what the node needed.
+#[test]
+#[ignore = "slow: run by .github/workflows/ci.yml, and nightly by scale.yml"]
+fn a_fresh_node_takes_a_years_headers() {
+	const T: &str = "headers";
+	const NETWORK: &str = "dev-main-work";
+	let blocks = number("TABMINER_SCALE_BLOCKS", 144 * 365);
+	let within = Duration::from_secs(3 * 3600);
+	let began = Instant::now();
+	let args = ["--no-mine", "--debug-blocks", &blocks.to_string()];
+	let mut server = Node::start(NETWORK, "server", T, &args);
+	server.wait("Server is ready!", 1, within);
+	report(T, "network", NETWORK);
+	report(T, "blocks", blocks);
+	report(
+		T,
+		"chain_made_secs",
+		format!("{:.1}", began.elapsed().as_secs_f64()),
+	);
+
+	let mut new = Node::start(NETWORK, "new", T, &["--no-mine", "--peer", &server.listen]);
+	new.wait("Server is ready!", 1, within);
+	let began = Instant::now();
+	// The headers come first, all of them, and then the state as of the
+	// block that far under the last, and the blocks after it.
+	new.wait("Chain begun from the proof of block ", 1, within);
+	let headers = began.elapsed();
+	new.wait(
+		&format!("Chain is at height {}: ", commas(blocks)),
+		1,
+		within,
+	);
+	let synced = began.elapsed();
+	report(T, "headers_secs", format!("{:.1}", headers.as_secs_f64()));
+	report(
+		T,
+		"headers_a_second",
+		format!("{:.0}", blocks as f64 / headers.as_secs_f64()),
+	);
+	report(T, "synced_secs", format!("{:.1}", synced.as_secs_f64()));
+	server.show();
+	new.show();
+	server.report(T, "server");
+	new.report(T, "new");
+	report_left(T);
+}

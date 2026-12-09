@@ -1,0 +1,133 @@
+# The node at the size of a chain that has run for years, measured every
+# night on each system that a node is run on (tests/scale.rs): a state of
+# 180,000,000 unspent outputs (somewhat more than Bitcoin's), full blocks
+# of two million bytes applied on it, a new node that takes it from the
+# one that has it, and a year of headers taken. Each test is a task of its
+# own, and prints what it measured as SCALE lines, which are shown where
+# the run is looked at: the last of them what the machine had left, of
+# disk and of memory. The same at 2,000,000 outputs is run on every push
+# (ci.yml).
+#
+# The state is some 75 bytes an output on disk: 14 GB at this size for
+# the node that has it, and as much again for the node that takes it. A
+# runner has less than that free where the system is, as it comes: so on
+# Linux what it has installed that these tasks need nothing of is taken
+# away first, and on each system the nodes keep what they keep on the
+# disk that has the most room.
+name: scale
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      outputs:
+        description: "Unspent outputs in the state"
+        default: "180000000"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+
+# The same shell on every system: Windows has it too.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  scale:
+    name: ${{ matrix.test }} (${{ matrix.system.name }})
+    runs-on: ${{ matrix.system.os }}
+    # (Under the six hours that a task may have, so that what it measured
+    # is printed though it is slow.)
+    timeout-minutes: 350
+    strategy:
+      # One failing does not stop the others: it is worth knowing which
+      # of them fail.
+      fail-fast: false
+      matrix:
+        system:
+          - { name: linux x64, os: ubuntu-24.04 }
+          - { name: linux arm64, os: ubuntu-24.04-arm }
+          - { name: macos arm64, os: macos-15 }
+          - { name: windows x64, os: windows-2025 }
+        test:
+          - a_full_block_applies_on_a_large_state
+          - a_fresh_node_fast_syncs_a_large_state
+          - a_fresh_node_takes_a_years_headers
+    env:
+      TABMINER_SCALE_OUTPUTS: ${{ github.event.inputs.outputs || '180000000' }}
+    steps:
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand. The ends of lines are
+      # left as they are, on Windows too.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+
+      # Room on Linux: what the runner has installed for others (other
+      # languages' tools, and images of systems), and then the disk that
+      # has the most of it, the system's or the one at /mnt.
+      - name: Room (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          df -h / /mnt || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+            /usr/local/share/boost /usr/local/.ghcup /usr/share/swift || true
+          sudo docker image prune --all --force > /dev/null 2>&1 || true
+          df -h / /mnt || true
+          free -m
+          nproc
+          room() { df -Pk "$1" 2>/dev/null | awk 'NR==2 {print $4}'; }
+          if [ "$(room /mnt || echo 0)" -gt "$(room "${RUNNER_TEMP}")" ]; then
+            sudo mkdir -p /mnt/scale && sudo chown "$USER" /mnt/scale
+            echo "TMPDIR=/mnt/scale" >> "$GITHUB_ENV"
+          else
+            echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+          fi
+
+      # On Windows, the drive that has the most room: what each has is
+      # said before the test, and not only after.
+      - name: Room (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[int]($_.Free/1GB)}}, @{n='UsedGB';e={[int]($_.Used/1GB)}}
+          $most = Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 } | Sort-Object Free -Descending | Select-Object -First 1
+          $dir = "$($most.Name):\scale"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          "TMP=$dir" >> $env:GITHUB_ENV
+          "TEMP=$dir" >> $env:GITHUB_ENV
+
+      - name: Room (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          df -h "${RUNNER_TEMP}"
+          sysctl -n hw.ncpu hw.memsize
+          echo "TMPDIR=${RUNNER_TEMP}" >> "$GITHUB_ENV"
+
+      - name: Scale
+        run: >
+          cargo test --release --features dev --test scale --
+          --ignored --exact --nocapture ${{ matrix.test }} | tee scale.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '### ${{ matrix.test }} (${{ matrix.system.name }})'
+            echo '```'
+            grep '^SCALE ' scale.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

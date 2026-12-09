@@ -5073,6 +5073,105 @@ when a block has it. The transaction goes out by a relay: the relay's
 log says it took it along a way, and no node had it first from the
 paying wallet's.
 
+### The dev networks, and the node at scale
+
+What a node needs with a state of the size of a chain that has run for
+years is measured, and not guessed at: by running nodes with such a
+state, which is made at once. That is what the **dev networks** are
+for ([`dev`](../src/dev.rs)), and they are built only with the `dev`
+feature (`cargo build --features dev`). A build without it has none of
+what follows, not even its flags; and a node of the main network is
+held to all that it ever was in either build, as the flags below are
+refused without `--network`, and `--network` names no network but the
+two here.
+
+**The networks.** Each is its own first header, and so its own chain:
+no node of another network takes a block of it.
+
+- `--network dev`: work that is quick (the tests' parameters), and a
+  target that some tries meet. It began at the start of 2025, so that
+  a chain of a block every ten minutes is behind its time, and so of
+  the greatest target, which does not change.
+- `--network dev-main-work`: the main network's work and parameters,
+  at a target that every result meets. Every header's work is still
+  done again in full, from the seed's text, by whoever takes it: what
+  that costs a node is what it costs on the main network.
+
+A dev network's blocks have no proofs. In the place of each is a
+stand-in, a hash of the header before, the height and the body
+(`dev::Stamps`), which whoever takes the block makes again: so a node
+takes the chain from another by its "proof", and the state with it, as
+a node of the main network does by the real one. It shows nothing
+but that it is of that block, and no signature is checked of any
+transaction: whoever runs a dev network trusts its nodes.
+`--no-proofs` there is as anywhere (no proofs, and no taking the
+state by one).
+
+**What a node of one may be told besides:**
+
+| flag | what it does |
+|---|---|
+| `--debug-fill-outputs N[,K]` | begin the chain with `N` outputs nobody made, one each `K` positions (5 if not said), the positions between as if spent long ago ([`fill`](../src/fill.rs)): the first header says their root, and they are written to the state before the chain is read, a piece at a time, as a state taken from a peer is. The root is kept in `fill.root` in the data directory, and the state is written to `state.filling` and given the state's name when it is whole |
+| `--debug-genesis-outputs N[,K]` | the same chain, of which the node makes only the root: a new node, which is to take the state from a peer (and so is refused with `--no-proofs`) |
+| `--debug-fill N[,S]` | each block mined here is full: as many of `N` new outputs and `S` spends of the outputs that the chain began with (`S` is `N` if not said) as fit a body, some 30,300 of each in two million bytes. The spends are scattered over the state as if at random, each once, a block's by its height; what is made comes to what is spent and what the block is given. There are no transactions, and so no signatures. How long each block took to make, and the chain to apply it, is logged (`debug fill: block …`) |
+| `--debug-blocks N` | before anything else, make the chain `N` blocks long, of empty blocks ten minutes apart from when the network began, each with its work done at its target |
+| `--blocks N` | mine no block above the height `N` |
+
+A node of a dev network logs, too, how long the chain was held for
+each block that came from a peer and was applied (`debug apply: …`);
+and each flag above is told of as it starts, as `--no-proofs` is, as
+what must not be set where it matters.
+
+**The scale tests** ([`tests/scale.rs`](../tests/scale.rs)) run nodes
+of these networks as processes, as whoever keeps a node runs them, on
+ports 37379 to 37399 of the machine, with their data under the
+system's directory for what is passing:
+
+1. *A full block applies on a large state*: a node begins with a
+   state of `TABMINER_SCALE_OUTPUTS` outputs (2,000,000 if not said),
+   one each five positions, and mines ten full blocks on it; each is
+   held to be of nearly two million bytes, and to have been applied in
+   a bound that grows with the state.
+2. *A fresh node fast-syncs a large state*: a second node, with only
+   the root, joins the first after its twelfth block, and takes the
+   state as of the eighth by the chain's proof, and the four full
+   blocks after it.
+3. *A fresh node takes a year's headers*: on `dev-main-work`, a node
+   makes a chain of 52,560 empty blocks at once, and a new node takes
+   their headers, the work of each done in full, and joins it.
+
+Each prints what it measured as `SCALE` lines: the time of each part,
+the most memory that the node held as the system saw it (on Linux),
+and the disk that its directory came to. They run on every push at
+2,000,000 outputs (`ci.yml`), and every night at 180,000,000, somewhat
+more than Bitcoin's, on Linux (x64 and arm64), macOS and Windows
+(`scale.yml`), each test a task of its own: a state of that size is
+some 13 GB on disk, and twice that for the second test, more than a
+runner has free as it comes, so the runner is cleared of what it has
+installed for others and the nodes keep their data on its largest
+disk.
+
+Measured on a machine of twelve threads, with an SSD:
+
+| | 2,000,000 outputs | 20,000,000 outputs |
+|---|---|---|
+| state made and written | 1.4 s | 15.6 s |
+| the state on disk | 142 MB | 1,478 MB (74 bytes an output) |
+| a full block made (1,999,996 bytes, 30,311 spends, 30,302 outputs) | 3.0 s | 3.1 s |
+| and applied by the chain | 3.2 s | 3.4 s |
+| its root made, by a node that is to take the state | 0.6 s | 3.4 s |
+| the state taken by that node | 4.2 s | 43 s |
+| each block after it, applied by a node that read none of it | 3.3 s | 3.7 s |
+| memory at the most, as the system saw it | 320 to 430 MB | 420 to 680 MB |
+
+A block costs about as much on a state ten times the size: it is the
+hashing of the tree's way up from each output, some sixty thousand
+ways, and not the reading of them. The state, and taking it, grow with
+the state. The headers of a year, 52,560 of them, were made by the one
+node in 253 s (their work done once each, at 4.8 ms a header), and
+taken by the new node in 32 s, 1,621 a second on twelve threads, each
+header's work done again in full: the new node held 93 MB.
+
 ## 13. The order to build in
 
 Each step is a module with tests of its own, and nothing depends on a

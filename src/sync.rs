@@ -3155,12 +3155,8 @@ mod test {
 		/// the node of it, as when the thread that writes has done it.
 		fn keep(&mut self, keeps: &[Keep]) {
 			let of_state = |keep: &&Keep| {
-				matches!(
-					keep,
-					Keep::State(_)
-						| Keep::Want(..) | Keep::Piece(..)
-						| Keep::Names(..) | Keep::Unstage
-				)
+				matches!(keep, Keep::State(_) | Keep::Unstage)
+					|| matches!(keep, Keep::Want(..) | Keep::Piece(..) | Keep::Names(..))
 			};
 			let state: Vec<Keep> = keeps.iter().filter(of_state).cloned().collect();
 			self.state.keep(state).unwrap();

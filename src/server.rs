@@ -1909,6 +1909,10 @@ impl Server {
 			.map(message::canonical)
 			.collect();
 		peers.seed(&seeds);
+		// The network, if it is a dev network: and the state that it
+		// begins with, if it begins with one, before the state is opened.
+		#[cfg(any(test, feature = "dev"))]
+		self.open_dev(&mut main_log)?;
 		// And the state, beside the store, in the directory that the store
 		// holds for this process alone: as many blocks are kept to undo
 		// as the node is to take back.
@@ -1943,6 +1947,15 @@ impl Server {
 		if let Some(line) = chain_line(&loaded) {
 			main_log.log_all(&line);
 		}
+		// And on a dev network, the chain made as long as it is to be.
+		#[cfg(any(test, feature = "dev"))]
+		let kept = {
+			let mut kept = kept;
+			let (config, chain) = (&self.config, &mut loaded.chain);
+			devnode::lengthen(config, (&mut store, &mut kept), chain, &mut main_log)
+				.map_err(|err| main_log.failed("Cannot make the dev network's chain", err))?;
+			kept
+		};
 		// The wallet: read from its file, or made, of a phrase of its
 		// own, if there is none; or made again from its phrase.
 		let wallet = match self.config.no_wallet {
@@ -2369,8 +2382,24 @@ impl Server {
 			let table = self.config.pow_table_path(&self.data_path);
 			let leaves = self.config.max_block_leaves;
 			let miner = link(String::from("miner"), self.config.threads + 1)?;
+			// On a dev network, full blocks of what the chain began with,
+			// if it is to make them; and no block above a height, if it
+			// is told one.
+			#[cfg(any(test, feature = "dev"))]
+			let (most, full) = {
+				let dev = &self.config.dev;
+				let plan = |(outputs, spends)| crate::dev::plan(outputs, spends);
+				(dev.blocks, dev.fill_outputs.zip(dev.fill.map(plan)))
+			};
+			#[cfg(not(any(test, feature = "dev")))]
+			let most = None;
 			start_until_quit("miner", &stopped, log()?, move || {
-				miner.mine(to, &table, leaves);
+				#[cfg(any(test, feature = "dev"))]
+				if let Some((fill, plan)) = full {
+					miner.mine_full(fill, plan, most);
+					return Ok(());
+				}
+				miner.mine(to, &table, leaves, most);
 				Ok(())
 			})?;
 		}
@@ -2524,6 +2553,13 @@ impl Server {
 			// its proof's to show.
 			("--no-proofs", self.config.no_proofs),
 		];
+		// And those of a dev network, none of which is for a network that
+		// anybody uses.
+		#[cfg(any(test, feature = "dev"))]
+		let set: Vec<(&str, bool)> = set
+			.into_iter()
+			.chain(crate::dev::FLAGS.map(|flag| (flag, self.config.dev.has(flag))))
+			.collect();
 		let warning = |flag: &str| {
 			format!(
 				"{}: {} set. Must not be set in a production environment.",
@@ -2858,6 +2894,8 @@ impl Listener {
 			};
 			// The work of headers is done before the chain is taken.
 			let done = self.work(&shared, &from, &message);
+			#[cfg(any(test, feature = "dev"))]
+			let (was, began) = (self.height_now(), Instant::now());
 			let (mut outcome, begun, unverified, tip, (wallets, events)) = {
 				let mut guard = chained(&shared);
 				let relays = guard.onion_relays();
@@ -2931,6 +2969,8 @@ impl Listener {
 				let tip = tip.map(|()| chain.tip());
 				(outcome, begun, chain.unverified(), tip, (said, events))
 			};
+			#[cfg(any(test, feature = "dev"))]
+			self.told_applied(&outcome, (was, begun), began);
 			self.tell_begun(begun);
 			for (to, message) in &wallets {
 				self.send(*to, message);
@@ -4533,7 +4573,9 @@ impl Listener {
 	/// `leaves` leaves at the most, with the transaction that pays it
 	/// ([`Proofs::room`]): which is its own choice of how long a proof
 	/// is to take, and no rule of what a block may be.
-	fn mine(mut self, to: Option<[u8; 32]>, kept: &Path, leaves: usize) {
+	///
+	/// It mines no block above the height `most`, if it is given.
+	fn mine(mut self, to: Option<[u8; 32]>, kept: &Path, leaves: usize, most: Option<u32>) {
 		let Some(shared) = self.chain.clone() else {
 			return;
 		};
@@ -4556,6 +4598,12 @@ impl Listener {
 				let mut guard = chained(&shared);
 				guard.idle = !guard.mining;
 				if !guard.mining {
+					drop(guard);
+					thread::sleep(Duration::from_millis(100));
+					continue;
+				}
+				// Nor above the height that it is to mine to.
+				if most.is_some_and(|most| guard.chain.height() >= most) {
 					drop(guard);
 					thread::sleep(Duration::from_millis(100));
 					continue;
@@ -5223,6 +5271,12 @@ impl Listener {
 #[path = "scenarios.rs"]
 mod scenarios;
 
+/// What a node of a dev network does that no other node does, in a file
+/// of its own: only in a build with the `dev` feature.
+#[cfg(any(test, feature = "dev"))]
+#[path = "devnode.rs"]
+mod devnode;
+
 #[cfg(test)]
 mod test {
 	use crate::auxiliary;
@@ -5429,6 +5483,8 @@ mod test {
 		for flag in flags {
 			let name = match flag.trim_end_matches(',') {
 				"help" | "version" | "debug" | "verbose-request-log" | "no-proofs" => continue,
+				// (And those of a dev network, told of likewise.)
+				flag if crate::dev::FLAGS.contains(&format!("--{}", flag).as_str()) => continue,
 				"peer" => String::from("peers"),
 				"seed" => String::from("seeds"),
 				flag => flag.replace('-', "_"),

@@ -123,6 +123,47 @@ jobs:
       - name: Test
         run: cargo test --release --lib -- --ignored --exact "${{ matrix.test }}"
 
+  # The node at the size of a chain that has run for years, in small
+  # (tests/scale.rs): a state of 2,000,000 unspent outputs made at once,
+  # full blocks of two million bytes made and applied on it, a new node
+  # that takes it from the one that has it, and a year of headers taken,
+  # each header's work done in full. They are of the dev networks, and so
+  # are built with the dev feature, which no other task builds: and for
+  # speed. What each needed is printed as SCALE lines, which are shown
+  # where the run is looked at. The same at 180,000,000 outputs, on each
+  # system, is run every night (scale.yml).
+  scale:
+    name: scale (2,000,000 outputs)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+      # One test at a time, so that each is measured alone.
+      - name: Scale
+        run: >
+          cargo test --release --features dev --test scale --
+          --ignored --nocapture --test-threads 1 | tee scale.txt
+      - name: Summary
+        if: always()
+        run: |
+          {
+            echo '```'
+            grep '^SCALE ' scale.txt || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
   format:
     name: format
     runs-on: ubuntu-24.04

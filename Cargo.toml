@@ -4,7 +4,14 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
+# The dev networks, for trying the node at the size of a chain that has
+# run for years (src/dev.rs): none of it is built without this.
 dev = []
+
+# The node at that size, measured (tests/scale.rs): of the dev networks.
+[[test]]
+name = "scale"
+required-features = ["dev"]
 
 # No dependencies: the standard library and nothing else.
 [dependencies]

@@ -468,6 +468,13 @@ impl Tip {
 		self.id
 	}
 
+	/// The earliest time that a header after the last may have: after the
+	/// middle one of the times of the last headers.
+	#[cfg(any(test, feature = "dev"))]
+	pub fn earliest(&self) -> u64 {
+		self.middle + 1
+	}
+
 	pub fn last(&self) -> &Header {
 		&self.header
 	}

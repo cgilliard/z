@@ -121,6 +121,9 @@ pub enum Usage {
 	NotTwice(&'static str, usize, &'static str, usize),
 	/// Two flags that cannot both be given.
 	Clash(&'static str, &'static str),
+	/// A flag that is not to be given without what the second says.
+	#[cfg(any(test, feature = "dev"))]
+	Needs(&'static str, &'static str),
 	/// A file of configuration that could not be read, and why.
 	ConfigFile(PathBuf, std::io::Error),
 	/// A file of configuration, the number of a line of it, and what is
@@ -155,6 +158,8 @@ impl fmt::Display for Usage {
 				}
 			}
 			Usage::Clash(one, other) => write!(f, "{} and {} cannot both be given", one, other),
+			#[cfg(any(test, feature = "dev"))]
+			Usage::Needs(flag, needed) => write!(f, "{} needs {}", flag, needed),
 			Usage::TooMany(flag, value, most_flag, most) => write!(
 				f,
 				"{} is {}, which is more than {}, which is {}",
@@ -236,6 +241,16 @@ fn expected(flag: &str) -> Option<&'static str> {
 			"a time, as 0, 90, 90s, 60m, 12h or 14d"
 		}
 		flag if flag.ends_with("-max-size") => "a size, as 0, 1048576, 1024k or 1m",
+		#[cfg(any(test, feature = "dev"))]
+		"--network" => "dev or dev-main-work",
+		#[cfg(any(test, feature = "dev"))]
+		"--debug-fill-outputs" | "--debug-genesis-outputs" => {
+			"a count of outputs and their spacing, as 2000000,5, or the count alone for a spacing of 5"
+		}
+		#[cfg(any(test, feature = "dev"))]
+		"--debug-fill" => "a count of outputs and one of spends, as 100000,100000, or one count for both",
+		#[cfg(any(test, feature = "dev"))]
+		"--debug-blocks" | "--blocks" => "a height from 1 to 2,147,483,647",
 		_ => return None,
 	})
 }
@@ -426,6 +441,11 @@ pub struct NodeConfig {
 	/// Whether each datagram that is received or sent is logged, with the
 	/// thread that takes it, in the main log and on the standard error.
 	pub debug: bool,
+	/// The dev network that the node is of, if it is of one, and what it
+	/// is told to do there and nowhere else ([`crate::dev`]): only in a
+	/// build with the `dev` feature.
+	#[cfg(any(test, feature = "dev"))]
+	pub dev: crate::dev::Settings,
 }
 
 impl Default for NodeConfig {
@@ -492,6 +512,8 @@ impl Default for NodeConfig {
 			no_prompt: false,
 			no_wallet: false,
 			debug: false,
+			#[cfg(any(test, feature = "dev"))]
+			dev: crate::dev::Settings::default(),
 		}
 	}
 }
@@ -635,6 +657,59 @@ fn size(
 /// What a thing weighs, in a fee, that follows the flag `name`.
 fn weight(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<u64, Usage> {
 	count(args, name, 1, 1000).map(|weight| weight as u64)
+}
+
+/// What follows the flag `flag`, of those that only a node of a dev
+/// network is given ([`crate::dev::FLAGS`]), taken into `dev`.
+#[cfg(any(test, feature = "dev"))]
+fn dev_flag(
+	dev: &mut crate::dev::Settings,
+	flag: &str,
+	args: &mut impl Iterator<Item = OsString>,
+) -> Result<(), Usage> {
+	use crate::dev::{self, Dev, FLAGS};
+	use crate::fill::Fill;
+	let name = FLAGS.into_iter().find(|named| *named == flag);
+	let name = name.unwrap_or(FLAGS[0]);
+	let v = value(args, name)?;
+	let text = v.to_str().unwrap_or("");
+	let bad = || invalid(name, &v);
+	// A number, and a second after a comma, or `or` where there is none.
+	let pair = |or: Option<u64>| -> Option<(u64, u64)> {
+		let (first, second) = match text.split_once(',') {
+			Some((first, second)) => (first, Some(second)),
+			None => (text, None),
+		};
+		let second = match second {
+			Some(second) => second.parse().ok()?,
+			None => or?,
+		};
+		Some((first.parse().ok()?, second))
+	};
+	let fill = || {
+		let (n, spacing) = pair(Some(5))?;
+		Some(Fill { n, spacing }).filter(dev::sound)
+	};
+	let height = || {
+		text.parse()
+			.ok()
+			.filter(|h| (1..=crate::chain::HIGHEST).contains(h))
+	};
+	match name {
+		"--debug-fill-outputs" => dev.fill_outputs = Some(fill().ok_or_else(bad)?),
+		"--debug-genesis-outputs" => dev.genesis_outputs = Some(fill().ok_or_else(bad)?),
+		"--debug-fill" => {
+			let both = text.parse().ok().map(|n| (n, n));
+			let fill = pair(None)
+				.or(both)
+				.filter(|(outputs, spends)| outputs + spends > 0);
+			dev.fill = Some(fill.ok_or_else(bad)?)
+		}
+		"--debug-blocks" => dev.debug_blocks = Some(height().ok_or_else(bad)?),
+		"--blocks" => dev.blocks = Some(height().ok_or_else(bad)?),
+		_ => dev.network = Some(Dev::named(text).ok_or_else(bad)?),
+	}
+	Ok(())
 }
 
 /// The count that follows the flag `name`: a whole number, `least` at
@@ -879,6 +954,8 @@ impl NodeConfig {
 				}
 				Some("--max-names") => config.max_names = count(a, "--max-names", 1, MAX_COUNT)?,
 				Some("--debug") => config.debug = true,
+				#[cfg(any(test, feature = "dev"))]
+				Some(flag) if crate::dev::FLAGS.contains(&flag) => dev_flag(&mut config.dev, flag, a)?,
 				Some("--help" | "-h") => return Err(Usage::Help),
 				Some("--version" | "-V") => return Err(Usage::Version),
 				_ => return Err(Usage::UnknownArg(arg.to_string_lossy().into_owned())),
@@ -891,7 +968,12 @@ impl NodeConfig {
 	/// that are built in, unless it is told not to, and those it was
 	/// given.
 	pub fn all_seeds(&self) -> Vec<String> {
-		let built_in = genesis::seeds().iter().filter(|_| !self.no_seeds);
+		// (None of the network's own, for a node of a dev network.)
+		#[cfg(any(test, feature = "dev"))]
+		let no_seeds = self.no_seeds || self.dev.network.is_some();
+		#[cfg(not(any(test, feature = "dev")))]
+		let no_seeds = self.no_seeds;
+		let built_in = genesis::seeds().iter().filter(|_| !no_seeds);
 		built_in
 			.map(|seed| seed.to_string())
 			.chain(self.seeds.iter().cloned())
@@ -1040,6 +1122,43 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 			point,
 		));
 	}
+	#[cfg(any(test, feature = "dev"))]
+	check_dev(config)?;
+	Ok(())
+}
+
+/// Whether what `config` tells a node of a dev network to do can be done:
+/// and that no node is told it that is not of one.
+#[cfg(any(test, feature = "dev"))]
+fn check_dev(config: &NodeConfig) -> Result<(), Usage> {
+	let dev = &config.dev;
+	if let (None, Some(flag)) = (dev.network, dev.given().first()) {
+		return Err(Usage::Needs(flag, "--network dev or dev-main-work"));
+	}
+	// A node has the state that the chain begins with, or only its root.
+	if dev.fill_outputs.is_some() && dev.genesis_outputs.is_some() {
+		return Err(Usage::Clash(
+			"--debug-fill-outputs",
+			"--debug-genesis-outputs",
+		));
+	}
+	// Full blocks are of spends of that state, which the node is to have,
+	// and are mined.
+	if dev.fill.is_some() && dev.fill_outputs.is_none() {
+		return Err(Usage::Needs("--debug-fill", "--debug-fill-outputs"));
+	}
+	if dev.fill.is_some() && config.no_mine {
+		return Err(Usage::Clash("--debug-fill", "--no-mine"));
+	}
+	// A node that has only the root of the state takes the state by the
+	// chain's proof, which is a stand-in where blocks have proofs at all.
+	if dev.genesis_outputs.is_some() && config.no_proofs {
+		return Err(Usage::Clash("--debug-genesis-outputs", "--no-proofs"));
+	}
+	// Blocks are made on the state that the chain begins with.
+	if dev.debug_blocks.is_some() && dev.genesis_outputs.is_some() {
+		return Err(Usage::Clash("--debug-blocks", "--debug-genesis-outputs"));
+	}
 	Ok(())
 }
 
@@ -1087,6 +1206,7 @@ pub fn help() -> String {
 	let per_network = DEFAULT_MAX_PEERS_PER_NETWORK;
 	let listener = DEFAULT_LISTENER;
 	let threads = default_threads();
+	let dev = dev_help();
 	format!(
 		"\
 Usage: tabminer [@<file>]... [OPTIONS]
@@ -1149,7 +1269,7 @@ Pool and fee options:
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
   --verbose-request-log           Log the bytes of each datagram in the request log too
-
+{dev}
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
@@ -1173,6 +1293,26 @@ General node configuration options:
   --version, -V                   Print the version and exit
 "
 	)
+}
+
+/// The help message's section of the options that only a node of a dev
+/// network is given ([`crate::dev`]): none, in a build without them.
+#[cfg(any(test, feature = "dev"))]
+fn dev_help() -> &'static str {
+	"
+Development options (a build with the dev feature; for no network anybody uses):
+  --network <name>                A dev network: dev, or dev-main-work, of the main network's work
+  --debug-fill-outputs <n[,k]>    Begin the chain with n outputs, one each k positions [k: 5]
+  --debug-genesis-outputs <n[,k]> The same chain without its outputs, to take them from a peer
+  --debug-fill <n[,s]>            Mine full blocks: n outputs, s spends of the state's, as fit
+  --debug-blocks <n>              First make the chain n empty blocks long, ten minutes apart
+  --blocks <n>                    Mine no block above the height n
+"
+}
+
+#[cfg(not(any(test, feature = "dev")))]
+fn dev_help() -> &'static str {
+	""
 }
 
 /// The version of the program, which is that of its package in `Cargo.toml`.
@@ -2050,7 +2190,9 @@ mod test {
 			"{}",
 			"  --help, -h                      Print this message and exit"
 		);
-		assert_eq!(lines.len(), 82);
+		// (And the section of the options of a dev network, in a build that
+		// has them.)
+		assert_eq!(lines.len(), 82 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2085,6 +2227,108 @@ mod test {
 	}
 
 	#[test]
+	fn config_dev() {
+		// What only a node of a dev network is told is taken, and held to
+		// what it can be.
+		use crate::dev::Dev;
+		use crate::fill::Fill;
+		let c = parse(&[
+			"--network",
+			"dev",
+			"--debug-fill-outputs",
+			"2000000,7",
+			"--debug-fill",
+			"100000,50",
+			"--blocks",
+			"12",
+		])
+		.unwrap();
+		assert_eq!(c.dev.network, Some(Dev::Quick));
+		let fill = Fill {
+			n: 2_000_000,
+			spacing: 7,
+		};
+		assert_eq!(c.dev.fill_outputs, Some(fill));
+		assert_eq!((c.dev.fill, c.dev.blocks), (Some((100_000, 50)), Some(12)));
+		assert!(check_config(&c).is_ok());
+		// A spacing of five, and as many spends as outputs, where only the
+		// one number is given.
+		let c = parse(&["--network", "dev-main-work", "--debug-genesis-outputs", "9"]).unwrap();
+		assert_eq!(c.dev.network, Some(Dev::MainWork));
+		assert_eq!(c.dev.genesis_outputs, Some(Fill { n: 9, spacing: 5 }));
+		let c = parse(&["--debug-fill", "30"]).unwrap();
+		assert_eq!(c.dev.fill, Some((30, 30)));
+		for (flag, value) in [
+			("--network", "main"),
+			("--debug-fill-outputs", "0"),
+			("--debug-fill-outputs", "5,0"),
+			("--debug-fill-outputs", "1099511627776,4"),
+			("--debug-genesis-outputs", "a,b"),
+			("--debug-fill", "0,0"),
+			("--debug-blocks", "0"),
+			("--blocks", "2147483648"),
+		] {
+			let r = parse(&[flag, value]);
+			assert!(
+				matches!(&r, Err(Usage::InvalidValue(f, v)) if *f == flag && v == value),
+				"{} {}",
+				flag,
+				value
+			);
+		}
+		// None of them is for a node of any other network.
+		for (flag, value) in [
+			("--debug-fill-outputs", "10"),
+			("--debug-genesis-outputs", "10"),
+			("--debug-blocks", "10"),
+			("--blocks", "10"),
+		] {
+			let told = check_config(&parse(&[flag, value]).unwrap()).unwrap_err();
+			assert_eq!(
+				told.to_string(),
+				format!("{} needs --network dev or dev-main-work", flag)
+			);
+		}
+		// And what cannot be done together is not.
+		let refused = |args: &[&str]| {
+			let args: Vec<&str> = ["--network", "dev"].iter().chain(args).copied().collect();
+			check_config(&parse(&args).unwrap())
+				.unwrap_err()
+				.to_string()
+		};
+		assert_eq!(
+			refused(&["--debug-fill-outputs", "9", "--debug-genesis-outputs", "9"]),
+			"--debug-fill-outputs and --debug-genesis-outputs cannot both be given"
+		);
+		assert_eq!(
+			refused(&["--debug-fill", "9"]),
+			"--debug-fill needs --debug-fill-outputs"
+		);
+		assert_eq!(
+			refused(&[
+				"--debug-fill-outputs",
+				"9",
+				"--debug-fill",
+				"9",
+				"--no-mine"
+			]),
+			"--debug-fill and --no-mine cannot both be given"
+		);
+		assert_eq!(
+			refused(&["--debug-genesis-outputs", "9", "--no-proofs"]),
+			"--debug-genesis-outputs and --no-proofs cannot both be given"
+		);
+		assert_eq!(
+			refused(&["--debug-genesis-outputs", "9", "--debug-blocks", "9"]),
+			"--debug-blocks and --debug-genesis-outputs cannot both be given"
+		);
+		// And a node of a dev network makes itself known to none of the
+		// main network's seeds.
+		let c = parse(&["--network", "dev", "--seed", "a.example.org:1"]).unwrap();
+		assert_eq!(c.all_seeds(), vec![String::from("a.example.org:1")]);
+	}
+
+	#[test]
 	fn help_flags_parse() {
 		// Every flag the help message tells of is one the parser takes.
 		let s = help();
@@ -2093,7 +2337,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 64);
+		assert_eq!(flags.len(), 64 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -2101,6 +2345,7 @@ mod test {
 				"<addr:port>" => parse(&[name, "127.0.0.1:1"]),
 				"<host:port>" => parse(&[name, "seed.example.org:3737"]),
 				"<hex>" => parse(&[name, &"0".repeat(64)]),
+				"<name>" => parse(&[name, "dev"]),
 				"<size>" if name == "--pool-size" => parse(&[name, "8m"]),
 				value if value.starts_with('<') => parse(&[name, "1"]),
 				_ => parse(&[name]),
