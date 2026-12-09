@@ -24,6 +24,27 @@
 # that closing `:I` appends.  Everything is in jal range of everything
 # else: the code area is CODE_AREA..INPUT, under 1 MiB from the core.
 #
+# Running code it has just written: the core stores immediates' code and
+# the tramp `j`, then executes them.  RISC-V only promises that instruction
+# fetch sees those stores after `fence.i` (Zifencei, not in rv32i).  The
+# core assumes, instead, that stores are visible to fetch after a taken
+# jump -- true of cores without an instruction cache, which discard what
+# they fetched ahead when they jump.  The one way into written code is the
+# `j tramp` in `invoke`.  On a core with an instruction cache, uncomment
+# the `fence.i` there (it needs Zifencei; a core without it may trap on
+# it), or put the board's own cache flush in its place.
+#
+# Memory is not assumed to start zeroed: the core sets every field it
+# reads.  The exit is the QEMU virt test finisher; on a board, the store
+# to FINISHER does whatever that address does, and the core then spins.
+#
+# Every region has a limit.  The input is checked as it is read; the
+# output, code area, dictionary and value stack are checked each time
+# control comes back to the main loop -- after `,`, `:I`, and every
+# immediate, which may move the pointers itself.  Out of room: "?\n",
+# exit 1.  (An immediate that writes past a limit has done so by then;
+# the core stops before using anything it wrote.)
+#
 # Immediates run with:
 #   a0      0, or 1 for the handler's end-of-input call
 #   sp      a stack, for their own use
@@ -49,10 +70,9 @@
 # by length):
 #   +0 name  +4 length  +8 left  +12 right  +16 code  +20 its tramp `j`
 #
-# Memory (MEM=128M; QEMU starts with RAM zeroed, which the core relies
-# on for ctx fields and new nodes):
+# Memory (MEM=128M):
 #   0x80000000  the core           0x83000000  dictionary nodes
-#   0x80010000  code area          0x84000000  ctx, then the value stack
+#   0x80010000  code area          0x84000000  ctx; 0x84000100 value stack
 #   0x80100000  input              0x85000000  free, up to the stack
 #   0x82000000  output             0x88000000  top of sp
 
@@ -60,11 +80,12 @@
 	.equ FINISHER,   0x100000          # SiFive test finisher
 
 	.equ CODE_AREA,  0x80010000
-	.equ INPUT,      0x80100000
-	.equ OUTPUT,     0x82000000
-	.equ DICT,       0x83000000
-	.equ CTX,        0x84000000
+	.equ INPUT,      0x80100000        # = end of the code area
+	.equ OUTPUT,     0x82000000        # = end of the input
+	.equ DICT,       0x83000000        # = end of the output
+	.equ CTX,        0x84000000        # = end of the dictionary
 	.equ DSTACK,     0x84000100
+	.equ DSTACK_END, 0x85000000
 	.equ STACK_TOP,  0x88000000
 
 	.equ TARGET,     0
@@ -109,16 +130,21 @@ _start:
 	lla     t0, tramp                   # tramp starts as `j builtin_hex`
 	lw      t0, 0(t0)
 	sw      t0, HANDLER(s0)
+	sw      zero, ROOT(s0)
+	sw      zero, WANTNAME(s0)
+	sw      zero, ENDED(s0)
 
 	li      t0, INPUT                   # read the input, up to EOT
 	sw      t0, POS(s0)
 	li      t1, UART
 	li      t2, 0x04
+	li      t4, OUTPUT                  # the input's limit
 1:	lbu     t3, 5(t1)                   # LSR: data ready?
 	andi    t3, t3, 1
 	beqz    t3, 1b
 	lbu     t3, 0(t1)
 	beq     t3, t2, 2f
+	bgeu    t0, t4, die                 # input too big
 	sb      t3, 0(t0)
 	addi    t0, t0, 1
 	j       1b
@@ -126,6 +152,21 @@ _start:
 
 main_loop:
 	li      s0, CTX
+	lw      t0, OUT(s0)                 # every region within its limit?
+	li      t1, DICT
+	bgtu    t0, t1, die
+	lw      t0, CODE(s0)
+	li      t1, INPUT
+	bgtu    t0, t1, die
+	lw      t0, DFREE(s0)
+	li      t1, CTX
+	bgtu    t0, t1, die
+	lw      t0, DSP(s0)
+	li      t1, DSTACK
+	bltu    t0, t1, die
+	li      t1, DSTACK_END
+	bgtu    t0, t1, die
+
 	lw      t0, POS(s0)
 	lw      t1, END(s0)
 	li      t2, ' '
@@ -217,8 +258,11 @@ walk:
 invoke:
 	lla     t1, tramp
 	sw      t0, 0(t1)
-	j       tramp                       # a jump, so QEMU translates the
-tramp:                                      #   patched tramp afresh
+	# fence.i                           # a core with an instruction cache:
+	                                    #   see "Running code it has just
+	                                    #   written" at the top
+	j       tramp                       # a taken jump: fetch sees the store
+tramp:
 	j       builtin_hex                 # patched before each use
 
 at_end:
@@ -270,6 +314,8 @@ close_link:
 	sw      a4, 0(a5)
 	sw      a0, N_NAME(a4)
 	sw      a1, N_LEN(a4)
+	sw      zero, N_LEFT(a4)
+	sw      zero, N_RIGHT(a4)
 1:	lw      t0, START(s0)
 	sw      t0, N_CODE(a4)
 	sw      s3, N_JUMP(a4)
