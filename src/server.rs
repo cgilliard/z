@@ -1110,8 +1110,10 @@ fn spawned(
 const LISTEN_AT_ONCE: Duration = Duration::from_millis(250);
 
 /// How long a seed that cannot be looked up is waited for before it is
-/// looked up again.
+/// looked up again; and how long one that was is waited for before it
+/// is looked up again all the same, as where it is may change.
 const SEED_AGAIN: Duration = Duration::from_secs(60);
+const SEED_REFRESH: Duration = Duration::from_secs(300);
 
 /// The IPv4 addresses that `name`, a name or an address with a port,
 /// is: or why there are none.
@@ -1128,40 +1130,54 @@ fn resolved(name: &str) -> Result<Vec<SocketAddr>, String> {
 /// Looks up the seeds `names`, and has `peers` try what each is, as it
 /// does the peers of the configuration, and the chain `shared` note it
 /// as where wallets are reached ([`Chained::seeds`]): telling `log` of
-/// each. One
-/// that cannot be looked up is looked up again every minute, until it
-/// is: and told of the first time only.
-fn look_up(names: Vec<String>, (peers, shared): (&Peers, &Shared), log: &mut MainLog) {
+/// each. One that cannot be looked up is looked up again every minute,
+/// and told of the first time only; and each is looked up again every
+/// five minutes, however it went, and what it is now tried as well: so
+/// a node that finds no seed at first, or finds them all gone, goes on
+/// looking for as long as it runs. It ends when the node does, none
+/// but this holding the peers any longer.
+fn look_up(names: Vec<String>, (peers, shared): (&Arc<Peers>, &Shared), log: &mut MainLog) {
 	let mut failed = HashSet::new();
-	// Each with its place among the seeds: where it is put, for wallets
-	// to be reached at, once it is looked up.
-	let mut names: Vec<(usize, String)> = names.into_iter().enumerate().collect();
-	loop {
-		names.retain(|(place, name)| match resolved(name) {
-			Ok(addrs) => {
-				peers.seed(&addrs);
-				if let Some(seed) = chained(shared).seeds.get_mut(*place) {
-					*seed = addrs.first().copied();
-				}
-				let at: Vec<String> = addrs.iter().map(SocketAddr::to_string).collect();
-				log.log(&format!("Seed {} is at {}", name, at.join(", ")));
-				false
-			}
-			Err(why) => {
-				if failed.insert(name.clone()) {
-					let told = format!(
-						"Seed {} cannot be looked up, and is looked up again every minute: {}",
-						name, why
-					);
-					log.log(&told);
-				}
-				true
-			}
-		});
-		if names.is_empty() {
-			return;
+	let mut found: HashMap<usize, Vec<SocketAddr>> = HashMap::new();
+	let (mut again, mut refresh) = (Instant::now(), Instant::now());
+	while Arc::strong_count(peers) > 1 {
+		let now = Instant::now();
+		let all = now >= refresh;
+		if all {
+			refresh = now + SEED_REFRESH;
 		}
-		thread::sleep(SEED_AGAIN);
+		if all || now >= again {
+			again = now + SEED_AGAIN;
+			for (place, name) in names.iter().enumerate() {
+				if found.contains_key(&place) && !all {
+					continue;
+				}
+				match resolved(name) {
+					Ok(addrs) => {
+						if found.get(&place) == Some(&addrs) {
+							continue;
+						}
+						peers.seed(&addrs);
+						if let Some(seed) = chained(shared).seeds.get_mut(place) {
+							*seed = addrs.first().copied();
+						}
+						let at: Vec<String> = addrs.iter().map(SocketAddr::to_string).collect();
+						log.log(&format!("Seed {} is at {}", name, at.join(", ")));
+						found.insert(place, addrs);
+					}
+					Err(why) => {
+						if !found.contains_key(&place) && failed.insert(place) {
+							let told = format!(
+								"Seed {} cannot be looked up, and is looked up again every minute: {}",
+								name, why
+							);
+							log.log(&told);
+						}
+					}
+				}
+			}
+		}
+		thread::sleep(Duration::from_secs(1));
 	}
 }
 
@@ -2914,7 +2930,9 @@ impl Listener {
 				} = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
+				let ids: Vec<Digest> = done.iter().map(|(id, _)| *id).collect();
 				chain.worked(done);
+				sync.worked(ids);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
 				// A consensus file that came whole is held; a step of a way
 				// is the way's; and what wallets say through the node is
@@ -3097,9 +3115,12 @@ impl Listener {
 			_ => return Vec::new(),
 		};
 		let (worth, work) = {
-			let guard = chained(shared);
+			let mut guard = chained(shared);
 			let expected = asked.is_some_and(|first| guard.sync.expects(peer, first));
+			// Each header's work is done once, by whichever thread has
+			// it first, however many peers send it.
 			let worth = guard.chain.unworked(headers, expected);
+			let worth = guard.sync.claim(worth);
 			(worth, guard.chain.network().work)
 		};
 		let done = |header: &Header| (header.id(), header.worked(&work));
@@ -6206,17 +6227,17 @@ mod test {
 			s
 		);
 		assert!(
-			lines[59].ends_with("] no_prompt:               false"),
+			lines[60].ends_with("] no_prompt:               false"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[60].ends_with("] no_wallet:               true"),
+			lines[61].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[63..66], all);
+		assert_eq!(lines[64..67], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -6236,7 +6257,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[66], "-".repeat(100));
+		assert_eq!(lines[67], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -6780,15 +6801,44 @@ mod test {
 		listener.tick(now + 1000);
 		assert_eq!(of_peers(&dir), Vec::<String>::new());
 		// A hundred years on, when it has been tried as often as any is
-		// and has not answered.
+		// and has not answered: but with no peer at all, the node keeps
+		// it, as it is the node that is cut off.
 		let later = now + 100 * 365 * 86_400_000;
 		for second in 0..3600 {
 			listener.tick(later + second * 1000);
-			if listener.peers.known_len() == 0 {
+		}
+		assert_eq!(listener.peers.known_len(), 1);
+		assert_eq!(of_peers(&dir), Vec::<String>::new());
+		// With another peer, which says that it is there now and then,
+		// it is forgotten.
+		let other = Peers::new([9; 32], [109; 32]);
+		let (at, us): (SocketAddr, SocketAddr) =
+			("10.0.0.9:9".parse().unwrap(), "10.0.0.2:2".parse().unwrap());
+		let ours = Arc::clone(&listener.peers);
+		let met = |now: u64| {
+			let mut queue = vec![(at, us, other.hello(&us, now))];
+			while let Some((from, to, message)) = queue.pop() {
+				let (node, back) = match to == us {
+					true => (&*ours, at),
+					false => (&other, us),
+				};
+				for (_, message) in node.handle(from, message, now).send {
+					queue.push((to, back, message));
+				}
+			}
+		};
+		let later = later + 3600 * 1000;
+		for second in 0..3600 {
+			if second % 20 == 0 {
+				met(later + second * 1000);
+			}
+			listener.tick(later + second * 1000);
+			if listener.peers.known_len() == 1 {
 				break;
 			}
 		}
-		assert_eq!(listener.peers.known_len(), 0);
+		assert_eq!(listener.peers.len(), 1);
+		assert_eq!(listener.peers.known_len(), 1);
 		let told = of_peers(&dir);
 		assert_eq!(told.len(), 1, "{:?}", told);
 		assert!(told[0].starts_with("10.0.0.1:1 forgotten: not seen for "));

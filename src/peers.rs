@@ -1120,9 +1120,17 @@ impl Peers {
 		// network that the node has sought a peer in, or has just tried
 		// another in: it goes untried this time, as if it had not
 		// answered.
+		//
+		// But while the node has no peer at all, no address that was of a
+		// peer is forgotten or given up, nor an anchor: it is then the
+		// node that is cut off, and not to be told by that which of them
+		// are of nodes no more. Each is tried, as seldom as anything is,
+		// for as long as it runs. (What a peer only told of is given up as
+		// ever.)
 		let mut wanted = self.limits.outbound.saturating_sub(state.outbound());
 		let mut taken = state.sought_in();
 		let mut given_up = Vec::new();
+		let alone = state.live.is_empty();
 		for turn in 0..TURNS {
 			for (addr, tried) in state.tried.iter_mut() {
 				if tried.next > now || tried.turn() != turn {
@@ -1131,14 +1139,14 @@ impl Peers {
 				if tried.wait >= RETRY_MOST {
 					let old =
 						|seen: u64| self.max_age > 0 && now.saturating_sub(seen) >= self.max_age;
-					if tried.seen.is_some_and(old) {
+					if tried.seen.is_some_and(old) && !alone {
 						tick.forgotten.push(*addr);
 						tried.seen = None;
 						if tried.why == Why::Known {
 							tried.why = Why::Heard;
 						}
 					}
-					if tried.why == Why::Heard {
+					if tried.why == Why::Heard && !(alone && tried.anchor) {
 						given_up.push(*addr);
 						continue;
 					}
@@ -2741,14 +2749,33 @@ mod test {
 		to.sort();
 		assert_eq!(to, [addr(17), addr(50)]);
 		// One of them that the store does not have as a peer is tried
-		// for a while, and then no more.
+		// for as long as the node has no peer, as seldom as anything is
+		// after a while: and once it has one, for a while, and then no
+		// more.
 		assert_eq!(a.known_len(), 38);
 		let mut tried = 0;
 		for second in 1..=2000u64 {
 			let tick = a.tick(NOW + second * 1000);
 			tried += tick.send.iter().filter(|(to, _)| *to == addr(50)).count();
 		}
-		assert_eq!(tried, 8);
+		assert_eq!(tried, 12);
+		let c = node(9);
+		let later = NOW + 2001 * 1000;
+		carry_at(
+			&[(1, &a), (9, &c)],
+			9,
+			addr(1),
+			c.hello(&addr(1), later),
+			later,
+		);
+		assert_eq!(a.len(), 1);
+		let mut tried = 0;
+		for second in 2001..=4000u64 {
+			let tick = tick_with(&a, &c, NOW + second * 1000);
+			tried += tick.send.iter().filter(|(to, _)| *to == addr(50)).count();
+		}
+		assert_eq!(a.len(), 1);
+		assert!(tried <= 1, "{}", tried);
 	}
 
 	#[test]
@@ -2887,26 +2914,42 @@ mod test {
 		assert_eq!(a.tick(NOW), Tick::default());
 	}
 
+	/// Has `a` look over its peers at the time `now`, as it does each
+	/// second: and carries what it sends to the node `c`, which it keeps
+	/// as a peer, and what is sent in answer. What it sent.
+	fn tick_with(a: &Peers, c: &Peers, now: u64) -> Tick {
+		let tick = a.tick(now);
+		for (to, message) in &tick.send {
+			if *to == addr(9) {
+				carry_at(&[(1, a), (9, c)], 1, *to, message.clone(), now);
+			}
+		}
+		tick
+	}
+
 	#[test]
 	fn peers_forgotten() {
 		// An address that was of a peer, and has not been seen for a
 		// day, is forgotten: but not before it has been tried as often
-		// as an address is before it is tried only now and then.
+		// as an address is before it is tried only now and then. (While
+		// the node has another peer: one that has none forgets nothing.)
 		const DAY: u64 = 86_400_000;
 		const HOUR: u64 = 3_600_000;
 		// A time for this test: one with days before it.
 		const T: u64 = NOW + 3 * DAY;
-		let a = node(1).forget_after(DAY);
+		let (a, c) = (node(1).forget_after(DAY), node(9));
+		carry_at(&[(1, &a), (9, &c)], 9, addr(1), c.hello(&addr(1), T), T);
+		assert_eq!(a.len(), 1);
 		// One last seen two days ago, one an hour ago, and one that the
 		// node is told of as well, as long ago as the first.
 		a.know(&[(addr(2), T - 2 * DAY, true), (addr(3), T - HOUR, true)]);
 		a.know(&[(addr(4), T - 2 * DAY, true)]);
 		a.seed(&[addr(4)]);
-		assert_eq!(a.known_len(), 3);
+		assert_eq!(a.known_len(), 4);
 		let mut tried = Vec::new();
 		let mut forgotten = Vec::new();
 		for second in 0..=2000u64 {
-			let tick = a.tick(T + second * 1000);
+			let tick = tick_with(&a, &c, T + second * 1000);
 			if tick.send.iter().any(|(to, _)| *to == addr(2)) {
 				tried.push(second);
 			}
@@ -2914,38 +2957,68 @@ mod test {
 				forgotten.push((second, addr));
 			}
 		}
+		assert_eq!(a.len(), 1);
 		assert_eq!(tried, [0, 2, 6, 14, 30, 62, 126, 254, 510]);
 		forgotten.sort();
 		assert_eq!(forgotten, [(810, addr(2)), (810, addr(4))]);
 		// The one that the node is told of is tried still, and is known
 		// of; the other is gone.
-		assert_eq!(a.known_len(), 2);
-		let tick = a.tick(T + 2010 * 1000);
+		assert_eq!(a.known_len(), 3);
+		let tick = tick_with(&a, &c, T + 2010 * 1000);
 		let mut to: Vec<SocketAddr> = tick.send.iter().map(|(to, _)| *to).collect();
+		to.retain(|to| *to != addr(9));
 		to.sort();
 		assert_eq!(to, [addr(3), addr(4)]);
 		assert_eq!(tick.forgotten, []);
 
 		// The one seen an hour ago is forgotten when that is a day ago.
-		let before = a.tick(T + 23 * HOUR - 1000);
+		let before = tick_with(&a, &c, T + 23 * HOUR - 1000);
 		assert_eq!(before.forgotten, []);
-		let after = a.tick(T + 23 * HOUR + 400_000);
+		let after = tick_with(&a, &c, T + 23 * HOUR + 400_000);
 		assert_eq!(after.forgotten, [addr(3)]);
+		assert_eq!(a.known_len(), 2);
+
+		// A node that has no peer at all forgets nothing and gives up on
+		// nothing: every address that it has is tried, every five
+		// minutes, for as long as it runs. Here for a week.
+		let a = node(1).forget_after(DAY);
+		a.know(&[(addr(2), T - 2 * DAY, true)]);
+		a.anchor(&[addr(3)]);
+		let mut tried: Vec<u64> = Vec::new();
+		for second in 0..=7 * 86_400u64 {
+			let tick = a.tick(T + second * 1000);
+			assert_eq!(tick.forgotten, []);
+			if tick.send.iter().any(|(to, _)| *to == addr(2)) {
+				tried.push(second);
+			}
+			assert_eq!(
+				tick.send.iter().any(|(to, _)| *to == addr(3)),
+				tick.send.iter().any(|(to, _)| *to == addr(2))
+			);
+		}
+		assert!(
+			tried
+				.windows(2)
+				.all(|pair| pair[1] - pair[0] <= RETRY_MOST / 1000)
+		);
+		assert!(*tried.last().unwrap() > 7 * 86_400 - RETRY_MOST / 1000);
+		// (The anchor is known of only as one, which it is still.)
 		assert_eq!(a.known_len(), 1);
 
 		// A peer that goes quiet is forgotten a day after it was last
-		// seen, and not when it is dropped.
+		// seen, and not when it is dropped, while there is another.
 		let (a, b) = (node(1).forget_after(DAY), node(2));
+		carry_at(&[(1, &a), (9, &c)], 9, addr(1), c.hello(&addr(1), T), T);
 		carry_at(&[(1, &a), (2, &b)], 1, addr(2), a.hello(&addr(2), T), T);
 		let mut forgotten = Vec::new();
 		for second in 1..=1000u64 {
-			forgotten.extend(a.tick(T + second * 1000).forgotten);
+			forgotten.extend(tick_with(&a, &c, T + second * 1000).forgotten);
 		}
-		assert_eq!((a.len(), a.known_len()), (0, 1));
+		assert_eq!((a.len(), a.known_len()), (1, 2));
 		assert_eq!(forgotten, []);
-		assert_eq!(a.tick(T + DAY - 1000).forgotten, []);
-		assert_eq!(a.tick(T + DAY + 400_000).forgotten, [addr(2)]);
-		assert_eq!(a.known_len(), 0);
+		assert_eq!(tick_with(&a, &c, T + DAY - 1000).forgotten, []);
+		assert_eq!(tick_with(&a, &c, T + DAY + 400_000).forgotten, [addr(2)]);
+		assert_eq!(a.known_len(), 1);
 
 		// With no age set, nothing is forgotten.
 		let a = node(1);

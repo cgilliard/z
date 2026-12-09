@@ -4363,6 +4363,7 @@ option that takes either.
 | `--reserve` | 10 | of a block mined here, so many in a hundred for those that waited longest |
 | `--ping-after`, `--peer-drop` | 30s, 90s | a peer quiet this long is sent PING; quiet this long, it is dropped (three PINGs between) |
 | `--block-fetches` | 4 | blocks asked for at once |
+| `--sync-peers` | 8 | peers that headers, blocks and a state are each asked of at once, as many as there are up to this |
 | `--pass-over` | 10m | a block that does not hold, or never comes, is passed over this long |
 
 A peer that has just come to be one is told at once what the chain is
