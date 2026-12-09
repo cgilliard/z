@@ -4,6 +4,13 @@
 # writes the output to the serial port and exits 0.  On any error it
 # prints "?\n" and exits 1.
 #
+# Or the source is loaded into memory with the core, at INPUT, and is
+# not read: the 12 bytes before INPUT hold the mark LOADED, the source's
+# length, and the length's complement (tools/q32 FILE... loads them so).
+# Under QEMU this is some 20 times faster than the serial port, which
+# takes a byte at a time.  Memory that holds other things only matches
+# all three by a chance of one in 2^64; the mark is cleared once taken.
+#
 # Tokens are separated by bytes <= 0x20.  The core knows:
 #
 #   :I name   open an immediate: emits now go to the code area
@@ -74,6 +81,7 @@
 #   0x80000000  the core           0x83000000  dictionary nodes
 #   0x80010000  code area          0x84000000  ctx; 0x84000100 value stack
 #   0x80100000  input              0x85000000  free, up to the stack
+#               (mark, length, complement just under it, if loaded)
 #   0x82000000  output             0x88000000  top of sp
 
 	.equ UART,       0x10000000
@@ -87,6 +95,7 @@
 	.equ DSTACK,     0x84000100
 	.equ DSTACK_END, 0x85000000
 	.equ STACK_TOP,  0x88000000
+	.equ LOADED,     0x494D4146        # "FAMI": the input is loaded
 
 	.equ TARGET,     0
 	.equ OUT,        4
@@ -134,11 +143,25 @@ _start:
 	sw      zero, WANTNAME(s0)
 	sw      zero, ENDED(s0)
 
-	li      t0, INPUT                   # read the input, up to EOT
+	li      t0, INPUT
 	sw      t0, POS(s0)
-	li      t1, UART
-	li      t2, 0x04
 	li      t4, OUTPUT                  # the input's limit
+
+	lw      t1, -12(t0)                 # loaded already? the mark,
+	li      t2, LOADED
+	bne     t1, t2, 3f
+	lw      t1, -8(t0)                  # the length,
+	lw      t2, -4(t0)                  # and the length's complement
+	not     t2, t2
+	bne     t1, t2, 3f
+	li      t2, OUTPUT - INPUT
+	bgtu    t1, t2, die                 # input too big
+	sw      zero, -12(t0)               # not to be taken again
+	add     t0, t0, t1
+	j       2f
+
+3:	li      t1, UART                    # else read it, up to EOT
+	li      t2, 0x04
 1:	lbu     t3, 5(t1)                   # LSR: data ready?
 	andi    t3, t3, 1
 	beqz    t3, 1b

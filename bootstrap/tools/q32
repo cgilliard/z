@@ -1,9 +1,18 @@
 #!/bin/sh
-# tools/q32 BINARY -- run a fam binary under QEMU.
+# tools/q32 BINARY [FILE...] -- run a fam binary under QEMU.
 #
 # The machine's serial port is q32's standard input and output: what the
 # binary reads is what q32 is given, or what is typed, and what it writes
 # appears as it writes it.  Its exit code is q32's.  Ctrl-C stops it.
+#
+# With FILEs, they are the input instead, one after another, loaded into
+# memory with the binary (and no EOT is wanted after them): at 0x80100000,
+# with the mark, the length and its complement in the 12 bytes under it,
+# as src/fam.S reads them.  The serial port takes a byte at a time, some
+# 18 microseconds each; loaded, the input costs nothing.  A binary that
+# does not look for loaded input reads the serial port as ever.
+#
+#   tools/q32 bin/fam lib/stdlibc.fam src/fib.c > fibc.bin
 #
 # MEM and CPU set the machine: MEM=256M tools/q32 prog
 #
@@ -14,11 +23,44 @@
 zawrs=false,zfa=false,zfh=false,zfhmin=false,zcb=false,\
 zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
 
-[ $# -eq 1 ] || { echo "usage: q32 BINARY" >&2; exit 2; }
-[ -r "$1" ] || { echo "q32: cannot read $1" >&2; exit 2; }
+INPUT=0x80100000
+LOADED=0x494D4146
 
-exec qemu-system-riscv32 \
-        -machine virt -m "$MEM" -cpu "$CPU" \
-        -display none -bios none \
-        -chardev stdio,id=ser0 -serial chardev:ser0 \
-        -device loader,file="$1",addr=0x80000000
+[ $# -ge 1 ] || { echo "usage: q32 BINARY [FILE...]" >&2; exit 2; }
+for f; do
+	[ -r "$f" ] || { echo "q32: cannot read $f" >&2; exit 2; }
+done
+
+# A path as QEMU's options take it: a comma doubled.
+opt() { printf '%s' "$1" | sed 's/,/,,/g'; }
+
+binary=$1; shift
+if [ $# -eq 0 ]; then
+	exec qemu-system-riscv32 \
+		-machine virt -m "$MEM" -cpu "$CPU" \
+		-display none -bios none \
+		-chardev stdio,id=ser0 -serial chardev:ser0 \
+		-device loader,file="$(opt "$binary")",addr=0x80000000
+fi
+
+# The input in one file: the one given, or the ones given put together.
+if [ $# -eq 1 ]; then
+	input=$1
+else
+	input=$(mktemp) || exit 2
+	trap 'rm -f "$input"' EXIT
+	trap 'exit 130' INT TERM
+	cat "$@" > "$input" || exit 2
+fi
+len=$(wc -c < "$input" | tr -d ' ')
+# The length in the low word, its complement in the high.
+head=$(printf '0x%08X%08X' $((~len & 0xFFFFFFFF)) "$len")
+
+qemu-system-riscv32 \
+	-machine virt -m "$MEM" -cpu "$CPU" \
+	-display none -bios none \
+	-chardev stdio,id=ser0 -serial chardev:ser0 \
+	-device loader,file="$(opt "$input")",addr=$INPUT,force-raw=on \
+	-device loader,addr=$((INPUT - 12)),data=$LOADED,data-len=4 \
+	-device loader,addr=$((INPUT - 8)),data="$head",data-len=8 \
+	-device loader,file="$(opt "$binary")",addr=0x80000000
