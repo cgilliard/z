@@ -27,11 +27,11 @@
 
 use crate::hash::{Digest, Domain, hash_in};
 use crate::logic::{CAPACITY, PUT, Refused, Registers, TAKEN, to_tree};
-use crate::name::{Op, REVEAL_UNTIL};
+use crate::name::{self, Op, REVEAL_UNTIL};
 use crate::names::{self, Names};
 use crate::payment::{self, MEMO, Transaction};
 use crate::policy;
-use crate::tree::{self, EMPTY, Nodes, Tree};
+use crate::tree::{self, Ahead, EMPTY, Nodes, Read, ReadMany, Reader, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -213,7 +213,28 @@ pub trait Under: Send + Sync {
 	/// at: in the order of the positions, for as long as it says to
 	/// go on.
 	fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool);
+	/// What is kept at each of `positions`, which ascend: the output,
+	/// and whether it is unspent ([`Under::record`], [`Under::spent`]);
+	/// and if `ways`, the hashes beside the way up from each
+	/// ([`Under::beside`]). All of them at once, as a store that has
+	/// them in pages reads many far sooner than one after another. None,
+	/// if they cannot be had so: and each is asked for by itself, when
+	/// it is wanted.
+	fn read_ahead(&self, _positions: &[u64], _ways: bool) -> Option<Vec<Read<Record>>> {
+		None
+	}
 }
+
+/// How many positions are read ahead at a time, for a block ([`Reader`]):
+/// their ways up are some megabytes. (Where the build is not optimised,
+/// as the tests' is, fewer: so that the blocks of the tests are read in
+/// several runs. What is read does not go by how many are read at once.)
+const AHEAD: usize = if cfg!(debug_assertions) { 256 } else { 4096 };
+
+/// What a block that was applied did, to take it back by: each output
+/// that it spent, with its position; and what the names had at each
+/// place that it put a record at, before it ([`Names::was`]).
+pub type Done = (Vec<(u64, Record)>, Vec<(u128, Option<name::Record>)>);
 
 /// The tree of outputs that are under, for the tree that is over it.
 struct Beneath(Arc<dyn Under>);
@@ -371,6 +392,64 @@ impl Outputs {
 		self.under.as_ref()?.spent(position)
 	}
 
+	/// The same of each of `positions`, in their order: read ahead from
+	/// under, a run at a time, as a block's are.
+	pub fn taken_all(&self, positions: &[u64]) -> Vec<Option<Record>> {
+		let mut reader = self.reader(positions, false);
+		let mut ahead = Ahead::none();
+		let mut taken = Vec::with_capacity(positions.len());
+		for (at, position) in positions.iter().enumerate() {
+			if at % AHEAD == 0 {
+				ahead = reader.next_run();
+			}
+			let read = ahead.get(u128::from(*position)).map(|read| read.record);
+			let spent = |(record, live): (Record, bool)| Some(record).filter(|_| !live);
+			taken.push(match read {
+				Some(record) => record.and_then(spent),
+				None => self.taken(*position),
+			});
+		}
+		taken
+	}
+
+	/// What reads ahead from under the outputs at `positions`, and the
+	/// ways up from them if `ways`, a run of [`AHEAD`] of them at a time,
+	/// in their order: nothing is, where the outputs are all in mind.
+	fn reader(&self, positions: &[u64], ways: bool) -> Reader<Record> {
+		self.reader_of(positions.chunks(AHEAD).map(<[u64]>::to_vec).collect(), ways)
+	}
+
+	/// The same, of runs that are as they are given.
+	fn reader_of(&self, runs: Vec<Vec<u64>>, ways: bool) -> Reader<Record> {
+		let read = self.under.clone().map(|under| -> ReadMany<Record> {
+			Arc::new(move |places: &[u128]| {
+				let positions: Vec<u64> = places.iter().map(|place| *place as u64).collect();
+				under.read_ahead(&positions, ways)
+			})
+		});
+		let run = |run: Vec<u64>| run.into_iter().map(u128::from).collect();
+		Reader::new(read, runs.into_iter().map(run).collect())
+	}
+
+	/// The output at `position`, as [`Outputs::record`] has it, where
+	/// `ahead` is what was read ahead from under: what is in mind is
+	/// what is other than that.
+	fn record_in(&self, ahead: &Ahead<Record>, position: u64) -> Option<Record> {
+		let read = || ahead.get(u128::from(position)).map(|read| read.record);
+		match (self.records.get(&position), read()) {
+			(Some((record, _)), _) => *record,
+			(None, Some(read)) => read.filter(|(_, live)| *live).map(|(record, _)| record),
+			(None, None) => self.under.as_ref()?.record(position),
+		}
+	}
+
+	/// The hashes beside the way up from `position`, as
+	/// [`Outputs::beside`] has them, where `ahead` is what was read ahead.
+	fn beside_in(&self, ahead: &Ahead<Record>, position: u64) -> Vec<Digest> {
+		let place = u128::from(position);
+		self.tree.beside_with(place, ahead.way(place))
+	}
+
 	/// Every output, with its position: in the order of their
 	/// positions. All of them are read, from what is under too.
 	pub fn records(&self) -> Vec<(u64, Record)> {
@@ -524,15 +603,25 @@ impl Outputs {
 	/// it made are not, so that the next position is `next` as it was
 	/// before the block.
 	pub fn undo(&mut self, taken: &[(u64, Record)], next: u64) {
-		for position in next..self.next {
-			self.tree.put(u128::from(position), EMPTY);
-			self.set(position, None);
+		// The ways up from each, read ahead.
+		let made = next..self.next.max(next);
+		let put = |(position, record): &(u64, Record)| (*position, Some(*record));
+		let undone: Vec<(u64, Option<Record>)> = (made.map(|position| (position, None)))
+			.chain(taken.iter().map(put))
+			.collect();
+		let positions: Vec<u64> = undone.iter().map(|(position, _)| *position).collect();
+		let mut reader = self.reader(&positions, true);
+		let mut ahead = Ahead::none();
+		for (at, (position, record)) in undone.into_iter().enumerate() {
+			if at % AHEAD == 0 {
+				ahead = reader.next_run();
+			}
+			let leaf = record.map_or(EMPTY, |record| record.leaf());
+			let place = u128::from(position);
+			self.tree.put_with(place, leaf, ahead.way(place));
+			self.set(position, record);
 		}
 		self.next = next;
-		for (position, record) in taken {
-			self.tree.put(u128::from(*position), record.leaf());
-			self.set(*position, Some(*record));
-		}
 	}
 
 	/// The hashes beside the way up from `position`.
@@ -609,22 +698,38 @@ impl Outputs {
 	/// no amount as a commitment to a name. Each record that it puts
 	/// is put among the names. That is all: whether its transactions
 	/// were signed and held to the rules is for its proof to say, as
-	/// is whether what it puts and takes is what they would.
+	/// is whether what it puts and takes is what they would. What it
+	/// did is given, to take it back by.
 	pub fn apply_body(
 		&mut self,
 		names: &mut Names,
 		height: u32,
 		body: &crate::body::Body,
-	) -> Result<(), Refused> {
+	) -> Result<Done, Refused> {
 		let mut after = self.clone();
-		for position in &body.spent {
-			after.record(*position).ok_or(Refused::NotThere)?;
-			let beside = after.beside(*position);
-			after.tree.put_beside(u128::from(*position), EMPTY, &beside);
-			after.set(*position, None);
-		}
-		for output in &body.made {
-			let position = after.next;
+		// The outputs that it spends, and the ways up from them and from
+		// where each that it makes is put, are read ahead from under, a
+		// run at a time, while the run before is gone through.
+		let spends = body.spent.len();
+		let made = (0..body.made.len() as u64).map(|at| self.next.saturating_add(at));
+		let positions: Vec<u64> = body.spent.iter().copied().chain(made).collect();
+		let mut reader = self.reader(&positions, true);
+		let mut ahead = Ahead::none();
+		let mut taken = Vec::with_capacity(spends);
+		for (at, position) in positions.into_iter().enumerate() {
+			if at % AHEAD == 0 {
+				ahead = reader.next_run();
+			}
+			let Some(output) = at.checked_sub(spends).map(|at| &body.made[at]) else {
+				let record = after.record_in(&ahead, position);
+				let record = record.ok_or(Refused::NotThere)?;
+				let beside = after.beside_in(&ahead, position);
+				after.tree.put_beside(u128::from(position), EMPTY, &beside);
+				after.set(position, None);
+				taken.push((position, record));
+				continue;
+			};
+			debug_assert_eq!(position, after.next);
 			if position >= CAPACITY {
 				return Err(Refused::Full);
 			}
@@ -634,7 +739,7 @@ impl Outputs {
 				amount: output.amount,
 				made: height,
 			};
-			let beside = after.beside(position);
+			let beside = after.beside_in(&ahead, position);
 			after
 				.tree
 				.put_beside(u128::from(position), record.leaf(), &beside);
@@ -642,12 +747,11 @@ impl Outputs {
 			after.next = position + 1;
 		}
 		let mut registry = names.clone();
-		for (_, record) in &body.named {
-			registry.put(*record);
-		}
+		let records: Vec<name::Record> = body.named.iter().map(|(_, record)| *record).collect();
+		let was = registry.put_all(&records);
 		*self = after;
 		*names = registry;
-		Ok(())
+		Ok((taken, was))
 	}
 
 	/// Whether the block of `transactions` at the height `height`,
@@ -684,14 +788,14 @@ impl Outputs {
 		kept: Kept,
 		(what, position): (u32, u64),
 		leaf: &Digest,
-		how: How,
+		(how, ahead): (How, &Ahead<Record>),
 	) -> Result<Kept, Refused> {
 		if !how.trees {
 			return Ok(kept);
 		}
 		// The hashes beside the way are looked for once, for the
 		// step and for the tree.
-		let beside = self.beside(position);
+		let beside = self.beside_in(ahead, position);
 		let kept = kept.step(what, position, leaf, &beside)?;
 		let put = match what {
 			TAKEN => EMPTY,
@@ -715,7 +819,30 @@ impl Outputs {
 		let mut after = self.clone();
 		let mut logic = Registers::begin(height, self.next, given, signed)?;
 		let mut kept = Kept::begin(self.root());
-		for transaction in transactions {
+		// What the transactions ask of the outputs and the names is read
+		// ahead from under, some transactions at a time, while those
+		// before them are gone through.
+		let mut runs: Vec<(usize, Vec<u64>, Vec<u128>)> = Vec::new();
+		let mut next = self.next;
+		for (at, transaction) in transactions.iter().enumerate() {
+			let full = |run: &(usize, Vec<u64>, Vec<u128>)| run.1.len() + run.2.len() >= AHEAD;
+			if runs.last().is_none_or(full) {
+				runs.push((at, Vec::new(), Vec::new()));
+			}
+			let run = runs.last_mut().expect("a run");
+			next = asks(transaction, next, &mut run.1, &mut run.2);
+		}
+		let starts: Vec<usize> = runs.iter().map(|run| run.0).collect();
+		let (positions, places) = runs.into_iter().map(|run| (run.1, run.2)).unzip();
+		let mut reader = self.reader_of(positions, how.trees);
+		let mut naming = registry.reader_of(places);
+		let (mut ahead, mut named_ahead) = (Ahead::none(), Ahead::none());
+		let mut starts = starts.into_iter().peekable();
+		for (at, transaction) in transactions.iter().enumerate() {
+			if starts.next_if_eq(&at).is_some() {
+				(ahead, named_ahead) = (reader.next_run(), naming.next_run());
+			}
+			let ahead = (how, &ahead);
 			if !how.signed && !transaction.signed() {
 				return Err(Refused::Unsigned);
 			}
@@ -731,7 +858,7 @@ impl Outputs {
 			for input in &transaction.inputs {
 				// The output that it names: one that is there, and is
 				// of that key and that amount.
-				let found = after.record(input.position);
+				let found = after.record_in(ahead.1, input.position);
 				let record = found.filter(|record| record.commitment == input.commitment());
 				let record = record.ok_or(Refused::NotThere)?;
 				let key = input.key.hash();
@@ -742,7 +869,7 @@ impl Outputs {
 					record.made,
 					input.position,
 				)?;
-				kept = after.stepped(kept, (TAKEN, input.position), &leaf, how)?;
+				kept = after.stepped(kept, (TAKEN, input.position), &leaf, ahead)?;
 				after.set(input.position, None);
 				logic = next;
 			}
@@ -750,11 +877,11 @@ impl Outputs {
 				// The output that it names: one that is there, and is
 				// paid to the policy whose leaf it shows.
 				let position = spend.position;
-				let found = after.record(position);
+				let found = after.record_in(ahead.1, position);
 				let record = found.filter(|record| record.commitment == spend.commitment());
 				let record = record.ok_or(Refused::NotThere)?;
 				let (next, leaf) = logic.spend(spend, &record.memo, record.made)?;
-				kept = after.stepped(kept, (TAKEN, position), &leaf, how)?;
+				kept = after.stepped(kept, (TAKEN, position), &leaf, ahead)?;
 				after.set(position, None);
 				logic = next;
 			}
@@ -769,7 +896,7 @@ impl Outputs {
 						logic.held(output, &policy::cover(rest))?
 					}
 				};
-				kept = after.stepped(kept, (PUT, position), &leaf, how)?;
+				kept = after.stepped(kept, (PUT, position), &leaf, ahead)?;
 				let record = Record {
 					commitment: output.commitment(),
 					memo: output.memo,
@@ -784,7 +911,7 @@ impl Outputs {
 				// What takes an output out, or puts one in: as an
 				// input does, and an output.
 				let taken = |after: &mut Self, kept: Kept, position: u64, leaf: &Digest| {
-					let kept = after.stepped(kept, (TAKEN, position), leaf, how)?;
+					let kept = after.stepped(kept, (TAKEN, position), leaf, ahead)?;
 					after.set(position, None);
 					Ok::<Kept, Refused>(kept)
 				};
@@ -792,7 +919,7 @@ impl Outputs {
 					Op::Commit { commit, memo } => {
 						let position = logic.next;
 						let (next, leaf) = logic.commit(commit, memo)?;
-						kept = after.stepped(kept, (PUT, position), &leaf, how)?;
+						kept = after.stepped(kept, (PUT, position), &leaf, ahead)?;
 						let record = Record {
 							commitment: *commit,
 							memo: *memo,
@@ -811,34 +938,34 @@ impl Outputs {
 						// The commitment's output: one of no amount,
 						// of this name, salt and owner.
 						let commit = record.commit(salt);
-						let found = after.record(*position);
+						let found = after.record_in(ahead.1, *position);
 						let of = |found: &Record| found.commitment == commit && found.amount == 0;
 						let found = found.filter(of).ok_or(Refused::NoCommitment)?;
-						registry.revealed(record)?;
+						registry.revealed_in(&named_ahead, record)?;
 						let (next, leaf) =
 							logic.reveal(record, salt, &found.memo, found.made, *position)?;
 						kept = taken(&mut after, kept, *position, &leaf)?;
 						let place = record.name.place();
-						let beside = registry.beside(place);
+						let beside = registry.beside_in(&named_ahead, place);
 						named = named.step(place, &EMPTY, &record.hash(), &beside)?;
-						registry.put(*record);
+						registry.put_in(&named_ahead, *record);
 						logic = next;
 					}
 					Op::Update { record, key, .. } => {
-						let old = registry.updated(record)?;
+						let old = registry.updated_in(&named_ahead, record)?;
 						if key.hash() != old.owner {
 							return Err(Refused::NotOwner);
 						}
 						logic = logic.update(record, &old)?;
 						let place = record.name.place();
-						let beside = registry.beside(place);
+						let beside = registry.beside_in(&named_ahead, place);
 						named = named.step(place, &old.hash(), &record.hash(), &beside)?;
-						registry.put(*record);
+						registry.put_in(&named_ahead, *record);
 					}
 					Op::Sweep { position } => {
 						// An output of no amount is a commitment's,
 						// and no other's.
-						let found = after.record(*position);
+						let found = after.record_in(ahead.1, *position);
 						let found = found.filter(|found| found.amount == 0);
 						let found = found.ok_or(Refused::NotThere)?;
 						let (next, leaf) =
@@ -861,6 +988,41 @@ impl Outputs {
 		*names = registry;
 		Ok(Applied { logic, kept, named })
 	}
+}
+
+/// What `transaction` asks of the outputs, when the next position is
+/// `next`: the positions that it spends and puts at, in the order that
+/// it comes to them, put after `positions`; and the places of the names
+/// that it puts a record at, after `places`. The next position after it
+/// is given.
+fn asks(
+	transaction: &Transaction,
+	next: u64,
+	positions: &mut Vec<u64>,
+	places: &mut Vec<u128>,
+) -> u64 {
+	positions.extend(transaction.inputs.iter().map(|input| input.position));
+	positions.extend(transaction.policies.iter().map(|spend| spend.position));
+	let mut next = next;
+	let mut put = |positions: &mut Vec<u64>| {
+		positions.push(next);
+		next = next.saturating_add(1);
+	};
+	transaction.outputs.iter().for_each(|_| put(positions));
+	for operation in &transaction.operations {
+		match operation {
+			Op::Commit { .. } => put(positions),
+			Op::Reveal {
+				record, position, ..
+			} => {
+				positions.push(*position);
+				places.push(record.name.place());
+			}
+			Op::Update { record, .. } => places.push(record.name.place()),
+			Op::Sweep { position } => positions.push(*position),
+		}
+	}
+	next
 }
 
 #[cfg(test)]

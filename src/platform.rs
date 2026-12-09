@@ -11,8 +11,7 @@
 //! - [`seed`], the random bytes that the system gives;
 //! - [`home_dir`], the home directory of the user;
 //! - [`strip_prefix`], which takes the first character off an argument
-//!   of the command line;
-//! - [`cores`], how many cores the machine has.
+//!   of the command line.
 //!
 //! And [`terminal`]: the terminal's settings, changed so that keys come
 //! one at a time while a line is typed at the prompt
@@ -21,7 +20,7 @@
 
 use std::io;
 
-pub use sys::{cores, home_dir, private, seed, strip_prefix, sync_dir};
+pub use sys::{home_dir, private, seed, strip_prefix, sync_dir};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("tabminer does not run on this system: platform.rs has nothing for it");
@@ -98,26 +97,6 @@ mod sys {
 	pub fn strip_prefix(arg: &OsStr, prefix: u8) -> Option<OsString> {
 		let rest = arg.as_bytes().strip_prefix(&[prefix])?;
 		Some(OsStr::from_bytes(rest).to_os_string())
-	}
-
-	/// The cores of this machine: two hardware threads of one core count
-	/// once. `None` where the system does not tell, which is anywhere
-	/// but Linux.
-	pub fn cores() -> Option<usize> {
-		// Each processor names the processors that share its core,
-		// itself among them, so that there are as many different lists
-		// as there are cores.
-		let mut cores = std::collections::BTreeSet::new();
-		for entry in std::fs::read_dir("/sys/devices/system/cpu").ok()? {
-			let siblings = entry.ok()?.path().join("topology/thread_siblings_list");
-			if let Ok(siblings) = std::fs::read_to_string(siblings) {
-				cores.insert(siblings);
-			}
-		}
-		match cores.len() {
-			0 => None,
-			n => Some(n),
-		}
 	}
 }
 
@@ -237,12 +216,6 @@ mod sys {
 		let wide: Vec<u16> = arg.encode_wide().collect();
 		let rest = wide.strip_prefix(&[u16::from(prefix)])?;
 		Some(OsString::from_wide(rest))
-	}
-
-	/// The cores of this machine: here the system is not asked, and so
-	/// it is not known.
-	pub fn cores() -> Option<usize> {
-		None
 	}
 }
 
@@ -484,15 +457,6 @@ mod test {
 		if let Some(home) = std::env::var_os(name).filter(|home| !home.is_empty()) {
 			assert_eq!(platform::home_dir(), Some(home.into()));
 		}
-	}
-
-	#[test]
-	fn platform_cores() {
-		// Where the system tells, there is one at the least; and it
-		// tells nowhere but on Linux.
-		let cores = platform::cores();
-		assert!(cores.is_none_or(|cores| cores >= 1));
-		assert!(cores.is_none() || cfg!(target_os = "linux"));
 	}
 
 	#[test]

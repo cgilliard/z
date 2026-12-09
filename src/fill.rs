@@ -149,17 +149,20 @@ mod test {
 	use crate::backend::FileBackend;
 	use crate::body::{self, Body};
 	use crate::chain::{self, Network};
+	use crate::error::{Code, Error};
 	use crate::fill::{AMOUNT, Fill, made, roots, write};
 	use crate::hash::{Domain, hash_in};
 	use crate::header::Header;
-	use crate::kept::{self, STATE_FILE};
+	use crate::kept::{self, Files, Kept, STATE_FILE};
 	use crate::outputs::Outputs;
+	use crate::pagestate::{self, Opened};
+	use crate::pagetest::Slow;
 	use crate::payment::{MEMO, Output};
 	use crate::store::Store;
 	use crate::sync::Keep;
 	use std::fs;
 	use std::sync::Arc;
-	use std::time::Instant;
+	use std::time::{Duration, Instant};
 
 	#[test]
 	fn fill_written() {
@@ -208,23 +211,45 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	/// The files of a state that nothing comes to: for a test that only
+	/// applies blocks to the state that it has.
+	struct NoFiles;
+
+	impl<B> Files<B> for NoFiles {
+		fn fresh(&self) -> Result<B, Error> {
+			Err(Code::Fault.into())
+		}
+
+		fn adopt(&self) -> Result<(), Error> {
+			Err(Code::Fault.into())
+		}
+
+		fn clear(&self) -> Result<(), Error> {
+			Ok(())
+		}
+	}
+
 	/// How long a full block takes on a state of many outputs: the state
 	/// written, and the block checked and applied by the chain, and kept.
 	/// So many outputs as `FILL_OUTPUTS` says, or a million; best run in
 	/// release, with `--ignored fill_block_timed --nocapture`.
+	///
+	/// With `FILL_LATENCY` set, every read of the state's file waits so
+	/// many microseconds ([`Slow`]): as a node's does whose pages are not
+	/// in mind, on a disk of the cloud, which the system cannot be made
+	/// to show where it holds the whole file.
 	#[test]
 	#[ignore]
 	fn fill_block_timed() {
 		let dir = crate::testing::scratch("fill_block_timed");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
-		let n = std::env::var("FILL_OUTPUTS")
-			.ok()
-			.and_then(|n| n.parse().ok());
+		let var = |name: &str| std::env::var(name).ok().and_then(|n| n.parse().ok());
 		let fill = Fill {
-			n: n.unwrap_or(1_000_000),
+			n: var("FILL_OUTPUTS").unwrap_or(1_000_000),
 			spacing: 1,
 		};
+		let latency = Duration::from_micros(var("FILL_LATENCY").unwrap_or(0));
 		let took = |what: &str, since: Instant| {
 			eprintln!("{what}: {:.3} s", since.elapsed().as_secs_f64());
 		};
@@ -242,8 +267,16 @@ mod test {
 		took("the fill written", since);
 		drop(state);
 		let mut store = Store::open(&dir.join("store")).unwrap();
-		let mut kept = kept::open(&dir, first, chain::UNDO).unwrap();
+		let file = Slow::new(FileBackend::open(&dir.join(STATE_FILE)).unwrap(), latency);
+		let Ok(Opened::State(state)) = pagestate::open(file, chain::UNDO) else {
+			panic!("the state that was written");
+		};
+		let mut kept = Kept::new(state, Box::new(NoFiles));
 		kept.state().wait_ready().unwrap();
+		let reads = |kept: &Kept<Slow<FileBackend>>| kept.state().file().backend().reads();
+		let read = |what: &str, kept: &Kept<Slow<FileBackend>>, was: u64| {
+			eprintln!("{what}: {} pages read", reads(kept) - was);
+		};
 		let mut chain = chain::load(&store, kept.state(), network, None)
 			.unwrap()
 			.chain;
@@ -264,7 +297,7 @@ mod test {
 			named: Vec::new(),
 		};
 		assert!(body.len() <= body::MOST);
-		let since = Instant::now();
+		let (since, was) = (Instant::now(), reads(&kept));
 		let (mut outputs, mut names) = (chain.outputs().clone(), chain.names().clone());
 		outputs.apply_body(&mut names, 1, &body).unwrap();
 		let before = chain.header(&first).copied().unwrap();
@@ -282,11 +315,13 @@ mod test {
 		};
 		header.statement = chain::reached(&header, &outputs, &names.root()).hash();
 		took("the block made", since);
+		read("the block made", &kept, was);
 		assert!(chain.mine(&mut header, 0, 1 << 20));
 		let id = chain.take_header(&header, header.time).unwrap();
-		let since = Instant::now();
+		let (since, was) = (Instant::now(), reads(&kept));
 		assert_eq!(chain.take_body(&id, body), Ok(true));
 		took("the block checked and applied by the chain", since);
+		read("the block checked and applied by the chain", &kept, was);
 		let since = Instant::now();
 		let changes: Vec<Keep> = chain.changes().into_iter().map(Keep::State).collect();
 		let mut txn = store.begin();

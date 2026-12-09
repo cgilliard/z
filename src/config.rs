@@ -56,6 +56,11 @@ pub const DEFAULT_SYNC_POINT: usize = 144;
 /// node that has just taken it, which is that far under the best header,
 /// is not at once so far behind as to take it again.
 pub const DEFAULT_SYNC_BEHIND: usize = 2 * DEFAULT_SYNC_POINT;
+/// How many peers a sync takes the chain from at once, at the most: the
+/// eight that a Bitcoin node downloads from, of its outbound peers. And
+/// eight serving peers, each at the pace that a node serves at unless
+/// told otherwise, already offer more than most ways to a node carry.
+pub const DEFAULT_SYNC_PEERS: usize = 8;
 /// How many blocks can be taken back: a week of them.
 pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
 /// How many leaves the proof of a block that is mined here is made of,
@@ -234,7 +239,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 		"--weight-input" | "--weight-output" | "--weight-commit" | "--weight-reveal"
 		| "--weight-update" => "a whole number from 1 to 1,000",
 		"--reserve" => "a whole number from 0 to 100",
-		"--block-fetches" => "a whole number from 1 to 64",
+		"--block-fetches" | "--sync-peers" => "a whole number from 1 to 64",
 		"--ban-seconds" | "--fee-half-life" | "--pool-expiry" | "--ping-after" | "--peer-drop"
 		| "--pass-over" => "a time of a second at the least, as 90, 90s, 60m, 12h or 14d",
 		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
@@ -256,14 +261,12 @@ fn expected(flag: &str) -> Option<&'static str> {
 }
 
 /// The threads the node listens with, when the command line does not say:
-/// one to each core of this machine, and no more than the system lets the
-/// process run at once.
+/// one to each processor that the system lets the process run on, the two
+/// hardware threads of a core each counted. (Most of what a thread that
+/// listens does is the work of headers, which waits mostly on memory: and
+/// a core's second hardware thread works while its first waits.)
 pub fn default_threads() -> usize {
-	let allowed = std::thread::available_parallelism().map_or(1, usize::from);
-	match platform::cores() {
-		Some(cores) => cores.min(allowed),
-		None => allowed,
-	}
+	std::thread::available_parallelism().map_or(1, usize::from)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -412,6 +415,9 @@ pub struct NodeConfig {
 	/// ([`crate::sync::Sync`]).
 	pub block_fetches: usize,
 	pub pass_over: u64,
+	/// How many peers a sync takes from at once, at the most: as many
+	/// as there are, up to so many ([`crate::sync::Sync::sync_peers`]).
+	pub sync_peers: usize,
 	/// Whether the node stands between wallets ([`crate::relay`]): holds
 	/// sessions for those that are reached at it, and passes on what is
 	/// sealed to them; and for how many wallets it holds one, at the
@@ -503,6 +509,7 @@ impl Default for NodeConfig {
 				+ crate::peers::PINGS as u64 * crate::peers::PING_AGAIN,
 			block_fetches: crate::sync::FETCHES,
 			pass_over: crate::sync::SPURN_FOR,
+			sync_peers: DEFAULT_SYNC_PEERS,
 			relay: false,
 			max_sessions: relay::DEFAULT_MOST,
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
@@ -931,6 +938,7 @@ impl NodeConfig {
 				Some("--block-fetches") => {
 					config.block_fetches = count(a, "--block-fetches", 1, 64)?
 				}
+				Some("--sync-peers") => config.sync_peers = count(a, "--sync-peers", 1, 64)?,
 				Some("--pass-over") => config.pass_over = time(a, "--pass-over", 1000)?,
 				Some("--pool-size") => {
 					let (least, most) = (
@@ -1173,6 +1181,7 @@ pub fn help() -> String {
 	let store_interval = display::age(DEFAULT_PEER_STORE_INTERVAL);
 	let point = display::commas(DEFAULT_SYNC_POINT as u64);
 	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
+	let sync_peers = DEFAULT_SYNC_PEERS;
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
 	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
 	let tx_size = display::size(DEFAULT_MAX_TX_SIZE as u64);
@@ -1233,7 +1242,7 @@ Logging options:
 
 Networking options:
   --listener <addr:port>          UDP address to listen on, an IPv4 one [default: {listener}]
-  --threads <n>                   Threads that listen [default: one per core, {threads} here]
+  --threads <n>                   Threads that listen [default: one per processor, {threads} here]
   --peer <addr:port>              Node to make this one known to; may be given many times
   --seed <host:port>              Name of a node to make this one known to; may be given many times
   --no-seeds                      Make this node known to none of the seeds built in
@@ -1277,6 +1286,7 @@ General node configuration options:
   --no-proofs                     Take blocks without their proofs, and mine without proving
   --sync-point <n>                Blocks under the best header to sync at; 0: never [default: {point}]
   --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
+  --sync-peers <n>                Peers that a sync takes from at once, up to n [default: {sync_peers}]
   --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
   --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
   --block-fetches <n>             Blocks asked for at once [default: {fetches}]
@@ -1760,11 +1770,10 @@ mod test {
 
 	#[test]
 	fn config_threads() {
-		// By default, one to each core, which is no more than one to each
-		// processor the system counts.
+		// By default, one to each processor the system counts.
 		let processors = std::thread::available_parallelism().unwrap().get();
 		let threads = default_threads();
-		assert!(threads >= 1 && threads <= processors);
+		assert_eq!(threads, processors);
 		assert_eq!(parse(&[]).unwrap().threads, threads);
 
 		assert_eq!(parse(&["--threads", "1"]).unwrap().threads, 1);
@@ -2102,6 +2111,13 @@ mod test {
 		);
 		assert!(
 			has(
+				"  --sync-peers <n>                Peers that a sync takes from at once, up to n [default: 8]"
+			),
+			"{}",
+			"  --sync-peers <n>                Peers that a sync takes from at once, up to n [default: 8]"
+		);
+		assert!(
+			has(
 				"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
 			),
 			"{}",
@@ -2192,7 +2208,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 82 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 83 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2201,7 +2217,7 @@ mod test {
 			"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
 		);
 		assert!(has(&format!(
-			"  --threads <n>                   Threads that listen [default: one per core, {} here]",
+			"  --threads <n>                   Threads that listen [default: one per processor, {} here]",
 			default_threads()
 		)));
 		assert!(
@@ -2337,7 +2353,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 64 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 65 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -2677,6 +2693,8 @@ mod test {
 			"8",
 			"--pass-over",
 			"30m",
+			"--sync-peers",
+			"3",
 		])
 		.unwrap();
 		assert_eq!(c.min_fee, 50_000);
@@ -2689,6 +2707,8 @@ mod test {
 		);
 		assert_eq!((c.ping_after, c.peer_drop), (10_000, 120_000));
 		assert_eq!((c.block_fetches, c.pass_over), (8, 1_800_000));
+		assert_eq!((c.sync_peers, parse(&[]).unwrap().sync_peers), (3, 8));
+		assert_eq!(parse(&["--sync-peers", "64"]).unwrap().sync_peers, 64);
 		assert!(check_config(&c).is_ok());
 		// As they are, unless given.
 		let d = parse(&[]).unwrap();
@@ -2702,6 +2722,8 @@ mod test {
 			("--reserve", "101"),
 			("--weight-input", "0"),
 			("--block-fetches", "65"),
+			("--sync-peers", "0"),
+			("--sync-peers", "65"),
 			("--ping-after", "500ms"),
 			("--min-fee", "0"),
 		] {

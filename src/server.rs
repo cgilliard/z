@@ -2161,6 +2161,7 @@ impl Server {
 		sync.loose_most = self.config.max_tx_size.min(u32::MAX as usize) as u32;
 		(sync.fetches_at_once, sync.pass_over) =
 			(Some(self.config.block_fetches), Some(self.config.pass_over));
+		sync.sync_peers = Some(self.config.sync_peers);
 		// What proofs are made and checked by is made ready beside, as
 		// the node starts: so that the first block does not wait for
 		// it.
@@ -2527,6 +2528,7 @@ impl Server {
 			("peer_drop", display::age(c.peer_drop)),
 			("block_fetches", c.block_fetches.to_string()),
 			("pass_over", display::age(c.pass_over)),
+			("sync_peers", c.sync_peers.to_string()),
 			("no_prompt", c.no_prompt.to_string()),
 			("no_wallet", c.no_wallet.to_string()),
 			("restore", c.restore.to_string()),
@@ -5442,7 +5444,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 64);
+		assert_eq!(lines.len(), 65);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -5467,7 +5469,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[63], "-".repeat(100));
+		assert_eq!(lines[64], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.

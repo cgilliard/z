@@ -122,31 +122,36 @@ impl Backend for FileBackend {
 	/// the reads wait on the disk side by side, and not one after
 	/// another.
 	fn read_many(&self, reads: &mut [ReadReq<'_>]) -> io::Result<()> {
-		let threads = IO_THREADS.min(reads.len() / (MIN_BATCH / 2));
-		if reads.len() < MIN_BATCH || threads < 2 {
-			return reads
-				.iter_mut()
-				.try_for_each(|r| self.read_at(r.offset, r.buf));
-		}
-		let per = reads.len().div_ceil(threads);
-		std::thread::scope(|s| {
-			let handles: Vec<_> = reads
-				.chunks_mut(per)
-				.map(|part| {
-					s.spawn(move || {
-						part.iter_mut()
-							.try_for_each(|r| self.read_at(r.offset, r.buf))
-					})
-				})
-				.collect();
-			// A thread that stopped at a fault passes the fault on here,
-			// as it would have had the read been done on this thread.
-			handles.into_iter().try_for_each(|h| {
-				h.join()
-					.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-			})
-		})
+		spread(reads, |offset, buf| self.read_at(offset, buf))
 	}
+}
+
+/// Does every read of `reads` by `read`, the batch split among threads
+/// if it is large enough, each of which reads its share: as a backend
+/// that reads one at a time does a batch, so that its reads wait side
+/// by side.
+pub(crate) fn spread(
+	reads: &mut [ReadReq<'_>],
+	read: impl Fn(u64, &mut [u8]) -> io::Result<()> + Sync,
+) -> io::Result<()> {
+	let threads = IO_THREADS.min(reads.len() / (MIN_BATCH / 2));
+	if reads.len() < MIN_BATCH || threads < 2 {
+		return reads.iter_mut().try_for_each(|r| read(r.offset, r.buf));
+	}
+	let per = reads.len().div_ceil(threads);
+	let read = &read;
+	std::thread::scope(|s| {
+		let handles: Vec<_> = reads
+			.chunks_mut(per)
+			.map(|part| s.spawn(move || part.iter_mut().try_for_each(|r| read(r.offset, r.buf))))
+			.collect();
+		// A thread that stopped at a fault passes the fault on here, as
+		// it would have had the read been done on this thread.
+		handles.into_iter().try_for_each(|h| {
+			h.join()
+				.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+		})
+	})
 }
 
 /// What makes one process, and one handle in it, the only one to have a

@@ -2,9 +2,11 @@
 //! held in memory that can lose power at any write, and numbers of no
 //! pattern that are the same at each run.
 
-use crate::backend::Backend;
+use crate::backend::{self, Backend, ReadReq, WriteReq};
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
 /// Numbers of no pattern, the same ones each time for a seed: SplitMix64,
 /// which is quick, and good enough for a test. (Not for anything that is
@@ -196,6 +198,61 @@ impl Backend for MemBackend {
 
 	fn len(&self) -> io::Result<u64> {
 		Ok(self.mem().current.len() as u64)
+	}
+}
+
+/// A file that is slow to read, as a disk of the cloud is whose pages
+/// the system does not hold: each read waits so long before it is done,
+/// and a batch of reads is spread over threads, as the file on disk
+/// spreads one ([`backend::spread`]). So what reads the state's pages
+/// one after another, or side by side, may be measured on a machine that
+/// holds the whole file in mind and cannot be made to let go of it.
+pub(crate) struct Slow<B: Backend> {
+	inner: B,
+	latency: Duration,
+	reads: AtomicU64,
+}
+
+impl<B: Backend> Slow<B> {
+	pub(crate) fn new(inner: B, latency: Duration) -> Self {
+		Self {
+			inner,
+			latency,
+			reads: AtomicU64::new(0),
+		}
+	}
+
+	/// How many reads there have been.
+	pub(crate) fn reads(&self) -> u64 {
+		self.reads.load(Ordering::Relaxed)
+	}
+}
+
+impl<B: Backend> Backend for Slow<B> {
+	fn read_at(&self, offset: u64, buf: &mut [u8]) -> io::Result<()> {
+		self.reads.fetch_add(1, Ordering::Relaxed);
+		std::thread::sleep(self.latency);
+		self.inner.read_at(offset, buf)
+	}
+
+	fn write_at(&self, offset: u64, data: &[u8]) -> io::Result<()> {
+		self.inner.write_at(offset, data)
+	}
+
+	fn sync(&self) -> io::Result<()> {
+		self.inner.sync()
+	}
+
+	fn len(&self) -> io::Result<u64> {
+		self.inner.len()
+	}
+
+	fn read_many(&self, reads: &mut [ReadReq<'_>]) -> io::Result<()> {
+		backend::spread(reads, |offset, buf| self.read_at(offset, buf))
+	}
+
+	fn write_many(&self, writes: &[WriteReq<'_>]) -> io::Result<()> {
+		self.inner.write_many(writes)
 	}
 }
 

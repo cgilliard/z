@@ -36,8 +36,8 @@
 use crate::hash::{Digest, Domain, hash_in};
 use crate::logic::Refused;
 use crate::name::{HEIGHT, Name, Op, Record};
-use crate::tree::{self, EMPTY, Nodes, Tree};
-use std::collections::BTreeMap;
+use crate::tree::{self, Ahead, EMPTY, Nodes, Read, ReadMany, Reader, Tree};
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 /// The hash of all that is done to the tree of names, with one thing
@@ -119,7 +119,20 @@ pub trait Under: Send + Sync {
 	fn beside(&self, _place: u128) -> Option<Vec<Digest>> {
 		None
 	}
+	/// The record at each of `places`, which ascend, as
+	/// [`Under::record`] has it (and so as in the tree); and if `ways`,
+	/// the hashes beside the way up from each ([`Under::beside`]): all
+	/// at once, as a store reads many far sooner than one after
+	/// another. None, if they cannot be had so.
+	fn read_ahead(&self, _places: &[u128], _ways: bool) -> Option<Vec<Read<Record>>> {
+		None
+	}
 }
+
+/// How many places of names are read ahead at a time ([`Reader`]): the
+/// way up from each is four kilobytes. (Where the build is not
+/// optimised, fewer, as of the outputs.)
+const AHEAD: usize = if cfg!(debug_assertions) { 16 } else { 1024 };
 
 /// The tree of the names that are under, for the tree that is over
 /// it.
@@ -244,10 +257,33 @@ impl Names {
 
 	/// The record at `place`, if a name is registered there.
 	pub fn at(&self, place: u128) -> Option<Record> {
-		match self.records.get(&place) {
-			Some((record, _)) => *record,
-			None => self.under.as_ref()?.record(place),
+		self.at_in(&Ahead::none(), place)
+	}
+
+	/// The same, where `ahead` is what was read ahead from under: what
+	/// is in mind is what is other than that.
+	pub fn at_in(&self, ahead: &Ahead<Record>, place: u128) -> Option<Record> {
+		let read = || ahead.get(place).map(|read| read.record);
+		match (self.records.get(&place), read()) {
+			(Some((record, _)), _) => *record,
+			(None, Some(read)) => read.filter(|(_, live)| *live).map(|(record, _)| record),
+			(None, None) => self.under.as_ref()?.record(place),
 		}
+	}
+
+	/// What reads ahead from under the records at the places of `runs`,
+	/// and the ways up from them, a run at a time, in their order:
+	/// nothing is, where the names are all in mind.
+	pub fn reader_of(&self, runs: Vec<Vec<u128>>) -> Reader<Record> {
+		let read = self.under.clone().map(|under| -> ReadMany<Record> {
+			Arc::new(move |places: &[u128]| under.read_ahead(places, true))
+		});
+		Reader::new(read, runs)
+	}
+
+	/// The same, of `places`, a run of [`AHEAD`] of them at a time.
+	fn reader(&self, places: &[u128]) -> Reader<Record> {
+		self.reader_of(places.chunks(AHEAD).map(<[u128]>::to_vec).collect())
 	}
 
 	/// Gives `visit` every record whose place is `from` or after and
@@ -307,10 +343,20 @@ impl Names {
 		self.tree.beside(place)
 	}
 
+	/// The same, where `ahead` is what was read ahead from under.
+	pub fn beside_in(&self, ahead: &Ahead<Record>, place: u128) -> Vec<Digest> {
+		self.tree.beside_with(place, ahead.way(place))
+	}
+
 	/// Whether `record` may be registered by a reveal: there is
 	/// nothing at its name's place.
 	pub fn revealed(&self, record: &Record) -> Result<(), Refused> {
-		match self.at(record.name.place()) {
+		self.revealed_in(&Ahead::none(), record)
+	}
+
+	/// The same, where `ahead` is what was read ahead from under.
+	pub fn revealed_in(&self, ahead: &Ahead<Record>, record: &Record) -> Result<(), Refused> {
+		match self.at_in(ahead, record.name.place()) {
 			Some(_) => Err(Refused::Taken),
 			None => Ok(()),
 		}
@@ -322,7 +368,13 @@ impl Names {
 	/// the one that it has. That the owner's key signed is not looked
 	/// at here.
 	pub fn updated(&self, record: &Record) -> Result<Record, Refused> {
-		let old = self.at(record.name.place()).ok_or(Refused::NotRegistered)?;
+		self.updated_in(&Ahead::none(), record)
+	}
+
+	/// The same, where `ahead` is what was read ahead from under.
+	pub fn updated_in(&self, ahead: &Ahead<Record>, record: &Record) -> Result<Record, Refused> {
+		let old = self.at_in(ahead, record.name.place());
+		let old = old.ok_or(Refused::NotRegistered)?;
 		if old.name != record.name {
 			return Err(Refused::Taken);
 		}
@@ -335,8 +387,13 @@ impl Names {
 	/// Has `record` be at `place`, or nothing: with the tree's leaf
 	/// there as that says.
 	fn set(&mut self, place: u128, record: Option<Record>) {
-		self.tree
-			.put(place, record.map_or(EMPTY, |record| record.hash()));
+		self.set_in(&Ahead::none(), place, record);
+	}
+
+	/// The same, where `ahead` is what was read ahead from under.
+	fn set_in(&mut self, ahead: &Ahead<Record>, place: u128, record: Option<Record>) {
+		let leaf = record.map_or(EMPTY, |record| record.hash());
+		self.tree.put_with(place, leaf, ahead.way(place));
 		match record.is_none() && !self.marks {
 			true => {
 				self.records.remove(&place);
@@ -350,17 +407,38 @@ impl Names {
 		self.set(record.name.place(), Some(record));
 	}
 
+	/// The same, where `ahead` is what was read ahead from under.
+	pub fn put_in(&mut self, ahead: &Ahead<Record>, record: Record) {
+		self.set_in(ahead, record.name.place(), Some(record));
+	}
+
+	/// Puts each of `records` at its name's place, in their order: and
+	/// gives what was at each place before any of them, to take them
+	/// back by ([`Names::was`]). What is under at the places, and the
+	/// ways up from them, are read ahead, a run at a time.
+	pub fn put_all(&mut self, records: &[Record]) -> Vec<(u128, Option<Record>)> {
+		let places: Vec<u128> = records.iter().map(|record| record.name.place()).collect();
+		let mut reader = self.reader(&places);
+		let (mut ahead, mut seen, mut was) = (Ahead::none(), HashSet::new(), Vec::new());
+		for (at, (place, record)) in places.into_iter().zip(records).enumerate() {
+			if at % AHEAD == 0 {
+				ahead = reader.next_run();
+			}
+			if seen.insert(place) {
+				was.push((place, self.at_in(&ahead, place)));
+			}
+			self.set_in(&ahead, place, Some(*record));
+		}
+		was
+	}
+
 	/// What is at each of `places`: to take back by ([`Names::undo`]),
 	/// what puts records there. Each place is given once, with what it
 	/// has before any of them.
 	pub fn was(&self, places: impl IntoIterator<Item = u128>) -> Vec<(u128, Option<Record>)> {
-		let mut was: Vec<(u128, Option<Record>)> = Vec::new();
-		for place in places {
-			if was.iter().all(|(had, _)| *had != place) {
-				was.push((place, self.at(place)));
-			}
-		}
-		was
+		let mut seen = HashSet::new();
+		let places = places.into_iter().filter(|place| seen.insert(*place));
+		places.map(|place| (place, self.at(place))).collect()
 	}
 
 	/// What is at each place that the operations `operations` put a
@@ -386,8 +464,15 @@ impl Names {
 	/// Takes back what a block did: each of the places of `before` has
 	/// again what it had ([`Names::before`]).
 	pub fn undo(&mut self, before: &[(u128, Option<Record>)]) {
-		for (place, record) in before {
-			self.set(*place, *record);
+		// The ways up from them, read ahead.
+		let places: Vec<u128> = before.iter().map(|(place, _)| *place).collect();
+		let mut reader = self.reader(&places);
+		let mut ahead = Ahead::none();
+		for (at, (place, record)) in before.iter().enumerate() {
+			if at % AHEAD == 0 {
+				ahead = reader.next_run();
+			}
+			self.set_in(&ahead, *place, *record);
 		}
 	}
 }

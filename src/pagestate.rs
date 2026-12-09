@@ -69,7 +69,7 @@ use crate::pagetrie::{
 use crate::pagewindow::{Undo, Window, get_extent, put_extent};
 use crate::sparse::{self, Empty};
 use crate::sync::{self, Parts};
-use crate::tree::EMPTY;
+use crate::tree::{EMPTY, Read};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -903,6 +903,37 @@ impl<B: Backend + 'static> Snapshot<B> {
 		pagetrie::path::<NameTree>(&self.held, self.meta.tries.names, place)
 	}
 
+	/// What is kept at each of `positions`, which ascend, and whether it
+	/// is unspent; and if `beside`, the hashes beside the way up from each:
+	/// as [`Snapshot::output`] and [`Snapshot::outputs_path`] give them one
+	/// at a time, but in one walk down ([`pagetrie::ways`]).
+	pub fn outputs_ways(
+		&self,
+		positions: &[u64],
+		beside: bool,
+	) -> Result<Vec<Read<Record>>, Error> {
+		// A position past the tree has nothing, and no way up.
+		let within = positions.partition_point(|p| p >> outputs::HEIGHT == 0);
+		let keys: Vec<u128> = positions[..within].iter().map(|p| u128::from(*p)).collect();
+		let root = self.meta.tries.outputs;
+		let mut found = pagetrie::ways::<OutputTree>(&self.held, root, &keys, beside)?;
+		let none = || Read {
+			record: None,
+			beside: None,
+		};
+		found.extend(positions[within..].iter().map(|_| none()));
+		Ok(found)
+	}
+
+	/// The same in the names' tree, at `places`.
+	pub fn names_ways(
+		&self,
+		places: &[u128],
+		beside: bool,
+	) -> Result<Vec<Read<name::Record>>, Error> {
+		pagetrie::ways::<NameTree>(&self.held, self.meta.tries.names, places, beside)
+	}
+
 	/// The hash of a part of one of the trees, as [`outputs::Under`] and
 	/// [`names::Under`] have it: none for an empty one, or one that the
 	/// tree has not. From mind, if it was read before.
@@ -1030,6 +1061,12 @@ impl<B: Backend + 'static> outputs::Under for Snapshot<B> {
 		Some(path.unwrap_or_else(|err| unread(&err)).1)
 	}
 
+	/// All in one walk down ([`Snapshot::outputs_ways`]).
+	fn read_ahead(&self, positions: &[u64], ways: bool) -> Option<Vec<Read<Record>>> {
+		let found = self.outputs_ways(positions, ways);
+		Some(found.unwrap_or_else(|err| unread(&err)))
+	}
+
 	fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool) {
 		let index = self.meta.tries.commits;
 		let mut each = |key: u128, made: &u32, _| visit(key as u64, *made);
@@ -1050,6 +1087,19 @@ impl<B: Backend + 'static> names::Under for Snapshot<B> {
 	fn beside(&self, place: u128) -> Option<Vec<Digest>> {
 		let path = self.names_path(place);
 		Some(path.unwrap_or_else(|err| unread(&err)).1)
+	}
+
+	/// All in one walk down ([`Snapshot::names_ways`]): each record as
+	/// [`Snapshot::name`] has it, whether it is live or not.
+	fn read_ahead(&self, places: &[u128], ways: bool) -> Option<Vec<Read<name::Record>>> {
+		let found = self
+			.names_ways(places, ways)
+			.unwrap_or_else(|err| unread(&err));
+		let named = |read: Read<name::Record>| Read {
+			record: read.record.map(|(record, _)| (record, true)),
+			..read
+		};
+		Some(found.into_iter().map(named).collect())
 	}
 
 	fn records(&self, from: u128, last: u128, visit: &mut dyn FnMut(u128, name::Record)) {
@@ -1224,14 +1274,16 @@ pub(crate) mod test {
 	use crate::body::Body;
 	use crate::error::Code;
 	use crate::hash::Digest;
-	use crate::name::{self, Name};
+	use crate::logic::Refused;
+	use crate::name::{self, Name, Op};
 	use crate::names::{self, Names};
 	use crate::outputs::{self, Outputs, Record, Under};
 	use crate::pagefile::HEADER_UNITS;
 	use crate::pagestate::{Change, Opened, PIECE, Snapshot, State, open};
 	use crate::pagetest::{Lost, MemBackend, Rng};
 	use crate::pagetrie::{self, OutputTree};
-	use crate::payment::Output;
+	use crate::payment::{Input, Output, Transaction};
+	use crate::signature::Secret;
 	use crate::sync;
 	use crate::tree::Tree;
 	use std::sync::Arc;
@@ -1837,6 +1889,319 @@ pub(crate) mod test {
 				}
 			}
 			assert!(seen[0] > 0 && seen[1] > 0, "{seen:?}");
+		}
+	}
+
+	/// Outputs and names over a snapshot, each read from it as it is
+	/// wanted: as they were before what a block wants was read ahead,
+	/// which this leaves undone ([`Under::read_ahead`]).
+	struct OneByOne(Arc<Snapshot<MemBackend>>);
+
+	impl Under for OneByOne {
+		fn record(&self, position: u64) -> Option<Record> {
+			Under::record(&*self.0, position)
+		}
+
+		fn node(&self, level: usize, place: u64) -> Option<Digest> {
+			Under::node(&*self.0, level, place)
+		}
+
+		fn records(&self, from: u64, until: u64, visit: &mut dyn FnMut(u64, Record)) {
+			Under::records(&*self.0, from, until, visit)
+		}
+
+		fn beside(&self, position: u64) -> Option<Vec<Digest>> {
+			Under::beside(&*self.0, position)
+		}
+
+		fn spent(&self, position: u64) -> Option<Record> {
+			Under::spent(&*self.0, position)
+		}
+
+		fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool) {
+			Under::commitments(&*self.0, visit)
+		}
+	}
+
+	impl names::Under for OneByOne {
+		fn record(&self, place: u128) -> Option<name::Record> {
+			names::Under::record(&*self.0, place)
+		}
+
+		fn node(&self, level: usize, place: u128) -> Option<Digest> {
+			names::Under::node(&*self.0, level, place)
+		}
+
+		fn records(&self, from: u128, last: u128, visit: &mut dyn FnMut(u128, name::Record)) {
+			names::Under::records(&*self.0, from, last, visit)
+		}
+
+		fn beside(&self, place: u128) -> Option<Vec<Digest>> {
+			names::Under::beside(&*self.0, place)
+		}
+	}
+
+	/// The outputs and the names three ways: all in mind, as the model
+	/// has them; over `snapshot`, which reads ahead what a block wants;
+	/// and over it, read one by one.
+	fn three_ways(model: &Model, snapshot: &Arc<Snapshot<MemBackend>>) -> [(Outputs, Names); 3] {
+		let next = model.outputs.next();
+		let one = Arc::new(OneByOne(snapshot.clone()));
+		[
+			(model.outputs.clone(), model.names.clone()),
+			(
+				Outputs::over(next, snapshot.clone()),
+				Names::over(snapshot.clone()),
+			),
+			(Outputs::over(next, one.clone()), Names::over(one)),
+		]
+	}
+
+	/// The two are the same outputs and names: their roots, their
+	/// records, and the ways up from `positions` and from `places`.
+	fn alike(one: &(Outputs, Names), other: &(Outputs, Names), positions: &[u64], places: &[u128]) {
+		let roots = |(outputs, names): &(Outputs, Names)| (outputs.root(), names.root());
+		assert_eq!(roots(one), roots(other));
+		assert_eq!(one.0.next(), other.0.next());
+		assert_eq!(one.0.records(), other.0.records());
+		assert_eq!(one.1.range(0, u128::MAX), other.1.range(0, u128::MAX));
+		for position in positions.iter().filter(|p| **p < 1 << outputs::HEIGHT) {
+			assert_eq!(
+				one.0.beside(*position),
+				other.0.beside(*position),
+				"{position}"
+			);
+		}
+		for place in places {
+			assert_eq!(one.1.at(*place), other.1.at(*place));
+			assert_eq!(one.1.beside(*place), other.1.beside(*place));
+		}
+	}
+
+	/// Applies `body` to the model and to the state as the chain does,
+	/// as the block after the tip.
+	fn applied(state: &State<MemBackend>, model: &mut Model, body: &Body, rng: &mut Rng) {
+		let next = model.outputs.next();
+		let mut places: Vec<u128> = body.named.iter().map(|(_, r)| r.name.place()).collect();
+		places.sort_unstable();
+		places.dedup();
+		let height = model.height + 1;
+		model
+			.outputs
+			.apply_body(&mut model.names, height, body)
+			.unwrap();
+		let mut spent = body.spent.clone();
+		spent.sort_unstable();
+		let block = Block {
+			height,
+			id: digest(rng),
+			before: model.tip,
+			spent,
+			made: (next..model.outputs.next())
+				.map(|p| (p, model.outputs.record(p).unwrap()))
+				.collect(),
+			named: places.iter().map(|p| (*p, model.names.at(*p))).collect(),
+		};
+		state.apply(&block.change()).unwrap();
+		(model.height, model.tip) = (height, block.id);
+		same(state, model);
+	}
+
+	/// A block applied to outputs and names over a state, with what it
+	/// wants of the state read ahead, comes to just what it comes to with
+	/// each read one by one, and with all of them in mind: the same roots,
+	/// records and ways up, and the same refusals. So with a block of a
+	/// body that is read in more than one run, and with one of
+	/// transactions that spend and name; with blocks that are refused,
+	/// and with blocks taken back, as a chain does that goes over to
+	/// another.
+	#[test]
+	fn pagestate_read_ahead_is_as_read_one_by_one() {
+		let mut rng = Rng::new(0x5a90);
+		let (state, mut model) = begun(4, 600, &mut rng);
+		// Outputs of a key that the tests can spend, and a name that it
+		// owns.
+		let key = Secret::new(&[8; 32], 2);
+		let public = key.public();
+		let owner = public.hash();
+		let paid = |amount: u64| Output {
+			key: owner,
+			amount,
+			memo: [3; 20],
+		};
+		let owned = name::Record {
+			name: Name::new("ahead").unwrap(),
+			owner,
+			value: [1; 32],
+			memo: [2; 32],
+		};
+		let first = model.outputs.next();
+		let body = Body {
+			spent: Vec::new(),
+			made: (0..100).map(|_| paid(1_000)).collect(),
+			named: vec![(0, owned)],
+		};
+		applied(&state, &mut model, &body, &mut rng);
+		let block = model.block(&mut rng, 30, 20, 3);
+		state.apply(&block.change()).unwrap();
+		let snapshot = Arc::new(state.snapshot());
+		let ways = three_ways(&model, &snapshot);
+		let next = model.outputs.next();
+		let held: Vec<(u128, name::Record)> = model.names.range(0, u128::MAX);
+
+		// A body that spends 500 of the outputs, in no order, and makes
+		// 100: in several runs of what is read ahead. Names put anew, and over
+		// others, and at one place twice.
+		let mut live: Vec<u64> = model.outputs.records().iter().map(|r| r.0).collect();
+		for at in 0..live.len() {
+			let other = at + rng.next_u64() as usize % (live.len() - at);
+			live.swap(at, other);
+		}
+		let spent = live[..500].to_vec();
+		let record = |rng: &mut Rng, name: Name| name::Record {
+			name,
+			owner: digest(rng),
+			value: digest(rng),
+			memo: digest(rng),
+		};
+		let mut named: Vec<name::Record> = (0..30)
+			.map(|at| record(&mut rng, Name::new(&format!("new{at}")).unwrap()))
+			.collect();
+		named.extend(held.iter().take(4).map(|(_, r)| record(&mut rng, r.name)));
+		named.push(record(&mut rng, named[2].name));
+		let body = Body {
+			spent: spent.clone(),
+			made: (0..100).map(|at| paid(at + 1)).collect(),
+			named: named.iter().map(|r| (0, *r)).collect(),
+		};
+		let mut positions: Vec<u64> = spent.iter().step_by(37).copied().collect();
+		positions.extend([0, 1, next - 1, next, next + 50, next + 99, next + 100]);
+		let mut places: Vec<u128> = named.iter().map(|r| r.name.place()).collect();
+		places.extend([7, u128::MAX]);
+		let mut after = ways.clone();
+		let (mut done, mut reads) = (Vec::new(), Vec::new());
+		for (outputs, names) in after.iter_mut() {
+			let was = state.file().backend().reads();
+			done.push(outputs.apply_body(names, model.height + 1, &body).unwrap());
+			reads.push(state.file().backend().reads() - was);
+		}
+		assert!(done.iter().all(|one| *one == done[0]));
+		assert_eq!(done[0].0.len(), 500);
+		assert_eq!(done[0].1.len(), 34);
+		// What is read ahead is read once: far fewer pages.
+		assert!(reads[0] == 0 && reads[1] * 4 < reads[2], "{reads:?}");
+		alike(&after[0], &after[1], &positions, &places);
+		alike(&after[0], &after[2], &positions, &places);
+		assert_ne!(after[0].0.root(), ways[0].0.root());
+
+		// Refused alike, and all left as it was: an output spent twice,
+		// the second time in another run; and one that the block makes.
+		let mut twice = body.clone();
+		twice.spent.insert(450, spent[3]);
+		let mut own = body.clone();
+		own.spent.push(next);
+		for refused in [twice, own] {
+			for (outputs, names) in ways.clone().iter_mut() {
+				let was = (outputs.root(), names.root());
+				let applied = outputs.apply_body(names, model.height + 1, &refused);
+				assert_eq!(applied.err(), Some(Refused::NotThere));
+				assert_eq!((outputs.root(), names.root()), was);
+			}
+		}
+
+		// Taken back, by what it did: each is as it was.
+		for (way, (taken, was)) in after.iter_mut().zip(&done) {
+			way.0.undo(taken, next);
+			way.1.undo(was);
+		}
+		alike(&after[0], &ways[0], &positions, &places);
+		alike(&after[1], &ways[0], &positions, &places);
+		alike(&after[2], &ways[0], &positions, &places);
+
+		// And so over the state after it, which keeps what it spent: as a
+		// chain takes it back that goes over to another, and then goes on
+		// with another block.
+		let before = model.clone();
+		applied(&state, &mut model, &body, &mut rng);
+		let snapshot = Arc::new(state.snapshot());
+		let mut back = three_ways(&model, &snapshot);
+		let kept: Vec<Option<Record>> = spent.iter().map(|p| back[1].0.taken(*p)).collect();
+		assert_eq!(back[1].0.taken_all(&spent), kept);
+		assert_eq!(back[2].0.taken_all(&spent), kept);
+		let taken: Vec<(u64, Record)> = (spent.iter().copied())
+			.zip(kept.iter().map(|r| r.unwrap()))
+			.collect();
+		assert_eq!(taken, done[0].0);
+		for way in back.iter_mut() {
+			way.0.undo(&taken, next);
+			way.1.undo(&done[0].1);
+		}
+		let ways = three_ways(&before, &Arc::new(state.snapshot()));
+		alike(&back[0], &ways[0], &positions, &places);
+		alike(&back[1], &ways[0], &positions, &places);
+		alike(&back[2], &ways[0], &positions, &places);
+
+		// A block of transactions: one spends the outputs of the key
+		// that are left, but one, and another hands the name that the key
+		// owns to another.
+		let mine: Vec<u64> = (first..first + 100)
+			.filter(|p| before.outputs.record(*p).is_some())
+			.collect();
+		let (last, mine) = mine.split_last().unwrap();
+		let all = 1_000 * mine.len() as u64;
+		// (Their signatures are taken for checked, and are not looked
+		// at: one is made, for all.)
+		let signature = key.sign(0, &[4; 32]);
+		let input = |position: u64, amount: u64| Input {
+			key: public,
+			amount,
+			position,
+			signature: signature.clone(),
+		};
+		let spends = Transaction {
+			inputs: mine.iter().map(|p| input(*p, 1_000)).collect(),
+			outputs: vec![paid(all - 9_000), paid(9_000)],
+			..Transaction::default()
+		};
+		let handed = name::Record {
+			owner: [9; 32],
+			..owned
+		};
+		let hands = Transaction {
+			inputs: vec![input(*last, 1_000)],
+			outputs: vec![paid(1_000)],
+			operations: vec![Op::Update {
+				record: handed,
+				key: public,
+				signature: signature.clone(),
+			}],
+			..Transaction::default()
+		};
+		let block = [spends.clone(), hands];
+		let mut after = back.clone();
+		let height = model.height + 1;
+		let done: Vec<_> = (after.iter_mut())
+			.map(|(outputs, names)| outputs.apply_signed(names, height, 0, [0; 32], &block))
+			.collect();
+		assert!(done[0].is_ok(), "{:?}", done[0]);
+		assert!(done.iter().all(|one| *one == done[0]));
+		let mut positions: Vec<u64> = (first..first + 100).collect();
+		positions.extend([next, next + 2, next + 3]);
+		let places = [owned.name.place(), 7];
+		alike(&after[0], &after[1], &positions, &places);
+		alike(&after[0], &after[2], &positions, &places);
+		assert_eq!(after[1].1.at(owned.name.place()), Some(handed));
+		// One that spends what a transaction before it in the block made
+		// is refused alike.
+		let again = Transaction {
+			inputs: vec![input(next, all - 9_000)],
+			outputs: vec![paid(all - 9_000)],
+			..Transaction::default()
+		};
+		for (outputs, names) in back.iter_mut() {
+			let block = [spends.clone(), again.clone()];
+			let applied = outputs.apply_signed(names, height, 0, [0; 32], &block);
+			assert_eq!(applied.err(), Some(Refused::TooNew));
 		}
 	}
 }

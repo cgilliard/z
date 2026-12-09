@@ -149,10 +149,7 @@ fn apply_body(
 	// What takes it back: each output that it spends, and what the
 	// names have where it puts a record.
 	let next = outputs.next();
-	let record = |position: &u64| outputs.record(*position).map(|record| (*position, record));
-	let taken: Vec<(u64, Record)> = body.spent.iter().filter_map(record).collect();
-	let named = names.was(body.named.iter().map(|(_, record)| record.name.place()));
-	outputs
+	let (taken, named) = outputs
 		.apply_body(names, header.height, body)
 		.map_err(Invalid::Refused)?;
 	let root = names.root();
@@ -603,8 +600,14 @@ impl Unwound {
 /// those that are not here read from where `outputs` are kept, which
 /// keeps what a block that can be taken back spent ([`Outputs::taken`]).
 fn spent_by(outputs: &Outputs, taken: &[(u64, Option<Record>)]) -> Vec<(u64, Record)> {
+	// Those that are not here are read ahead, all together.
+	let unkept: Vec<u64> = (taken.iter())
+		.filter(|(_, record)| record.is_none())
+		.map(|(position, _)| *position)
+		.collect();
+	let mut read = outputs.taken_all(&unkept).into_iter();
 	let record = |(position, record): &(u64, Option<Record>)| {
-		let record = record.or_else(|| outputs.taken(*position));
+		let record = record.or_else(|| read.next().flatten());
 		let record = record.expect("what a block that can be taken back spent is kept");
 		(*position, record)
 	};

@@ -245,17 +245,36 @@ pub trait ReadPages {
 	/// Reads the page at `e` into `buf`, which is at least
 	/// [`Extent::bytes`] long, and returns its payload.
 	fn read_page<'b>(&self, e: Extent, buf: &'b mut [u8]) -> Result<&'b [u8], Error>;
+
+	/// Reads many pages, each into its buffer, which is at least
+	/// [`Extent::bytes`] long: each is then to be opened with
+	/// [`Extent::payload`]. One after another, unless what reads them
+	/// can do better ([`PageFile::read_many`]).
+	fn read_pages(&self, pages: &mut [(Extent, &mut [u8])]) -> Result<(), Error> {
+		for (e, buf) in pages.iter_mut() {
+			self.read_page(*e, buf)?;
+		}
+		Ok(())
+	}
 }
 
 impl<B: Backend> ReadPages for PageFile<B> {
 	fn read_page<'b>(&self, e: Extent, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
 		self.read(e, buf)
 	}
+
+	fn read_pages(&self, pages: &mut [(Extent, &mut [u8])]) -> Result<(), Error> {
+		self.read_many(pages)
+	}
 }
 
 impl<B: Backend> ReadPages for Pin<'_, B> {
 	fn read_page<'b>(&self, e: Extent, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
 		self.read(e, buf)
+	}
+
+	fn read_pages(&self, pages: &mut [(Extent, &mut [u8])]) -> Result<(), Error> {
+		self.file.read_many(pages)
 	}
 }
 
@@ -646,6 +665,10 @@ impl<B: Backend> Drop for Held<B> {
 impl<B: Backend> ReadPages for Held<B> {
 	fn read_page<'b>(&self, e: Extent, buf: &'b mut [u8]) -> Result<&'b [u8], Error> {
 		self.read(e, buf)
+	}
+
+	fn read_pages(&self, pages: &mut [(Extent, &mut [u8])]) -> Result<(), Error> {
+		self.file.read_many(pages)
 	}
 }
 

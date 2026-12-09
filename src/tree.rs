@@ -36,6 +36,7 @@ use crate::hash::{Digest, Domain, hash_in};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 /// A leaf that is not there.
 pub const EMPTY: Digest = [0; 32];
@@ -94,6 +95,124 @@ pub trait Nodes: Send + Sync {
 	/// be a walk of its own. None, and they are asked for one by one.
 	fn beside(&self, _place: u128) -> Option<Vec<Digest>> {
 		None
+	}
+}
+
+/// What is read of a place from what a tree is over, before it is asked
+/// for: the record kept there, if one is, and whether it is in the tree
+/// (an output that is spent is kept a while, and is not); and the
+/// hashes beside the way up from it, as [`Nodes::beside`] gives them,
+/// if they were wanted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Read<R> {
+	pub record: Option<(R, bool)>,
+	pub beside: Option<Vec<Digest>>,
+}
+
+/// What was read ahead of many places, for a run of what a block does:
+/// by their places, which ascend. What is in mind is still to be looked
+/// at first, as what is other than what is under.
+pub struct Ahead<R> {
+	places: Vec<u128>,
+	read: Vec<Read<R>>,
+}
+
+impl<R> Ahead<R> {
+	/// Nothing read ahead: each place is asked for when it is wanted.
+	pub fn none() -> Self {
+		Self {
+			places: Vec::new(),
+			read: Vec::new(),
+		}
+	}
+
+	/// What was read of a place, if it was.
+	pub fn get(&self, place: u128) -> Option<&Read<R>> {
+		let at = self.places.binary_search(&place).ok()?;
+		self.read.get(at)
+	}
+
+	/// The way up from a place, if it was read ([`Tree::beside_with`]).
+	pub fn way(&self, place: u128) -> Option<&[Digest]> {
+		self.get(place)?.beside.as_deref()
+	}
+}
+
+/// How few places are read ahead, on a thread of their own: fewer are
+/// asked for one by one, as a transaction of a pool's is. (Where the
+/// build is not optimised, as the tests' is, fewer still: so that their
+/// blocks are read ahead.)
+const AHEAD_LEAST: usize = if cfg!(debug_assertions) { 8 } else { 64 };
+
+/// How a run of places is read from what a tree is over, all at once:
+/// as [`crate::outputs::Under::read_ahead`] does, of places that ascend.
+pub type ReadMany<R> = Arc<dyn Fn(&[u128]) -> Option<Vec<Read<R>>> + Send + Sync>;
+
+/// Reads ahead, a run at a time, what a block will ask of what a tree is
+/// over: each run on a thread of its own, while the run before it is
+/// gone through ([`Reader::next_run`]). A store reads many places side
+/// by side far sooner than one after another, and a run is no more
+/// than so many, so that what is read is not all in mind at once.
+pub struct Reader<R: Send + 'static> {
+	read: Option<ReadMany<R>>,
+	runs: std::vec::IntoIter<Vec<u128>>,
+	coming: Option<JoinHandle<Ahead<R>>>,
+}
+
+impl<R: Send + 'static> Reader<R> {
+	/// What reads `runs`, in their order, by `read`: or nothing, where
+	/// there is nothing under to read from.
+	pub fn new(read: Option<ReadMany<R>>, runs: Vec<Vec<u128>>) -> Self {
+		let mut reader = Self {
+			read,
+			runs: runs.into_iter(),
+			coming: None,
+		};
+		reader.begin();
+		reader
+	}
+
+	/// Begins to read the next run, if it is one of enough places.
+	fn begin(&mut self) {
+		let (Some(read), Some(mut places)) = (&self.read, self.runs.next()) else {
+			return;
+		};
+		places.sort_unstable();
+		places.dedup();
+		if places.len() < AHEAD_LEAST {
+			return;
+		}
+		let read = Arc::clone(read);
+		self.coming = Some(thread::spawn(move || {
+			let found = read(&places);
+			match found.filter(|found| found.len() == places.len()) {
+				Some(read) => Ahead { places, read },
+				None => Ahead::none(),
+			}
+		}));
+	}
+
+	/// What was read of the next run: and the one after it is begun.
+	pub fn next_run(&mut self) -> Ahead<R> {
+		let read = match self.coming.take() {
+			Some(coming) => coming
+				.join()
+				.unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+			None => Ahead::none(),
+		};
+		self.begin();
+		read
+	}
+}
+
+impl<R: Send + 'static> Drop for Reader<R> {
+	/// A run that is still being read, as when a block is refused before
+	/// it comes to the run, is waited for: so that no thread is left
+	/// reading what nobody wants.
+	fn drop(&mut self) {
+		if let Some(coming) = self.coming.take() {
+			let _ = coming.join();
+		}
 	}
 }
 
@@ -226,7 +345,16 @@ impl Tree {
 	/// The hashes beside the way up from the leaf at `place`, the
 	/// lowest first.
 	pub fn beside(&self, place: u128) -> Vec<Digest> {
+		self.beside_with(place, None)
+	}
+
+	/// The same, where `read` is the way up from `place` as what is
+	/// under has it, if it was read from there already ([`Read`]): it
+	/// is not asked for again, and what is in mind is put in its stead
+	/// as ever. (Of a tree that is over nothing, it is not looked at.)
+	pub fn beside_with(&self, place: u128, read: Option<&[Digest]>) -> Vec<Digest> {
 		assert!(self.has(place), "a place that the tree has not");
+		let read = read.filter(|read| read.len() == self.height && self.under.is_some());
 		// What is under gives the whole way at once, if it can: and what
 		// is in mind is put in its stead. (Not asked, where all of it is
 		// in mind.)
@@ -234,12 +362,13 @@ impl Tree {
 		let wanted = self
 			.under
 			.as_ref()
-			.filter(|_| !(0..self.height).all(minded));
-		let under = wanted.and_then(|under| under.beside(place));
-		let under = under.filter(|under| under.len() == self.height);
+			.filter(|_| read.is_none() && !(0..self.height).all(minded));
+		let asked = wanted.and_then(|under| under.beside(place));
+		let asked = asked.filter(|under| under.len() == self.height);
+		let under = read.or(asked.as_deref());
 		let other = |level: usize| {
 			let at = (place >> level) ^ 1;
-			match (self.parts.get(&(level, at)), &under) {
+			match (self.parts.get(&(level, at)), under) {
 				(Some((hash, _)), _) => *hash,
 				(None, Some(under)) => under[level],
 				(None, None) => self.part(level, at),
@@ -251,10 +380,16 @@ impl Tree {
 	/// Puts `leaf` at `place`, in the stead of what was there: an empty
 	/// one takes a leaf out.
 	pub fn put(&mut self, place: u128, leaf: Digest) {
+		self.put_with(place, leaf, None);
+	}
+
+	/// The same, where `read` is the way up from `place` as what is
+	/// under has it, if it was read already ([`Tree::beside_with`]).
+	pub fn put_with(&mut self, place: u128, leaf: Digest, read: Option<&[Digest]>) {
 		// Over what is under, the way is had at once ([`Tree::beside`]).
 		match self.under.is_some() {
 			true => {
-				let beside = self.beside(place);
+				let beside = self.beside_with(place, read);
 				self.put_as(place, leaf, Some(&beside));
 			}
 			false => self.put_as(place, leaf, None),
