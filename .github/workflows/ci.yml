@@ -103,6 +103,7 @@ jobs:
           - server::scenarios::scenario_caught_up_by_blocks
           - server::scenarios::scenario_caught_up_by_proof
           - server::scenarios::scenario_reorganised
+          - server::scenarios::scenario_onion_away
           - table::test::table_main
           - chain::test::chain_full
     steps:

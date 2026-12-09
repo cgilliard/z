@@ -50,10 +50,20 @@ fn start(
 	network: Network,
 	mine: bool,
 ) -> (Server, Running, SocketAddr) {
+	started(dir, seeds, network, (mine, false))
+}
+
+/// The same, a relay if `relay` is set ([`crate::relay`]).
+fn started(
+	dir: &Path,
+	seeds: &[SocketAddr],
+	network: Network,
+	(mine, relay): (bool, bool),
+) -> (Server, Running, SocketAddr) {
 	fs::create_dir_all(dir).unwrap();
 	let mut config = local();
 	config.peers = seeds.to_vec();
-	(config.no_mine, config.no_wallet) = (!mine, false);
+	(config.no_mine, config.no_wallet, config.relay) = (!mine, false, relay);
 	config.sync_point = crate::config::DEFAULT_SYNC_POINT;
 	config.sync_behind = crate::config::DEFAULT_SYNC_BEHIND;
 	// (With SCENARIO_DEBUG set, each node logs what it sends and takes.)
@@ -415,6 +425,131 @@ fn scenario_reorganised() {
 		payments.contains(&in_hers) && payments.contains("proof ready"),
 		"{}",
 		payments
+	);
+	let _ = fs::remove_dir_all(&dir);
+}
+
+/// The id of the wallet of `server`, as it is reached online.
+fn wallet_id(server: &Server) -> crate::hash::Digest {
+	chained(&server.chain().unwrap())
+		.online
+		.as_ref()
+		.unwrap()
+		.id()
+}
+
+/// Whether the wallet of the id `id` is held at one of `relays`, at the
+/// end of a way ([`crate::relay::Where::Way`]).
+fn reached_by_way(relays: &[(Server, Running, SocketAddr)], id: &crate::hash::Digest) -> bool {
+	relays.iter().any(|(relay, _, _)| {
+		let shared = relay.chain().unwrap();
+		let guard = chained(&shared);
+		let session = guard
+			.relay
+			.as_ref()
+			.and_then(|relay| relay.session(id).cloned());
+		session.is_some_and(|session| matches!(session.at, crate::relay::Where::Way(..)))
+	})
+}
+
+/// Has Alice pay Bob `amount` online, along ways: and waits until a block
+/// has it, and his wallet has it.
+fn paid_online(alice: &Server, bob: &Server, amount: u64) {
+	let before = purse(&wallet(bob)).balance();
+	let had = before.spendable + before.young;
+	mining(alice, false);
+	let to = crate::address::encode(&wallet_id(bob));
+	let told = said(alice, &format!("pay {} {} 1", amount, to));
+	assert!(told.starts_with("Payment "), "{}", told);
+	// Told of by a relay: and then in a block of hers.
+	let pooled = || !chained(&alice.chain().unwrap()).pool.is_empty();
+	assert!(until(pooled), "{:?}", txs(alice));
+	mining(alice, true);
+	let paid = || {
+		let balance = purse(&wallet(bob)).balance();
+		balance.spendable + balance.young == had + amount * COIN
+	};
+	assert!(until(paid), "{:?}", purse(&wallet(bob)).balance());
+	mining(alice, false);
+}
+
+#[test]
+#[ignore]
+fn scenario_onion_away() {
+	// Onion mode, with three relays: Bob is reached at one at the end of a
+	// way, and is paid along ways. Away for two hundred blocks, he comes
+	// back by the blocks as soon, is reached at a relay by a way again,
+	// and is paid again: what he had he has still.
+	let dir = fresh("scenario_onion_away");
+	let network = network(2000);
+	let mut relays: Vec<(Server, Running, SocketAddr)> = Vec::new();
+	let mut addrs = Vec::new();
+	for at in 0..3 {
+		let relay = started(
+			&dir.join(format!("relay{}", at)),
+			&addrs,
+			network,
+			(false, true),
+		);
+		addrs.push(relay.2);
+		relays.push(relay);
+	}
+	let (alice, _alices, _) = started(&dir.join("alice"), &addrs, network, (true, false));
+	mining(&alice, false);
+	let (bob, bobs, _) = start(&dir.join("bob"), &addrs, network, false);
+	let lines: String = (relays.iter())
+		.map(|(relay, _, at)| {
+			format!(
+				"relay {} {}\n",
+				crate::address::encode(&wallet_id(relay)),
+				at
+			)
+		})
+		.collect();
+	let file = format!("# the relays of the scenario\nmode onion\n{}", lines);
+	let force = |server: &Server| {
+		chained(&server.chain().unwrap())
+			.consensus
+			.force(file.as_bytes())
+	};
+	relays.iter().for_each(|(relay, _, _)| force(relay));
+	force(&alice);
+	force(&bob);
+	let bob_id = wallet_id(&bob);
+	assert!(until(|| reached_by_way(&relays, &bob_id)));
+	mine_to(&alice, height(&alice) + 10);
+	paid_online(&alice, &bob, 50);
+	let was = height(&bob);
+	stop(bob, bobs);
+	// Away, for fewer blocks than it takes the proof.
+	mine_to(&alice, was + 200);
+	let (bob, _bobs, _) = start(&dir.join("bob"), &addrs, network, false);
+	force(&bob);
+	let (took, stood) = caught_up(&bob, &alice);
+	assert!(
+		stood < Duration::from_secs(2),
+		"stood still for {:?}",
+		stood
+	);
+	assert!(took < Duration::from_secs(60), "took {:?}", took);
+	assert!(until(|| reached_by_way(&relays, &bob_id)));
+	let balance = purse(&wallet(&bob)).balance();
+	assert_eq!(
+		balance.spendable + balance.young,
+		50 * COIN,
+		"{:?}",
+		balance
+	);
+	// Paid again, along ways.
+	paid_online(&alice, &bob, 7);
+	let rows = txs(&bob);
+	let received = rows
+		.iter()
+		.filter(|row| row.contains("received") && row.contains("in block"));
+	assert_eq!(received.count(), 2, "{:?}", rows);
+	println!(
+		"in onion mode, caught up in {:?}, standing still {:?} at the most",
+		took, stood
 	);
 	let _ = fs::remove_dir_all(&dir);
 }

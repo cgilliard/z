@@ -3541,7 +3541,9 @@ user:
   proof, or `scan`): each payment that it sent and each slate it
   answered is found in the block that made what it made, as following
   the blocks would have found it; what it sends that no block has is
-  still sent.
+  still sent. One all that it made of which was spent since, it finds
+  in no block: which block had it is not known, the blocks not being
+  had, and its row says "in a block, no later than block N".
 
 A block has no transaction whole, its signatures being in its proof:
 so a payment of a block taken back is had whole by the wallet that made
@@ -4326,6 +4328,46 @@ a chain ahead with another last header is known of. Waiting wrongly
 costs the network a miner; mining wrongly costs the miner its own work.
 One block known of and not had is no reason to wait: it may be long in
 coming, or not what its header says.
+
+**The pool's size.** A pool holds `--pool-size` MiB of transactions
+(64, unless the node is told otherwise; 8 at the least), every one
+whole: so whatever a node tells of, it can give, and mine. A payment
+is some 2.5 KB as it waits, its signature with it, and some 130 bytes
+in a block, which has no signatures: so a block of a miner as it is by
+default (60 inputs) is some 150 KB of a pool, and 64 MiB holds some 440
+of them; a block as large as the chain takes (2 MB, some 15,000
+payments) is some 38 MB, and 64 MiB holds less than two. A node that
+mines such blocks is told more; a seed, which has no wallet and mines
+nothing, may be told less. A node's pool is its own: what it is told of
+it tells of as it comes, so a small one sends on what comes as a large
+one does, and only holds less for less long, and asks more of what
+comes while it is full. The oldest that a full pool keeps whatever they
+pay are a sixteenth of it, 4 MiB at the most. And a block is taken to
+have room for as many inputs as the most of the last day's blocks had
+(60 at the least), for what a payment is said to pay to be in one soon.
+
+What the pool asks, and how long a node waits on its peers, it is
+told, else as here. A time is a number of seconds, or one and `ms`,
+`s`, `m`, `h` or `d` (`90s`, `60m`, `12h`, `14d`); a size is a number of
+bytes, or one and `k`, `m` or `g` (`256k`, `64m`, `1g`): so it is of every
+option that takes either.
+
+| setting | default | what it is |
+|---|---|---|
+| `--pool-size` | 64m | the transactions the pool holds, every one whole; 8m at the least |
+| `--max-tx-size` | 256k | the largest transaction taken from a peer |
+| `--min-fee` | 25,000 | base units a unit of weight that a transaction pays at the least; the least output follows it |
+| `--weight-input`, `-output`, `-commit`, `-reveal`, `-update` | 1, 3, 3, 4, 1 | what each weighs, in a fee. The node's wallet weighs what it makes so, and makes no output under the least |
+| `--fee-half-life` | 12h | what a full pool asks above the least falls halfway back in this |
+| `--pool-expiry` | 14d | a transaction that has waited this long is let go |
+| `--reserve` | 10 | of a block mined here, so many in a hundred for those that waited longest |
+| `--ping-after`, `--peer-drop` | 30s, 90s | a peer quiet this long is sent PING; quiet this long, it is dropped (three PINGs between) |
+| `--block-fetches` | 4 | blocks asked for at once |
+| `--pass-over` | 10m | a block that does not hold, or never comes, is passed over this long |
+
+A peer that has just come to be one is told at once what the chain is
+at, and what the pool has: so a node that starts behind asks for what
+it lacks at once, and not at the next second.
 
 **The pool kept.** Every 30 seconds, if it changed, the pool is written
 to `pool` in the data directory (to `pool.new`, then put in its place):

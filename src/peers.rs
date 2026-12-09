@@ -241,6 +241,11 @@ pub struct Limits {
 	/// milliseconds ([`Peers::strike`]).
 	pub ban_strikes: u32,
 	pub ban_for: u64,
+	/// How long a peer is quiet before it is sent PING, and how long
+	/// after one that is not answered the next is sent ([`PINGS`] of
+	/// them, before it is dropped): in milliseconds.
+	pub ping_after: u64,
+	pub ping_again: u64,
 }
 
 impl Default for Limits {
@@ -254,6 +259,8 @@ impl Default for Limits {
 			per_network: MAX_PER_NETWORK,
 			ban_strikes: BAN_STRIKES,
 			ban_for: BAN_FOR,
+			ping_after: PING_AFTER,
+			ping_again: PING_AGAIN,
 		}
 	}
 }
@@ -1162,7 +1169,8 @@ impl Peers {
 		let mut quiet = Vec::new();
 		for (addr, live) in state.live.iter_mut() {
 			let silence = now.saturating_sub(live.peer.last_seen);
-			if silence >= PING_AFTER + PING_AGAIN * live.pings as u64 {
+			let (after, again) = (self.limits.ping_after, self.limits.ping_again);
+			if silence >= after + again * live.pings as u64 {
 				if live.pings >= PINGS {
 					quiet.push(*addr);
 					continue;

@@ -1896,6 +1896,11 @@ impl Server {
 				per_network: self.config.max_peers_per_network,
 				ban_strikes: self.config.ban_strikes,
 				ban_for: self.config.ban_seconds.saturating_mul(1000),
+				// (PINGS of them, between the first and the peer's being
+				// dropped.)
+				ping_after: self.config.ping_after,
+				ping_again: (self.config.peer_drop.saturating_sub(self.config.ping_after))
+					/ u64::from(peers::PINGS),
 			});
 		peers.know(&known);
 		peers.anchor(&anchors);
@@ -2055,6 +2060,23 @@ impl Server {
 	/// goes to one of them, whichever is waiting. Then makes the node
 	/// known to the peers of the configuration and to those of the store.
 	/// When they are all at work, the node is ready, and says so.
+	/// What the pool asks, as the node is told: of so many bytes, and the
+	/// least fee, the weights, how long what a full pool asks takes to
+	/// fall back, how long a transaction waits, and the reserve. The least
+	/// output follows the least fee.
+	fn pool_policy(&self) -> pool::Policy {
+		let c = &self.config;
+		pool::Policy {
+			min_fee_per_unit: c.min_fee,
+			weights: c.weights,
+			dust: c.min_fee.saturating_mul(c.weights.input),
+			half_life_secs: c.fee_half_life,
+			expiry_secs: c.pool_expiry,
+			reserve_percent: c.reserve,
+			..pool::Policy::sized(c.pool_size << 20)
+		}
+	}
+
 	fn run(&self, opened: Opened) -> Result<Running, Error> {
 		// The main log is there once the server is open.
 		let Some(main) = &self.main_log else {
@@ -2072,6 +2094,8 @@ impl Server {
 		let wallet = match wallet {
 			Some(mut wallet) => {
 				wallet.min_confirmations(self.config.min_confirmations);
+				let policy = self.pool_policy();
+				wallet.fees(policy.weights, policy.dust);
 				let kept = match wallet.follow(&chain) {
 					true => wallet.save(),
 					false => Ok(()),
@@ -2112,6 +2136,8 @@ impl Server {
 		sync.point = blocks(self.config.sync_point);
 		sync.behind = blocks(self.config.sync_behind);
 		sync.loose_most = self.config.max_tx_size.min(u32::MAX as usize) as u32;
+		(sync.fetches_at_once, sync.pass_over) =
+			(Some(self.config.block_fetches), Some(self.config.pass_over));
 		// What proofs are made and checked by is made ready beside, as
 		// the node starts: so that the first block does not wait for
 		// it.
@@ -2147,7 +2173,7 @@ impl Server {
 		let chain = Arc::new(Mutex::new(Chained {
 			chain,
 			sync,
-			pool: Pool::new(),
+			pool: Pool::with_policy(self.pool_policy()),
 			mining: !self.config.no_mine,
 			idle: self.config.no_mine,
 			aux: Aux::new(own),
@@ -2447,6 +2473,20 @@ impl Server {
 				display::commas(c.max_block_leaves as u64),
 			),
 			("max_tx_size", display::size(c.max_tx_size as u64)),
+			("pool_size", display::size((c.pool_size as u64) << 20)),
+			("min_fee", display::commas(c.min_fee)),
+			("weight_input", c.weights.input.to_string()),
+			("weight_output", c.weights.output.to_string()),
+			("weight_commit", c.weights.commit.to_string()),
+			("weight_reveal", c.weights.reveal.to_string()),
+			("weight_update", c.weights.update.to_string()),
+			("fee_half_life", display::age(c.fee_half_life * 1000)),
+			("pool_expiry", display::age(c.pool_expiry * 1000)),
+			("reserve", c.reserve.to_string()),
+			("ping_after", display::age(c.ping_after)),
+			("peer_drop", display::age(c.peer_drop)),
+			("block_fetches", c.block_fetches.to_string()),
+			("pass_over", display::age(c.pass_over)),
 			("no_prompt", c.no_prompt.to_string()),
 			("no_wallet", c.no_wallet.to_string()),
 			("restore", c.restore.to_string()),
@@ -4003,6 +4043,8 @@ impl Listener {
 		});
 		let body = last.and_then(|bytes| body::unpack(&bytes));
 		let body = body.map(|(body, _)| body).unwrap_or_default();
+		// What it says of what blocks have room for.
+		chained(&shared).pool.block_came(body.spent.len());
 		// (And what is on the shelf looked at, which a block taken back
 		// may have given back.)
 		if !pooled.is_empty() || shelved > 0 {
@@ -4108,6 +4150,12 @@ impl Listener {
 				),
 				wallet::Settled::Sent(id, paid, height) => format!(
 					"Sent {}: transaction {} is in block {}",
+					console::coins(paid),
+					console::short(&id),
+					display::commas(u64::from(height))
+				),
+				wallet::Settled::SentBy(id, paid, height) => format!(
+					"Sent {}: transaction {} is in a block, no later than block {}",
 					console::coins(paid),
 					console::short(&id),
 					display::commas(u64::from(height))
@@ -4790,6 +4838,29 @@ impl Listener {
 		}
 	}
 
+	/// Tells the peer at `peer`, which has just come to be one, what the
+	/// chain is at and what the pool has, at once ([`Sync::greet`]): so
+	/// that a node that starts behind asks for what it lacks at once.
+	fn greet(&mut self, peer: SocketAddr) {
+		let Some(shared) = self.chain.clone() else {
+			return;
+		};
+		let reachable = self.peers.reachable();
+		let Some(echo) = sync::echo(&reachable, &peer) else {
+			return;
+		};
+		let send = {
+			let mut guard = chained(&shared);
+			let Chained {
+				chain, sync, pool, ..
+			} = &mut *guard;
+			sync.greet(chain, pool, (peer, echo), time::now())
+		};
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+	}
+
 	/// Does what `outcome` says is to be done about the message that
 	/// `request` is the request for, and notes on it what was done.
 	fn act(&mut self, request: &mut Request, outcome: Outcome) {
@@ -4803,6 +4874,7 @@ impl Listener {
 				let id = display::hex(&confirmed.peer.id[..8]);
 				let told = format!("Peer {} connected: node {}", confirmed.addr, id);
 				self.main_log.log(&told);
+				self.greet(confirmed.addr);
 			}
 			// It is put in the store when it is new, and now and then
 			// after. With no thread that writes, the node is stopping.
@@ -5322,7 +5394,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 50);
+		assert_eq!(lines.len(), 64);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -5347,7 +5419,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[49], "-".repeat(100));
+		assert_eq!(lines[63], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -6075,17 +6147,17 @@ mod test {
 			s
 		);
 		assert!(
-			lines[45].ends_with("] no_prompt:               false"),
+			lines[59].ends_with("] no_prompt:               false"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[46].ends_with("] no_wallet:               true"),
+			lines[60].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[49..52], all);
+		assert_eq!(lines[63..66], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -6105,7 +6177,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[52], "-".repeat(100));
+		assert_eq!(lines[66], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -9177,8 +9249,17 @@ mod test {
 		};
 		listener.take(&mut Request::new(0, from, 0), &ack.encode());
 		assert_eq!(listener.peers.len(), 1);
-		// It asks the peer for its peers, with a cookie for it.
-		let Message::GetPeers { cookie, echo, .. } = received() else {
+		// It asks the peer for its peers, with a cookie for it: and tells
+		// it what its chain is at, at once ([`Sync::greet`]).
+		let mut asked = None;
+		for _ in 0..2 {
+			match received() {
+				Message::GetPeers { cookie, echo, .. } => asked = Some((cookie, echo)),
+				Message::Tip { .. } => {}
+				other => panic!("{:?}", other),
+			}
+		}
+		let Some((cookie, echo)) = asked else {
 			panic!("not a GET_PEERS");
 		};
 		assert_eq!(echo, [5; 16]);

@@ -2207,6 +2207,10 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 		(Stage::Cancelled, _) => String::from("given up"),
 		(Stage::Replaced(by), _) => format!("replaced by row {}", by),
 		(Stage::Orphaned, _) => String::from("in a block that was taken back"),
+		(Stage::By(height), _) => format!(
+			"in a block, no later than block {}",
+			display::commas(u64::from(height))
+		),
 		(Stage::Otherwise(height), _) => format!(
 			"in block {}, but not as answered: no proof of it",
 			display::commas(u64::from(height))

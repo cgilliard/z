@@ -111,6 +111,9 @@ pub const RESERVE_PERCENT: usize = 10;
 /// ([`crate::config::DEFAULT_MAX_BLOCK_LEAVES`], fifteen a leaf): what
 /// a block is taken to be, to say what a payment is to pay.
 pub const BLOCK_INPUTS: usize = 60;
+/// How many of the last blocks are looked at, for what a block has room
+/// for: a day of them.
+const BLOCKS_LOOKED_AT: usize = 144;
 
 /// How long a block is waited for, in seconds; and an hour, and a day:
 /// the waits that what a payment is to pay is said for.
@@ -216,6 +219,18 @@ pub struct Policy {
 }
 
 impl Policy {
+	/// The main policy, of a pool that holds `capacity` bytes: with the
+	/// bytes of the oldest that are kept from being put out a sixteenth
+	/// of that, and no more than [`PROTECT_BYTES`], so that a small pool,
+	/// as a seed's, is not most of it kept.
+	pub fn sized(capacity: usize) -> Policy {
+		Policy {
+			capacity,
+			protect_bytes: (capacity / 16).min(PROTECT_BYTES),
+			..Policy::MAIN
+		}
+	}
+
 	pub const MAIN: Policy = Policy {
 		min_fee_per_unit: MIN_FEE_PER_UNIT,
 		replacement_per_unit: REPLACEMENT_FEE_PER_UNIT,
@@ -388,6 +403,9 @@ pub struct Pool {
 	/// Of the transactions that went into blocks, what each paid a
 	/// unit, how long it waited, and when it went in: the first first.
 	confirmed: VecDeque<(u64, u64, u64)>,
+	/// How many inputs each of the last blocks had, the last last
+	/// ([`Pool::block_came`]): what a block is taken to have room for.
+	blocks: VecDeque<usize>,
 	/// The shelf: transactions that a block let go of, as it spent what
 	/// they spend (or had them), kept aside, the oldest first, in case a
 	/// block that is taken back gives it back ([`Pool::settled`]); with
@@ -542,6 +560,7 @@ impl Pool {
 			rolling_at: 0,
 			expired: HashMap::new(),
 			confirmed: VecDeque::new(),
+			blocks: VecDeque::new(),
 			shelf: VecDeque::new(),
 			shelved: 0,
 			returned: Vec::new(),
@@ -1173,11 +1192,34 @@ impl Pool {
 	pub fn suggest(&self, target: u64, now: u64) -> u64 {
 		let least = self.admission_fee(now);
 		let inputs: usize = self.held.values().map(Entry::inputs).sum();
-		if inputs < BLOCK_INPUTS {
+		if inputs < self.block_inputs() {
 			return least;
 		}
 		self.estimate(target, now)
 			.map_or(least, |rate| rate.max(least))
+	}
+
+	/// A block of the chain the node keeps to came, of `inputs` inputs:
+	/// which says what blocks have room for, as miners make them.
+	pub fn block_came(&mut self, inputs: usize) {
+		self.blocks.push_back(inputs);
+		while self.blocks.len() > BLOCKS_LOOKED_AT {
+			self.blocks.pop_front();
+		}
+	}
+
+	/// How many inputs a block is taken to have room for: as many as the
+	/// most of the last blocks had, and as many as a block of a miner as
+	/// it is by default has room for at the least ([`BLOCK_INPUTS`]).
+	/// Miners that prove more make larger blocks, and what waits clears
+	/// sooner for it.
+	pub fn block_inputs(&self) -> usize {
+		self.blocks
+			.iter()
+			.copied()
+			.max()
+			.unwrap_or(0)
+			.max(BLOCK_INPUTS)
 	}
 
 	/// How many blocks a transaction that came now would wait at the
@@ -1185,7 +1227,7 @@ impl Pool {
 	/// that the pool holds is older, and before it. None, with no
 	/// reserve.
 	pub fn reserve_wait(&self) -> Option<u64> {
-		let reserve = BLOCK_INPUTS * self.policy.reserve_percent / 100;
+		let reserve = self.block_inputs() * self.policy.reserve_percent / 100;
 		let inputs: usize = self.held.values().map(Entry::inputs).sum();
 		(reserve > 0).then(|| (inputs + 1).div_ceil(reserve) as u64)
 	}
@@ -1783,6 +1825,32 @@ mod test {
 		both.sort();
 		assert_eq!((back, pool.len(), pool.shelved()), (both, 2, 0));
 		assert_eq!(pool.held[&first.id()].arrived, 5);
+	}
+
+	#[test]
+	fn pool_sized() {
+		// A pool of so many bytes keeps a sixteenth of them from being put
+		// out, and no more than it does by default: and takes a block to
+		// have room for as many inputs as the most of the last blocks had,
+		// and as many as a miner's by default at the least.
+		use crate::pool::{BLOCK_INPUTS, CAPACITY, PROTECT_BYTES, Policy};
+		assert_eq!(Policy::sized(CAPACITY), Policy::MAIN);
+		let small = Policy::sized(8 << 20);
+		assert_eq!((small.capacity, small.protect_bytes), (8 << 20, 512 << 10));
+		let large = Policy::sized(1 << 30);
+		assert_eq!(large.protect_bytes, PROTECT_BYTES);
+		let mut pool = Pool::new();
+		assert_eq!(pool.block_inputs(), BLOCK_INPUTS);
+		pool.block_came(5);
+		assert_eq!(pool.block_inputs(), BLOCK_INPUTS);
+		pool.block_came(15_000);
+		pool.block_came(40);
+		assert_eq!(pool.block_inputs(), 15_000);
+		// A day of blocks later, it is forgotten.
+		for _ in 0..144 {
+			pool.block_came(60);
+		}
+		assert_eq!(pool.block_inputs(), BLOCK_INPUTS);
 	}
 
 	#[test]

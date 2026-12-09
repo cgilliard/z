@@ -1228,6 +1228,11 @@ impl HoldOff {
 /// What a node does about the chain's messages.
 #[derive(Default)]
 pub struct Sync {
+	/// How many blocks are asked for at once, and how long one that does
+	/// not hold or never comes is passed over, in milliseconds, if the
+	/// node is told: else [`FETCHES`] and [`SPURN_FOR`].
+	pub fetches_at_once: Option<usize>,
+	pub pass_over: Option<u64>,
 	seeks: HashMap<SocketAddr, Seek>,
 	fetches: HashMap<Digest, Fetch>,
 	/// The blocks whose transactions were taken, each with the peer that
@@ -1447,6 +1452,18 @@ impl Sync {
 			loose_most: LOOSE_MOST,
 			..Self::default()
 		}
+	}
+
+	/// How many blocks are asked for at once ([`FETCHES`], unless the node
+	/// is told otherwise: [`Sync::fetches_at_once`]).
+	fn most_fetches(&self) -> usize {
+		self.fetches_at_once.unwrap_or(FETCHES)
+	}
+
+	/// How long a block that does not hold, or does not come, is passed
+	/// over for ([`SPURN_FOR`], unless the node is told otherwise).
+	fn spurn_for(&self) -> u64 {
+		self.pass_over.unwrap_or(SPURN_FOR)
 	}
 
 	/// Takes `header`, which `from` told of, at the time `now`: and
@@ -1723,7 +1740,8 @@ impl Sync {
 	/// Spurns the block `id` from the time `now`, for a while: after
 	/// which it begins again with nothing against it.
 	fn spurn(&mut self, id: &Digest, now: u64) {
-		self.spurned.insert(*id, now.saturating_add(SPURN_FOR));
+		self.spurned
+			.insert(*id, now.saturating_add(self.spurn_for()));
 		self.failed.remove(id);
 		self.unanswered.remove(id);
 	}
@@ -2182,7 +2200,7 @@ impl Sync {
 		self.unasked();
 		self.quick_tries += 1;
 		if self.quick_tries >= QUICK_TRIES {
-			(self.quick_tries, self.quick_off) = (0, now + SPURN_FOR);
+			(self.quick_tries, self.quick_off) = (0, now + self.spurn_for());
 		}
 	}
 
@@ -2199,12 +2217,12 @@ impl Sync {
 		if self.pursue_quick(chain, peers, now, outcome) {
 			return;
 		}
-		if self.fetches.len() >= FETCHES || peers.is_empty() {
+		if self.fetches.len() >= self.most_fetches() || peers.is_empty() {
 			return;
 		}
 		let spurned = self.spurned(now);
-		for id in chain.wanted(FETCHES, &spurned) {
-			if self.fetches.len() >= FETCHES {
+		for id in chain.wanted(self.most_fetches(), &spurned) {
+			if self.fetches.len() >= self.most_fetches() {
 				break;
 			}
 			if self.fetches.contains_key(&id) {
@@ -3049,6 +3067,26 @@ impl Sync {
 		};
 		self.told.extend(peers.iter().map(|(peer, _)| (*peer, now)));
 		peers.iter().map(tell).collect()
+	}
+
+	/// What a peer that has just come to be one is told at once, at the
+	/// time `now`: the chain's last header, and the first of the pool. So
+	/// whichever of the two is behind asks the other for what it lacks
+	/// then, and not at the next tick.
+	pub fn greet(
+		&mut self,
+		chain: &Chain,
+		pool: &Pool,
+		peer: (SocketAddr, Cookie),
+		now: u64,
+	) -> Vec<(SocketAddr, Message)> {
+		let mut send = self.announce(chain, &[peer], now);
+		let ids = pool.ids(MAX_HAVE);
+		if !ids.is_empty() {
+			let (to, echo) = peer;
+			send.push((to, Message::Have { echo, ids }));
+		}
+		send
 	}
 }
 

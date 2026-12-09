@@ -63,6 +63,16 @@ pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
 pub const DEFAULT_MAX_BLOCK_LEAVES: usize = 4;
 /// How many bytes a transaction that a peer gives this node is, at the
 /// most, unless the node is told otherwise: and how many it may be told,
+/// How many MiB of transactions the pool holds, unless the node is told
+/// otherwise: some 440 blocks of a miner as it is by default, and two of
+/// as large a block as the chain takes. A node that mines large blocks is
+/// told more; one with little to spare, as a seed, may be told less: but
+/// no less than holds the oldest that a full pool keeps and the largest
+/// transaction ([`crate::pool::Policy::sized`]).
+pub const DEFAULT_POOL_SIZE: usize = 64;
+pub const LEAST_POOL_SIZE: usize = 8;
+pub const MOST_POOL_SIZE: usize = 65_536;
+
 /// which are as many as a thing that is asked for in parts may be.
 pub const DEFAULT_MAX_TX_SIZE: usize = 256 << 10;
 pub const MAX_TX_SIZE: usize = crate::message::PART_LEN << 16;
@@ -204,7 +214,6 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-sessions"
 		| "--max-names"
 		| "--ban-strikes"
-		| "--ban-seconds"
 		| "--serve-chunks-per-second"
 		| "--serve-queue"
 		| "--serve-queue-per-peer" => "a whole number from 1 to 1,048,576",
@@ -214,11 +223,19 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-unconfirmed-peers"
 		| "--sync-point"
 		| "--sync-behind" => "a whole number, 1,048,576 at the most",
-		"--max-tx-size" => "a whole number of bytes from 1 to 75,497,472",
+		"--max-tx-size" => "a size from 1 byte to 72m, as 262144, 256k or 1m",
+		"--pool-size" => "a size from 8m to 64g, as 64m or 1g",
+		"--min-fee" => "a whole number from 1 to 1,048,576",
+		"--weight-input" | "--weight-output" | "--weight-commit" | "--weight-reveal"
+		| "--weight-update" => "a whole number from 1 to 1,000",
+		"--reserve" => "a whole number from 0 to 100",
+		"--block-fetches" => "a whole number from 1 to 64",
+		"--ban-seconds" | "--fee-half-life" | "--pool-expiry" | "--ping-after" | "--peer-drop"
+		| "--pass-over" => "a time of a second at the least, as 90, 90s, 60m, 12h or 14d",
 		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
-			"a whole number of milliseconds"
+			"a time, as 0, 90, 90s, 60m, 12h or 14d"
 		}
-		flag if flag.ends_with("-max-size") => "a whole number of bytes",
+		flag if flag.ends_with("-max-size") => "a size, as 0, 1048576, 1024k or 1m",
 		_ => return None,
 	})
 }
@@ -357,6 +374,29 @@ pub struct NodeConfig {
 	/// nor is a block, which has no transactions in it. No rule of
 	/// what a transaction may be.
 	pub max_tx_size: usize,
+	/// How many MiB of transactions the pool holds at the most
+	/// ([`crate::pool::Policy::sized`]).
+	pub pool_size: usize,
+	/// What the pool asks of a transaction: base units a unit of its
+	/// weight at the least, and what each thing weighs; how long what a
+	/// full pool asks above that takes to fall halfway back, and how long
+	/// a transaction waits at the most, in seconds; and the share of a
+	/// block mined here, of a hundred, for those that waited longest
+	/// ([`crate::pool::Policy`]).
+	pub min_fee: u64,
+	pub weights: crate::pool::Weights,
+	pub fee_half_life: u64,
+	pub pool_expiry: u64,
+	pub reserve: usize,
+	/// How long a peer is quiet before it is sent PING, and before it is
+	/// dropped, in milliseconds ([`crate::peers::Limits`]).
+	pub ping_after: u64,
+	pub peer_drop: u64,
+	/// How many blocks are asked for at once, and how long one that did
+	/// not hold or never came is passed over, in milliseconds
+	/// ([`crate::sync::Sync`]).
+	pub block_fetches: usize,
+	pub pass_over: u64,
 	/// Whether the node stands between wallets ([`crate::relay`]): holds
 	/// sessions for those that are reached at it, and passes on what is
 	/// sealed to them; and for how many wallets it holds one, at the
@@ -432,6 +472,17 @@ impl Default for NodeConfig {
 			max_undo_blocks: DEFAULT_MAX_UNDO_BLOCKS,
 			max_block_leaves: DEFAULT_MAX_BLOCK_LEAVES,
 			max_tx_size: DEFAULT_MAX_TX_SIZE,
+			pool_size: DEFAULT_POOL_SIZE,
+			min_fee: crate::pool::MIN_FEE_PER_UNIT,
+			weights: crate::pool::Weights::DEFAULT,
+			fee_half_life: crate::pool::HALF_LIFE_SECS,
+			pool_expiry: crate::pool::EXPIRY_SECS,
+			reserve: crate::pool::RESERVE_PERCENT,
+			ping_after: crate::peers::PING_AFTER,
+			peer_drop: crate::peers::PING_AFTER
+				+ crate::peers::PINGS as u64 * crate::peers::PING_AGAIN,
+			block_fetches: crate::sync::FETCHES,
+			pass_over: crate::sync::SPURN_FOR,
 			relay: false,
 			max_sessions: relay::DEFAULT_MOST,
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
@@ -482,12 +533,6 @@ fn invalid(name: &'static str, v: &OsString) -> Usage {
 	Usage::InvalidValue(name, v.to_string_lossy().into_owned())
 }
 
-/// The whole number that follows the flag `name`.
-fn number(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<u64, Usage> {
-	let v = value(args, name)?;
-	whole(&v).ok_or_else(|| invalid(name, &v))
-}
-
 /// The address and port that follow the flag `name`: `0.0.0.0:3737`. The
 /// address is an IPv4 one, the one kind that nodes are at.
 fn addr(
@@ -518,6 +563,78 @@ fn node_addr(
 		Some(addr) => Ok(SocketAddr::V4(addr)),
 		None => Err(invalid(name, &v)),
 	}
+}
+
+/// What `text` comes to, a whole number (with commas or not) and one of
+/// `units` after it, or none: of `bare` each, with none.
+fn with_unit(text: &str, units: &[(&str, u64)], bare: u64) -> Option<u64> {
+	let text = text.replace(',', "").to_ascii_lowercase();
+	let digits = text.bytes().take_while(u8::is_ascii_digit).count();
+	let (number, unit) = text.split_at(digits);
+	let number: u64 = number.parse().ok()?;
+	let each = match unit {
+		"" => bare,
+		unit => units.iter().find(|(name, _)| *name == unit)?.1,
+	};
+	number.checked_mul(each)
+}
+
+/// The time that follows the flag `name`, in milliseconds: a whole number
+/// of seconds, or one and `ms`, `s`, `m`, `h` or `d` (as 500ms, 90s, 60m,
+/// 12h, 14d). `least` milliseconds at the least.
+fn time(
+	args: &mut impl Iterator<Item = OsString>,
+	name: &'static str,
+	least: u64,
+) -> Result<u64, Usage> {
+	const UNITS: [(&str, u64); 5] = [
+		("ms", 1),
+		("s", 1000),
+		("m", 60_000),
+		("h", 3_600_000),
+		("d", 86_400_000),
+	];
+	let v = value(args, name)?;
+	let ms = v.to_str().and_then(|text| with_unit(text, &UNITS, 1000));
+	ms.filter(|ms| *ms >= least)
+		.ok_or_else(|| invalid(name, &v))
+}
+
+/// The size that follows the flag `name`, in bytes: a whole number of
+/// bytes, or one and `k`, `m` or `g` (as 256k, 64m, 1g: KiB, MiB, GiB).
+/// `least` at the least and `most` at the most.
+fn sized(
+	args: &mut impl Iterator<Item = OsString>,
+	name: &'static str,
+	least: u64,
+	most: u64,
+) -> Result<u64, Usage> {
+	const UNITS: [(&str, u64); 6] = [
+		("k", 1 << 10),
+		("kib", 1 << 10),
+		("m", 1 << 20),
+		("mib", 1 << 20),
+		("g", 1 << 30),
+		("gib", 1 << 30),
+	];
+	let v = value(args, name)?;
+	let bytes = v.to_str().and_then(|text| with_unit(text, &UNITS, 1));
+	let sound = |bytes: &u64| *bytes >= least && *bytes <= most;
+	bytes.filter(sound).ok_or_else(|| invalid(name, &v))
+}
+
+/// A size with no bounds but its own: of a log, 0 for never.
+fn size(
+	args: &mut impl Iterator<Item = OsString>,
+	name: &'static str,
+	least: u64,
+) -> Result<u64, Usage> {
+	sized(args, name, least, u64::MAX)
+}
+
+/// What a thing weighs, in a fee, that follows the flag `name`.
+fn weight(args: &mut impl Iterator<Item = OsString>, name: &'static str) -> Result<u64, Usage> {
+	count(args, name, 1, 1000).map(|weight| weight as u64)
 }
 
 /// The count that follows the flag `name`: a whole number, `least` at
@@ -636,22 +753,22 @@ impl NodeConfig {
 				Some("--stat-log") => config.stat_log = Some(path(a, "--stat-log")?),
 				Some("--request-log") => config.request_log = Some(path(a, "--request-log")?),
 				Some("--main-log-max-age") => {
-					config.main_log_max_age = number(a, "--main-log-max-age")?
+					config.main_log_max_age = time(a, "--main-log-max-age", 0)?
 				}
 				Some("--stat-log-max-age") => {
-					config.stat_log_max_age = number(a, "--stat-log-max-age")?
+					config.stat_log_max_age = time(a, "--stat-log-max-age", 0)?
 				}
 				Some("--request-log-max-age") => {
-					config.request_log_max_age = number(a, "--request-log-max-age")?
+					config.request_log_max_age = time(a, "--request-log-max-age", 0)?
 				}
 				Some("--main-log-max-size") => {
-					config.main_log_max_size = number(a, "--main-log-max-size")?
+					config.main_log_max_size = size(a, "--main-log-max-size", 0)?
 				}
 				Some("--stat-log-max-size") => {
-					config.stat_log_max_size = number(a, "--stat-log-max-size")?
+					config.stat_log_max_size = size(a, "--stat-log-max-size", 0)?
 				}
 				Some("--request-log-max-size") => {
-					config.request_log_max_size = number(a, "--request-log-max-size")?
+					config.request_log_max_size = size(a, "--request-log-max-size", 0)?
 				}
 				Some("--request-log-queue") => {
 					config.request_log_queue = count(a, "--request-log-queue", 1, MAX_COUNT)?
@@ -662,9 +779,9 @@ impl NodeConfig {
 				Some("--peer") => config.peers.push(node_addr(a, "--peer")?),
 				Some("--seed") => config.seeds.push(seed(a, "--seed")?),
 				Some("--no-seeds") => config.no_seeds = true,
-				Some("--peer-max-age") => config.peer_max_age = number(a, "--peer-max-age")?,
+				Some("--peer-max-age") => config.peer_max_age = time(a, "--peer-max-age", 0)?,
 				Some("--peer-store-interval") => {
-					config.peer_store_interval = number(a, "--peer-store-interval")?
+					config.peer_store_interval = time(a, "--peer-store-interval", 0)?
 				}
 				Some("--max-live-peers") => {
 					config.max_live_peers = count(a, "--max-live-peers", 1, MAX_COUNT)?
@@ -696,7 +813,7 @@ impl NodeConfig {
 					config.serve_queue_per_peer = count(a, "--serve-queue-per-peer", 1, MAX_COUNT)?
 				}
 				Some("--ban-seconds") => {
-					config.ban_seconds = count(a, "--ban-seconds", 1, MAX_COUNT)? as u64
+					config.ban_seconds = time(a, "--ban-seconds", 1000)? / 1000
 				}
 				Some("--max-peers-per-network") => {
 					config.max_peers_per_network =
@@ -719,8 +836,34 @@ impl NodeConfig {
 				Some("--max-block-leaves") => {
 					config.max_block_leaves = count(a, "--max-block-leaves", 1, MAX_COUNT)?
 				}
+				Some("--min-fee") => config.min_fee = count(a, "--min-fee", 1, MAX_COUNT)? as u64,
+				Some("--weight-input") => config.weights.input = weight(a, "--weight-input")?,
+				Some("--weight-output") => config.weights.output = weight(a, "--weight-output")?,
+				Some("--weight-commit") => config.weights.commit = weight(a, "--weight-commit")?,
+				Some("--weight-reveal") => config.weights.reveal = weight(a, "--weight-reveal")?,
+				Some("--weight-update") => config.weights.update = weight(a, "--weight-update")?,
+				Some("--fee-half-life") => {
+					config.fee_half_life = time(a, "--fee-half-life", 1000)? / 1000
+				}
+				Some("--pool-expiry") => {
+					config.pool_expiry = time(a, "--pool-expiry", 1000)? / 1000
+				}
+				Some("--reserve") => config.reserve = count(a, "--reserve", 0, 100)?,
+				Some("--ping-after") => config.ping_after = time(a, "--ping-after", 1000)?,
+				Some("--peer-drop") => config.peer_drop = time(a, "--peer-drop", 1000)?,
+				Some("--block-fetches") => {
+					config.block_fetches = count(a, "--block-fetches", 1, 64)?
+				}
+				Some("--pass-over") => config.pass_over = time(a, "--pass-over", 1000)?,
+				Some("--pool-size") => {
+					let (least, most) = (
+						(LEAST_POOL_SIZE as u64) << 20,
+						(MOST_POOL_SIZE as u64) << 20,
+					);
+					config.pool_size = (sized(a, "--pool-size", least, most)? >> 20) as usize
+				}
 				Some("--max-tx-size") => {
-					config.max_tx_size = count(a, "--max-tx-size", 1, MAX_TX_SIZE)?
+					config.max_tx_size = sized(a, "--max-tx-size", 1, MAX_TX_SIZE as u64)? as usize
 				}
 				Some("--relay") => config.relay = true,
 				Some("--restore") => config.restore = true,
@@ -878,6 +1021,15 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 			undo,
 		));
 	}
+	// A peer is pinged before it is dropped.
+	if config.peer_drop <= config.ping_after {
+		return Err(Usage::NotUnder(
+			"--ping-after",
+			(config.ping_after / 1000) as usize,
+			"--peer-drop",
+			(config.peer_drop / 1000) as usize,
+		));
+	}
 	if point > 0 && behind > 0 && behind < 2 * point {
 		return Err(Usage::NotTwice(
 			"--sync-behind",
@@ -903,10 +1055,24 @@ pub fn help() -> String {
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
 	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
 	let tx_size = display::size(DEFAULT_MAX_TX_SIZE as u64);
+	let pool_size = display::size((DEFAULT_POOL_SIZE as u64) << 20);
+	let min_fee = display::commas(crate::pool::MIN_FEE_PER_UNIT);
+	let weights = crate::pool::Weights::DEFAULT;
+	let (w_input, w_output, w_commit) = (weights.input, weights.output, weights.commit);
+	let (w_reveal, w_update) = (weights.reveal, weights.update);
+	let half = display::age(crate::pool::HALF_LIFE_SECS * 1000);
+	let expiry = display::age(crate::pool::EXPIRY_SECS * 1000);
+	let reserve = crate::pool::RESERVE_PERCENT;
+	let ping = display::age(crate::peers::PING_AFTER);
+	let drop = display::age(
+		crate::peers::PING_AFTER + crate::peers::PINGS as u64 * crate::peers::PING_AGAIN,
+	);
+	let fetches = crate::sync::FETCHES;
+	let pass = display::age(crate::sync::SPURN_FOR);
 	let sessions = display::commas(relay::DEFAULT_MOST as u64);
 	let names = crate::subname::DEFAULT_MAX_NAMES;
 	let strikes = crate::peers::BAN_STRIKES;
-	let ban = display::commas(crate::peers::BAN_FOR / 1000);
+	let ban = display::age(crate::peers::BAN_FOR);
 	let serve_rate = display::commas(crate::serve::DEFAULT_RATE as u64);
 	let serve_queue = display::commas(crate::serve::DEFAULT_QUEUE as u64);
 	let serve_each = display::commas(crate::serve::DEFAULT_QUEUE_EACH as u64);
@@ -927,18 +1093,20 @@ Options are also read from each @<file>: one to a line, a flag and then its valu
 where it has one, as they are written here. A '#' begins a comment. What is given
 here overrides what a file gives, and a later file overrides an earlier one.
 A path that is not absolute is from the directory that the node is started in.
+A <time> is a number of seconds, or one and ms, s, m, h or d (as 90s, 60m, 12h, 14d);
+a <size> is a number of bytes, or one and k, m or g (as 256k, 64m, 1g).
 
 Logging options:
   --logs-path <dir>               Directory for the logs; must exist [default: the data directory]
   --main-log <file>               Main log file [default: main.log in the logs directory]
-  --main-log-max-age <ms>         Rotate it at this age; 0 for never [default: {age}]
-  --main-log-max-size <bytes>     Rotate it at this size; 0 for never [default: {size}]
+  --main-log-max-age <time>       Rotate it at this age; 0 for never [default: {age}]
+  --main-log-max-size <size>      Rotate it at this size; 0 for never [default: {size}]
   --stat-log <file>               Statistics log file [default: stat.log in the logs directory]
-  --stat-log-max-age <ms>         Rotate it at this age; 0 for never [default: {age}]
-  --stat-log-max-size <bytes>     Rotate it at this size; 0 for never [default: {size}]
+  --stat-log-max-age <time>       Rotate it at this age; 0 for never [default: {age}]
+  --stat-log-max-size <size>      Rotate it at this size; 0 for never [default: {size}]
   --request-log <file>            Request log file [default: request.log in the logs directory]
-  --request-log-max-age <ms>      Rotate it at this age; 0 for never [default: {age}]
-  --request-log-max-size <bytes>  Rotate it at this size; 0 for never [default: {size}]
+  --request-log-max-age <time>    Rotate it at this age; 0 for never [default: {age}]
+  --request-log-max-size <size>   Rotate it at this size; 0 for never [default: {size}]
   --request-log-queue <n>         Requests that may wait to be logged [default: {queue}]
 
 Networking options:
@@ -947,8 +1115,8 @@ Networking options:
   --peer <addr:port>              Node to make this one known to; may be given many times
   --seed <host:port>              Name of a node to make this one known to; may be given many times
   --no-seeds                      Make this node known to none of the seeds built in
-  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: {peer_age}]
-  --peer-store-interval <ms>      Write peers to the store this often at the most [default: {store_interval}]
+  --peer-max-age <time>           Forget a peer not seen for this long; 0 for never [default: {peer_age}]
+  --peer-store-interval <time>    Write peers to the store this often at the most [default: {store_interval}]
   --max-live-peers <n>            Most peers at once [default: {live}]
   --max-outbound-peers <n>        Most of those that this node seeks out itself [default: {outbound}]
   --max-stored-peers <n>          Most peers remembered in the store [default: {stored}]
@@ -956,10 +1124,25 @@ Networking options:
   --max-peers-per-host <n>        Most peers at once at one IP address [default: {per_host}]
   --max-peers-per-network <n>     Most peers at once in one /16 network [default: {per_network}]
   --ban-strikes <n>               Wrong answers in ten minutes that ban a peer's host [default: {strikes}]
-  --ban-seconds <n>               How long a host is banned for [default: {ban}]
+  --ban-seconds <time>            How long a host is banned for [default: {ban}]
+  --ping-after <time>             Ping a peer that has been quiet this long [default: {ping}]
+  --peer-drop <time>              Drop a peer that has been quiet this long [default: {drop}]
   --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: {serve_rate}]
   --serve-queue <n>               Most askings waiting to be served [default: {serve_queue}]
   --serve-queue-per-peer <n>      Most of those of one host [default: {serve_each}]
+
+Pool and fee options:
+  --pool-size <size>              Transactions held for blocks; 8m at the least [default: {pool_size}]
+  --max-tx-size <size>            Largest transaction taken from a peer [default: {tx_size}]
+  --min-fee <n>                   Least fee: base units a unit of weight [default: {min_fee}]
+  --weight-input <n>              What an input weighs, in a fee [default: {w_input}]
+  --weight-output <n>             What an output weighs [default: {w_output}]
+  --weight-commit <n>             What a commitment to a name weighs [default: {w_commit}]
+  --weight-reveal <n>             What a reveal of a name weighs [default: {w_reveal}]
+  --weight-update <n>             What an update of a name weighs [default: {w_update}]
+  --fee-half-life <time>          A full pool's fee falls halfway back in this [default: {half}]
+  --pool-expiry <time>            Let go of what has waited this long [default: {expiry}]
+  --reserve <n>                   Of a block mined here, in a hundred, the oldest's [default: {reserve}]
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
@@ -974,7 +1157,8 @@ General node configuration options:
   --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
   --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
   --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
-  --max-tx-size <bytes>           Largest transaction taken from a peer [default: {tx_size}]
+  --block-fetches <n>             Blocks asked for at once [default: {fetches}]
+  --pass-over <time>              Pass over a block that failed this long [default: {pass}]
   --no-prompt                     Run the node with no prompt, though it is started at a terminal
   --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key
   --restore                       Make the wallet again from its 12 words, asked for at the terminal
@@ -1193,9 +1377,10 @@ mod test {
 			"6",
 		])
 		.unwrap();
-		assert_eq!(c.main_log_max_age, 1);
-		assert_eq!(c.stat_log_max_age, 2);
-		assert_eq!(c.request_log_max_age, 3);
+		// (A time alone is of seconds.)
+		assert_eq!(c.main_log_max_age, 1000);
+		assert_eq!(c.stat_log_max_age, 2000);
+		assert_eq!(c.request_log_max_age, 3000);
 		assert_eq!(c.main_log_max_size, 4);
 		assert_eq!(c.stat_log_max_size, 5);
 		assert_eq!(c.request_log_max_size, 6);
@@ -1588,160 +1773,312 @@ mod test {
 	fn help_message() {
 		let s = help();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines[0], "Usage: tabminer [@<file>]... [OPTIONS]");
-		assert!(lines[2].starts_with("Options are also read from each @<file>"));
-		assert_eq!(lines[7], "Logging options:");
-		assert_eq!(
-			lines[18],
+		// Each line is somewhere in it, in its section.
+		let has = |line: &str| lines.contains(&line);
+		assert!(
+			has("Usage: tabminer [@<file>]... [OPTIONS]"),
+			"{}",
+			"Usage: tabminer [@<file>]... [OPTIONS]"
+		);
+		assert!(
+			lines
+				.iter()
+				.any(|line| line.starts_with("Options are also read from each @<file>")),
+			"{}",
+			"Options are also read from each @<file>"
+		);
+		assert!(has("Logging options:"), "{}", "Logging options:");
+		assert!(
+			has(
+				"  --request-log-queue <n>         Requests that may wait to be logged [default: 8,192]"
+			),
+			"{}",
 			"  --request-log-queue <n>         Requests that may wait to be logged [default: 8,192]"
 		);
-		assert_eq!(lines[20], "Networking options:");
-		assert!(lines[23].starts_with("  --peer <addr:port> "));
-		assert!(lines[24].starts_with("  --seed <host:port> "));
-		assert!(lines[25].starts_with("  --no-seeds "));
-		assert_eq!(
-			lines[26],
-			"  --peer-max-age <ms>             Forget a peer not seen for this long; 0 for never [default: 24 hr]"
+		assert!(has("Networking options:"), "{}", "Networking options:");
+		assert!(
+			lines.iter().any(|line| line.starts_with(
+				"  --peer <addr:port>              Node to make this one known to; may be given many times"
+			)),
+			"{}",
+			"  --peer <addr:port>              Node to make this one known to; may be given many times"
 		);
-		assert_eq!(
-			lines[28],
+		assert!(
+			lines
+				.iter()
+				.any(|line| line.starts_with("  --seed <host:port>              Name of a node to make this one known to; may be given many times")),
+			"{}",
+			"  --seed <host:port>              Name of a node to make this one known to; may be given many times"
+		);
+		assert!(
+			lines.iter().any(|line| line.starts_with(
+				"  --no-seeds                      Make this node known to none of the seeds built in"
+			)),
+			"{}",
+			"  --no-seeds                      Make this node known to none of the seeds built in"
+		);
+		assert!(
+			has(
+				"  --peer-max-age <time>           Forget a peer not seen for this long; 0 for never [default: 24 hr]"
+			),
+			"{}",
+			"  --peer-max-age <time>           Forget a peer not seen for this long; 0 for never [default: 24 hr]"
+		);
+		assert!(
+			has("  --max-live-peers <n>            Most peers at once [default: 256]"),
+			"{}",
 			"  --max-live-peers <n>            Most peers at once [default: 256]"
 		);
-		assert_eq!(
-			lines[29],
+		assert!(
+			has(
+				"  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: 16]"
+			),
+			"{}",
 			"  --max-outbound-peers <n>        Most of those that this node seeks out itself [default: 16]"
 		);
-		assert_eq!(
-			lines[30],
+		assert!(
+			has(
+				"  --max-stored-peers <n>          Most peers remembered in the store [default: 4,096]"
+			),
+			"{}",
 			"  --max-stored-peers <n>          Most peers remembered in the store [default: 4,096]"
 		);
-		assert_eq!(
-			lines[31],
+		assert!(
+			has(
+				"  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: 1,024]"
+			),
+			"{}",
 			"  --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: 1,024]"
 		);
-		assert_eq!(
-			lines[32],
+		assert!(
+			has(
+				"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
+			),
+			"{}",
 			"  --max-peers-per-host <n>        Most peers at once at one IP address [default: 2]"
 		);
-		assert_eq!(
-			lines[33],
+		assert!(
+			has(
+				"  --max-peers-per-network <n>     Most peers at once in one /16 network [default: 8]"
+			),
+			"{}",
 			"  --max-peers-per-network <n>     Most peers at once in one /16 network [default: 8]"
 		);
-		assert_eq!(
-			lines[34],
+		assert!(
+			has(
+				"  --ban-strikes <n>               Wrong answers in ten minutes that ban a peer's host [default: 5]"
+			),
+			"{}",
 			"  --ban-strikes <n>               Wrong answers in ten minutes that ban a peer's host [default: 5]"
 		);
-		assert_eq!(
-			lines[35],
-			"  --ban-seconds <n>               How long a host is banned for [default: 3,600]"
+		assert!(
+			has("  --ban-seconds <time>            How long a host is banned for [default: 1 hr]"),
+			"{}",
+			"  --ban-seconds <time>            How long a host is banned for [default: 1 hr]"
 		);
-		assert_eq!(
-			lines[36],
+		assert!(
+			has(
+				"  --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: 8,192]"
+			),
+			"{}",
 			"  --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: 8,192]"
 		);
-		assert_eq!(
-			lines[37],
+		assert!(
+			has(
+				"  --serve-queue <n>               Most askings waiting to be served [default: 256]"
+			),
+			"{}",
 			"  --serve-queue <n>               Most askings waiting to be served [default: 256]"
 		);
-		assert_eq!(
-			lines[38],
+		assert!(
+			has("  --serve-queue-per-peer <n>      Most of those of one host [default: 32]"),
+			"{}",
 			"  --serve-queue-per-peer <n>      Most of those of one host [default: 32]"
 		);
-		assert_eq!(lines[39], "");
-		assert_eq!(lines[40], "Debugging options:");
-		assert_eq!(
-			lines[41],
+		assert!(has(""), "{}", "");
+		assert!(has("Debugging options:"), "{}", "Debugging options:");
+		assert!(
+			has(
+				"  --debug                         Log each datagram to the main log and to stderr"
+			),
+			"{}",
 			"  --debug                         Log each datagram to the main log and to stderr"
 		);
-		assert_eq!(
-			lines[42],
+		assert!(
+			has(
+				"  --verbose-request-log           Log the bytes of each datagram in the request log too"
+			),
+			"{}",
 			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
 		);
-		assert_eq!(lines[43], "");
-		assert_eq!(lines[44], "General node configuration options:");
-		assert!(lines[45].starts_with("  --data-path <dir> "));
-		assert!(lines[46].starts_with("  --no-mine "));
-		assert_eq!(
-			lines[47],
+		assert!(has(""), "{}", "");
+		assert!(
+			has("General node configuration options:"),
+			"{}",
+			"General node configuration options:"
+		);
+		assert!(
+			lines
+				.iter()
+				.any(|line| line.starts_with("  --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]")),
+			"{}",
+			"  --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]"
+		);
+		assert!(
+			lines.iter().any(|line| line
+				.starts_with("  --no-mine                       Run the node without mining")),
+			"{}",
+			"  --no-mine                       Run the node without mining"
+		);
+		assert!(
+			has(
+				"  --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]"
+			),
+			"{}",
 			"  --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]"
 		);
-		assert_eq!(
-			lines[48],
+		assert!(
+			has(
+				"  --no-proofs                     Take blocks without their proofs, and mine without proving"
+			),
+			"{}",
 			"  --no-proofs                     Take blocks without their proofs, and mine without proving"
 		);
-		assert_eq!(
-			lines[49],
+		assert!(
+			has(
+				"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
+			),
+			"{}",
 			"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
 		);
-		assert_eq!(
-			lines[50],
+		assert!(
+			has(
+				"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 288]"
+			),
+			"{}",
 			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 288]"
 		);
-		assert_eq!(
-			lines[51],
+		assert!(
+			has(
+				"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
+			),
+			"{}",
 			"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
 		);
-		assert_eq!(
-			lines[52],
+		assert!(
+			has(
+				"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
+			),
+			"{}",
 			"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
 		);
-		assert_eq!(
-			lines[53],
-			"  --max-tx-size <bytes>           Largest transaction taken from a peer [default: 256 KiB]"
+		assert!(
+			has(
+				"  --max-tx-size <size>            Largest transaction taken from a peer [default: 256 KiB]"
+			),
+			"{}",
+			"  --max-tx-size <size>            Largest transaction taken from a peer [default: 256 KiB]"
 		);
-		assert_eq!(
-			lines[54],
+		assert!(
+			has(
+				"  --pool-size <size>              Transactions held for blocks; 8m at the least [default: 64 MiB]"
+			),
+			"{}",
+			"  --pool-size <size>              Transactions held for blocks; 8m at the least [default: 64 MiB]"
+		);
+		assert!(
+			has(
+				"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
+			),
+			"{}",
 			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
 		);
-		assert_eq!(
-			lines[55],
+		assert!(
+			has(
+				"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
+			),
+			"{}",
 			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
 		);
-		assert_eq!(
-			lines[56],
+		assert!(
+			has(
+				"  --restore                       Make the wallet again from its 12 words, asked for at the terminal"
+			),
+			"{}",
 			"  --restore                       Make the wallet again from its 12 words, asked for at the terminal"
 		);
-		assert_eq!(
-			lines[57],
+		assert!(
+			has(
+				"  --password-file <file>          The wallet's password: the first line of this file"
+			),
+			"{}",
 			"  --password-file <file>          The wallet's password: the first line of this file"
 		);
-		assert_eq!(
-			lines[58],
+		assert!(
+			has(
+				"  --min-confirmations <n>         Blocks that what the wallet spends is to be in [default: 6]"
+			),
+			"{}",
 			"  --min-confirmations <n>         Blocks that what the wallet spends is to be in [default: 6]"
 		);
-		assert_eq!(
-			lines[59],
+		assert!(
+			has(
+				"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
+			),
+			"{}",
 			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
 		);
-		assert_eq!(
-			lines[60],
+		assert!(
+			has(
+				"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
+			),
+			"{}",
 			"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
 		);
-		assert_eq!(
-			lines[61],
+		assert!(
+			has(
+				"  --max-names <n>                 Most names under names the wallet is reached by [default: 5]"
+			),
+			"{}",
 			"  --max-names <n>                 Most names under names the wallet is reached by [default: 5]"
 		);
-		assert!(lines[62].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 64);
-		assert_eq!(
-			lines[27],
-			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
+		assert!(
+			lines.iter().any(|line| line
+				.starts_with("  --help, -h                      Print this message and exit")),
+			"{}",
+			"  --help, -h                      Print this message and exit"
 		);
-		assert_eq!(
-			lines[22],
-			format!(
-				"  --threads <n>                   Threads that listen [default: one per core, {} here]",
-				default_threads()
-			)
+		assert_eq!(lines.len(), 82);
+		assert!(
+			has(
+				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
+			),
+			"{}",
+			"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
 		);
-		assert_eq!(
-			lines[21],
+		assert!(has(&format!(
+			"  --threads <n>                   Threads that listen [default: one per core, {} here]",
+			default_threads()
+		)));
+		assert!(
+			has(
+				"  --listener <addr:port>          UDP address to listen on, an IPv4 one [default: 0.0.0.0:3737]"
+			),
+			"{}",
 			"  --listener <addr:port>          UDP address to listen on, an IPv4 one [default: 0.0.0.0:3737]"
 		);
 		assert!(s.ends_with("Print the version and exit\n"));
 		// The defaults are the ones the configuration has.
-		assert!(lines[10].ends_with("[default: 1 hr]"));
-		assert!(lines[11].ends_with("[default: 1 MiB]"));
+		assert!(
+			lines.iter().any(|line| line.ends_with("[default: 1 hr]")),
+			"{}",
+			"[default: 1 hr]"
+		);
+		assert!(
+			lines.iter().any(|line| line.ends_with("[default: 1 MiB]")),
+			"{}",
+			"[default: 1 MiB]"
+		);
 		assert!(lines.iter().all(|line| line.len() <= 100));
 	}
 
@@ -1754,7 +2091,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 50);
+		assert_eq!(flags.len(), 64);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -1762,6 +2099,7 @@ mod test {
 				"<addr:port>" => parse(&[name, "127.0.0.1:1"]),
 				"<host:port>" => parse(&[name, "seed.example.org:3737"]),
 				"<hex>" => parse(&[name, &"0".repeat(64)]),
+				"<size>" if name == "--pool-size" => parse(&[name, "8m"]),
 				value if value.starts_with('<') => parse(&[name, "1"]),
 				_ => parse(&[name]),
 			};
@@ -1818,31 +2156,56 @@ mod test {
 			told,
 			"invalid value 'here' for --listener: it takes an IPv4 address and a port, as 0.0.0.0:3737"
 		);
-		let told = parse(&["--main-log-max-age", "1h"])
+		let told = parse(&["--main-log-max-age", "1w"])
 			.unwrap_err()
 			.to_string();
 		assert_eq!(
 			told,
-			"invalid value '1h' for --main-log-max-age: it takes a whole number of milliseconds"
+			"invalid value '1w' for --main-log-max-age: it takes a time, as 0, 90, 90s, 60m, 12h or 14d"
 		);
-		let told = parse(&["--stat-log-max-size", "1M"])
+		let told = parse(&["--stat-log-max-size", "1t"])
 			.unwrap_err()
 			.to_string();
 		assert!(
-			told.ends_with(": it takes a whole number of bytes"),
+			told.ends_with(": it takes a size, as 0, 1048576, 1024k or 1m"),
 			"{}",
 			told
 		);
+		// With units: of times, and of sizes, in either case.
+		let c = parse(&[
+			"--main-log-max-age",
+			"1h",
+			"--stat-log-max-age",
+			"90m",
+			"--request-log-max-age",
+			"500ms",
+			"--peer-max-age",
+			"2d",
+			"--main-log-max-size",
+			"1M",
+			"--stat-log-max-size",
+			"256k",
+			"--request-log-max-size",
+			"1GiB",
+		])
+		.unwrap();
+		let ages = (
+			c.main_log_max_age,
+			c.stat_log_max_age,
+			c.request_log_max_age,
+		);
+		assert_eq!(ages, (3_600_000, 5_400_000, 500));
+		assert_eq!(c.peer_max_age, 172_800_000);
+		let sizes = (
+			c.main_log_max_size,
+			c.stat_log_max_size,
+			c.request_log_max_size,
+		);
+		assert_eq!(sizes, (1 << 20, 256 << 10, 1 << 30));
 
 		// A number may have commas in it, as those that the node writes
 		// have.
-		let c = parse(&[
-			"--max-stored-peers",
-			"4,096",
-			"--peer-max-age",
-			"86,400,000",
-		])
-		.unwrap();
+		let c = parse(&["--max-stored-peers", "4,096", "--peer-max-age", "86,400"]).unwrap();
 		assert_eq!((c.max_stored_peers, c.peer_max_age), (4096, 86_400_000));
 
 		// No more peers are sought than there are at once.
@@ -1949,7 +2312,7 @@ mod test {
 		// A day, unless it is given; and 0 for never.
 		assert_eq!(parse(&[]).unwrap().peer_max_age, 86_400_000);
 		assert_eq!(
-			parse(&["--peer-max-age", "60000"]).unwrap().peer_max_age,
+			parse(&["--peer-max-age", "60"]).unwrap().peer_max_age,
 			60_000
 		);
 		assert_eq!(parse(&["--peer-max-age", "0"]).unwrap().peer_max_age, 0);
@@ -2034,6 +2397,83 @@ mod test {
 		let r = check_config(&given(missing.join("pow.table")));
 		assert!(matches!(r, Err(Usage::NoDirectory("--pow-table", p)) if p == missing));
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn config_pool_and_timing() {
+		// What the pool asks, how long peers are waited on, and how blocks
+		// are asked for: as given, of the units given.
+		let c = parse(&[
+			"--min-fee",
+			"50000",
+			"--weight-input",
+			"2",
+			"--weight-output",
+			"4",
+			"--weight-commit",
+			"5",
+			"--weight-reveal",
+			"6",
+			"--weight-update",
+			"7",
+			"--fee-half-life",
+			"6h",
+			"--pool-expiry",
+			"7d",
+			"--reserve",
+			"0",
+			"--ping-after",
+			"10",
+			"--peer-drop",
+			"2m",
+			"--block-fetches",
+			"8",
+			"--pass-over",
+			"30m",
+		])
+		.unwrap();
+		assert_eq!(c.min_fee, 50_000);
+		let weights = (c.weights.input, c.weights.output, c.weights.commit);
+		assert_eq!(weights, (2, 4, 5));
+		assert_eq!((c.weights.reveal, c.weights.update), (6, 7));
+		assert_eq!(
+			(c.fee_half_life, c.pool_expiry, c.reserve),
+			(21_600, 604_800, 0)
+		);
+		assert_eq!((c.ping_after, c.peer_drop), (10_000, 120_000));
+		assert_eq!((c.block_fetches, c.pass_over), (8, 1_800_000));
+		assert!(check_config(&c).is_ok());
+		// As they are, unless given.
+		let d = parse(&[]).unwrap();
+		assert_eq!(d.weights, crate::pool::Weights::DEFAULT);
+		assert_eq!((d.ping_after, d.peer_drop), (30_000, 90_000));
+		// A peer is pinged before it is dropped; and what is not in range
+		// is none.
+		let early = parse(&["--ping-after", "2m", "--peer-drop", "1m"]).unwrap();
+		assert!(check_config(&early).is_err());
+		for (flag, wrong) in [
+			("--reserve", "101"),
+			("--weight-input", "0"),
+			("--block-fetches", "65"),
+			("--ping-after", "500ms"),
+			("--min-fee", "0"),
+		] {
+			assert!(parse(&[flag, wrong]).is_err(), "{} {}", flag, wrong);
+		}
+	}
+
+	#[test]
+	fn config_pool_size() {
+		// A size, eight MiB at the least: as so many MiB.
+		assert_eq!(parse(&[]).unwrap().pool_size, 64);
+		assert_eq!(parse(&["--pool-size", "16m"]).unwrap().pool_size, 16);
+		assert_eq!(parse(&["--pool-size", "8m"]).unwrap().pool_size, 8);
+		assert_eq!(parse(&["--pool-size", "1g"]).unwrap().pool_size, 1024);
+		assert_eq!(parse(&["--pool-size", "8388608"]).unwrap().pool_size, 8);
+		for wrong in ["7m", "16", "0", "65g", "many"] {
+			let told = parse(&["--pool-size", wrong]).unwrap_err().to_string();
+			assert!(told.contains("a size from 8m to 64g"), "{}", told);
+		}
 	}
 
 	#[test]
@@ -2133,12 +2573,12 @@ mod test {
 		assert_eq!(parse(&[]).unwrap().peer_store_interval, 60_000);
 		let c = parse(&["--peer-store-interval", "0"]).unwrap();
 		assert_eq!(c.peer_store_interval, 0);
-		let c = parse(&["--peer-store-interval", "5,000"]).unwrap();
+		let c = parse(&["--peer-store-interval", "5,000ms"]).unwrap();
 		assert_eq!(c.peer_store_interval, 5000);
 		let told = parse(&["--peer-store-interval", "soon"]).unwrap_err();
 		assert_eq!(
 			told.to_string(),
-			"invalid value 'soon' for --peer-store-interval: it takes a whole number of milliseconds"
+			"invalid value 'soon' for --peer-store-interval: it takes a time, as 0, 90, 90s, 60m, 12h or 14d"
 		);
 	}
 

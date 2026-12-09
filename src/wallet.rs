@@ -635,6 +635,9 @@ pub enum Settled {
 	/// A slate that the wallet answered was paid, so much, by the block
 	/// of this height: but not as it was answered ([`Stage::Otherwise`]).
 	Otherwise(u64, u32),
+	/// A transaction of the wallet's, of this id, which paid so much to
+	/// others, is in a block of no later than this height ([`Stage::By`]).
+	SentBy(Digest, u64, u32),
 	/// The block of this height paid the wallet so much, at this
 	/// position, under a memo that is not its own: a wallet made again
 	/// from its seed would not find it ([`Wallet::sweep_output`]).
@@ -715,6 +718,10 @@ pub enum Stage {
 	/// height, the amount it was to be, but not as it was answered (under
 	/// another memo). The payer has no proof of it.
 	Otherwise(u32),
+	/// In a block of no later than this height, which is not known: as a
+	/// wallet that reads every output, and has not the blocks, finds a
+	/// payment of its own all that it made of which was spent since.
+	By(u32),
 }
 
 /// Whom a payment that the wallet began online was to: the id of the
@@ -870,6 +877,11 @@ pub struct Wallet {
 	/// spends is to be before it is spent ([`Wallet::min_confirmations`]).
 	/// (Not kept in the file: the node says.)
 	min_confirmations: u32,
+	/// What each thing weighs in a fee, and the least output: as the
+	/// node's pool asks ([`Wallet::fees`]), so that what the wallet makes
+	/// is what its own node takes.
+	weights: Weights,
+	dust: u64,
 }
 
 /// Writes `row` as the wallet's file has it: its number, kind, amount
@@ -901,6 +913,7 @@ fn row_bytes(bytes: &mut Vec<u8>, row: &Row) {
 		Stage::Replaced(by) => (4, by),
 		Stage::Orphaned => (5, 0),
 		Stage::Otherwise(height) => (6, height),
+		Stage::By(height) => (7, height),
 	};
 	bytes.push(stage);
 	bytes.extend(number.to_le_bytes());
@@ -1030,6 +1043,7 @@ fn read_row(left: &mut &[u8]) -> Option<Row> {
 		4 => Stage::Replaced(number_of),
 		5 => Stage::Orphaned,
 		6 => Stage::Otherwise(number_of),
+		7 => Stage::By(number_of),
 		_ => return None,
 	};
 	let to = match take(left)? {
@@ -1105,6 +1119,8 @@ impl Wallet {
 			settled: Vec::new(),
 			kept: None,
 			min_confirmations: 1,
+			weights: Weights::DEFAULT,
+			dust: DUST,
 		};
 		wallet.current();
 		wallet
@@ -1394,6 +1410,13 @@ impl Wallet {
 		self.outputs
 			.iter()
 			.map(|(position, owned)| (*position, owned))
+	}
+
+	/// Has the wallet weigh what it makes by `weights`, and make no output
+	/// of less than `dust`: as its node's pool asks
+	/// ([`crate::pool::Policy`]).
+	pub fn fees(&mut self, weights: Weights, dust: u64) {
+		(self.weights, self.dust) = (weights, dust);
 	}
 
 	/// Has the wallet spend only what is in `confirmations` blocks at the
@@ -1926,7 +1949,16 @@ impl Wallet {
 					}
 					continue;
 				}
-				(None, false) => chain.height(),
+				// In a block, all that it made spent since: which block is
+				// not known, the blocks not being had. It is told so, and
+				// not taken for a block that it may not be in.
+				(None, false) => {
+					let sending = self.sending.remove(&id).expect("one that is sent");
+					let height = chain.height();
+					self.settled.push(Settled::SentBy(id, sending.paid, height));
+					self.staged(sending.row, Stage::By(height));
+					continue;
+				}
 			};
 			let sending = self.sending.remove(&id).expect("one that is sent");
 			self.settled.push(Settled::Sent(id, sending.paid, height));
@@ -2479,8 +2511,8 @@ impl Wallet {
 			sum = sum.saturating_add(of_key);
 			inputs += count;
 		}
-		let leaves = fee.of(Weights::DEFAULT.of(inputs, 1));
-		match sum.checked_sub(leaves).filter(|paid| *paid >= DUST) {
+		let leaves = fee.of(self.weights.of(inputs, 1));
+		match sum.checked_sub(leaves).filter(|paid| *paid >= self.dust) {
 			Some(paid) => Ok((paid, leaves)),
 			None => Err(self.short(sum, 0)),
 		}
@@ -2518,7 +2550,7 @@ impl Wallet {
 			.collect();
 		by_sum.sort_by_key(|(key, sum, _)| (std::cmp::Reverse(*sum), *key));
 		// What it leaves, of so many inputs, with change or without.
-		let weights = Weights::DEFAULT;
+		let weights = self.weights;
 		let leaves = |inputs: usize, change: bool| {
 			fee.of(weights.of(inputs, outputs + usize::from(change)) + operations)
 		};
@@ -2536,7 +2568,7 @@ impl Wallet {
 			return Err(self.short(all, made));
 		}
 		let with = needs(inputs, true).ok_or(Unable::Amount)?;
-		if sum >= with && sum - with >= DUST {
+		if sum >= with && sum - with >= self.dust {
 			let fee = leaves(inputs, true);
 			return Ok(Chosen {
 				keys,
@@ -2578,7 +2610,7 @@ impl Wallet {
 			.ok_or(Unable::Amount)?;
 		let weighs: u64 = operations
 			.iter()
-			.map(|operation| Weights::DEFAULT.of_operation(operation))
+			.map(|operation| self.weights.of_operation(operation))
 			.sum();
 		let chosen = self.choose(made, outputs.len(), weighs, fee)?;
 		// What it makes besides: the rest, to a key given to nothing
@@ -2793,7 +2825,9 @@ impl Wallet {
 			.and_then(|at| self.rows.get(at as usize))
 			.ok_or(Unable::Unpending)?;
 		match row.stage {
-			Stage::Confirmed(_) | Stage::Otherwise(_) => return Err(Unable::Landed),
+			Stage::Confirmed(_) | Stage::Otherwise(_) | Stage::By(_) => {
+				return Err(Unable::Landed);
+			}
 			Stage::Sent => {}
 			_ => return Err(Unable::Unpending),
 		}
@@ -2832,7 +2866,7 @@ impl Wallet {
 		let (id, sending) = self.sending_of(number)?;
 		let sending = sending.clone();
 		let sent = sending.transaction.clone();
-		let weight = Weights::DEFAULT.weigh(&sent);
+		let weight = self.weights.weigh(&sent);
 		let least = Self::replacing(sending.fee, weight);
 		let fee = Self::fee_replacing(fee, least, weight)?;
 		// The change: what it pays back to a key of the wallet's.
@@ -2847,7 +2881,7 @@ impl Wallet {
 		let mut outputs = sent.outputs.clone();
 		let have = outputs[at].amount;
 		let (fee, back) = match have.checked_sub(more) {
-			Some(left) if left >= DUST => {
+			Some(left) if left >= self.dust => {
 				outputs[at].amount = left;
 				(fee, left)
 			}
@@ -2919,7 +2953,7 @@ impl Wallet {
 			.and_then(|at| self.rows.get(at as usize))
 			.ok_or(Unable::Unpending)?;
 		match (row.kind, row.stage) {
-			(_, Stage::Confirmed(_)) => Err(Unable::Landed),
+			(_, Stage::Confirmed(_) | Stage::By(_)) => Err(Unable::Landed),
 			(Kind::Received, Stage::Begun) => {
 				let key = row.key.ok_or(Unable::Unpending)?;
 				let was = (self.answered.clone(), self.rows.clone());
@@ -2943,14 +2977,14 @@ impl Wallet {
 				let (id, sending) = self.sending_of(number)?;
 				let sending = sending.clone();
 				let spends = self.spends_of(&id)?;
-				let weight = Weights::DEFAULT.of(spends.len(), 1);
+				let weight = self.weights.of(spends.len(), 1);
 				let least = Self::replacing(sending.fee, weight);
 				let fee = Self::fee_replacing(fee, least, weight)?;
 				let total: u64 = spends
 					.iter()
 					.map(|(position, _)| self.outputs[position].amount)
 					.sum();
-				let back = total.checked_sub(fee).filter(|back| *back >= DUST);
+				let back = total.checked_sub(fee).filter(|back| *back >= self.dust);
 				let back = back.ok_or(Unable::Short(total))?;
 				let current = self.give();
 				let output = Output {
@@ -3423,8 +3457,8 @@ impl Wallet {
 			return Err(Unable::Worn);
 		}
 		let total: u64 = of_key.iter().map(|(_, other)| other.amount).sum();
-		let fee = fee.of(Weights::DEFAULT.of(of_key.len(), 1));
-		let back = total.checked_sub(fee).filter(|back| *back >= DUST);
+		let fee = fee.of(self.weights.of(of_key.len(), 1));
+		let back = total.checked_sub(fee).filter(|back| *back >= self.dust);
 		let back = back.ok_or(Unable::Short(total))?;
 		let current = self.give();
 		let output = Output {
@@ -3816,6 +3850,8 @@ impl Wallet {
 			settled: Vec::new(),
 			kept: None,
 			min_confirmations: 1,
+			weights: Weights::DEFAULT,
+			dust: DUST,
 		}
 	}
 
@@ -5097,6 +5133,27 @@ mod test {
 				.any(|settled| matches!(settled, Settled::Sent(_, _, 3)))
 		);
 		assert!(paid.take_settled().contains(&Settled::Received(COIN, 3)));
+		// One all that it made of which is spent since, which block had it
+		// is not known: it is in one no later than the last.
+		let (amount, fee) = payer.all(Fee::Total(10)).unwrap();
+		let slate = payer.begin(amount, Fee::Total(fee), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
+		let everything = payer.finish(&answer, None).unwrap();
+		assert_eq!(everything.outputs.len(), 1);
+		grow(&mut chain, &[8; 32], 0, vec![everything]);
+		paid.follow(&chain);
+		let spent = paid.pay(&[9; 32], amount - 1000, Fee::Total(1000)).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![spent]);
+		payer.take_settled();
+		payer.scan(&chain);
+		let last = payer.rows().last().unwrap().stage;
+		assert_eq!(last, Stage::By(chain.height()));
+		let settled = payer.take_settled();
+		assert!(
+			settled
+				.iter()
+				.any(|settled| matches!(settled, Settled::SentBy(..)))
+		);
 	}
 
 	#[test]
