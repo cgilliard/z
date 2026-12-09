@@ -668,6 +668,20 @@ pub struct Outcome {
 	/// What came whole by the part that the message was, if anything
 	/// did: whether or not it held.
 	pub whole: Option<Whole>,
+	/// The peers that sent what no honest peer sends: a wrong answer to
+	/// what they were asked for, or a header or block that is none
+	/// ([`crate::peers::Peers::strike`]).
+	pub strikes: Vec<SocketAddr>,
+}
+
+/// Whether a header refused for `invalid` is no header that an honest
+/// peer sends: not one that goes on from none that is known, or is from
+/// later than now, which may be so of an honest one.
+fn condemns_header(invalid: &Invalid) -> bool {
+	matches!(
+		invalid,
+		Invalid::Height | Invalid::Early | Invalid::Target | Invalid::Work
+	)
 }
 
 /// A thing that is asked for by its hash, of no block: a consensus
@@ -1116,6 +1130,9 @@ impl Fetch {
 pub struct Sync {
 	seeks: HashMap<SocketAddr, Seek>,
 	fetches: HashMap<Digest, Fetch>,
+	/// The blocks whose proofs are being checked, each with the peer it
+	/// came of: who sent a block whose proof does not hold.
+	proving: HashMap<Digest, SocketAddr>,
 	/// What is known of the way to each peer that parts were asked
 	/// of: and the tag of the last thing that was asked for.
 	links: HashMap<SocketAddr, Link>,
@@ -1878,7 +1895,8 @@ impl Sync {
 		let link = self.links.entry(from).or_default();
 		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
 		match came {
-			Came::Nothing | Came::More => return,
+			Came::Nothing => return outcome.strikes.push(from),
+			Came::More => return,
 			Came::Round => return self.ask_state(peers, &id, now, outcome),
 			Came::All => {}
 		}
@@ -1901,6 +1919,7 @@ impl Sync {
 				chain.states(&quick.target, *next, &outputs, &names)
 			};
 			let Some((next, roots, parts)) = roots.filter(stated) else {
+				outcome.strikes.push(from);
 				return self.quick_failed(now);
 			};
 			// What was kept of any that came before is let go: and
@@ -1967,7 +1986,10 @@ impl Sync {
 				self.emitted += 1;
 			}
 			Some(_) => {}
-			None => self.piece_failed(now),
+			None => {
+				outcome.strikes.push(from);
+				self.piece_failed(now);
+			}
 		}
 	}
 
@@ -2142,6 +2164,9 @@ impl Sync {
 				// higher than this node's chain: the headers between
 				// are asked for.
 				let taken = self.take(chain, &header, from, now, &mut outcome);
+				if taken.as_ref().is_err_and(condemns_header) {
+					outcome.strikes.push(from);
+				}
 				let ahead = header.height > chain.height();
 				if taken == Err(Invalid::Orphan) && ahead && !self.seeks.contains_key(&from) {
 					let seek = Seek {
@@ -2366,7 +2391,13 @@ impl Sync {
 					self.ask_headers(peers, from, now, outcome);
 					return true;
 				}
-				Err(_) => {
+				// One that does not go on from the one before it, of what
+				// was asked: no header that an honest peer sends, as one
+				// that is no header is not.
+				Err(invalid) => {
+					if condemns_header(&invalid) || (invalid == Invalid::Orphan && at > 0) {
+						outcome.strikes.push(from);
+					}
 					self.seeks.remove(&from);
 					return true;
 				}
@@ -2422,7 +2453,11 @@ impl Sync {
 		let link = self.links.entry(from).or_default();
 		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
 		match came {
-			Came::Nothing | Came::More => return,
+			// (A part that is of none of what was asked: longer than any
+			// block, of another length or hash than the rest, or past
+			// the last.)
+			Came::Nothing => return outcome.strikes.push(from),
+			Came::More => return,
 			Came::Round => return self.ask_parts(peers, &id, now, outcome),
 			Came::All => {}
 		}
@@ -2443,11 +2478,18 @@ impl Sync {
 		// chain forgot, it tells of: and what was no block at all, or
 		// not the bytes that it was said to be, has failed.
 		let none = matches!(taken, None | Some(Err(Invalid::Malformed)));
+		// Not the bytes of that hash, or no block, or a longer one than
+		// any may be: what no honest peer sends.
+		if none || matches!(taken, Some(Err(Invalid::Large))) {
+			outcome.strikes.push(from);
+		}
 		match chain.has(&id) {
 			// Its proof is to be checked first, by whoever has the
 			// chain: it is kept when that is done, if it holds
 			// ([`Sync::verified`]).
-			true if chain.awaits(&id) => {}
+			true if chain.awaits(&id) => {
+				self.proving.insert(id, from);
+			}
 			true => {
 				outcome.keep.push(Keep::Body(id, bytes));
 				self.source.remove(&id);
@@ -2468,12 +2510,18 @@ impl Sync {
 		chain: &mut Chain,
 		peers: &[(SocketAddr, Cookie)],
 		(id, proof): (&Digest, &[u8]),
-		held: bool,
+		held: Option<bool>,
 		now: u64,
 	) -> Outcome {
 		let mut outcome = Outcome::default();
 		let was = chain.best();
-		let _ = chain.verified(id, proof, held);
+		// A proof that was checked and does not hold: what no honest peer
+		// sends. (None, where no proof could be checked here.)
+		let by = self.proving.remove(id);
+		if held == Some(false) {
+			outcome.strikes.extend(by);
+		}
+		let _ = chain.verified(id, proof, held.unwrap_or(false));
 		outcome.moved = chain.best() != was;
 		if chain.has(id) && !chain.awaits(id) {
 			if let Some(bytes) = chain.block(id) {
@@ -2516,8 +2564,10 @@ impl Sync {
 		match came {
 			// One that is more than a transaction may be is asked
 			// for no longer.
+			// (A peer may take longer ones than this node: no strike.)
 			Came::Nothing if unknown => drop(self.loose.remove(&id)),
-			Came::Nothing | Came::More => {}
+			Came::Nothing => outcome.strikes.push(from),
+			Came::More => {}
 			Came::Round => self.ask_loose(peers, &id, now, outcome),
 			Came::All => {
 				let fetch = self.loose.remove(&id).expect("a fetch that was found");
@@ -2530,6 +2580,9 @@ impl Sync {
 				let all = held.then(|| body::decode(&bytes)).flatten();
 				let one = all.and_then(|mut all| (all.len() == 1).then(|| all.remove(0)));
 				let one = one.filter(|transaction| transaction.id() == id);
+				if one.is_none() {
+					outcome.strikes.push(from);
+				}
 				// Whether it would hold in the next block is long to
 				// see, its signatures being checked for that: it is
 				// for whoever has the chain to see with the chain let
@@ -2578,7 +2631,8 @@ impl Sync {
 				self.objects.remove(&hash);
 				self.kinds.remove(&hash);
 			}
-			Came::Nothing | Came::More => {}
+			Came::Nothing => outcome.strikes.push(from),
+			Came::More => {}
 			Came::Round => self.ask_object(peers, &hash, now, outcome),
 			Came::All => {
 				let fetch = self.objects.remove(&hash).expect("a fetch that was found");
@@ -2586,8 +2640,9 @@ impl Sync {
 				let parts = fetch.parts.len();
 				let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
 				outcome.whole = Some(whole_of(object.name(), &bytes, parts));
-				if object.hash(&bytes) == hash {
-					outcome.objects.push((object, hash, bytes, from));
+				match object.hash(&bytes) == hash {
+					true => outcome.objects.push((object, hash, bytes, from)),
+					false => outcome.strikes.push(from),
 				}
 			}
 		}
@@ -3224,7 +3279,7 @@ mod test {
 					let block = (&id, &proof[..]);
 					let outcome =
 						node.sync
-							.verified(&mut node.chain, &peers, block, held, self.now);
+							.verified(&mut node.chain, &peers, block, Some(held), self.now);
 					self.act(to, outcome);
 				}
 				delivered += 1;
@@ -3619,6 +3674,64 @@ mod test {
 			echo: [0; 16],
 		};
 		assert!(answered(&mut net, 0, 1, ping).is_empty());
+	}
+
+	/// What `message`, from the node `from`, comes to at the node `at`:
+	/// the peers struck for it.
+	fn struck(net: &mut Net, at: usize, from: usize, message: Message) -> Vec<SocketAddr> {
+		let peers = net.peers(at);
+		let node = &mut net.nodes[at];
+		let outcome = node.sync.handle(
+			&mut node.chain,
+			&mut node.pool,
+			&peers,
+			addr(from),
+			message,
+			NOW,
+		);
+		outcome.strikes
+	}
+
+	#[test]
+	fn sync_strikes() {
+		// A header that is no header, told of, is struck against whoever
+		// told of it: one that goes on from none known, or is of later
+		// than now, is not, as an honest peer may tell of such. And a part
+		// of what was asked for that is of another length than the first
+		// part said is struck too.
+		let mut net = Net::new(3);
+		let id = net.grow(0, vec![reward(1)]);
+		let header = *net.nodes[0].chain.header(&id).unwrap();
+		let tip = |header: Header| Message::Tip {
+			echo: [0; 16],
+			header,
+		};
+		let wrong = Header {
+			height: header.height + 5,
+			..header
+		};
+		assert_eq!(struck(&mut net, 1, 0, tip(wrong)), [addr(0)]);
+		let orphan = Header {
+			before: [9; 32],
+			..header
+		};
+		assert!(struck(&mut net, 1, 0, tip(orphan)).is_empty());
+		// The block asked for, and a part of another length.
+		assert!(struck(&mut net, 1, 0, tip(header)).is_empty());
+		let asked = answered(&mut net, 2, 0, tip(header));
+		let Some(Message::GetParts { tag, .. }) = asked.first() else {
+			panic!("{:?}", asked);
+		};
+		let part = |length: u32| Message::Part {
+			echo: [0; 16],
+			tag: *tag,
+			check: [1; 8],
+			length,
+			index: 0,
+			bytes: vec![0; 5],
+		};
+		assert!(struck(&mut net, 2, 0, part(5000)).is_empty());
+		assert_eq!(struck(&mut net, 2, 0, part(6000)), [addr(0)]);
 	}
 
 	#[test]

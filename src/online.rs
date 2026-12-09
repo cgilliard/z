@@ -150,7 +150,7 @@ enum Stage {
 /// certificate of a name under a name, which is not.
 #[derive(Clone, Debug)]
 enum What {
-	Slate(Slate),
+	Slate(Box<Slate>),
 	Cert(Vec<u8>),
 }
 
@@ -495,7 +495,7 @@ impl Online {
 		nodes: Vec<SocketAddr>,
 		now: u64,
 	) -> Result<(), String> {
-		self.send((to, named), What::Slate(slate), nodes, now)
+		self.send((to, named), What::Slate(Box::new(slate)), nodes, now)
 	}
 
 	/// Begins to give the certificate `cert` to the wallet `to` that it
@@ -547,7 +547,7 @@ impl Online {
 	fn failed(paying: Paying, why: &str) -> Event {
 		let whom = Self::whom(&paying);
 		match paying.what {
-			What::Slate(slate) => Event::Failed(slate, whom, String::from(why)),
+			What::Slate(slate) => Event::Failed(*slate, whom, String::from(why)),
 			What::Cert(_) => Event::NotGiven(whom, String::from(why)),
 		}
 	}
@@ -672,7 +672,7 @@ impl Online {
 			let What::Slate(slate) = paying.what.clone() else {
 				return (Vec::new(), Vec::new());
 			};
-			let passed = Event::Passed(slate, Self::whom(paying));
+			let passed = Event::Passed(*slate, Self::whom(paying));
 			return (Vec::new(), vec![passed]);
 		}
 		self.next(i, now, notice.name())
@@ -841,12 +841,20 @@ mod test {
 	}
 
 	fn slate(amount: u64) -> Slate {
+		Slate::begun([amount as u8; 16], (amount, 1), [2; 32], b"", b"")
+	}
+
+	/// A slate answered: with a receipt of nothing, which is not looked
+	/// at here.
+	fn with_answer(slate: Slate, to: Digest) -> Slate {
+		let receipt = crate::proofs::Receipt {
+			key: vec![0; mldsa::PK_LEN],
+			signature: vec![0; mldsa::SIG_LEN],
+		};
 		Slate {
-			id: [amount as u8; 16],
-			amount,
-			fee: 1,
-			to: None,
-			memo: [0; crate::payment::MEMO],
+			to: Some(to),
+			receipt: Some(receipt),
+			..slate
 		}
 	}
 
@@ -1065,17 +1073,14 @@ mod test {
 		assert_eq!(asked.slate, slate(50));
 		assert!(events.contains(&(0, Event::Passed(slate(50), bob_id))));
 		// Bob answers: Alice has the answer, of Bob.
-		let answered = Slate {
-			to: Some([7; 32]),
-			..slate(50)
-		};
+		let answered = with_answer(slate(50), [7; 32]);
 		let out = wallets[1]
 			.0
 			.answer(&asked, &answered, now, &mut chance())
 			.unwrap();
 		let events = carry(&mut relay, relay_at, &mut wallets, vec![(bob_at, out)], now);
 		assert!(
-			events.contains(&(0, Event::Answered(answered, bob_id))),
+			events.contains(&(0, Event::Answered(answered.clone(), bob_id))),
 			"{:?}",
 			events
 		);
@@ -1151,10 +1156,7 @@ mod test {
 		});
 		let asked = asked.expect("Bob is asked, by the name");
 		assert!(events.contains(&(0, Event::Passed(slate(50), bob_id))));
-		let answered = Slate {
-			to: Some([7; 32]),
-			..slate(50)
-		};
+		let answered = with_answer(slate(50), [7; 32]);
 		let out = wallets[1]
 			.0
 			.answer(&asked, &answered, now, &mut chance())
@@ -1168,7 +1170,7 @@ mod test {
 			now,
 		);
 		assert!(
-			events.contains(&(0, Event::Answered(answered, bob_id))),
+			events.contains(&(0, Event::Answered(answered.clone(), bob_id))),
 			"{:?}",
 			events
 		);
@@ -1286,10 +1288,7 @@ mod test {
 		let [Event::Asked(asked)] = &events[..] else {
 			panic!("{:?}", events)
 		};
-		let answered = Slate {
-			to: Some([7; 32]),
-			..slate(5)
-		};
+		let answered = with_answer(slate(5), [7; 32]);
 		let Some(Out::Offer(_, _, forged, _)) = carol.answer(asked, &answered, now, &mut chance())
 		else {
 			panic!()
@@ -1300,10 +1299,7 @@ mod test {
 			(Vec::new(), Vec::new())
 		);
 		// Bob's answer to another slate than was sent: not taken.
-		let other = Slate {
-			to: Some([7; 32]),
-			..slate(6)
-		};
+		let other = with_answer(slate(6), [7; 32]);
 		let Some(Out::Offer(_, _, wrong, _)) = bob.answer(asked, &other, now, &mut chance()) else {
 			panic!()
 		};

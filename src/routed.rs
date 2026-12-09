@@ -1255,18 +1255,12 @@ mod test {
 		net.tick(paid, &[point], T + 1000);
 		net.tick(paid, &[point], T + 2000);
 		let to = net.nodes[&paid].online.id();
-		let slate = Slate {
-			id: [7; 16],
-			amount: 5,
-			fee: 1,
-			to: None,
-			memo: [0; crate::payment::MEMO],
-		};
+		let slate = Slate::begun([7; 16], (5, 1), [2; 32], b"", b"");
 		net.nodes
 			.get_mut(&payer)
 			.unwrap()
 			.online
-			.pay((to, false), slate, vec![point.1], T + 3000)
+			.pay((to, false), slate.clone(), vec![point.1], T + 3000)
 			.unwrap();
 		// (The way that it sends by is opened at the next look, and what
 		// waits is said along it once it is open.)
@@ -1285,9 +1279,14 @@ mod test {
 			.iter()
 			.any(|(at_, event)| *at_ == payer && matches!(event, Event::Passed(..)));
 		assert!(passed, "{:?}", net.events);
+		let receipt = crate::proofs::Receipt {
+			key: vec![0; crate::mldsa::PK_LEN],
+			signature: vec![0; crate::mldsa::SIG_LEN],
+		};
 		let answer = Slate {
 			to: Some([9; 32]),
-			..slate
+			receipt: Some(receipt),
+			..slate.clone()
 		};
 		let node = net.nodes.get_mut(&paid).unwrap();
 		let out = node
@@ -1313,7 +1312,7 @@ mod test {
 		assert!(direct.is_empty());
 		net.run(paid, moved, T + 4000);
 		let answered = net.events.iter().find_map(|(at_, event)| match event {
-			Event::Answered(slate, id) if *at_ == payer => Some((*slate, *id)),
+			Event::Answered(slate, id) if *at_ == payer => Some((slate.clone(), *id)),
 			_ => None,
 		});
 		assert_eq!(answered, Some((answer, to)));
@@ -1357,18 +1356,12 @@ mod test {
 		let session = relay.session(&named).expect("held for the name");
 		assert!(matches!(session.at, crate::relay::Where::Way(..)));
 		assert!(relay.session(&to).is_some());
-		let slate = Slate {
-			id: [8; 16],
-			amount: 5,
-			fee: 1,
-			to: None,
-			memo: [0; crate::payment::MEMO],
-		};
+		let slate = Slate::begun([8; 16], (5, 1), [2; 32], b"", b"");
 		net.nodes
 			.get_mut(&payer)
 			.unwrap()
 			.online
-			.pay((named, true), slate, vec![point.1], T + 3000)
+			.pay((named, true), slate.clone(), vec![point.1], T + 3000)
 			.unwrap();
 		net.tick(payer, &[], T + 3000);
 		net.tick(payer, &[], T + 3100);
@@ -1379,7 +1372,7 @@ mod test {
 		let asked = asked.expect("the slate came to the wallet of the name");
 		assert_eq!(asked.slate, slate);
 		let passed = (net.events.iter())
-			.any(|(at_, event)| *at_ == payer && *event == Event::Passed(slate, to));
+			.any(|(at_, event)| *at_ == payer && *event == Event::Passed(slate.clone(), to));
 		assert!(passed, "{:?}", net.events);
 	}
 

@@ -26,6 +26,7 @@ use crate::relay::{Act, Notice, Relay, Values};
 use crate::request::{self, Proved, Request, Requests};
 use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 use crate::sealed;
+use crate::serve::Serve;
 use crate::slate::Slate;
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
@@ -59,6 +60,12 @@ const SPACER: &str = "----------------------------------------------------------
 
 /// The name of the file of the store, in the directory of the data.
 const STORE_FILE: &str = "store";
+/// The file in the directory of the data that the pool is kept in
+/// between one run of the node and the next ([`Pool::kept`]), and how
+/// often it is written, in milliseconds, when the pool is other than it
+/// was.
+const POOL_FILE: &str = "pool";
+const POOL_EVERY: u64 = 30_000;
 
 /// How many nonces the miner tries before it looks whether the chain
 /// has another last block, and how long it searches for one block
@@ -238,6 +245,10 @@ pub(crate) struct Chained {
 	/// given ([`crate::subname`]), by its point.
 	pub(crate) max_names: usize,
 	pub(crate) naming: HashMap<Digest, u64>,
+	/// Where the pool is kept between runs, if it is ([`POOL_FILE`]); and
+	/// when it was last written, and what it was then ([`Pool::mark`]).
+	pub(crate) pool_file: Option<PathBuf>,
+	pub(crate) pool_kept: (u64, (usize, usize, u64)),
 }
 
 /// A transaction of the wallet's, given along a way to a relay to be
@@ -601,6 +612,31 @@ pub(crate) fn give_cert(
 			why
 		)
 	})
+}
+
+/// Whether a transaction that does not hold for `refused` is none of
+/// anyone's: unsigned, not whole, or paying out other than it takes in.
+/// (Not one that holds no longer, or not yet, as an honest one may.)
+fn condemns_transaction(refused: &crate::logic::Refused) -> bool {
+	use crate::logic::Refused as Why;
+	matches!(
+		refused,
+		Why::Unsigned
+			| Why::Signers
+			| Why::Closed
+			| Why::Amounts
+			| Why::NoAmount
+			| Why::NotWhole
+			| Why::Covered
+			| Why::NoneLeft
+			| Why::InputsLeft
+			| Why::OutputsLeft
+			| Why::Policies
+			| Why::NoLeaf
+			| Why::Stated
+			| Why::Begun
+			| Why::NotDone
+	)
 }
 
 /// What a payment by slate is known by, as it is told of: the first
@@ -1822,6 +1858,8 @@ impl Server {
 				unconfirmed: self.config.max_unconfirmed_peers,
 				per_host: self.config.max_peers_per_host,
 				per_network: self.config.max_peers_per_network,
+				ban_strikes: self.config.ban_strikes,
+				ban_for: self.config.ban_seconds.saturating_mul(1000),
 			});
 		peers.know(&known);
 		peers.anchor(&anchors);
@@ -1997,6 +2035,7 @@ impl Server {
 		// else is done.
 		let wallet = match wallet {
 			Some(mut wallet) => {
+				wallet.min_confirmations(self.config.min_confirmations);
 				let kept = match wallet.follow(&chain) {
 					true => wallet.save(),
 					false => Ok(()),
@@ -2083,10 +2122,30 @@ impl Server {
 			publishing: HashMap::new(),
 			max_names: self.config.max_names,
 			naming: HashMap::new(),
+			pool_file: Some(self.data_path.join(POOL_FILE)),
+			pool_kept: (time::now(), (0, 0, 0)),
 		}));
+		// The pool as it was kept when the node last ran: each that holds
+		// still, taken again as it came.
+		if let Ok(bytes) = fs::read(self.data_path.join(POOL_FILE)) {
+			let mut guard = chained(&chain);
+			let Chained { chain, pool, .. } = &mut *guard;
+			let (state, height) = ((chain.outputs(), chain.names()), chain.height() + 1);
+			let taken = pool.load(&bytes, state, height, time::now() / 1000);
+			guard.pool_kept.1 = guard.pool.mark();
+			drop(guard);
+			if taken > 0 {
+				let told = match taken {
+					1 => String::from("The pool has 1 transaction kept from the last run"),
+					_ => format!("The pool has {} transactions kept from the last run", taken),
+				};
+				if let Ok(mut log) = main.share() {
+					log.log(&told);
+				}
+			}
+		}
 		// What the wallet sent that no block has yet is in the pool
-		// again, as it was signed: the pool is not kept from one run to
-		// the next.
+		// again, as it was signed, if it was not kept there.
 		if let Some(wallet) = &wallet {
 			let unconfirmed = purse(wallet).unconfirmed();
 			let mut guard = chained(&chain);
@@ -2169,6 +2228,16 @@ impl Server {
 			Ok(())
 		})?;
 		let served = Arc::new(Served::default());
+		// The parts that peers ask for wait their turn, and go out at a
+		// pace, from a thread of their own.
+		let serving = Arc::new(Serving {
+			serve: Mutex::new(Serve::new(
+				self.config.serve_chunks_per_second,
+				self.config.serve_queue,
+				self.config.serve_queue_per_peer,
+			)),
+			ready: Condvar::new(),
+		});
 		let link = |name: String, thread: usize| -> Result<Listener, Error> {
 			Ok(Listener {
 				name,
@@ -2186,6 +2255,7 @@ impl Server {
 				wallet: wallet.clone(),
 				served: Arc::clone(&served),
 				aloud: Arc::clone(&self.aloud),
+				serving: Some(Arc::clone(&serving)),
 			})
 		};
 		for thread in 0..self.config.threads {
@@ -2206,6 +2276,11 @@ impl Server {
 		// nobody has the key of, which is the node's own id.
 		// What the prompt gives a transaction to the node by: which
 		// is how one that the wallet made comes to the node.
+		let pacer = link(String::from("serve"), self.config.threads + 3)?;
+		start("serve", &stopped, log()?, move || {
+			pacer.serve_parts();
+			Ok(())
+		})?;
 		let taker = Mutex::new(link(String::from("prompt"), self.config.threads + 2)?);
 		let submit: Submit = Arc::new(move |transaction| {
 			let mut taker = taker.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2284,6 +2359,7 @@ impl Server {
 			("relay", c.relay.to_string()),
 			("max_sessions", display::commas(c.max_sessions as u64)),
 			("max_names", display::commas(c.max_names as u64)),
+			("min_confirmations", c.min_confirmations.to_string()),
 			// Those that the store has from the last time the node ran.
 			("known_peers", display::commas(known as u64)),
 			("peer_max_age", max_age(c.peer_max_age)),
@@ -2308,6 +2384,17 @@ impl Server {
 			(
 				"max_peers_per_network",
 				display::commas(c.max_peers_per_network as u64),
+			),
+			("ban_strikes", c.ban_strikes.to_string()),
+			("ban_seconds", display::commas(c.ban_seconds)),
+			(
+				"serve_chunks_per_second",
+				display::commas(c.serve_chunks_per_second as u64),
+			),
+			("serve_queue", display::commas(c.serve_queue as u64)),
+			(
+				"serve_queue_per_peer",
+				display::commas(c.serve_queue_per_peer as u64),
 			),
 			("data_path", quoted(&self.data_path)),
 			("no_mine", c.no_mine.to_string()),
@@ -2553,6 +2640,16 @@ struct Listener {
 	/// Whether someone is at the prompt, to be told of what comes of
 	/// the wallet.
 	aloud: Arc<AtomicBool>,
+	/// Where the parts that peers ask for wait their turn to be sent
+	/// ([`crate::serve`]): none, where each is sent as it is made.
+	serving: Option<Arc<Serving>>,
+}
+
+/// The parts that wait to be sent ([`Serve`]), and what wakes the thread
+/// that sends them when more come.
+pub(crate) struct Serving {
+	serve: Mutex<Serve>,
+	ready: Condvar,
 }
 
 impl Listener {
@@ -2764,7 +2861,13 @@ impl Listener {
 					break;
 				};
 				let state = (tip.outputs(), tip.names());
-				let held = pool::holds(&transaction, state, tip.height() + 1).is_ok();
+				let holds = pool::holds(&transaction, state, tip.height() + 1);
+				// One that is no transaction of anyone's: signed by none
+				// of its keys, or paying out more than it takes in.
+				if holds.as_ref().is_err_and(condemns_transaction) {
+					self.strike(&peer, now);
+				}
+				let held = holds.is_ok();
 				let outcome = {
 					let mut guard = chained(&shared);
 					let Chained {
@@ -2920,7 +3023,6 @@ impl Listener {
 				if let Some(ahead) = ahead {
 					chain.ahead(ahead);
 				}
-				let held = held.unwrap_or(false);
 				let mut outcome = sync.verified(chain, reachable, (&id, &proof), held, now);
 				let begun = self.keep(&mut outcome);
 				(outcome, begun)
@@ -3118,6 +3220,7 @@ impl Listener {
 				self.log_debug(|| format!("Leaves of block {} from {}: not asked for", block, from))
 			}
 			Err(Refused::Wrong) => {
+				self.strike(&from, time::now());
 				let told = format!(
 					"Leaves of block {} from {} are not its header's",
 					block, from
@@ -3362,7 +3465,16 @@ impl Listener {
 			};
 			match event {
 				Event::Asked(asked) => {
-					let answered = purse(&wallet).answer(&asked.slate);
+					// The wallet first, and then the chain: whose names say
+					// whether one that it is paid as is its own.
+					let answered = {
+						let mut wallet = purse(&wallet);
+						let guard = chained(shared);
+						let value = |name: &Name| {
+							guard.chain.names().record(name).map(|record| record.value)
+						};
+						wallet.answer(&asked.slate, &value, now / 1000)
+					};
 					let (payment, paid) =
 						(payment(&asked.slate), console::coins(asked.slate.amount));
 					let answer = match answered {
@@ -3427,7 +3539,7 @@ impl Listener {
 					let (payment, paid) = (payment(&answer), console::coins(answer.amount));
 					// (Of a name under a name: whom it was found to be.)
 					purse(&wallet).answered_by(&answer.id, to);
-					let finished = purse(&wallet).finish(&answer);
+					let finished = purse(&wallet).finish(&answer, Some(to));
 					let transaction = match finished {
 						Ok(transaction) => transaction,
 						Err(why) => {
@@ -3586,6 +3698,35 @@ impl Listener {
 		}
 	}
 
+	/// Writes the pool to its file ([`POOL_FILE`]), every so often
+	/// ([`POOL_EVERY`]), if it is other than it was when it was last
+	/// written: to a file beside it, which then takes its place, so that
+	/// a node that stops as it is written has the one before. (Not as the
+	/// node stops: a node that stops has no say in when.)
+	fn keep_pool(&mut self, shared: &Shared, now: u64) {
+		let (path, bytes) = {
+			let mut guard = chained(shared);
+			let Some(path) = guard.pool_file.clone() else {
+				return;
+			};
+			let (at, was) = guard.pool_kept;
+			let mark = guard.pool.mark();
+			if now.saturating_sub(at) < POOL_EVERY || mark == was {
+				return;
+			}
+			guard.pool_kept = (now, mark);
+			(path, guard.pool.kept())
+		};
+		let beside = path.with_extension("new");
+		let written = fs::write(&beside, &bytes).and_then(|()| fs::rename(&beside, &path));
+		if let Err(err) = written {
+			// (Written again at the next look.)
+			chained(shared).pool_kept.1 = (0, 0, 0);
+			let told = format!("Cannot keep the pool in '{}': {}", path.display(), err);
+			self.main_log.log(&told);
+		}
+	}
+
 	/// Of the names under names that the wallet gave and holds, at `now`:
 	/// those it holds whose certificates ran out are let go; and each that
 	/// it gave is signed again when it is due ([`subname::RENEWED`]), and
@@ -3735,6 +3876,20 @@ impl Listener {
 		(moved, told)
 	}
 
+	/// The peer at `from` sent what no honest peer sends, at `now`: a
+	/// strike, which bans its host at so many ([`Peers::strike`]). Told
+	/// of in the main log, if it is banned.
+	fn strike(&mut self, from: &SocketAddr, now: u64) {
+		self.log_debug(|| format!("Strike against {}", from));
+		if let Some(host) = self.peers.strike(from, now) {
+			let told = format!(
+				"Banned {}: it sent what no honest peer sends, too often",
+				host
+			);
+			self.main_log.log(&told);
+		}
+	}
+
 	fn follow(
 		&mut self,
 		mut request: Option<&mut Request>,
@@ -3742,6 +3897,9 @@ impl Listener {
 		reachable: &[(SocketAddr, Cookie)],
 		now: u64,
 	) {
+		for peer in &outcome.strikes {
+			self.strike(peer, now);
+		}
 		for (to, message) in &outcome.send {
 			let sent = self.send(*to, message);
 			if let (Some(bytes), Some(request)) = (sent, request.as_deref_mut()) {
@@ -3762,7 +3920,7 @@ impl Listener {
 		// The chain is held for as long as it takes to copy out what
 		// is wanted of it: the block is read, and the pool gone
 		// through, with it let go.
-		let (send, tip, last, pooled, before) = {
+		let (send, tip, last, (pooled, shelved), before) = {
 			let mut guard = chained(&shared);
 			let Chained {
 				chain, sync, pool, ..
@@ -3774,7 +3932,7 @@ impl Listener {
 				send,
 				chain.tip(),
 				last,
-				pool.all(),
+				(pool.all(), pool.shelved()),
 				before.unwrap_or_default(),
 			)
 		};
@@ -3792,15 +3950,33 @@ impl Listener {
 		});
 		let body = last.and_then(|bytes| body::unpack(&bytes));
 		let body = body.map(|(body, _)| body).unwrap_or_default();
-		if !pooled.is_empty() {
+		// (And what is on the shelf looked at, which a block taken back
+		// may have given back.)
+		if !pooled.is_empty() || shelved > 0 {
 			let settled = Settled::of(pooled, (tip.outputs(), tip.names()), height + 1);
 			let mut guard = chained(&shared);
-			let Chained { chain, pool, .. } = &mut *guard;
+			let Chained {
+				chain, pool, sync, ..
+			} = &mut *guard;
 			if chain.best() == id {
 				// Of what was let go, what the block made is in it: what
 				// each paid, and how long it waited, is remembered.
 				let gone = pool.settled(settled, (chain.outputs(), chain.names()), height + 1);
 				pool.confirmed(&gone, &body.made, now / 1000);
+				// What came back from the shelf is told of again.
+				let returned = pool.take_returned();
+				let send = sync.have(&returned, reachable, None);
+				drop(guard);
+				for (to, message) in &send {
+					self.send(*to, message);
+				}
+				for id in returned {
+					let told = format!(
+						"Transaction {} is in the pool again: the block that had what it spends was taken back",
+						display::hex(&id[..8])
+					);
+					self.main_log.log(&told);
+				}
 			}
 		}
 		let named = names_lines(&body, tip.outputs().next(), &before);
@@ -3830,7 +4006,21 @@ impl Listener {
 		// it, reading the blocks, with the chain let go.
 		let (height, trail) = wallet.trail();
 		let seen = chained(&shared).chain.seen(height, &trail);
-		let changed = wallet.follow(&seen);
+		let mut changed = wallet.follow(&seen);
+		// A payment's proof that is not made of the chain as it is, its
+		// output being spent already: of the outputs and names as they
+		// were after the block that made it, if that is not too long ago
+		// to be had. Copied out with the chain held, and made with it let
+		// go.
+		for made in wallet.unproven() {
+			let unwound = {
+				let guard = chained(&shared);
+				guard.chain.at(made).and_then(|id| guard.chain.unwound(&id))
+			};
+			if let Some((outputs, names)) = unwound.map(chain::Unwound::view) {
+				changed |= wallet.prove(made, &outputs, &names);
+			}
+		}
 		let kept = match changed {
 			true => wallet.save(),
 			false => Ok(()),
@@ -3854,6 +4044,21 @@ impl Listener {
 					console::coins(paid),
 					console::short(&id),
 					display::commas(u64::from(height))
+				),
+				wallet::Settled::Otherwise(amount, height) => format!(
+					"Received {} to this wallet: in block {}, but not as it was answered (under \
+					 another memo), so whoever paid has no proof of it",
+					console::coins(amount),
+					display::commas(u64::from(height))
+				),
+				wallet::Settled::Unrecoverable(position, amount, height) => format!(
+					"Received {} to this wallet in block {}, at position {}, under a memo that is \
+					 not its own: a wallet made again from its seed would not find it. 'sweep {}' \
+					 pays it back to this wallet under its own",
+					console::coins(amount),
+					display::commas(u64::from(height)),
+					display::commas(position),
+					position
 				),
 			};
 			self.tell(&told);
@@ -4526,6 +4731,24 @@ impl Listener {
 	/// were sent. That it cannot be sent there is no error of this node:
 	/// it is logged, where `debug` is set, and nothing is returned.
 	fn send(&mut self, to: SocketAddr, message: &Message) -> Option<usize> {
+		// A part of what a peer asked for waits its turn: or is not sent,
+		// if too much waits ([`crate::serve`]).
+		if let (Message::Part { .. }, Some(serving)) = (message, &self.serving) {
+			let bytes = message.encode();
+			let length = bytes.len();
+			let taken = serving
+				.serve
+				.lock()
+				.unwrap_or_else(PoisonError::into_inner)
+				.offer(to, bytes);
+			if !taken {
+				self.log_debug(|| format!("{} to {} not sent: too much waits", message.name(), to));
+				return None;
+			}
+			serving.ready.notify_one();
+			self.log_debug(|| format!("{} to {}, in its turn", message.name(), to));
+			return Some(length);
+		}
 		match self.socket.send_to(&message.encode(), to) {
 			Ok(bytes) => {
 				self.log_debug(|| format!("{} to {}", message.name(), to));
@@ -4535,6 +4758,34 @@ impl Listener {
 				self.stats.send_error();
 				self.log_debug(|| format!("{} to {} not sent: {}", message.name(), to, err));
 				None
+			}
+		}
+	}
+
+	/// What the thread that sends the parts that peers asked for does, for
+	/// ever: sends each when its turn comes ([`Serve::next`]), and waits
+	/// for the next, or for more to come.
+	fn serve_parts(self) {
+		let Some(serving) = self.serving.clone() else {
+			return;
+		};
+		let started = Instant::now();
+		loop {
+			let mut serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
+			let now = started.elapsed().as_micros() as u64;
+			match serve.next(now) {
+				Some((to, bytes)) => {
+					drop(serve);
+					if self.socket.send_to(&bytes, to).is_err() {
+						self.stats.send_error();
+					}
+				}
+				None => {
+					let wait = serve.wait(now).unwrap_or(100_000).clamp(50, 100_000);
+					let _ = serving
+						.ready
+						.wait_timeout(serve, Duration::from_micros(wait));
+				}
 			}
 		}
 	}
@@ -4628,6 +4879,7 @@ impl Listener {
 		if let Some(shared) = self.chain.clone() {
 			let reachable = self.peers.reachable();
 			self.subnames(&shared, &reachable, now);
+			self.keep_pool(&shared, now);
 			let (outcome, begun, leaves) = {
 				let mut guard = chained(&shared);
 				let Chained {
@@ -4872,8 +5124,10 @@ mod test {
 		// What is to be put in the store is, without waiting.
 		config.peer_store_interval = 0;
 		// The nodes of the tests have no wallet, but those that say
-		// so: a key takes a while to make.
+		// so: a key takes a while to make. What it has is spent once it
+		// is in a block.
 		config.no_wallet = true;
+		config.min_confirmations = 1;
 		// The nodes of the tests do not mine, but those that say so,
 		// and their blocks have no proofs, but where a test gives
 		// them some.
@@ -4958,7 +5212,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 44);
+		assert_eq!(lines.len(), 50);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -4977,13 +5231,13 @@ mod test {
 		let id = display::hex(opened.peers.id());
 		assert_eq!(id.len(), 64);
 		// The first half of the id of the node is with the configuration.
-		assert!(lines[2].ends_with(&format!("] node_id:               {}", &id[..32])));
+		assert!(lines[2].ends_with(&format!("] node_id:                 {}", &id[..32])));
 		// It is not ready until its threads are at work.
 		assert!(!s.contains("Server is ready!"));
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[43], "-".repeat(100));
+		assert_eq!(lines[49], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -5010,54 +5264,57 @@ mod test {
 				flag
 			);
 		}
-		assert!(has(format!("] logs_path:             '{}'", dir.display())));
 		assert!(has(format!(
-			"] main_log:              '{}'",
+			"] logs_path:               '{}'",
+			dir.display()
+		)));
+		assert!(has(format!(
+			"] main_log:                '{}'",
 			dir.join("main.log").display()
 		)));
 		assert!(has(format!(
-			"] stat_log:              '{}'",
+			"] stat_log:                '{}'",
 			dir.join("stat.log").display()
 		)));
 		assert!(has(format!(
-			"] request_log:           '{}'",
+			"] request_log:             '{}'",
 			dir.join("request.log").display()
 		)));
 		assert!(has(format!(
-			"] data_path:             '{}'",
+			"] data_path:               '{}'",
 			data.display()
 		)));
-		assert!(has(String::from("] main_log_max_age:      1 hr")));
-		assert!(has(String::from("] main_log_max_size:     976.56 KiB")));
-		assert!(has(String::from("] request_log_max_age:   none")));
-		assert!(has(String::from("] request_log_max_size:  none")));
-		assert!(has(String::from("] request_log_queue:     8,192")));
-		assert!(has(String::from("] stat_log_max_age:      1 hr")));
-		assert!(has(String::from("] stat_log_max_size:     1 MiB")));
-		assert!(has(String::from("] no_mine:               true")));
+		assert!(has(String::from("] main_log_max_age:        1 hr")));
+		assert!(has(String::from("] main_log_max_size:       976.56 KiB")));
+		assert!(has(String::from("] request_log_max_age:     none")));
+		assert!(has(String::from("] request_log_max_size:    none")));
+		assert!(has(String::from("] request_log_queue:       8,192")));
+		assert!(has(String::from("] stat_log_max_age:        1 hr")));
+		assert!(has(String::from("] stat_log_max_size:       1 MiB")));
+		assert!(has(String::from("] no_mine:                 true")));
 		// The options for finding faults are told of only when set.
 		assert!(!s.contains("WARNING"));
 		assert!(!s.contains("] debug:"));
 		assert!(!s.contains("] verbose_request_log:"));
 		assert!(!s.contains("] no_proofs:"));
-		assert!(has(String::from("] threads:               3")));
-		assert!(has(String::from("] peers:                 none")));
-		assert!(has(String::from("] seeds:                 none")));
-		assert!(has(String::from("] no_seeds:              false")));
-		assert!(has(String::from("] known_peers:           0")));
-		assert!(has(String::from("] peer_max_age:          24 hr")));
-		assert!(has(String::from("] peer_store_interval:   1 min")));
-		assert!(has(String::from("] max_live_peers:        256")));
-		assert!(has(String::from("] max_stored_peers:      4,096")));
-		assert!(has(String::from("] max_unconfirmed_peers: 1,024")));
-		assert!(has(String::from("] max_peers_per_host:    2")));
-		assert!(has(String::from("] max_peers_per_network: 8")));
-		assert!(has(String::from("] max_outbound_peers:    16")));
-		assert!(has(String::from("] max_tx_size:           256 KiB")));
-		// After a header of 26 bytes and a name padded to 22, with a space.
+		assert!(has(String::from("] threads:                 3")));
+		assert!(has(String::from("] peers:                   none")));
+		assert!(has(String::from("] seeds:                   none")));
+		assert!(has(String::from("] no_seeds:                false")));
+		assert!(has(String::from("] known_peers:             0")));
+		assert!(has(String::from("] peer_max_age:            24 hr")));
+		assert!(has(String::from("] peer_store_interval:     1 min")));
+		assert!(has(String::from("] max_live_peers:          256")));
+		assert!(has(String::from("] max_stored_peers:        4,096")));
+		assert!(has(String::from("] max_unconfirmed_peers:   1,024")));
+		assert!(has(String::from("] max_peers_per_host:      2")));
+		assert!(has(String::from("] max_peers_per_network:   8")));
+		assert!(has(String::from("] max_outbound_peers:      16")));
+		assert!(has(String::from("] max_tx_size:             256 KiB")));
+		// After a header of 26 bytes and a name padded to 24, with a space.
 		for line in &lines[2..28] {
-			assert_eq!(line.as_bytes()[48], b' ');
-			assert_ne!(line.as_bytes()[49], b' ');
+			assert_eq!(line.as_bytes()[50], b' ');
+			assert_ne!(line.as_bytes()[51], b' ');
 		}
 
 		// The store is made, and the other logs are not yet.
@@ -5078,7 +5335,7 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		assert!(
 			s.lines()
-				.any(|l| l.ends_with("] peers:                 10.0.0.1:3737, 10.0.0.2:1"))
+				.any(|l| l.ends_with("] peers:                   10.0.0.1:3737, 10.0.0.2:1"))
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -5228,6 +5485,7 @@ mod test {
 			wallet: None,
 			served: Arc::default(),
 			aloud: Arc::default(),
+			serving: None,
 		};
 		let hello = Message::Hello {
 			id: [9; 32],
@@ -5408,6 +5666,7 @@ mod test {
 			wallet: None,
 			served: Arc::default(),
 			aloud: Arc::default(),
+			serving: None,
 		};
 		(listener, queue)
 	}
@@ -5671,10 +5930,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[32].contains("] no_mine: "), "{}", s);
+		assert!(lines[38].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
-		let table = format!("] pow_table:             '{}'", table.display());
-		assert!(lines[33].ends_with(&table), "{}", s);
+		let table = format!("] pow_table:               '{}'", table.display());
+		assert!(lines[39].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -5682,35 +5941,39 @@ mod test {
 			"{}",
 			s
 		);
-		assert!(lines[34].ends_with("] sync_point:            144"), "{}", s);
 		assert!(
-			lines[35].ends_with("] sync_behind:           1,008"),
+			lines[40].ends_with("] sync_point:              144"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[36].ends_with("] max_undo_blocks:       1,008"),
-			"{}",
-			s
-		);
-		assert!(lines[37].ends_with("] max_block_leaves:      4"), "{}", s);
-		assert!(
-			lines[38].ends_with("] max_tx_size:           256 KiB"),
+			lines[41].ends_with("] sync_behind:             1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[39].ends_with("] no_prompt:             false"),
+			lines[42].ends_with("] max_undo_blocks:         1,008"),
+			"{}",
+			s
+		);
+		assert!(lines[43].ends_with("] max_block_leaves:        4"), "{}", s);
+		assert!(
+			lines[44].ends_with("] max_tx_size:             256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[40].ends_with("] no_wallet:             true"),
+			lines[45].ends_with("] no_prompt:               false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[46].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[43..46], all);
+		assert_eq!(lines[49..52], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -5730,7 +5993,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[46], "-".repeat(100));
+		assert_eq!(lines[52], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -6004,6 +6267,7 @@ mod test {
 			wallet: None,
 			served: Arc::default(),
 			aloud: Arc::default(),
+			serving: None,
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let mut datagram = [0u8; 100];
@@ -6051,6 +6315,7 @@ mod test {
 			wallet: None,
 			served: Arc::default(),
 			aloud: Arc::default(),
+			serving: None,
 		};
 		let mut datagram = [0u8; 100];
 		let mut received = |peer: &UdpSocket| {
@@ -6404,9 +6669,9 @@ mod test {
 		assert_eq!(ports, [3, 5, 7, 9]);
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let has = |text: &str| s.lines().any(|l| l.ends_with(text));
-		assert!(has("] known_peers:           4"));
-		assert!(has("] max_live_peers:        3"));
-		assert!(has("] max_stored_peers:      4"));
+		assert!(has("] known_peers:             4"));
+		assert!(has("] max_live_peers:          3"));
+		assert!(has("] max_stored_peers:        4"));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -6771,7 +7036,7 @@ mod test {
 		assert_eq!(told, "'nobody' is no address (tab1…) and no @name\n");
 		let told = said(
 			&alice,
-			&format!("pay 3 {} 1", crate::address::encode(&bob_id)),
+			&format!("pay 3 {} 1 \"deposit 7\"", crate::address::encode(&bob_id)),
 		);
 		let to = crate::address::short(&bob_id);
 		assert!(told.starts_with("Payment "), "{}", told);
@@ -6817,6 +7082,27 @@ mod test {
 		));
 		assert!(wait_long(|| log("alice").contains("] Sent 3: transaction ")));
 		assert_eq!(purse(&alices).begun(), 0);
+		// Alice has its proof: Bob's word that he was paid, for the note.
+		let proven = || {
+			purse(&alices)
+				.payments()
+				.values()
+				.any(|payment| payment.proven)
+		};
+		assert!(wait_long(proven));
+		let proof = (purse(&alices).payments().values().next().unwrap().proof).clone();
+		let alice_id = purse(&alices).online_id();
+		assert_eq!(proof.parties(), Some((alice_id, bob_id)));
+		let header = {
+			let shared = alice.chain().unwrap();
+			let guard = chained(&shared);
+			*guard
+				.chain
+				.header(&guard.chain.at(proof.at).unwrap())
+				.unwrap()
+		};
+		assert_eq!(proof.check(&header.state), Ok(()));
+		assert!(said(&bob, "txs").contains(", for \"deposit 7\""));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -7071,7 +7357,7 @@ mod test {
 			addr.port()
 		);
 		assert!(log.contains(&told), "{}", log);
-		let setting = format!("] seeds:                 localhost:{}", addr.port());
+		let setting = format!("] seeds:                   localhost:{}", addr.port());
 		assert!(log.contains(&setting), "{}", log);
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -7200,7 +7486,7 @@ mod test {
 			"{}",
 			told
 		);
-		assert!(told.contains(&format!("] pow_table:             '{}'", kept.display())));
+		assert!(told.contains(&format!("] pow_table:               '{}'", kept.display())));
 		let first_made = told.find("] Making the work table: ");
 		assert!(
 			first_made.is_none_or(|at| at > told.find("] Mined block 1: ").unwrap()),
@@ -7546,6 +7832,75 @@ mod test {
 		let body = chained(&following).chain.body(&block).unwrap();
 		assert!(begins(&body, &spend, 1), "{:?}", body);
 		assert!(wait_long(|| chained(&following).pool.is_empty()));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_pool_kept() {
+		// The pool is written to its file every so often, when it is other
+		// than it was: and a node that starts with that file has what the
+		// pool held, as it came. (Written here at the next look, as the time
+		// is made to have gone by.)
+		let dir = fresh("server_pool_kept");
+		let network = network(time::now() / 1000);
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let mut config = local();
+		config.no_mine = false;
+		config.mine_to = Some(key.hash());
+		let mut server = Server::new(config.clone(), dir.clone(), dir.clone());
+		server.network = Some(network);
+		let opened = server.open().unwrap();
+		let _running = server.run(opened).unwrap();
+		let shared = server.chain().unwrap();
+		assert!(wait_long(|| height(&server) >= 2));
+		mining(&server, false);
+		let given = chain::subsidy(1);
+		let outputs = vec![Output {
+			key: [3; 32],
+			amount: given - LEFT,
+			memo: [4; MEMO],
+		}];
+		let id = Transaction::id_of(&[(commitment(&key.hash(), given), 0)], &outputs);
+		let spend = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position: 0,
+				signature: secret.sign(0, &id),
+			}],
+			outputs,
+			operations: Vec::new(),
+			..Transaction::default()
+		};
+		assert_eq!(give(&server, &spend), Ok(id));
+		let arrived = chained(&shared).pool.all()[0].arrived;
+		chained(&shared).pool_kept.0 = 0;
+		let file = dir.join(super::POOL_FILE);
+		let kept = || fs::read(&file).is_ok_and(|bytes| bytes == chained(&shared).pool.kept());
+		assert!(wait_long(kept));
+		// A node of a copy of the store, and of the pool's file.
+		let other = dir.join("other");
+		fs::create_dir_all(&other).unwrap();
+		assert!(wait_long(|| copied(
+			&server,
+			&other.join(super::STORE_FILE)
+		)
+		.is_some()));
+		fs::copy(&file, other.join(super::POOL_FILE)).unwrap();
+		let mut again = Server::new(local(), other.clone(), other.clone());
+		again.network = Some(network);
+		let opened = again.open().unwrap();
+		let _again = again.run(opened).unwrap();
+		let pool = chained(&again.chain().unwrap()).pool.all();
+		let had: Vec<(Digest, u64)> = pool.iter().map(|entry| (entry.id, entry.arrived)).collect();
+		assert_eq!(had, [(id, arrived)]);
+		let log = fs::read_to_string(other.join("main.log")).unwrap();
+		assert!(
+			log.contains("] The pool has 1 transaction kept from the last run"),
+			"{}",
+			log
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -8635,6 +8990,8 @@ mod test {
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			naming: std::collections::HashMap::new(),
+			pool_file: None,
+			pool_kept: (0, (0, 0, 0)),
 		}));
 		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);
@@ -8653,6 +9010,7 @@ mod test {
 			wallet: None,
 			served: Arc::default(),
 			aloud: Arc::default(),
+			serving: None,
 		};
 		// What stands for a node: a socket of this machine.
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();

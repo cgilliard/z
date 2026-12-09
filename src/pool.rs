@@ -388,7 +388,22 @@ pub struct Pool {
 	/// Of the transactions that went into blocks, what each paid a
 	/// unit, how long it waited, and when it went in: the first first.
 	confirmed: VecDeque<(u64, u64, u64)>,
+	/// The shelf: transactions that a block let go of, as it spent what
+	/// they spend (or had them), kept aside, the oldest first, in case a
+	/// block that is taken back gives it back ([`Pool::settled`]); with
+	/// their bytes. And the ids of those that came back, to be told of.
+	shelf: VecDeque<Entry>,
+	shelved: usize,
+	returned: Vec<Digest>,
 }
+
+/// How many transactions the shelf holds at the most; and, of the pool's
+/// bytes, what part.
+const SHELF: usize = 1024;
+const SHELF_PART: usize = 4;
+
+/// What a file of the pool's transactions begins with ([`Pool::kept`]).
+const KEPT_TAG: &[u8; 8] = b"tabpool1";
 
 impl Default for Pool {
 	fn default() -> Self {
@@ -527,6 +542,9 @@ impl Pool {
 			rolling_at: 0,
 			expired: HashMap::new(),
 			confirmed: VecDeque::new(),
+			shelf: VecDeque::new(),
+			shelved: 0,
+			returned: Vec::new(),
 		}
 	}
 
@@ -653,26 +671,31 @@ impl Pool {
 		height: u32,
 		now: u64,
 	) -> Result<Digest, Unwanted> {
-		self.take_as(Arc::new(transaction), Some((state, height)), false, now)
+		self.take_as(
+			Arc::new(transaction),
+			Some((state, height)),
+			false,
+			(now, now),
+		)
 	}
 
 	/// Takes `transaction`, which whoever gives it has found to hold
 	/// in the next block, as the outputs are ([`holds`]): it is held
 	/// here only to what the pool has and asks.
 	pub fn take_checked(&mut self, transaction: Transaction, now: u64) -> Result<Digest, Unwanted> {
-		self.take_as(Arc::new(transaction), None, true, now)
+		self.take_as(Arc::new(transaction), None, true, (now, now))
 	}
 
 	/// Takes `transaction`: held to the rules of a block of a height,
 	/// with the outputs before it, if those are given; with its
 	/// signatures taken for checked, if `signed` is set; and to what the
-	/// pool asks at `now`.
+	/// pool asks at `now`, as one that came at `arrived`.
 	fn take_as(
 		&mut self,
 		transaction: Arc<Transaction>,
 		held_to: Option<((&Outputs, &Names), u32)>,
 		signed: bool,
-		now: u64,
+		(arrived, now): (u64, u64),
 	) -> Result<Digest, Unwanted> {
 		if transaction.inputs.is_empty() && transaction.policies.is_empty() {
 			return Err(Unwanted::NoInput);
@@ -706,7 +729,7 @@ impl Pool {
 		let size = size_of(&transaction);
 		self.settle_rolling(now);
 		let asked = self.rolling_rate(now);
-		if rate(fee, weight) < asked && !self.would_protect((now, self.next), size) {
+		if rate(fee, weight) < asked && !self.would_protect((arrived, self.next), size) {
 			let min = per_unit(asked).saturating_mul(weight);
 			return Err(Unwanted::FeeTooLow { min });
 		}
@@ -748,7 +771,7 @@ impl Pool {
 			fee,
 			weight,
 			size,
-			arrived: now,
+			arrived,
 			order: self.next,
 		};
 		self.next += 1;
@@ -957,10 +980,134 @@ impl Pool {
 				false => gone.push(entry),
 			}
 		}
+		// What was let go is put on the shelf; and what is on it that holds
+		// again, as when the block that spent what it spends was taken
+		// back, comes back, as it came.
+		for entry in &gone {
+			self.shelve(entry.clone());
+		}
+		let shelf = std::mem::take(&mut self.shelf);
+		self.shelved = 0;
+		for entry in shelf {
+			let back = !self.held.contains_key(&entry.id)
+				&& self.fits(&entry)
+				&& holds_as(&entry.transaction, state, height, true).is_ok()
+				&& self.bytes + entry.size <= self.policy.capacity;
+			match back {
+				true => {
+					self.returned.push(entry.id);
+					self.add(entry);
+				}
+				false => self.shelve(entry),
+			}
+		}
 		gone
 	}
 
 	/// Whether `entry` is at odds with nothing that the pool holds.
+	/// Puts `entry` on the shelf, the newest: letting go of the oldest
+	/// there while there are more than it holds, or more bytes.
+	fn shelve(&mut self, entry: Entry) {
+		if self.shelf.iter().any(|shelved| shelved.id == entry.id) {
+			return;
+		}
+		self.shelved += entry.size;
+		self.shelf.push_back(entry);
+		let most = self.policy.capacity / SHELF_PART;
+		while self.shelf.len() > SHELF || self.shelved > most {
+			let Some(oldest) = self.shelf.pop_front() else {
+				break;
+			};
+			self.shelved -= oldest.size;
+		}
+	}
+
+	/// What tells whether the pool is other than it was: how many it
+	/// holds, their bytes, and the place in the order of the next.
+	pub fn mark(&self) -> (usize, usize, u64) {
+		(self.held.len(), self.bytes, self.next)
+	}
+
+	/// How many transactions are on the shelf.
+	pub fn shelved(&self) -> usize {
+		self.shelf.len()
+	}
+
+	/// The ids of the transactions that came back from the shelf since
+	/// this was last asked: to be told of to the peers again.
+	pub fn take_returned(&mut self) -> Vec<Digest> {
+		std::mem::take(&mut self.returned)
+	}
+
+	/// The transactions that the pool holds, as they are kept between one
+	/// run of the node and the next: what they begin with, how many, and
+	/// each with when it came (seconds, the lowest byte first), its
+	/// length and its bytes, the oldest first. (Not what is on the shelf,
+	/// nor what the pool remembers of fees: those are had again.)
+	pub fn kept(&self) -> Vec<u8> {
+		let mut out = KEPT_TAG.to_vec();
+		out.extend((self.held.len() as u32).to_le_bytes());
+		for entry in self.oldest() {
+			let bytes = body::encode(std::slice::from_ref(&*entry.transaction));
+			out.extend(entry.arrived.to_le_bytes());
+			out.extend((bytes.len() as u32).to_le_bytes());
+			out.extend(bytes);
+		}
+		out
+	}
+
+	/// Takes again what `bytes` keep ([`Pool::kept`]), each as it came:
+	/// if it holds in the next block, of the height `height`, when the
+	/// outputs are `state`, signatures and all, and the pool takes it at
+	/// `now`. What does not, or what is not whole, is let go. How many
+	/// were taken is given.
+	pub fn load(
+		&mut self,
+		bytes: &[u8],
+		state: (&Outputs, &Names),
+		height: u32,
+		now: u64,
+	) -> usize {
+		let Some(mut left) = bytes.strip_prefix(&KEPT_TAG[..]) else {
+			return 0;
+		};
+		let mut take = |n: usize| -> Option<&[u8]> {
+			let (taken, rest) = left.split_at_checked(n)?;
+			left = rest;
+			Some(taken)
+		};
+		let Some(count) = take(4).map(|count| u32::from_le_bytes(count.try_into().expect("4")))
+		else {
+			return 0;
+		};
+		let mut taken = 0;
+		for _ in 0..count {
+			let Some(arrived) = take(8).map(|at| u64::from_le_bytes(at.try_into().expect("8")))
+			else {
+				break;
+			};
+			let Some(len) = take(4).map(|len| u32::from_le_bytes(len.try_into().expect("4")))
+			else {
+				break;
+			};
+			let Some(bytes) = take(len as usize) else {
+				break;
+			};
+			let Some(mut all) = body::decode(bytes).filter(|all| all.len() == 1) else {
+				continue;
+			};
+			let transaction = Arc::new(all.pop().expect("one"));
+			let held = Some((state, height));
+			if self
+				.take_as(transaction, held, false, (arrived, now))
+				.is_ok()
+			{
+				taken += 1;
+			}
+		}
+		taken
+	}
+
 	fn fits(&self, entry: &Entry) -> bool {
 		!spends(&entry.transaction).any(|position| self.spent.contains_key(&position))
 			&& !names_of(&entry.transaction).any(|place| self.named.contains_key(&place))
@@ -1603,6 +1750,76 @@ mod test {
 			pool.take(onward.clone(), (&outputs, &Names::new()), 3, 0),
 			Ok(onward.id())
 		);
+	}
+
+	#[test]
+	fn pool_shelf() {
+		// What a block let go of is put on the shelf: what it had, and
+		// what spent what it spent. When the block is taken back, each
+		// comes back, as it came, to be told of again.
+		let before = outputs();
+		let mut after = outputs();
+		let names = Names::new();
+		let mut pool = empty();
+		let first = spending(&[(0, 100)], vec![paid(100, 9)], 0);
+		let second = spending(&[(1, 100)], vec![paid(100, 9)], 1);
+		for transaction in [&first, &second] {
+			pool.take(transaction.clone(), (&before, &names), 2, 5)
+				.unwrap();
+		}
+		let other = spending(&[(1, 100)], vec![paid(50, 8), paid(50, 8)], 3);
+		after.apply(2, 0, [0; 32], &[first.clone(), other]).unwrap();
+		assert_eq!(pool.settle((&after, &names), 3).len(), 2);
+		assert_eq!((pool.len(), pool.shelved()), (0, 2));
+		assert!(pool.take_returned().is_empty());
+		// Gone through again as it is: nothing comes back.
+		assert!(pool.settle((&after, &names), 3).is_empty());
+		assert_eq!((pool.len(), pool.shelved()), (0, 2));
+		// Taken back: both, as they came.
+		assert!(pool.settle((&before, &names), 2).is_empty());
+		let mut back = pool.take_returned();
+		back.sort();
+		let mut both = vec![first.id(), second.id()];
+		both.sort();
+		assert_eq!((back, pool.len(), pool.shelved()), (both, 2, 0));
+		assert_eq!(pool.held[&first.id()].arrived, 5);
+	}
+
+	#[test]
+	fn pool_kept() {
+		// The pool as it is kept between runs: taken again, each as it
+		// came, if it holds; what is cut short, as far as it is whole;
+		// and what is no pool's, nothing.
+		let outputs = outputs();
+		let names = Names::new();
+		let mut pool = empty();
+		let first = spending(&[(0, 100)], vec![paid(100, 9)], 0);
+		let second = spending(&[(1, 100)], vec![paid(100, 9)], 1);
+		pool.take(first.clone(), (&outputs, &names), 2, 5).unwrap();
+		pool.take(second.clone(), (&outputs, &names), 2, 7).unwrap();
+		let kept = pool.kept();
+		let mut again = empty();
+		assert_eq!(again.load(&kept, (&outputs, &names), 2, 100), 2);
+		let as_it_came = |pool: &Pool| -> Vec<(crate::hash::Digest, u64)> {
+			pool.all()
+				.iter()
+				.map(|entry| (entry.id, entry.arrived))
+				.collect()
+		};
+		assert_eq!(as_it_came(&again), as_it_came(&pool));
+		assert_eq!(as_it_came(&again), [(first.id(), 5), (second.id(), 7)]);
+		assert_eq!(again.kept(), kept);
+		assert_eq!(
+			empty().load(&kept[..kept.len() - 1], (&outputs, &names), 2, 100),
+			1
+		);
+		assert_eq!(empty().load(b"nothing", (&outputs, &names), 2, 100), 0);
+		// What holds no longer: not taken.
+		let mut spent = outputs.clone();
+		spent
+			.apply(2, 0, [0; 32], std::slice::from_ref(&first))
+			.unwrap();
+		assert_eq!(empty().load(&kept, (&spent, &names), 3, 100), 1);
 	}
 
 	#[test]

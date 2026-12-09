@@ -67,6 +67,10 @@ pub const MAX_TX_SIZE: usize = crate::message::PART_LEN << 16;
 /// The most that a count may be set to: of peers, or of requests that
 /// wait. More would be more than a machine has the memory for.
 pub const MAX_COUNT: usize = 1 << 20;
+
+/// In how many blocks what the wallet spends is to be, unless it is told
+/// otherwise: as deep as a block is not likely to be taken back from.
+pub const DEFAULT_MIN_CONFIRMATIONS: u32 = 6;
 /// The most threads that the node may be set to listen with.
 pub const MAX_THREADS: usize = 1024;
 /// The UDP address the node listens on, when the command line does not
@@ -196,7 +200,13 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-undo-blocks"
 		| "--max-block-leaves"
 		| "--max-sessions"
-		| "--max-names" => "a whole number from 1 to 1,048,576",
+		| "--max-names"
+		| "--ban-strikes"
+		| "--ban-seconds"
+		| "--serve-chunks-per-second"
+		| "--serve-queue"
+		| "--serve-queue-per-peer" => "a whole number from 1 to 1,048,576",
+		"--min-confirmations" => "a whole number from 1 to 1,008",
 		"--max-outbound-peers"
 		| "--max-stored-peers"
 		| "--max-unconfirmed-peers"
@@ -289,6 +299,16 @@ pub struct NodeConfig {
 	/// The most peers that there are at once in one network, which is
 	/// the 16 bits that an address begins with; 1 at the least.
 	pub max_peers_per_network: usize,
+	/// How many strikes, a wrong answer or a block that is none each, ban
+	/// a peer's host, and for how many seconds ([`crate::peers::Peers::strike`]).
+	pub ban_strikes: u32,
+	pub ban_seconds: u64,
+	/// How many parts of what peers ask for are sent a second, and how
+	/// many wait to be sent at the most, in all and for one host
+	/// ([`crate::serve`]).
+	pub serve_chunks_per_second: usize,
+	pub serve_queue: usize,
+	pub serve_queue_per_peer: usize,
 	/// The directory that what the node keeps goes in; `None` when the
 	/// command line does not say.
 	pub data_path: Option<PathBuf>,
@@ -351,6 +371,10 @@ pub struct NodeConfig {
 	/// is not started at a terminal, where it would be asked for. A new
 	/// wallet is locked under it.
 	pub password_file: Option<PathBuf>,
+	/// In how many blocks, the one that made it counted, what the wallet
+	/// spends is to be before it is spent; and a commitment to a name
+	/// before the name is revealed ([`crate::wallet::Wallet::min_confirmations`]).
+	pub min_confirmations: u32,
 	/// Whether the node has no prompt, though it is started at a
 	/// terminal: it has none anyway where it is not.
 	pub no_prompt: bool,
@@ -390,6 +414,11 @@ impl Default for NodeConfig {
 			max_unconfirmed_peers: DEFAULT_MAX_UNCONFIRMED_PEERS,
 			max_peers_per_host: DEFAULT_MAX_PEERS_PER_HOST,
 			max_peers_per_network: DEFAULT_MAX_PEERS_PER_NETWORK,
+			ban_strikes: crate::peers::BAN_STRIKES,
+			ban_seconds: crate::peers::BAN_FOR / 1000,
+			serve_chunks_per_second: crate::serve::DEFAULT_RATE,
+			serve_queue: crate::serve::DEFAULT_QUEUE,
+			serve_queue_per_peer: crate::serve::DEFAULT_QUEUE_EACH,
 			data_path: None,
 			no_mine: false,
 			#[cfg(test)]
@@ -406,6 +435,7 @@ impl Default for NodeConfig {
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			restore: false,
 			password_file: None,
+			min_confirmations: DEFAULT_MIN_CONFIRMATIONS,
 			no_prompt: false,
 			no_wallet: false,
 			debug: false,
@@ -650,6 +680,22 @@ impl NodeConfig {
 				Some("--max-peers-per-host") => {
 					config.max_peers_per_host = count(a, "--max-peers-per-host", 1, MAX_COUNT)?
 				}
+				Some("--ban-strikes") => {
+					config.ban_strikes = count(a, "--ban-strikes", 1, MAX_COUNT)? as u32
+				}
+				Some("--serve-chunks-per-second") => {
+					config.serve_chunks_per_second =
+						count(a, "--serve-chunks-per-second", 1, MAX_COUNT)?
+				}
+				Some("--serve-queue") => {
+					config.serve_queue = count(a, "--serve-queue", 1, MAX_COUNT)?
+				}
+				Some("--serve-queue-per-peer") => {
+					config.serve_queue_per_peer = count(a, "--serve-queue-per-peer", 1, MAX_COUNT)?
+				}
+				Some("--ban-seconds") => {
+					config.ban_seconds = count(a, "--ban-seconds", 1, MAX_COUNT)? as u64
+				}
 				Some("--max-peers-per-network") => {
 					config.max_peers_per_network =
 						count(a, "--max-peers-per-network", 1, MAX_COUNT)?
@@ -677,6 +723,10 @@ impl NodeConfig {
 				Some("--relay") => config.relay = true,
 				Some("--restore") => config.restore = true,
 				Some("--password-file") => config.password_file = Some(path(a, "--password-file")?),
+				Some("--min-confirmations") => {
+					let most = crate::chain::UNDO;
+					config.min_confirmations = count(a, "--min-confirmations", 1, most)? as u32
+				}
 				Some("--max-sessions") => {
 					config.max_sessions = count(a, "--max-sessions", 1, MAX_COUNT)?
 				}
@@ -853,6 +903,12 @@ pub fn help() -> String {
 	let tx_size = display::size(DEFAULT_MAX_TX_SIZE as u64);
 	let sessions = display::commas(relay::DEFAULT_MOST as u64);
 	let names = crate::subname::DEFAULT_MAX_NAMES;
+	let strikes = crate::peers::BAN_STRIKES;
+	let ban = display::commas(crate::peers::BAN_FOR / 1000);
+	let serve_rate = display::commas(crate::serve::DEFAULT_RATE as u64);
+	let serve_queue = display::commas(crate::serve::DEFAULT_QUEUE as u64);
+	let serve_each = display::commas(crate::serve::DEFAULT_QUEUE_EACH as u64);
+	let confirms = DEFAULT_MIN_CONFIRMATIONS;
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
 	let stored = display::commas(DEFAULT_MAX_STORED_PEERS as u64);
@@ -897,6 +953,11 @@ Networking options:
   --max-unconfirmed-peers <n>     Most addresses on trial that peers told of [default: {unconfirmed}]
   --max-peers-per-host <n>        Most peers at once at one IP address [default: {per_host}]
   --max-peers-per-network <n>     Most peers at once in one /16 network [default: {per_network}]
+  --ban-strikes <n>               Wrong answers in ten minutes that ban a peer's host [default: {strikes}]
+  --ban-seconds <n>               How long a host is banned for [default: {ban}]
+  --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: {serve_rate}]
+  --serve-queue <n>               Most parts waiting to be sent [default: {serve_queue}]
+  --serve-queue-per-peer <n>      Most of those for one host [default: {serve_each}]
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
@@ -916,6 +977,7 @@ General node configuration options:
   --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key
   --restore                       Make the wallet again from its 12 words, asked for at the terminal
   --password-file <file>          The wallet's password: the first line of this file
+  --min-confirmations <n>         Blocks that what the wallet spends is to be in [default: {confirms}]
   --relay                         Stand between wallets: hold their sessions, pass on what they seal
   --max-sessions <n>              With --relay: most wallets held a session for [default: {sessions}]
   --max-names <n>                 Most names under names the wallet is reached by [default: {names}]
@@ -1563,78 +1625,102 @@ mod test {
 			lines[33],
 			"  --max-peers-per-network <n>     Most peers at once in one /16 network [default: 8]"
 		);
-		assert_eq!(lines[34], "");
-		assert_eq!(lines[35], "Debugging options:");
+		assert_eq!(
+			lines[34],
+			"  --ban-strikes <n>               Wrong answers in ten minutes that ban a peer's host [default: 5]"
+		);
+		assert_eq!(
+			lines[35],
+			"  --ban-seconds <n>               How long a host is banned for [default: 3,600]"
+		);
 		assert_eq!(
 			lines[36],
-			"  --debug                         Log each datagram to the main log and to stderr"
+			"  --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: 8,192]"
 		);
 		assert_eq!(
 			lines[37],
-			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
+			"  --serve-queue <n>               Most parts waiting to be sent [default: 16,384]"
 		);
-		assert_eq!(lines[38], "");
-		assert_eq!(lines[39], "General node configuration options:");
-		assert!(lines[40].starts_with("  --data-path <dir> "));
-		assert!(lines[41].starts_with("  --no-mine "));
+		assert_eq!(
+			lines[38],
+			"  --serve-queue-per-peer <n>      Most of those for one host [default: 4,096]"
+		);
+		assert_eq!(lines[39], "");
+		assert_eq!(lines[40], "Debugging options:");
+		assert_eq!(
+			lines[41],
+			"  --debug                         Log each datagram to the main log and to stderr"
+		);
 		assert_eq!(
 			lines[42],
+			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
+		);
+		assert_eq!(lines[43], "");
+		assert_eq!(lines[44], "General node configuration options:");
+		assert!(lines[45].starts_with("  --data-path <dir> "));
+		assert!(lines[46].starts_with("  --no-mine "));
+		assert_eq!(
+			lines[47],
 			"  --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]"
 		);
 		assert_eq!(
-			lines[43],
+			lines[48],
 			"  --no-proofs                     Take blocks without their proofs, and mine without proving"
 		);
 		assert_eq!(
-			lines[44],
+			lines[49],
 			"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
 		);
 		assert_eq!(
-			lines[45],
+			lines[50],
 			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 1,008]"
 		);
 		assert_eq!(
-			lines[46],
+			lines[51],
 			"  --max-undo-blocks <n>           Blocks that can be undone, with states served [default: 1,008]"
 		);
 		assert_eq!(
-			lines[47],
+			lines[52],
 			"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
 		);
 		assert_eq!(
-			lines[48],
+			lines[53],
 			"  --max-tx-size <bytes>           Largest transaction taken from a peer [default: 256 KiB]"
 		);
 		assert_eq!(
-			lines[49],
+			lines[54],
 			"  --no-prompt                     Run the node with no prompt, though it is started at a terminal"
 		);
 		assert_eq!(
-			lines[50],
+			lines[55],
 			"  --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key"
 		);
 		assert_eq!(
-			lines[51],
+			lines[56],
 			"  --restore                       Make the wallet again from its 12 words, asked for at the terminal"
 		);
 		assert_eq!(
-			lines[52],
+			lines[57],
 			"  --password-file <file>          The wallet's password: the first line of this file"
 		);
 		assert_eq!(
-			lines[53],
+			lines[58],
+			"  --min-confirmations <n>         Blocks that what the wallet spends is to be in [default: 6]"
+		);
+		assert_eq!(
+			lines[59],
 			"  --relay                         Stand between wallets: hold their sessions, pass on what they seal"
 		);
 		assert_eq!(
-			lines[54],
+			lines[60],
 			"  --max-sessions <n>              With --relay: most wallets held a session for [default: 10,000]"
 		);
 		assert_eq!(
-			lines[55],
+			lines[61],
 			"  --max-names <n>                 Most names under names the wallet is reached by [default: 5]"
 		);
-		assert!(lines[56].starts_with("  --help, -h "));
-		assert_eq!(lines.len(), 58);
+		assert!(lines[62].starts_with("  --help, -h "));
+		assert_eq!(lines.len(), 64);
 		assert_eq!(
 			lines[27],
 			"  --peer-store-interval <ms>      Write peers to the store this often at the most [default: 1 min]"
@@ -1666,7 +1752,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 44);
+		assert_eq!(flags.len(), 50);
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');

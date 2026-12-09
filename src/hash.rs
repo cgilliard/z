@@ -191,6 +191,12 @@ pub enum Domain {
 	/// A name under a name, `label@name`: what it is reached by, as a
 	/// wallet is by its id ([`crate::subname`]).
 	Subname = 64,
+	/// The tag of a wallet that pays: of its address and a secret it
+	/// keeps; what a receipt and the payer's word are signatures of; and
+	/// what a burn's memo is the hash of ([`crate::proofs`]).
+	Sender = 65,
+	Receipt = 66,
+	Burn = 67,
 }
 
 impl Domain {

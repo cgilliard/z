@@ -237,6 +237,10 @@ pub struct Limits {
 	/// The most peers that there are at once in one network. Of those
 	/// that the node seeks there is one in a network, whatever is set.
 	pub per_network: usize,
+	/// How many strikes a host is banned at, and for how long, in
+	/// milliseconds ([`Peers::strike`]).
+	pub ban_strikes: u32,
+	pub ban_for: u64,
 }
 
 impl Default for Limits {
@@ -248,6 +252,8 @@ impl Default for Limits {
 			unconfirmed: MAX_HEARD,
 			per_host: MAX_PER_HOST,
 			per_network: MAX_PER_NETWORK,
+			ban_strikes: BAN_STRIKES,
+			ban_for: BAN_FOR,
 		}
 	}
 }
@@ -279,9 +285,37 @@ struct State {
 	asked: HashMap<SocketAddr, Asked>,
 	/// The anchors, as the store has them.
 	anchors: Vec<SocketAddr>,
+	/// Of each peer that sent what no honest peer sends, how many times,
+	/// and when it last did ([`Peers::strike`]).
+	strikes: HashMap<SocketAddr, (u32, u64)>,
+	/// The hosts that are banned, and since when: by their address, of no
+	/// port, but where it is the machine's own, where it is by its port.
+	banned: HashMap<SocketAddr, u64>,
 }
 
+/// What a host is banned by: its address, of no port; or, of the machine
+/// itself, where every node is at one address, the address and its port.
+fn ban_key(addr: &SocketAddr) -> SocketAddr {
+	match addr.ip().is_loopback() {
+		true => *addr,
+		false => SocketAddr::new(addr.ip(), 0),
+	}
+}
+
+/// How long a strike counts: one that comes so long after the last
+/// begins the count again.
+pub const STRIKES_LAST: u64 = 10 * 60_000;
+/// How many strikes a host is banned at, and for how long, unless it is
+/// told otherwise.
+pub const BAN_STRIKES: u32 = 5;
+pub const BAN_FOR: u64 = 3_600_000;
+
 impl State {
+	/// Whether the host of `addr` is banned at `now`, for `ban_for`.
+	fn is_banned(&self, addr: &SocketAddr, now: u64, ban_for: u64) -> bool {
+		(self.banned.get(&ban_key(addr))).is_some_and(|since| now.saturating_sub(*since) < ban_for)
+	}
+
 	/// How many of the peers are ones that this node sought.
 	fn outbound(&self) -> usize {
 		self.live.values().filter(|live| live.outbound).count()
@@ -486,6 +520,12 @@ impl Peers {
 		let mut state = self.state.lock().unwrap();
 		let state = &mut *state;
 		if state.live.contains_key(&addr) || !is_v4(&addr) {
+			return;
+		}
+		// (Not one of a host that is banned, unless the node was told of
+		// it: its time is not known here, and it is not tried while it is
+		// banned.)
+		if why != Why::Seed && state.banned.contains_key(&ban_key(&addr)) {
 			return;
 		}
 		let tried = state.tried.entry(addr).or_insert(Tried {
@@ -788,6 +828,80 @@ impl Peers {
 	/// `now`, with the echo `echo`, is to be heard: it is from a peer,
 	/// and the echo is a cookie that this node sent to that address not
 	/// long before.
+	/// The peer at `addr` sent what no honest peer sends, at `now`: a
+	/// wrong answer to what it was asked for, or a block or header that
+	/// is no block's. A strike, of which the last that came within a
+	/// while ([`STRIKES_LAST`]) are counted: at so many, the host is
+	/// banned for a time ([`Limits`]). It is then a peer no more, at any
+	/// port, and is not made one again, nor tried, while it is banned.
+	/// One that the node was told of when it started is never struck. The
+	/// host, if it is banned now.
+	pub fn strike(&self, addr: &SocketAddr, now: u64) -> Option<IpAddr> {
+		let mut state = self.state.lock().unwrap();
+		let state = &mut *state;
+		let seed = |addr: &SocketAddr| {
+			state.live.get(addr).is_some_and(|live| live.seed)
+				|| state
+					.tried
+					.get(addr)
+					.is_some_and(|tried| tried.why == Why::Seed)
+		};
+		if seed(addr) || !state.live.contains_key(addr) {
+			return None;
+		}
+		let struck = state.strikes.entry(*addr).or_insert((0, now));
+		if now.saturating_sub(struck.1) >= STRIKES_LAST {
+			struck.0 = 0;
+		}
+		*struck = (struck.0 + 1, now);
+		if struck.0 < self.limits.ban_strikes {
+			return None;
+		}
+		// Banned: room is made, the oldest ban let go, for no more than
+		// so many at once.
+		let key = ban_key(addr);
+		let most = 4 * self.limits.live.max(1);
+		while state.banned.len() >= most {
+			let oldest = state.banned.iter().min_by_key(|(_, since)| **since);
+			let Some(oldest) = oldest.map(|(key, _)| *key) else {
+				break;
+			};
+			state.banned.remove(&oldest);
+		}
+		state.banned.insert(key, now);
+		let of_host = |at: &SocketAddr| ban_key(at) == key && !seed(at);
+		let gone: Vec<SocketAddr> = state
+			.live
+			.keys()
+			.filter(|at| of_host(at))
+			.copied()
+			.collect();
+		let tried: Vec<SocketAddr> = state
+			.tried
+			.keys()
+			.filter(|at| of_host(at))
+			.copied()
+			.collect();
+		for at in &gone {
+			state.live.remove(at);
+			state.asked.remove(at);
+			state.strikes.remove(at);
+		}
+		for at in tried {
+			state.tried.remove(&at);
+		}
+		Some(addr.ip())
+	}
+
+	/// How many hosts are banned at `now`.
+	pub fn banned(&self, now: u64) -> usize {
+		let state = self.state.lock().unwrap();
+		let ban_for = self.limits.ban_for;
+		(state.banned.values())
+			.filter(|since| now.saturating_sub(**since) < ban_for)
+			.count()
+	}
+
 	pub fn hears(&self, from: &SocketAddr, echo: &Cookie, now: u64) -> bool {
 		let peer = self.state.lock().unwrap().live.contains_key(from);
 		peer && self.cookie_ok(from, echo, now)
@@ -828,6 +942,10 @@ impl Peers {
 			let Some(id) = id else {
 				return;
 			};
+			// Not one of a host that is banned.
+			if state.is_banned(&addr, now, self.limits.ban_for) {
+				return;
+			}
 			// Nor are there more than a few at the one address.
 			let host = state.live.keys().filter(|live| live.ip() == addr.ip());
 			if host.count() >= self.limits.per_host {
@@ -970,6 +1088,14 @@ impl Peers {
 		let mut tick = Tick::default();
 		let mut state = self.state.lock().unwrap();
 		let state = &mut *state;
+		// Bans that are over, and strikes that count no more, are let go.
+		let ban_for = self.limits.ban_for;
+		state
+			.banned
+			.retain(|_, since| now.saturating_sub(*since) < ban_for);
+		state
+			.strikes
+			.retain(|_, struck| now.saturating_sub(struck.1) < STRIKES_LAST);
 		// The addresses that are due are tried, each less often than the
 		// time before. When one has been tried as seldom as anything is,
 		// it is given up if a peer told of it; and if it was a peer and
@@ -1181,7 +1307,7 @@ mod test {
 	use crate::peers::{
 		ANCHORS, ASK_EVERY, COOKIE_WINDOW, Limits, MAX_HEARD, MAX_PER_HOST, MAX_TABLE, Outcome,
 		PEERS_TABLE, PING_AFTER, PING_AGAIN, Peer, Peers, RETRY_FIRST, RETRY_MOST, SAVE_EVERY,
-		Tick, forget, load, load_anchors, node_id, save, save_anchors,
+		STRIKES_LAST, Tick, forget, load, load_anchors, node_id, save, save_anchors,
 	};
 	use crate::store::Store;
 	use std::collections::VecDeque;
@@ -1301,6 +1427,48 @@ mod test {
 
 	/// Nothing sent.
 	const NONE: [&str; 0] = [];
+
+	#[test]
+	fn peers_banned() {
+		// A peer that sends what no honest peer sends is struck: at so
+		// many strikes within a while it is banned, a peer no more, nor
+		// any of its host's; and none of its host is made a peer while it
+		// is banned. Strikes too far apart begin the count again, and one
+		// the node was told of is never struck.
+		let node = node(1).with_limits(Limits {
+			ban_strikes: 3,
+			ban_for: 60_000,
+			..Limits::default()
+		});
+		let (bad, same_host) = (addr(2), SocketAddr::new(addr(2).ip(), 9));
+		comes(&node, bad, NOW);
+		comes(&node, same_host, NOW);
+		assert_eq!(node.len(), 2);
+		assert_eq!(node.strike(&addr(3), NOW), None);
+		// Two, and then a third too late: the count begins again.
+		assert_eq!(node.strike(&bad, NOW), None);
+		assert_eq!(node.strike(&bad, NOW + 1), None);
+		assert_eq!(node.strike(&bad, NOW + 1 + STRIKES_LAST), None);
+		assert_eq!(node.strike(&bad, NOW + 2 + STRIKES_LAST), None);
+		let at = NOW + 3 + STRIKES_LAST;
+		assert_eq!(node.strike(&bad, at), Some(bad.ip()));
+		assert_eq!((node.len(), node.banned(at)), (0, 1));
+		// Not made a peer again while it is banned, at either port.
+		assert!(comes(&node, bad, at).confirmed.is_none());
+		assert!(comes(&node, same_host, at).confirmed.is_none());
+		assert_eq!(node.len(), 0);
+		// Once the ban is over, it may be.
+		node.tick(at + 60_000);
+		assert_eq!(node.banned(at + 60_000), 0);
+		assert!(comes(&node, bad, at + 60_000).confirmed.is_some());
+		// One the node was told of is never struck.
+		let seed = addr(4);
+		node.seed(&[seed]);
+		comes(&node, seed, at + 60_000);
+		for _ in 0..5 {
+			assert_eq!(node.strike(&seed, at + 60_000), None);
+		}
+	}
 
 	#[test]
 	fn peers_handshake() {

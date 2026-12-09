@@ -29,6 +29,7 @@ use crate::name::{Name, Op, REVEAL_UNTIL, Record};
 use crate::payment::{MEMO, Transaction};
 use crate::peers::Peers;
 use crate::pool;
+use crate::proofs::{Beneficiary, Claim, Proof};
 use crate::server::{Purse, Shared, Submit, chained, purse};
 use crate::slate::Slate;
 use crate::subname;
@@ -77,10 +78,11 @@ Commands:
   bump ROW [FEE]    Have a payment sent and in no block yet pay a higher fee, from its change:
                     the least that replaces it, if no FEE is said
   resend ROW        Give the pool a payment sent and in no block yet again, as it was signed
-  send AMOUNT [FEE] FILE
+  send AMOUNT [FEE] FILE [\"NOTE\"]
                     Begin a payment by file: write a slate to FILE (a name that ends in '.slate'),
                     for the wallet that is to be paid to 'receive'. Its answer is then given to
-                    'finalize' here
+                    'finalize' here. NOTE, between quotes, is what the payment is for (an
+                    invoice, a deposit): the wallet that is paid signs for it
   receive FILE [OUT]
                     Answer a slate: say what is to be paid, a key of this wallet's. Written to
                     OUT, or to FILE with '.answer' before its '.slate'
@@ -88,11 +90,24 @@ Commands:
   seed              The wallet's phrase, its 12 words: asked for with its password, if it has one
   password          Give the wallet a password, or change it, or take it away
   relays            The nodes that the wallet is reached at, and whether each has it
-  pay AMOUNT TO [FEE]
+  pay AMOUNT TO [FEE] [\"NOTE\"]
                     Pay AMOUNT coins online to TO: a wallet's address (tab1…), or @NAME, a name
                     on the chain, paid at the address it stands for. A slate goes to the wallet
                     through the nodes it is reached at, and its answer back. What comes of it is
-                    told here as it comes
+                    told here as it comes. NOTE, between quotes, is what the payment is for
+  payments          The payments made by slate and the coins burned, the block that has each,
+                    and whether its proof is ready
+  payment-proof ROW [FILE]
+                    The proof of a payment: that a block had the output, and the paid wallet's
+                    word that it was paid, for its note. Text, said or written to FILE; for
+                    whoever has the chain's headers. It shows this wallet's address to whoever
+                    it is given to
+  burn AMOUNT \"PURPOSE\" [FOR [FEE]]
+                    Burn AMOUNT, which nobody can spend from then on, for PURPOSE, to the credit
+                    of FOR: an address, @NAME or LABEL@NAME (this wallet's address, if not said)
+  burn-proof ROW [FILE]
+                    The proof of a burn, as 'payment-proof' says one of a payment
+  verify-proof FILE Check a proof against this node's chain, and say what it shows
   names             The names that the wallet has, and those that it has committed to
   subnames          The names under names (label@name) that the wallet gave, and those it is
                     reached by
@@ -114,7 +129,9 @@ Commands:
                     wallet's 'key' gives. It stands for what it stood for, till its new owner
                     says otherwise
   sweep POSITION [FEE]
-                    Take out a commitment to a name that was not revealed in its time
+                    Take out a commitment to a name that was not revealed in its time. Or pay an
+                    output of the wallet's that it would not find again from its seed (paid
+                    under a memo that is not its own) back to itself, under its own
   scan              Find the wallet's outputs and names again, by reading all that the chain has
   help              This
   quit              Stop the node
@@ -311,10 +328,15 @@ fn transaction_line(transaction: &Transaction) -> String {
 impl Console {
 	/// Does what `line` asks, and gives what is to be said of it.
 	pub fn run(&self, line: &str) -> Reply {
-		let words: Vec<&str> = line.split_whitespace().collect();
+		let Some(tokens) = words_of(line) else {
+			return Reply::Said(String::from("a quote is not closed\n"));
+		};
+		let words: Vec<&str> = tokens.iter().map(|(word, _)| word.as_str()).collect();
 		let Some((command, args)) = words.split_first() else {
 			return Reply::Nothing;
 		};
+		// Whether the word `at` after the command was between quotes.
+		let q = |at: usize| tokens.get(at + 1).is_some_and(|(_, quoted)| *quoted);
 		let said = match (*command, args) {
 			("quit" | "exit", []) => return Reply::Quit,
 			("seed", []) => return self.seed(),
@@ -350,14 +372,27 @@ impl Console {
 			("bump", [row]) => self.bump(row, None),
 			("bump", [row, fee]) => self.bump(row, Some(fee)),
 			("resend", [row]) => self.resend(row),
-			("send", [amount, file]) => self.send(amount, None, file),
-			("send", [amount, fee, file]) => self.send(amount, Some(fee), file),
+			("send", [amount, file, note]) if q(2) => self.send(amount, None, file, note),
+			("send", [amount, fee, file, note]) if q(3) => self.send(amount, Some(fee), file, note),
+			("send", [amount, file]) => self.send(amount, None, file, ""),
+			("send", [amount, fee, file]) => self.send(amount, Some(fee), file, ""),
 			("receive", [file]) => self.receive(file, None),
 			("receive", [file, out]) => self.receive(file, Some(out)),
 			("finalize", [file]) => self.finalize(file),
 			("relays", []) => self.relays(),
-			("pay", [amount, to]) => self.pay(amount, to, None),
-			("pay", [amount, to, fee]) => self.pay(amount, to, Some(fee)),
+			("pay", [amount, to, note]) if q(2) => self.pay(amount, to, None, note),
+			("pay", [amount, to, fee, note]) if q(3) => self.pay(amount, to, Some(fee), note),
+			("pay", [amount, to]) => self.pay(amount, to, None, ""),
+			("pay", [amount, to, fee]) => self.pay(amount, to, Some(fee), ""),
+			("payments", []) => self.payments(),
+			("payment-proof" | "burn-proof", [row]) => self.proof(command, row, None),
+			("payment-proof" | "burn-proof", [row, file]) => self.proof(command, row, Some(file)),
+			("burn", [amount, purpose]) if q(1) => self.burn(amount, purpose, None, None),
+			("burn", [amount, purpose, to]) if q(1) => self.burn(amount, purpose, Some(to), None),
+			("burn", [amount, purpose, to, fee]) if q(1) => {
+				self.burn(amount, purpose, Some(to), Some(fee))
+			}
+			("verify-proof", [file]) => self.verify_proof(file),
 			("names", []) => self.names(),
 			("subnames", []) => self.subnames(),
 			("subname", ["set", full, to]) => self.subname_set(full, to),
@@ -557,6 +592,23 @@ impl Console {
 			coins(balance.spendable),
 			counted(balance.outputs, "output", "outputs")
 		);
+		// What was paid under a memo that is not the wallet's.
+		if balance.unrecoverable > 0 {
+			told += &format!(
+				"unrecoverable  {}  (in {}: of what is above, which a wallet made again from its \
+				 seed would not find: 'sweep' each, as 'outputs' says)\n",
+				coins(balance.unrecoverable),
+				counted(balance.unrecoverable_outputs, "output", "outputs")
+			);
+		}
+		// What is in a block, but too new to be spent yet.
+		if balance.young > 0 {
+			told += &format!(
+				"confirming  {}  (in {}: in a block, but too new to be spent yet)\n",
+				coins(balance.young),
+				counted(balance.young_outputs, "output", "outputs")
+			);
+		}
 		let rest = [
 			(
 				"pending",
@@ -587,7 +639,11 @@ impl Console {
 		let mut told = String::new();
 		for (position, owned) in wallet.outputs() {
 			let state = match owned.state {
-				State::Unspent => String::from("unspent"),
+				State::Unspent => match wallet.waits(owned.made) {
+					0 => String::from("unspent"),
+					1 => String::from("unspent, spendable in 1 block"),
+					blocks => format!("unspent, spendable in {} blocks", blocks),
+				},
 				State::Sent(id) => format!("sent, in {}", short(&id)),
 				State::Spent(height) => {
 					format!("spent in block {}", display::commas(u64::from(height)))
@@ -601,6 +657,12 @@ impl Console {
 				owned.key,
 				state
 			);
+			if owned.state == State::Unspent && !wallet.is_recoverable(position) {
+				told += &format!(
+					"  not recoverable from the seed, paid under another memo: 'sweep {}'\n",
+					position
+				);
+			}
 		}
 		match told.is_empty() {
 			true => Ok(String::from("The wallet has no outputs.\n")),
@@ -628,11 +690,13 @@ impl Console {
 		}
 	}
 
-	fn send(&self, sum: &str, fee: Option<&str>, file: &str) -> Result<String, String> {
+	fn send(&self, sum: &str, fee: Option<&str>, file: &str, note: &str) -> Result<String, String> {
 		slate_named(file)?;
 		let wallet = self.wallet()?;
 		let (paid, fee) = (Self::amount_of(sum)?, self.fee(fee)?);
-		let slate = purse(wallet).begin(paid, fee).map_err(unable)?;
+		let slate = purse(wallet)
+			.begin(paid, fee, note.as_bytes(), b"")
+			.map_err(unable)?;
 		written(file, &slate)?;
 		let mut told = format!(
 			"Slate written to '{}': to pay {}, leaving {}\n",
@@ -651,7 +715,16 @@ impl Console {
 		slate_named(&out)?;
 		let wallet = self.wallet()?;
 		let slate = read(file)?;
-		let answer = purse(wallet).answer(&slate).map_err(unable)?;
+		// The wallet first, and then the chain: as wherever both are
+		// taken.
+		let mut wallet = purse(wallet);
+		let now = (self.now)() / 1000;
+		let answer = {
+			let guard = chained(&self.chain);
+			let value = |name: &Name| guard.chain.names().record(name).map(|record| record.value);
+			wallet.answer(&slate, &value, now).map_err(unable)?
+		};
+		drop(wallet);
 		written(&out, &answer)?;
 		let to = answer.to.as_ref().map_or_else(String::new, short);
 		let mut told = format!(
@@ -677,7 +750,7 @@ impl Console {
 		// The wallet first, and then the chain: as wherever both
 		// are taken.
 		let mut wallet = purse(wallet);
-		let transaction = wallet.finish(&slate).map_err(unable)?;
+		let transaction = wallet.finish(&slate, None).map_err(unable)?;
 		let id = transaction.id();
 		let (spends, makes) = (transaction.inputs.len(), transaction.outputs.len());
 		if let Err(unwanted) = submit(transaction) {
@@ -716,14 +789,23 @@ impl Console {
 		Ok(told)
 	}
 
-	fn pay(&self, sum: &str, to: &str, fee: Option<&str>) -> Result<String, String> {
+	fn pay(&self, sum: &str, to: &str, fee: Option<&str>, note: &str) -> Result<String, String> {
 		let wallet = self.wallet()?;
 		let (paid, fee) = (Self::amount_of(sum)?, self.fee(fee)?);
 		let payee = self.payee(to)?;
+		// The name it is paid to, as it is written: for the receipt to
+		// say, if the wallet that is paid says it is its own.
+		let name = match (payee.label, payee.name) {
+			(Some(label), Some(name)) => format!("{}@{}", label, name),
+			(None, Some(name)) => format!("@{}", name),
+			_ => String::new(),
+		};
 		let to = payee.id;
 		// The wallet first, and then the chain: as wherever both are
 		// taken.
-		let slate = purse(wallet).begin(paid, fee).map_err(unable)?;
+		let slate = purse(wallet)
+			.begin(paid, fee, note.as_bytes(), name.as_bytes())
+			.map_err(unable)?;
 		// Of the nodes it is reached at, those that are peers: which are
 		// all that can be asked, but by ways, through relays.
 		let reachable = self.peers.reachable();
@@ -736,7 +818,7 @@ impl Console {
 			}
 			let now = (self.now)();
 			match guard.online.as_mut() {
-				Some(online) => online.pay((to, payee.label.is_some()), slate, nodes, now),
+				Some(online) => online.pay((to, payee.label.is_some()), slate.clone(), nodes, now),
 				None => Err(String::from("the node has no wallet online")),
 			}
 		};
@@ -822,7 +904,7 @@ impl Console {
 			}
 			Some(said) => {
 				let row = Self::row_of(&wallet, said)?;
-				return Ok(row_line(&row, pooled(&row), true));
+				return Ok(row_line(&row, wallet.note(row.number), pooled(&row), true));
 			}
 		};
 		if shown.is_empty() {
@@ -837,7 +919,7 @@ impl Console {
 			);
 		}
 		for row in shown {
-			told += &row_line(row, pooled(row), false);
+			told += &row_line(row, wallet.note(row.number), pooled(row), false);
 		}
 		Ok(told)
 	}
@@ -1276,6 +1358,17 @@ impl Console {
 		let position = number.map_err(|_| format!("'{}' is no position", position))?;
 		let fee = self.fee(fee)?;
 		let mut wallet = purse(wallet);
+		// An output of the wallet's own: paid back to it, under its
+		// memo.
+		if wallet.owns(position) && !wallet.is_recoverable(position) {
+			let transaction = wallet.sweep_output(position, fee).map_err(unable)?;
+			let line = given(submit, &mut wallet, transaction)?;
+			return Ok(format!(
+				"Swept the output at position {} back to this wallet, under its own memo\n{}",
+				display::commas(position),
+				line
+			));
+		}
 		{
 			let guard = chained(&self.chain);
 			let record = guard.chain.outputs().record(position);
@@ -1296,6 +1389,200 @@ impl Console {
 			display::commas(position),
 			line
 		))
+	}
+
+	/// The payments that the wallet made by slate, and the coins that it
+	/// burned: a line each, with the block that has it and whether its
+	/// proof is ready.
+	fn payments(&self) -> Result<String, String> {
+		// The wallet first, and then the chain: as wherever both are
+		// taken.
+		let wallet = purse(self.wallet()?);
+		let height = chained(&self.chain).chain.height();
+		if wallet.payments().is_empty() {
+			return Ok(String::from(
+				"No payments made by slate, and no coins burned.\n",
+			));
+		}
+		let mut told = String::new();
+		for (number, payment) in wallet.payments() {
+			let row = wallet.rows()[*number as usize - 1];
+			let proof = &payment.proof;
+			let (kind, whom) = match &proof.claim {
+				Claim::Payment { receipt, name, .. } => {
+					let at = address::short(&receipt.signer());
+					let whom = match name.is_empty() {
+						true => at,
+						false => format!("{} ({})", String::from_utf8_lossy(name), at),
+					};
+					("paid", format!("to {}", whom))
+				}
+				Claim::Burn(burn) => ("burned", format!("for {}", burn.beneficiary.said())),
+			};
+			// Of one in no block: whether it was taken back.
+			let taken_back = match row.stage {
+				Stage::Cancelled => true,
+				Stage::Replaced(by) => wallet
+					.rows()
+					.get(by as usize - 1)
+					.is_some_and(|by| by.kind == Kind::Cancel),
+				_ => false,
+			};
+			let state = match (payment.landed, payment.proven) {
+				(Some((made, _)), true) => format!(
+					"in block {} ({}): proof ready",
+					display::commas(u64::from(made)),
+					confirmations(height, made)
+				),
+				(Some((made, _)), false) => format!(
+					"in block {}: its proof is not made yet",
+					display::commas(u64::from(made))
+				),
+				(None, _) if taken_back => String::from("taken back"),
+				(None, _) => String::from("in no block yet"),
+			};
+			told += &format!(
+				"{:>4}  {:<6} {:>16}  {}, {}\n",
+				number,
+				kind,
+				coins(proof.output.amount),
+				whom,
+				state
+			);
+		}
+		Ok(told)
+	}
+
+	/// The proof of the payment, or the burn, of the row `said`: as text,
+	/// or written to `file`.
+	fn proof(&self, command: &str, said: &str, file: Option<&str>) -> Result<String, String> {
+		let wallet = purse(self.wallet()?);
+		let number = Self::row_of(&wallet, said)?.number;
+		let (_, payment) = wallet
+			.payment_of(number)
+			.ok_or("that row is no payment by slate, and no burn")?;
+		let burn = matches!(payment.proof.claim, Claim::Burn(_));
+		match (burn, command) {
+			(true, "payment-proof") => {
+				return Err(String::from("that row is a burn: 'burn-proof' it"));
+			}
+			(false, "burn-proof") => {
+				return Err(String::from("that row is a payment: 'payment-proof' it"));
+			}
+			_ => {}
+		}
+		if !payment.proven {
+			return Err(String::from(match payment.landed {
+				None => "no block has it yet: its proof is made when one has",
+				Some(_) => "its proof is not made yet: the state of its block is being looked for",
+			}));
+		}
+		let text = payment.proof.to_text();
+		let Some(file) = file else {
+			return Ok(text);
+		};
+		let mut opened = std::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.open(file)
+			.map_err(|err| format!("cannot write '{}': {}", file, err))?;
+		opened
+			.write_all(text.as_bytes())
+			.map_err(|err| format!("cannot write '{}': {}", file, err))?;
+		Ok(format!("Proof written to '{}'\n", file))
+	}
+
+	/// Burns `sum`, for `purpose`, to the credit of `to` (the wallet's own
+	/// address, if nothing is said).
+	fn burn(
+		&self,
+		sum: &str,
+		purpose: &str,
+		to: Option<&str>,
+		fee: Option<&str>,
+	) -> Result<String, String> {
+		let (wallet, submit) = (self.wallet()?, self.submit()?);
+		let amount = Self::amount_of(sum)?;
+		let beneficiary = match to {
+			Some(to) => Beneficiary::read(to).ok_or_else(|| {
+				format!(
+					"'{}' is no one to burn to the credit of: an address (tab1…), @NAME or LABEL@NAME",
+					to
+				)
+			})?,
+			None => Beneficiary::Address(purse(wallet).online_id()),
+		};
+		let fee = self.fee(fee)?;
+		let mut wallet = purse(wallet);
+		let transaction = wallet
+			.burn(amount, purpose, beneficiary.clone(), fee)
+			.map_err(unable)?;
+		let line = given(submit, &mut wallet, transaction)?;
+		Ok(format!(
+			"Burned {} for \"{}\", to the credit of {}\n{}",
+			coins(amount),
+			purpose,
+			beneficiary.said(),
+			line
+		))
+	}
+
+	/// Checks the proof in `file` against the chain, and says what it
+	/// shows: a payment, from whom to whom, of how much, for what, in
+	/// which block; or a burn.
+	fn verify_proof(&self, file: &str) -> Result<String, String> {
+		let text = std::fs::read_to_string(file);
+		let text = text.map_err(|err| format!("cannot read '{}': {}", file, err))?;
+		let proof = Proof::from_text(&text)
+			.ok_or_else(|| format!("'{}' has no proof in it, whole", file))?;
+		let now = (self.now)() / 1000;
+		let guard = chained(&self.chain);
+		let chain = &guard.chain;
+		let header = chain.at(proof.at).and_then(|id| chain.header(&id));
+		let header = header.ok_or_else(|| {
+			format!(
+				"this node's chain has no block {} yet",
+				display::commas(u64::from(proof.at))
+			)
+		})?;
+		proof
+			.check(&header.state)
+			.map_err(|why| format!("the proof does not hold: {}", why))?;
+		let made = chain.at(proof.made).unwrap_or_default();
+		let block = format!(
+			"{} ({}) ({})",
+			display::commas(u64::from(proof.made)),
+			display::hex(&made[..4]),
+			confirmations(chain.height(), proof.made)
+		);
+		let value = |name: &Name| chain.names().record(name).map(|record| record.value);
+		let mut told = String::from("The proof holds:\n");
+		match &proof.claim {
+			Claim::Payment {
+				note, name, bundle, ..
+			} => {
+				let (from, to) = proof.parties().expect("a payment's");
+				told += &format!("From: {}\n", address::encode(&from));
+				let said = String::from_utf8_lossy(name);
+				let named = match name.is_empty() {
+					true => String::new(),
+					false if holds_name(&said, bundle, &to, &value, now) => format!(" ({})", said),
+					false => format!(" (paid as {}, which no longer says so)", said),
+				};
+				told += &format!("To: {}{}\n", address::encode(&to), named);
+				told += &format!("Amount: {}\n", coins(proof.output.amount));
+				if !note.is_empty() {
+					told += &format!("Note: {}\n", String::from_utf8_lossy(note));
+				}
+			}
+			Claim::Burn(burn) => {
+				told += &format!("Burned: {}\n", coins(proof.output.amount));
+				told += &format!("For: {}\n", burn.beneficiary.said());
+				told += &format!("Purpose: {}\n", burn.purpose);
+			}
+		}
+		told += &format!("Block: {}\n", block);
+		Ok(told)
 	}
 
 	fn scan(&self) -> Result<String, String> {
@@ -1716,6 +2003,14 @@ pub(crate) fn unable(unable: Unable) -> String {
 		Unable::Uncommitted => {
 			String::from("the wallet's commitment to that name is in no block yet")
 		}
+		Unable::Young(blocks) => format!(
+			"what it would spend is too new: wait {} more {} (--min-confirmations)",
+			blocks,
+			match blocks {
+				1 => "block",
+				_ => "blocks",
+			}
+		),
 		Unable::Late => String::from(
 			"the wallet's commitment to that name is past its time: 'name-commit' it again",
 		),
@@ -1734,6 +2029,18 @@ pub(crate) fn unable(unable: Unable) -> String {
 		Unable::NoChange => {
 			String::from("that payment has no change to pay a higher fee from: 'cancel' it instead")
 		}
+		Unable::Note => format!(
+			"what is said of it is too long: {} bytes at the most",
+			crate::proofs::MAX_NOTE
+		),
+		Unable::NotOwned => String::from("no unspent output of this wallet's is at that position"),
+		Unable::Recoverable => String::from(
+			"that output is found again from the seed as it is: there is nothing to sweep",
+		),
+		Unable::Receipt => String::from(
+			"the answer's receipt is not of what it says is paid, or not of the wallet paid: \
+			 nothing is signed",
+		),
 	}
 }
 
@@ -1778,7 +2085,7 @@ const TXS: usize = 30;
 /// What is said of `row` of the wallet's list: a line, and with `whole`
 /// the ids it is of besides. `pooled` says whether its transaction is
 /// in the pool.
-fn row_line(row: &Row, pooled: bool, whole: bool) -> String {
+fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String {
 	let kind = match row.kind {
 		Kind::Sent => "sent",
 		Kind::Received => "received",
@@ -1789,6 +2096,7 @@ fn row_line(row: &Row, pooled: bool, whole: bool) -> String {
 		Kind::Sweep => "sweep",
 		Kind::Cancel => "cancel",
 		Kind::Bump => "bump",
+		Kind::Burn => "burn",
 	};
 	let stage = match (row.stage, row.kind) {
 		(Stage::Begun, Kind::Received) => String::from("to come, in no block yet"),
@@ -1799,6 +2107,10 @@ fn row_line(row: &Row, pooled: bool, whole: bool) -> String {
 		(Stage::Cancelled, _) => String::from("given up"),
 		(Stage::Replaced(by), _) => format!("replaced by row {}", by),
 		(Stage::Orphaned, _) => String::from("in a block that was taken back"),
+		(Stage::Otherwise(height), _) => format!(
+			"in block {}, but not as answered: no proof of it",
+			display::commas(u64::from(height))
+		),
 	};
 	let of = row
 		.of
@@ -1806,6 +2118,10 @@ fn row_line(row: &Row, pooled: bool, whole: bool) -> String {
 	let to = row
 		.to
 		.map_or_else(String::new, |to| format!(", to {}", payee_said(&to)));
+	let to = match note {
+		Some(note) => format!("{}, for \"{}\"", to, String::from_utf8_lossy(note)),
+		None => to,
+	};
 	let mut told = format!(
 		"{:>4}  {:<8} {:>16}  fee {:<12} {}{}{}\n",
 		row.number,
@@ -1880,6 +2196,61 @@ const SLATE: &str = ".slate";
 
 /// Whether `file` is named as a slate's file is: what is before its
 /// '.slate', if it is.
+/// How many confirmations a block of the height `made` has, of a chain
+/// at the height `height`: as it is said.
+fn confirmations(height: u32, made: u32) -> String {
+	let count = u64::from(height.saturating_sub(made)) + 1;
+	match count {
+		1 => String::from("1 confirmation"),
+		_ => format!("{} confirmations", display::commas(count)),
+	}
+}
+
+/// Whether the name `said` (`@name`, or `label@name`) is the wallet of
+/// the address `to` still, by the chain (`value`) and, of a name under a
+/// name, its certificate `bundle`, at the time `now` (in seconds).
+fn holds_name(
+	said: &str,
+	bundle: &[u8],
+	to: &Digest,
+	value: &dyn Fn(&Name) -> Option<Digest>,
+	now: u64,
+) -> bool {
+	if let Some(name) = said.strip_prefix('@') {
+		return Name::new(name).is_some_and(|name| value(&name) == Some(*to));
+	}
+	let (Some((label, name)), Some(cert)) = (subname::split(said), subname::read(bundle, now))
+	else {
+		return false;
+	};
+	let of = (cert.label, cert.name, cert.holder) == (label, name, *to);
+	of && value(&name) == Some(cert.by)
+}
+
+/// The words of `line`, each with whether it was between quotes: a word
+/// between double quotes is all that is between them, spaces and all.
+/// None, if a quote is not closed.
+fn words_of(line: &str) -> Option<Vec<(String, bool)>> {
+	let mut words = Vec::new();
+	let mut rest = line.trim_start();
+	while !rest.is_empty() {
+		match rest.strip_prefix('"') {
+			Some(quoted) => {
+				let (word, after) = quoted.split_once('"')?;
+				words.push((word.to_string(), true));
+				rest = after;
+			}
+			None => {
+				let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+				words.push((rest[..end].to_string(), false));
+				rest = &rest[end..];
+			}
+		}
+		rest = rest.trim_start();
+	}
+	Some(words)
+}
+
 fn slate_named(file: &str) -> Result<&str, String> {
 	match file.strip_suffix(SLATE) {
 		Some(stem) if !stem.is_empty() && !stem.ends_with('/') => Ok(stem),
@@ -2133,6 +2504,8 @@ mod test {
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			naming: std::collections::HashMap::new(),
+			pool_file: None,
+			pool_kept: (0, (0, 0, 0)),
 		};
 		Console {
 			chain: Arc::new(Mutex::new(chained)),
@@ -2152,7 +2525,16 @@ mod test {
 	}
 
 	/// The same, with that transaction paying what has the hash `to`.
-	fn grow_to(console: &Console, to: &[u8; 32], mut body: Vec<Transaction>) {
+	fn grow_to(console: &Console, to: &[u8; 32], body: Vec<Transaction>) {
+		// Under the memo of the console's wallet's key, if it is one: as
+		// what a wallet is paid is. (The wallet before the chain.)
+		let wallet = console.wallet.as_ref();
+		let memo = wallet.and_then(|wallet| purse(wallet).memo_for(to));
+		grow_under(console, to, memo.unwrap_or([0; 20]), body);
+	}
+
+	/// The same, under the memo `memo`.
+	fn grow_under(console: &Console, to: &[u8; 32], memo: [u8; 20], mut body: Vec<Transaction>) {
 		let mut guard = chained(&console.chain);
 		let chain = &mut guard.chain;
 		let height = chain.height() + 1;
@@ -2161,7 +2543,7 @@ mod test {
 			outputs: vec![Output {
 				key: *to,
 				amount: subsidy(height) + fees,
-				memo: [0; 20],
+				memo,
 			}],
 			..Transaction::default()
 		});
@@ -2246,7 +2628,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 38);
+		assert_eq!(commands.len(), 43);
 		assert!(commands.contains(&"send") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
@@ -2998,6 +3380,204 @@ mod test {
 			assert_eq!(said(&none, line), told, "{}", line);
 		}
 		assert!(said(&none, "status").ends_with("nobody can spend\n"));
+	}
+
+	#[test]
+	fn console_unrecoverable() {
+		// An output of the wallet's paid under a memo that is not its own
+		// is told of as one that a wallet made again from the seed would
+		// not find, with the command that sweeps it back: which does so.
+		let key = Secret::new(&[5; 32], PLAIN);
+		let (console, wallet) = walleted(&key);
+		follow(&console, &wallet);
+		let to = purse(&wallet).address();
+		grow_under(&console, &to, [7; 20], Vec::new());
+		follow(&console, &wallet);
+		let outputs = said(&console, "outputs");
+		assert!(
+			outputs
+				.ends_with("  not recoverable from the seed, paid under another memo: 'sweep 0'\n"),
+			"{}",
+			outputs
+		);
+		let balance = said(&console, "balance");
+		assert!(
+			balance.contains("\nunrecoverable  1,500  (in 1 output: "),
+			"{}",
+			balance
+		);
+		let told = said(&console, "sweep 0 1");
+		assert!(
+			told.starts_with(
+				"Swept the output at position 0 back to this wallet, under its own memo\n"
+			),
+			"{}",
+			told
+		);
+		let pooled = chained(&console.chain).pool.ids(8);
+		let swept = chained(&console.chain)
+			.pool
+			.get(&pooled[0])
+			.cloned()
+			.unwrap();
+		grow(&console, &key, vec![swept]);
+		follow(&console, &wallet);
+		assert!(!said(&console, "outputs").contains("not recoverable"));
+		assert!(!said(&console, "balance").contains("unrecoverable"));
+		// One that is found again as it is is no output to sweep: it is
+		// looked for among commitments to names.
+		let told = said(&console, "sweep 1");
+		assert_eq!(told, "no commitment to a name is at that position\n");
+	}
+
+	#[test]
+	fn console_proofs() {
+		// A payment by file, for a note: listed, proven once a block has
+		// it, the proof written to a file and checked at a prompt, which
+		// says who paid whom, how much, for what, in which block. And a
+		// burn, the same.
+		let dir = crate::testing::scratch("console_proofs");
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let file = |name: &str| dir.join(name).display().to_string();
+		let key = Secret::new(&[5; 32], PLAIN);
+		let (payer, wallet) = walleted(&key);
+		let paid_wallet: Purse = Arc::new(Mutex::new(Wallet::new([2; 16])));
+		let paid = Console {
+			chain: Arc::clone(&payer.chain),
+			peers: Arc::clone(&payer.peers),
+			mine_to: None,
+			wallet: Some(Arc::clone(&paid_wallet)),
+			submit: payer.submit.clone(),
+			now: || NOW,
+		};
+		follow(&payer, &wallet);
+		follow(&paid, &paid_wallet);
+		let to = purse(&wallet).address();
+		grow_to(&payer, &to, Vec::new());
+		follow(&payer, &wallet);
+		follow(&paid, &paid_wallet);
+		let (slate, answer) = (file("pay.slate"), file("pay.answer.slate"));
+		let told = said(&payer, &format!("send 250 1 {} \"deposit 4821\"", slate));
+		assert!(told.starts_with("Slate written to"), "{}", told);
+		said(&paid, &format!("receive {}", slate));
+		let told = said(&payer, &format!("finalize {}", answer));
+		assert!(told.starts_with("Sent 250 to "), "{}", told);
+		// Told of, with its note, at both: not proven yet.
+		assert!(said(&paid, "txs").contains(", for \"deposit 4821\""));
+		assert!(said(&payer, "txs").contains(", for \"deposit 4821\""));
+		let payments = said(&payer, "payments");
+		assert!(payments.ends_with(", in no block yet\n"), "{}", payments);
+		let early = said(&payer, "payment-proof 1");
+		assert!(early.starts_with("no block has it yet"), "{}", early);
+		assert_eq!(
+			said(&paid, "payments"),
+			"No payments made by slate, and no coins burned.\n"
+		);
+		// In a block: the proof is ready, and is what it says.
+		let pooled = chained(&payer.chain).pool.ids(8);
+		let payment = chained(&payer.chain).pool.get(&pooled[0]).cloned().unwrap();
+		grow(&payer, &key, vec![payment]);
+		follow(&payer, &wallet);
+		let payments = said(&payer, "payments");
+		assert!(
+			payments.ends_with("in block 2 (1 confirmation): proof ready\n"),
+			"{}",
+			payments
+		);
+		let text = said(&payer, "payment-proof 1");
+		assert!(
+			text.starts_with("-----BEGIN TAB PAYMENT PROOF-----\n"),
+			"{}",
+			text
+		);
+		let proof = file("pay.proof");
+		assert_eq!(
+			said(&payer, &format!("payment-proof 1 {}", proof)),
+			format!("Proof written to '{}'\n", proof)
+		);
+		let again = said(&payer, &format!("payment-proof 1 {}", proof));
+		assert!(again.starts_with("cannot write '"), "{}", again);
+		assert_eq!(
+			said(&payer, "burn-proof 1"),
+			"that row is a payment: 'payment-proof' it\n"
+		);
+		let (from, to) = (purse(&wallet).online_id(), purse(&paid_wallet).online_id());
+		let block = chained(&payer.chain).chain.at(2).unwrap();
+		let shown = [
+			String::from("The proof holds:\n"),
+			format!("From: {}\n", address::encode(&from)),
+			format!("To: {}\n", address::encode(&to)),
+			String::from("Amount: 250\n"),
+			String::from("Note: deposit 4821\n"),
+			format!(
+				"Block: 2 ({}) (1 confirmation)\n",
+				display::hex(&block[..4])
+			),
+		];
+		assert_eq!(
+			said(&paid, &format!("verify-proof {}", proof)),
+			shown.concat()
+		);
+		// A proof that was changed holds no longer.
+		let mut changed = std::fs::read_to_string(&proof).unwrap();
+		let at = changed.find('\n').unwrap() + 30;
+		let digit = if &changed[at..at + 1] == "0" {
+			"1"
+		} else {
+			"0"
+		};
+		changed.replace_range(at..at + 1, digit);
+		std::fs::write(file("changed.proof"), changed).unwrap();
+		let told = said(&paid, &format!("verify-proof {}", file("changed.proof")));
+		assert!(told.ends_with("has no proof in it, whole\n"), "{}", told);
+		// A burn, to the credit of an address, and its proof.
+		let address = address::encode(&[3; 32]);
+		let told = said(&payer, &format!("burn 10 \"a bond\" {} 1", address));
+		assert!(
+			told.starts_with(&format!(
+				"Burned 10 for \"a bond\", to the credit of {}\n",
+				address
+			)),
+			"{}",
+			told
+		);
+		let told = said(&payer, "burn 10 a");
+		assert_eq!(told, "'burn' is not given so: see 'help'\n");
+		// (The pool is not told of the blocks here: it has the payment
+		// still.)
+		let pooled = chained(&payer.chain).pool.ids(8);
+		let burned = pooled.iter().find_map(|id| {
+			let pooled = chained(&payer.chain).pool.get(id).cloned()?;
+			let burn = pooled.outputs.iter().any(|output| output.key == [0; 32]);
+			burn.then_some(pooled)
+		});
+		let burned = burned.unwrap();
+		grow(&payer, &key, vec![burned]);
+		follow(&payer, &wallet);
+		assert_eq!(
+			said(&payer, "payment-proof 2"),
+			"that row is a burn: 'burn-proof' it\n"
+		);
+		let burn_proof = file("burn.proof");
+		said(&payer, &format!("burn-proof 2 {}", burn_proof));
+		let shown = said(&paid, &format!("verify-proof {}", burn_proof));
+		let lines: Vec<&str> = shown.lines().collect();
+		assert_eq!(
+			lines[..4],
+			[
+				"The proof holds:",
+				"Burned: 10",
+				&format!("For: {}", address)[..],
+				"Purpose: a bond"
+			]
+		);
+		assert!(lines[4].starts_with("Block: 3 ("), "{}", shown);
+		// The first payment now has two.
+		let shown = said(&paid, &format!("verify-proof {}", proof));
+		assert!(shown.ends_with("(2 confirmations)\n"), "{}", shown);
+		// A quote not closed.
+		assert_eq!(said(&payer, "burn 10 \"a bond"), "a quote is not closed\n");
 	}
 
 	#[test]

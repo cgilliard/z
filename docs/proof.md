@@ -30,6 +30,7 @@ Where a review inferred something it could not confirm, that is said.
 |---|---|---|
 | What is proven | The whole chain, by one proof a block: state transitions, signatures and proof of work | **[decided]** |
 | Scope | Payments, names, policies (covenants and channels), memory-hard work, XMSS keys: all from the start | **[decided]** |
+| Policies and channels | Supported in consensus, and taken, relayed and mined by the node as any transaction. The wallet has no commands to make or spend them: that is for another wallet | **[decided]**: no wallet commands will be built |
 | Work | Ethash's, with items made from a cache of 16 MiB and the text read at every step: no header is checked without the text | **[decided]** |
 | Zero knowledge | None, anywhere | **[decided]** |
 | Field | One field, GF(2^128); witnesses are bits. No tower of subfields | **[decided]** |
@@ -3054,8 +3055,10 @@ What is not built:
 To be built in three parts, as the names were: the rules as they are
 outside a proof (built); the items in the proof (built: "Policies,
 in the proof", below); and policies in the node, of which the pool
-and the miner are built ("Policies, in the node"), and nothing that
-makes such a transaction is.
+and the miner are built ("Policies, in the node"): so the node takes,
+relays and mines such transactions. The wallet has no commands to make
+one, a policy or a channel, and **none will be built**: that is for
+another wallet ("Policies" under "The wallet").
 
 **A policy** ([`policy`](../src/policy.rs)) is a tree of sixteen
 leaves at the most, each a list of one to four conditions that are
@@ -3273,8 +3276,10 @@ written for the run: nothing in the node makes one yet.)
 
 What is open:
 
-- **Nothing makes such a transaction**, or a policy: that is for the
-  node's prompt, and its wallet.
+- **The wallet makes no such transaction**, nor a policy, and will
+  have no commands to: another wallet makes them, and the node takes,
+  relays and mines them as it does any ("Policies" under "The
+  wallet").
 - **A transaction that is not taken for its time** is not kept for
   when its time comes: whoever made it gives it again.
 - **A condition's row asks for four hashes whatever its kind**, of
@@ -3309,20 +3314,24 @@ that it does not have is stopped by the system.
 | `mine [on\|off]` | whether the node mines: or has it mine, or stop (a block found once it is to stop is let go) |
 | `address` | the wallet's address, `tab1…`: what a wallet that pays it online is given (its id, of its seed) |
 | `key` | a key of the wallet's for a name to be given to: its hash and its memo, as 104 digits, for `name-give` at the wallet that has the name. Another each time |
-| `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked) |
-| `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block |
+| `balance` | what the wallet has to spend, in how many outputs; and, of what is in no block yet, what its own payments pay back to it (pending), what the slates it answered are to pay it (unverified), and what its payments spend (locked); and, of what it has, what a wallet made again from its seed would not find (unrecoverable) |
+| `outputs` | each output of the wallet's: its position, its amount, the block that made it, which key it is paid to, and whether it is unspent, sent, or spent and in which block; and, of one that a wallet made again from its seed would not find, the `sweep` that pays it back |
 | `txs [ROW\|pending\|all]` | what the wallet did and was paid, a row each with a number that stays: payments sent and received, operations on names, and what took another's place; the last thirty, those in no block yet, all, or one with its ids. `ROW`, wherever a command takes one, is that number or the first digits of an id |
 | `fees` | what a payment is to pay a unit of its weight: the least the pool takes, and what is said for a block or so, the hour, and the day; and how long the reserve is waited for at the most |
 | `cancel ROW [FEE]` | takes back a row, if it can be: a payment begun is given up, one to come is waited for no longer, and one sent and in no block yet has another take its place that pays it all back to the wallet |
 | `bump ROW [FEE]` | has a payment sent and in no block yet pay a higher fee, from its change: the least that replaces it, if no fee is said |
 | `resend ROW` | gives the pool a payment sent and in no block yet again, as it was signed |
-| `send AMOUNT [FEE] FILE` | begins a payment by file: writes a slate, for the wallet that is to be paid |
+| `send AMOUNT [FEE] FILE ["NOTE"]` | begins a payment by file: writes a slate, for the wallet that is to be paid. NOTE, between quotes, is what it is for, which the receipt signs ("Proofs of payment") |
 | `receive FILE [OUT]` | answers a slate, with a key of this wallet's to be paid: written to `OUT`, or to the file's name with `.answer` before its `.slate` |
 | `finalize FILE` | makes the payment that an answered slate is of, and gives it to the node |
 | `seed` | the wallet's phrase, its 12 words: asked for with its password, if it has one |
 | `password` | gives the wallet a password, changes it, or takes it away: the one it has asked for first |
 | `relays` | the nodes that the wallet is reached at, and whether each has it (`status` says how many) |
-| `pay AMOUNT TO [FEE]` | pays a wallet online: TO is its address (`tab1…`), `@name`, or `label@name`. A slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online") |
+| `pay AMOUNT TO [FEE] ["NOTE"]` | pays a wallet online: TO is its address (`tab1…`), `@name`, or `label@name`. A slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online"). NOTE as for `send` |
+| `payments` | the payments made by slate and the coins burned: the block that has each, and whether its proof is ready |
+| `payment-proof ROW [FILE]`, `burn-proof ROW [FILE]` | the proof of a payment, or of a burn, as text: said, or written to FILE (which is not written over) |
+| `burn AMOUNT "PURPOSE" [FOR [FEE]]` | burns AMOUNT for PURPOSE, to the credit of FOR: an address, `@name` or `label@name` (the wallet's own address, if not said) |
+| `verify-proof FILE` | checks a proof against the node's chain, and says what it shows |
 | `subnames` | the names under names that the wallet gave, and those that it is reached by |
 | `subname set LABEL@NAME ADDRESS`, `subname drop LABEL@NAME` | gives a name under a name of the wallet's to the wallet of ADDRESS, or stops giving it, or being reached by it |
 | `names` | each name that the wallet has to do with: its own, with what it stands for; one that it has committed to, with where the commitment lies and until which block it may be revealed; one that is another's now |
@@ -3330,7 +3339,7 @@ that it does not have is stopped by the system.
 | `name-reveal NAME [FEE]` | takes a name that the wallet committed to, once a block has the commitment |
 | `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE` (the wallet's address, if nothing is said), under another key of the wallet's |
 | `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, a key and its memo: what another wallet's `key` gives. The name stands for what it stood for, till its new owner says otherwise |
-| `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time |
+| `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time; or pays an output of the wallet's that it would not find again from its seed back to itself, under its own memo ("Proofs of payment") |
 | `scan` | reads every output and every name of the chain, and finds the wallet's again |
 | `help`, `quit` | the commands; and stops the node |
 
@@ -3694,11 +3703,28 @@ leaf, and a leaf is its conditions, each a word and what it is of:
 | `outputs KEY:AMOUNT...` | the transaction's first outputs are these |
 | `rebind N CHANNEL KEY...` | `N` of these keys sign the channel, the outputs and the state |
 
-**The prompt has no commands for policies at present.** The chain's
-rules for them, the wallet's part in them and the tests of both are
-as they were; what is to be typed is to come back as a command for
-each kind of output (several keys, a lock with a time, and so on),
-and not as one for any policy that a file writes. What follows is
+**Policies and channels are supported, but the wallet has no commands
+for them, and none will be built.** They are in the chain's rules, and
+the node takes, relays and mines what spends under them as it does any
+transaction, if it would hold in the next block. Making a policy,
+paying to one, spending under one, and keeping a channel (opening it,
+signing its states, watching the chain for an old one, closing it) are
+for another wallet, which gives what it makes to the network as any
+peer does. Such a wallet
+is to know two things of this node:
+
+- **What cannot hold yet is not kept.** A spend whose height or age
+  has not come is refused, not held until it has: it is given again
+  when its time comes.
+- **A later state replaces an earlier one in the pool as any
+  replacement does**: by paying what the earlier one pays and more
+  ([`Unwanted::Replacement`](../src/pool.rs)), whatever its state's
+  number. Once the earlier state is in a block, the later one is
+  rebound to its output and spends it before the earlier one's wait
+  is over.
+
+What is left of the wallet's part (`Wallet::hold`, `Wallet::sign`,
+[`terms`](../src/terms.rs)) is used by tests alone. What follows is
 how the commands that were here worked, and were run.
 
 The wallet keeps no policy and no output under one. Its part is its
@@ -4188,6 +4214,65 @@ an even fifty a second, by one peer, where what comes of many peers
 comes unevenly and is told of by each; and that its blocks are of
 sixty transactions, where a full one has two thousand.
 
+### Peers that misbehave, serving at a pace, and the pool kept
+
+**Strikes and bans.** A peer that sends what no honest peer sends has
+a strike against it ([`Peers::strike`](../src/peers.rs)):
+
+- a header refused for its height, time, target or work;
+- among headers asked for, one that does not go on from the one before;
+- a part of what was asked for that is longer than any such thing may
+  be, of another length or hash than its first part said, or past the
+  last part;
+- a block, transaction, consensus file or sealed message that is not
+  the bytes of the hash it was asked for by;
+- a block that is no block or longer than any may be, or whose proof
+  is checked and does not hold;
+- a piece of the state that does not agree with its root;
+- a transaction that is unsigned, not whole, or pays out other than
+  it takes in. A transaction that merely holds no longer, or not yet,
+  is no strike: an honest peer may send one;
+- leaves that are not those of their block's header.
+
+What fails before a peer has shown its cookie is not struck against
+it, as anyone may send that in another's name. A host whose strikes
+reach `--ban-strikes` (5), with no more than ten minutes between one
+and the next, is banned for `--ban-seconds` (an hour): its peers are
+dropped, live and tried, and none of it is taken again until the ban
+ends. A host is an address, of any port, except on the machine itself,
+where it is the address and port. Seeds are never banned.
+
+**Serving at a pace.** The parts of what peers ask for, which are most
+of what a node sends, are not sent as they are made: they wait in a
+line for each host ([`Serve`](../src/serve.rs)), and one thread sends
+them, a host's part in turn, at no more than
+`--serve-chunks-per-second` (8,192) in all, and after a while that none
+went, no more than 32 at once. No more than `--serve-queue` (16,384)
+wait in all, and `--serve-queue-per-peer` (4,096) of one host: what is
+asked for past that is not answered, and is asked for again as a lost
+part is. So one peer that asks for much gets no more than its turn,
+and the node sends no faster for it. These are counts of parts, of up
+to some 1,200 bytes, where the reference counts askings.
+
+**The pool kept.** Every 30 seconds, if it changed, the pool is written
+to `pool` in the data directory (to `pool.new`, then put in its place):
+each transaction, with when it came. When the node starts again, each
+is checked as one that came from a peer, and taken if it still holds,
+with the time it first came, so it is not newer for having waited.
+
+**The reorg shelf.** A transaction that a reorganisation knocks out of
+the pool, as it spends what is no longer there, is not forgotten: it is
+put on a shelf (1,024 at the most, and a quarter of the pool's bytes),
+and when the chain moves again, each on the shelf that holds again goes
+back into the pool and is told of to the peers. One that never holds
+again falls off the shelf as newer ones come.
+
+**Confirmations.** The wallet spends an output, and reveals a name
+whose commitment is in one, only when it has `--min-confirmations`
+blocks over it, counting the block it is in (6, unless the node is told
+otherwise; the tests use 1). What is younger is shown as confirming,
+with how many blocks it waits, and a payment that needs it says so.
+
 ### A block is what it spends, makes and names
 
 Section 2 has a block list what a node needs to keep the state and
@@ -4631,6 +4716,110 @@ Announcements and sealed messages are more than a datagram, and are
 fetched as a consensus file is: with GET_PARTS, by their hash or id,
 and held to it when they have come whole. The messages that carry the
 rest are those of [`message`](../src/message.rs), kinds 16 to 21.
+
+### Proofs of payment
+
+A payment shows on the chain as an output to a key that the paid wallet
+made for it alone: nothing on the chain says whose. So that a payer can
+show that it paid, to whom, how much, and for what (an exchange's
+deposit, an invoice), the wallet that is paid signs for it, and the
+payer keeps a proof that anyone with the chain's headers can check
+([`proofs`](../src/proofs.rs)). Nothing of this is of the chain's
+rules: no block, and no block's proof, is other than it was.
+
+**The slate** ([`slate`](../src/slate.rs)) carries, from the payer:
+
+- a **tag**, the hash of the payer's address and a secret drawn for this
+  payment alone. The paid wallet cannot tell whose it is;
+- a **note**, up to 255 bytes, of what the payment is for (`pay … "NOTE"`,
+  `send … "NOTE"`);
+- the **name** it is paid to, as written (`@name`, `label@name`), if it
+  is paid to one.
+
+The answer carries the key and memo to be paid, as before, and a
+**receipt**: the paid wallet's signature, by the key that its address is
+the hash of (ML-DSA-65), over the output's item (its commitment, memo
+and amount), the slate's id, the tag, the note, and the name. The name
+is signed for only if the wallet says it is its own: a name whose value
+is its address, or a name under a name whose certificate it holds,
+signed by whom the name stands for, which goes in the answer too.
+Otherwise the answer says no name. A receipt and a certificate come to
+some 11 KB, under the 16 KB that a sealed message holds.
+
+**The payer** checks the answer before it signs anything: of the
+amount, fee, tag and note that it began, to the name it began or none,
+with a receipt that holds of the output it says is to be paid, by the
+wallet it meant to pay (online: the wallet the answer came from, which
+for a name under a name is the holder its certificate says; by file:
+whichever wallet answered). Then it signs the same by its own address's
+key, and keeps both with the secret.
+
+So a payer that pays another output than the answer said (another memo,
+another amount) has no proof of having paid; and the paid wallet's
+receipt, being of the output to the last byte, cannot later be said to
+be of some other payment.
+
+**The proof** is the output, its height and position, the hashes beside
+its way up the tree of outputs, the names' root, and the claim: the
+receipt, the payer's word, the secret, the slate's id, the note, and
+the name with its certificate. It is checked against a header's state
+(`state_of(outputs root, names root)`): the way up from the output's
+leaf, which is of the height that made it, comes to the root that the
+header says, and both signatures hold, the payer's tag being of the
+address whose key signed. The wallet makes it as the block that has the
+output comes; against that block, if the wallet comes to it then, or
+against a later one at which the output is still there. If the output
+was spent before the wallet came to it, the proof is made of the
+outputs and names as they were after the block that made it, which the
+chain has for as long as it can take blocks back. A block taken back
+has the proof made again.
+
+A proof says that one address paid another so much, for what the note
+says, in that block: and nothing of what became of the output. It shows
+the payer's address to whoever it is given to, and nobody else learns
+it. The name in it is the paid wallet's word at the time: `verify-proof`
+holds it against the chain as it is when the proof is checked (and a
+name under a name against its certificate, which runs out), and says so
+if the name stands for that address no longer. The address is what the
+proof shows, always. A proof lives in the wallet's file, with the rest
+of what it did: a wallet made again from its seed has none.
+
+**Paid as answered.** The wallet that is paid holds a payment to its
+own answer, as the payer holds the receipt: a slate's row is "in block
+N" only if the output is what the receipt signed, the amount and the
+memo of that key. One of the amount and another memo is "in block N,
+but not as answered: no proof of it", and the log says so. The coins
+are the wallet's either way.
+
+Another memo matters for more than the proof. A wallet made again from
+its seed finds its outputs by their memos (the nonce of the key, and a
+tag of the seed), and an output to one of its keys under any other memo
+it does not find. So the wallet tells of every such output, of a slate
+or not, as it comes: the log says "under a memo that is not its own: a
+wallet made again from its seed would not find it. 'sweep P' pays it
+back to this wallet under its own"; `outputs` says the same of each,
+and `balance` how much there is. Nothing is done of itself: `sweep P`
+spends that output, with all else that is unspent of its key, to a key
+of the wallet's under that key's memo, leaving its fee, and what it
+pays back is found again from the seed.
+
+**A burn** is the payment that nobody is paid: an output to the key hash
+of all noughts, which no key hashes to, with a memo that is the hash of
+what it is for (to whose credit, an address or a name as it is written;
+the purpose; and a number drawn for it). Its proof is the output, its
+way up, and what the memo is the hash of. Nothing of the chain's rules
+knows of burns: such an output is never spent, as nobody has its key.
+
+`verify-proof` says, of a payment:
+
+    The proof holds:
+    From: tab1…
+    To: tab1… (@shop)
+    Amount: 250
+    Note: deposit 4821
+    Block: 2 (43057e17) (1 confirmation)
+
+and of a burn `Burned:`, `For:`, `Purpose:` and `Block:`.
 
 ### Onion mode
 
