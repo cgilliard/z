@@ -830,8 +830,10 @@ impl NodeConfig {
 				Some("--sync-behind") => {
 					config.sync_behind = count(a, "--sync-behind", 0, MAX_COUNT)?
 				}
+				// No more than the state's window holds.
 				Some("--max-undo-blocks") => {
-					config.max_undo_blocks = count(a, "--max-undo-blocks", 1, MAX_COUNT)?
+					let most = crate::pagewindow::MOST;
+					config.max_undo_blocks = count(a, "--max-undo-blocks", 1, most)?
 				}
 				Some("--max-block-leaves") => {
 					config.max_block_leaves = count(a, "--max-block-leaves", 1, MAX_COUNT)?

@@ -80,6 +80,7 @@ pub fn seeds() -> &'static [&'static str] {
 pub fn network() -> Network {
 	let first = Target::of_zeros(INITIAL_DIFFICULTY_ZEROS);
 	Network {
+		start: None,
 		began: TIMESTAMP,
 		named: NAMED,
 		nonce: NONCE,

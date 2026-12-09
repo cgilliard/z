@@ -758,6 +758,7 @@ mod test {
 		// each block in, made from the proof before, and checked
 		// against what the block's header states.
 		let network = Network {
+			start: None,
 			began: 1_000_000,
 			named: [0xaa; 32],
 			nonce: [0; 32],
@@ -952,6 +953,7 @@ mod test {
 		let work = Params::MAIN;
 		let prover = Prover::new(&work);
 		let network = Network {
+			start: None,
 			began: 1_000_000,
 			named: [0xaa; 32],
 			nonce: [0; 32],
@@ -1061,6 +1063,7 @@ mod test {
 		let work = Params::MAIN;
 		let prover = Prover::new(&work);
 		let network = Network {
+			start: None,
 			began: 1_000_000,
 			named: [0xaa; 32],
 			nonce: [0; 32],

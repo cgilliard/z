@@ -405,16 +405,24 @@ fn scenario_reorganised() {
 	let balance = purse(&wallet(&bob)).balance();
 	assert_eq!(balance.spendable + balance.young, 0, "{:?}", balance);
 	// In a block of the chain that is kept: and only that.
-	mine_to(&alice, top + 1);
-	let again = height(&alice);
-	assert!(until(|| height(&bob) == again));
-	let in_hers = format!("in block {}", again);
-	let confirmed = || {
-		txs(&bob)
-			.iter()
-			.any(|row| row.contains(" 20 ") && row.contains(&in_hers))
+	// (In whichever block of hers it comes to be: one she was at already
+	// when it came may not have it.)
+	mining(&alice, true);
+	let landed = || {
+		let rows = txs(&bob);
+		let row = rows.iter().find(|row| row.contains(" 20 "))?.clone();
+		let at = row
+			.split("in block ")
+			.nth(1)?
+			.split(|c: char| !c.is_ascii_digit())
+			.next()?;
+		at.parse::<u32>().ok().filter(|at| *at > top)
 	};
-	assert!(until(confirmed), "{:?}", txs(&bob));
+	assert!(until(|| landed().is_some()), "{:?}", txs(&bob));
+	mining(&alice, false);
+	let again = landed().unwrap();
+	assert_eq!(block_at(&bob, again), block_at(&alice, again));
+	let in_hers = format!("in block {}", again);
 	let balance = purse(&wallet(&bob)).balance();
 	let expected = 50 * COIN - 20 * COIN - LEFT;
 	assert_eq!(balance.spendable + balance.young, expected, "{:?}", balance);
@@ -438,17 +446,28 @@ fn wallet_id(server: &Server) -> crate::hash::Digest {
 		.id()
 }
 
-/// Whether the wallet of the id `id` is held at one of `relays`, at the
-/// end of a way ([`crate::relay::Where::Way`]).
-fn reached_by_way(relays: &[(Server, Running, SocketAddr)], id: &crate::hash::Digest) -> bool {
+/// Whether the wallet of `wallet` is held at one of `relays`, at the end
+/// of a way ([`crate::relay::Where::Way`]), by what it announces now.
+fn reached_by_way(relays: &[(Server, Running, SocketAddr)], wallet: &Server) -> bool {
+	// (The announcement that it makes now: not one of before it was
+	// stopped, which a relay holds until the new one comes.)
+	let online = chained(&wallet.chain().unwrap())
+		.online
+		.as_ref()
+		.map(|online| (online.id(), online.seq()));
+	let Some((id, seq)) = online else {
+		return false;
+	};
 	relays.iter().any(|(relay, _, _)| {
 		let shared = relay.chain().unwrap();
 		let guard = chained(&shared);
 		let session = guard
 			.relay
 			.as_ref()
-			.and_then(|relay| relay.session(id).cloned());
-		session.is_some_and(|session| matches!(session.at, crate::relay::Where::Way(..)))
+			.and_then(|relay| relay.session(&id).cloned());
+		let by_way =
+			|session: &crate::relay::Session| matches!(session.at, crate::relay::Where::Way(..));
+		session.is_some_and(|session| by_way(&session) && session.seq == seq)
 	})
 }
 
@@ -515,8 +534,7 @@ fn scenario_onion_away() {
 	relays.iter().for_each(|(relay, _, _)| force(relay));
 	force(&alice);
 	force(&bob);
-	let bob_id = wallet_id(&bob);
-	assert!(until(|| reached_by_way(&relays, &bob_id)));
+	assert!(until(|| reached_by_way(&relays, &bob)));
 	mine_to(&alice, height(&alice) + 10);
 	paid_online(&alice, &bob, 50);
 	let was = height(&bob);
@@ -532,7 +550,7 @@ fn scenario_onion_away() {
 		stood
 	);
 	assert!(took < Duration::from_secs(60), "took {:?}", took);
-	assert!(until(|| reached_by_way(&relays, &bob_id)));
+	assert!(until(|| reached_by_way(&relays, &bob)));
 	let balance = purse(&wallet(&bob)).balance();
 	assert_eq!(
 		balance.spendable + balance.young,

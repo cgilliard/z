@@ -88,6 +88,13 @@ pub trait Nodes: Send + Sync {
 	/// The hash of the part at `place` of the level `level`: none, for
 	/// one that is empty.
 	fn node(&self, level: usize, place: u128) -> Option<Digest>;
+	/// The hashes beside the way up from the leaf at `place`, the lowest
+	/// first, if they can be had at once: as a store that has the tree
+	/// in pages has them, by one walk down, where each by itself would
+	/// be a walk of its own. None, and they are asked for one by one.
+	fn beside(&self, _place: u128) -> Option<Vec<Digest>> {
+		None
+	}
 }
 
 impl fmt::Debug for Tree {
@@ -220,14 +227,38 @@ impl Tree {
 	/// lowest first.
 	pub fn beside(&self, place: u128) -> Vec<Digest> {
 		assert!(self.has(place), "a place that the tree has not");
-		let other = |level: usize| self.part(level, (place >> level) ^ 1);
+		// What is under gives the whole way at once, if it can: and what
+		// is in mind is put in its stead. (Not asked, where all of it is
+		// in mind.)
+		let minded = |level: usize| self.parts.contains_key(&(level, (place >> level) ^ 1));
+		let wanted = self
+			.under
+			.as_ref()
+			.filter(|_| !(0..self.height).all(minded));
+		let under = wanted.and_then(|under| under.beside(place));
+		let under = under.filter(|under| under.len() == self.height);
+		let other = |level: usize| {
+			let at = (place >> level) ^ 1;
+			match (self.parts.get(&(level, at)), &under) {
+				(Some((hash, _)), _) => *hash,
+				(None, Some(under)) => under[level],
+				(None, None) => self.part(level, at),
+			}
+		};
 		(0..self.height).map(other).collect()
 	}
 
 	/// Puts `leaf` at `place`, in the stead of what was there: an empty
 	/// one takes a leaf out.
 	pub fn put(&mut self, place: u128, leaf: Digest) {
-		self.put_as(place, leaf, None);
+		// Over what is under, the way is had at once ([`Tree::beside`]).
+		match self.under.is_some() {
+			true => {
+				let beside = self.beside(place);
+				self.put_as(place, leaf, Some(&beside));
+			}
+			false => self.put_as(place, leaf, None),
+		}
 	}
 
 	/// The same, where `beside` are the hashes beside the way up from

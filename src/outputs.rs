@@ -198,9 +198,16 @@ pub trait Under: Send + Sync {
 	/// and before `until`, with its position, in the order of the
 	/// positions.
 	fn records(&self, from: u64, until: u64, visit: &mut dyn FnMut(u64, Record));
-	/// Gives `visit` every hash of the tree that is not of an empty
-	/// part, with its level and its place.
-	fn nodes(&self, visit: &mut dyn FnMut((usize, u64), Digest));
+	/// The hashes beside the way up from `position`, the lowest first,
+	/// if they can be had at once ([`Nodes::beside`]).
+	fn beside(&self, _position: u64) -> Option<Vec<Digest>> {
+		None
+	}
+	/// The output that was at `position` and is spent, if it is kept
+	/// still: as a state keeps what the blocks that it can undo spent.
+	fn spent(&self, _position: u64) -> Option<Record> {
+		None
+	}
 	/// Gives `visit` each output of no amount, which is a commitment
 	/// to a name, with its position and the height that it was made
 	/// at: in the order of the positions, for as long as it says to
@@ -214,6 +221,10 @@ struct Beneath(Arc<dyn Under>);
 impl Nodes for Beneath {
 	fn node(&self, level: usize, place: u128) -> Option<Digest> {
 		self.0.node(level, u64::try_from(place).ok()?)
+	}
+
+	fn beside(&self, place: u128) -> Option<Vec<Digest>> {
+		self.0.beside(u64::try_from(place).ok()?)
 	}
 }
 
@@ -354,6 +365,12 @@ impl Outputs {
 		}
 	}
 
+	/// The output that was at `position` and was spent by a block that
+	/// can still be taken back, as what is under keeps it ([`Under::spent`]).
+	pub fn taken(&self, position: u64) -> Option<Record> {
+		self.under.as_ref()?.spent(position)
+	}
+
 	/// Every output, with its position: in the order of their
 	/// positions. All of them are read, from what is under too.
 	pub fn records(&self) -> Vec<(u64, Record)> {
@@ -421,28 +438,13 @@ impl Outputs {
 		self.tree.kept_at(level, u128::from(at))
 	}
 
-	/// Every hash of the tree that is not of an empty part, with its
-	/// level and its place. All of them are read, from what is under
-	/// too.
+	/// Every hash of the tree that is in mind and not of an empty part,
+	/// with its level and its place: all of the tree's, of outputs that
+	/// are all in mind.
+	#[cfg(test)]
 	pub fn nodes(&self) -> Vec<((usize, u64), Digest)> {
-		let mut all = BTreeMap::new();
-		if let Some(under) = &self.under {
-			under.nodes(&mut |at, hash| {
-				all.insert(at, hash);
-			});
-		}
-		for ((level, place), hash) in self.tree.minded() {
-			let at = (level, place as u64);
-			match hash {
-				Some(hash) => {
-					all.insert(at, hash);
-				}
-				None => {
-					all.remove(&at);
-				}
-			}
-		}
-		all.into_iter().collect()
+		let at = |((level, place), hash): ((usize, u128), Digest)| ((level, place as u64), hash);
+		self.tree.parts().map(at).collect()
 	}
 
 	/// The outputs as they were kept: the next position, each output
@@ -1266,10 +1268,6 @@ mod test {
 				.for_each(|(position, record)| visit(*position, *record));
 		}
 
-		fn nodes(&self, visit: &mut dyn FnMut((usize, u64), Digest)) {
-			self.nodes.iter().for_each(|(at, hash)| visit(*at, *hash));
-		}
-
 		fn commitments(&self, visit: &mut dyn FnMut(u64, u32) -> bool) {
 			let commitments = self.records.iter().filter(|(_, record)| record.amount == 0);
 			for (position, record) in commitments {
@@ -1302,7 +1300,6 @@ mod test {
 				let within = |(position, _): &(u64, Record)| (from..until).contains(position);
 				assert!(over.range(from, until).iter().all(within));
 			}
-			assert_eq!(over.nodes(), whole.nodes());
 			assert_eq!(over.to_bytes(), whole.to_bytes());
 		};
 		same(&over, &whole);

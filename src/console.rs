@@ -2632,6 +2632,7 @@ mod test {
 	fn network() -> Network {
 		let first = Target::of_zeros(4);
 		Network {
+			start: None,
 			began: BEGAN,
 			named: [7; 32],
 			nonce: [0; 32],

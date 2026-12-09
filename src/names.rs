@@ -114,6 +114,11 @@ pub trait Under: Send + Sync {
 	/// no later than `last`, with its place, in the order of the
 	/// places.
 	fn records(&self, from: u128, last: u128, visit: &mut dyn FnMut(u128, Record));
+	/// The hashes beside the way up from `place`, the lowest first, if
+	/// they can be had at once ([`Nodes::beside`]).
+	fn beside(&self, _place: u128) -> Option<Vec<Digest>> {
+		None
+	}
 }
 
 /// The tree of the names that are under, for the tree that is over
@@ -123,6 +128,10 @@ struct Beneath(Arc<dyn Under>);
 impl Nodes for Beneath {
 	fn node(&self, level: usize, place: u128) -> Option<Digest> {
 		self.0.node(level, place)
+	}
+
+	fn beside(&self, place: u128) -> Option<Vec<Digest>> {
+		self.0.beside(place)
 	}
 }
 

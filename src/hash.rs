@@ -197,6 +197,9 @@ pub enum Domain {
 	Sender = 65,
 	Receipt = 66,
 	Burn = 67,
+	/// The keys of the outputs of a state made at once, for a network
+	/// that is not the main one ([`crate::fill`]).
+	Fill = 68,
 }
 
 impl Domain {

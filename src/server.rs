@@ -1,4 +1,5 @@
 use crate::auxiliary::{self, Aux, Leaves, Refused};
+use crate::backend::FileBackend;
 use crate::body::{self, Body};
 use crate::chain::{self, Chain, Held, Named, Network, Proofs, Stored, Tip, Unverified};
 use crate::chained::{Prover, Setup, Unproven};
@@ -10,6 +11,7 @@ use crate::error::{Code, Error};
 use crate::genesis;
 use crate::hash::Digest;
 use crate::header::Header;
+use crate::kept::{self, Kept};
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Check, Cookie, Id, Message, Run};
 use crate::mldsa;
@@ -17,6 +19,8 @@ use crate::name::{Name, Op};
 use crate::names::Names;
 use crate::online::{Event, Online, Out};
 use crate::outputs::Outputs;
+use crate::pagestate::{Past, Snapshot};
+use crate::pagewindow;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::peers::{self, Limits, Outcome, Peer, Peers};
 use crate::phrase;
@@ -103,23 +107,14 @@ const SERVED: usize = 8;
 /// each by what it is known by, with the first bytes of its hash.
 /// The threads share it, and none holds it for longer than it takes
 /// to look.
-///
-/// With them, for a node that begins from a proof: the outputs and
-/// the names as they were after the blocks that were last asked
-/// about, and the parts that the names of each are given by. Those
-/// are made once for a block, and every piece is made from them.
 #[derive(Default)]
 pub(crate) struct Served {
 	wholes: Mutex<VecDeque<(Digest, Whole)>>,
-	/// (A block's are long to make, where the blocks since are of
-	/// much: one thread makes them, and another that is asked
-	/// meanwhile gives no answer, to be asked again.)
-	views: Mutex<VecDeque<(Digest, Option<View>)>>,
-	cuts: Mutex<VecDeque<(Digest, Arc<Vec<sync::Part>>)>>,
 }
 
-/// The outputs and the names as they were after a block.
-type View = Arc<(Outputs, Names)>;
+/// The state as it was after a block, for a node that begins from a
+/// proof ([`Past`]).
+type Then = Arc<Past<FileBackend>>;
 
 /// A thing as it is sent in parts: the first bytes of its hash, and
 /// its bytes.
@@ -138,55 +133,6 @@ impl Served {
 		served.truncate(sync::STATES_SERVED.max(SERVED) - 1);
 		served.push_front((id, (whole.0, Arc::clone(&whole.1))));
 		whole
-	}
-
-	/// The outputs and the names as they were after the block
-	/// `block`: as they were kept, or as `make` makes them, which is
-	/// then kept. None, too, while another thread is making them.
-	fn view(
-		&self,
-		block: &Digest,
-		make: impl FnOnce() -> Option<(Outputs, Names)>,
-	) -> Option<View> {
-		{
-			let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
-			if let Some((_, view)) = views.iter().find(|(of, _)| of == block) {
-				// Kept: or being made by another thread, with nothing
-				// to give yet.
-				return view.clone();
-			}
-			views.truncate(sync::VIEWS - 1);
-			views.push_front((*block, None));
-		}
-		// Made with nothing held.
-		let view = make().map(Arc::new);
-		let mut views = self.views.lock().unwrap_or_else(PoisonError::into_inner);
-		match (&view, views.iter().position(|(of, _)| of == block)) {
-			(Some(view), Some(at)) => views[at].1 = Some(Arc::clone(view)),
-			(Some(view), None) => views.push_front((*block, Some(Arc::clone(view)))),
-			// There are none to be had: it is being made no longer.
-			(None, Some(at)) => drop(views.remove(at)),
-			(None, None) => {}
-		}
-		view
-	}
-
-	/// The parts that the names after the block `block` are given
-	/// by, when those names are `names`: likewise.
-	fn cuts(&self, block: &Digest, names: &Names) -> Arc<Vec<sync::Part>> {
-		let kept = |cuts: &VecDeque<(Digest, Arc<Vec<sync::Part>>)>| {
-			let found = cuts.iter().find(|(of, _)| of == block);
-			found.map(|(_, parts)| Arc::clone(parts))
-		};
-		let found = kept(&self.cuts.lock().unwrap_or_else(PoisonError::into_inner));
-		if let Some(found) = found {
-			return found;
-		}
-		let parts = Arc::new(sync::cuts_of(names));
-		let mut cuts = self.cuts.lock().unwrap_or_else(PoisonError::into_inner);
-		cuts.truncate(sync::CUTS - 1);
-		cuts.push_front((*block, Arc::clone(&parts)));
-		parts
 	}
 }
 
@@ -1087,7 +1033,9 @@ impl MainLog {
 struct Opened {
 	/// The UDP socket that the node listens on and sends from.
 	listener: UdpSocket,
+	/// The store, and the state beside it.
 	store: Store,
+	kept: Kept<FileBackend>,
 	/// The peers: none yet, but the addresses that are to be tried, which
 	/// are those the node is told of and those of the peers that the
 	/// store has from the last time it ran.
@@ -1282,16 +1230,29 @@ struct Waiting {
 	/// What is to be kept of the chain, in the order that it came: of
 	/// which nothing is left out, and nothing waits for its time.
 	kept: Vec<Keep>,
-	/// The store as it was last written, if it has been since this was
-	/// last asked: with the number of the last change to the state
-	/// that it has. Whoever has the chain sets it over this, and lets
-	/// go of what it had in mind that the store now has.
-	stored: Option<(Arc<Stored>, u64)>,
-	/// The store as it was last written: with how many pieces of
-	/// outputs that are coming have been put in it, since the node
-	/// began.
-	pieces: Option<(Arc<Stored>, u64)>,
+	/// The store and the state as they were last written, if they have
+	/// been since this was last asked: with the number of the last
+	/// change to the state that it has. Whoever has the chain sets it
+	/// over this, and lets go of what it had in mind that they now
+	/// have.
+	stored: Option<Written>,
+	/// The store and the state as they were last written.
+	written: Option<(Arc<Stored>, Arc<Snapshot<FileBackend>>)>,
+	/// A state that came whole, to be begun from, if one has; and how
+	/// many of the asks of a state that comes have been done
+	/// ([`Kept::coming`]).
+	coming: Option<(Option<sync::Coming>, u64)>,
+	/// The state as it was after each of the blocks that were last
+	/// asked about, made of the state as it was last written: and let go
+	/// when it is written again, so that no state is held for long. (One
+	/// is long to make: one thread makes it, and another that is asked
+	/// meanwhile gives no answer, to be asked again.)
+	pasts: VecDeque<(Digest, Option<Then>)>,
 }
+
+/// The store and the state as they were written, and the number of the
+/// last change to the state that they have.
+type Written = (Arc<Stored>, Arc<Snapshot<FileBackend>>, u64);
 
 impl Pending {
 	fn waiting(&self) -> MutexGuard<'_, Waiting> {
@@ -1346,17 +1307,61 @@ impl Updates {
 		self.0.wake.notify_one();
 	}
 
-	/// The store as it was last written, if it has been since this was
-	/// last asked: with the number of the last change to the state
-	/// that it has.
-	fn stored(&self) -> Option<(Arc<Stored>, u64)> {
+	/// The store and the state as they were last written, if they have
+	/// been since this was last asked: with the number of the last
+	/// change to the state that they have.
+	fn stored(&self) -> Option<Written> {
 		self.0.waiting().stored.take()
 	}
 
-	/// The store as it was last written, if it has been: with how many
-	/// pieces of outputs that are coming have been put in it.
-	fn pieces(&self) -> Option<(Arc<Stored>, u64)> {
-		self.0.waiting().pieces.clone()
+	/// The store and the state as they were last written, if they have
+	/// been.
+	#[cfg(test)]
+	fn written(&self) -> Option<(Arc<Stored>, Arc<Snapshot<FileBackend>>)> {
+		self.0.waiting().written.clone()
+	}
+
+	/// A state that came whole, if one has, and how many of the asks of
+	/// a state that comes have been done: as they were last written.
+	fn coming(&self) -> Option<(Option<sync::Coming>, u64)> {
+		self.0.waiting().coming.clone()
+	}
+
+	/// The state as it was after the block `block`, made of the state as
+	/// it was last written: as it was made for whoever asked last, or as
+	/// `make` makes it, which is then kept until the state is written
+	/// again. None, too, while another thread is making it.
+	fn past(
+		&self,
+		block: &Digest,
+		make: impl FnOnce(&Arc<Snapshot<FileBackend>>) -> Option<Past<FileBackend>>,
+	) -> Option<Then> {
+		let state = {
+			let mut waiting = self.0.waiting();
+			if let Some((_, past)) = waiting.pasts.iter().find(|(of, _)| of == block) {
+				// Kept: or being made by another thread, with nothing
+				// to give yet.
+				return past.clone();
+			}
+			let (_, state) = waiting.written.clone()?;
+			waiting.pasts.truncate(sync::VIEWS - 1);
+			waiting.pasts.push_front((*block, None));
+			state
+		};
+		// Made with nothing held.
+		let past = make(&state).map(Arc::new);
+		let mut waiting = self.0.waiting();
+		let pasts = &mut waiting.pasts;
+		match (&past, pasts.iter().position(|(of, _)| of == block)) {
+			(Some(past), Some(at)) => pasts[at].1 = Some(Arc::clone(past)),
+			// Written again since: what was made is of a state that is
+			// let go, and is not kept.
+			(Some(_), None) => {}
+			// There is none to be had: it is being made no longer.
+			(None, Some(at)) => drop(pasts.remove(at)),
+			(None, None) => {}
+		}
+		past
 	}
 
 	/// Has the thread that writes put in the store what waits now, and
@@ -1420,30 +1425,22 @@ impl Queue {
 		}
 	}
 
-	/// Whether [`Queue::take`] would give something now, or nothing for
-	/// good, with `from` for its time: so that whoever would take it
-	/// has something else to do only while this is not so.
-	fn waits(&self, from: Instant) -> bool {
-		let waiting = self.0.waiting();
-		let chain = !waiting.kept.is_empty();
-		let any = !waiting.by_addr.is_empty() || waiting.dropped > 0;
-		let ended = waiting.senders == 0 || waiting.closed;
-		chain || ended || (any && Instant::now() >= from)
-	}
-
 	/// What waits to be kept of the chain, in the order that it came.
 	fn kept(&self) -> Vec<Keep> {
 		std::mem::take(&mut self.0.waiting().kept)
 	}
 
-	/// Tells whoever has the chain of the store as it is now written:
-	/// with the number of the last change to the state that it has,
-	/// and how many pieces of outputs that are coming have been put
-	/// in it.
-	fn wrote(&self, stored: Arc<Stored>, seq: u64, pieces: u64) {
+	/// Tells whoever has the chain of the store and the state as they
+	/// are now written: with the number of the last change to the state
+	/// that they have, and what has come of a state that is coming
+	/// ([`Kept::coming`]). What was made of the state as it was before
+	/// is let go.
+	fn wrote(&self, written: Written, coming: (Option<sync::Coming>, u64)) {
 		let mut waiting = self.0.waiting();
-		waiting.stored = Some((Arc::clone(&stored), seq));
-		waiting.pieces = Some((stored, pieces));
+		waiting.written = Some((Arc::clone(&written.0), Arc::clone(&written.1)));
+		waiting.stored = Some(written);
+		waiting.coming = Some(coming);
+		waiting.pasts.clear();
 	}
 
 	/// What waits now, in the order of the addresses, without waiting
@@ -1912,11 +1909,22 @@ impl Server {
 			.map(message::canonical)
 			.collect();
 		peers.seed(&seeds);
+		// And the state, beside the store, in the directory that the store
+		// holds for this process alone: as many blocks are kept to undo
+		// as the node is to take back.
+		let undo = self.config.max_undo_blocks.min(pagewindow::MOST);
+		let first = self.network().beginning().id();
+		let kept = kept::open(&self.data_path, first, undo).map_err(|err| {
+			let what = format!(
+				"Cannot open the state '{}'",
+				self.data_path.join(kept::STATE_FILE).display()
+			);
+			main_log.failed(&what, err)
+		})?;
 		// And the chain that the store has: what it has of it that
 		// does not hold is taken out.
 		let proofs = self.proofs(main_log.share().ok());
-		let undo = self.config.max_undo_blocks;
-		let mut loaded = chain::load(&store, self.network(), proofs, undo)
+		let mut loaded = chain::load(&store, kept.state(), self.network(), proofs)
 			.map_err(|err| main_log.failed(&of_store("Cannot read the chain from"), err))?;
 		// The proofs of blocks that come are checked by the threads
 		// that they come to, with the chain let go: where proofs can
@@ -1945,6 +1953,7 @@ impl Server {
 		Ok(Opened {
 			listener,
 			store,
+			kept,
 			peers,
 			chain: loaded.chain,
 			wallet,
@@ -2085,6 +2094,7 @@ impl Server {
 		let Opened {
 			listener,
 			store,
+			kept,
 			peers,
 			chain,
 			wallet,
@@ -2238,12 +2248,13 @@ impl Server {
 		for change in chained(&chain).chain.changes() {
 			updates.keep(Keep::State(change));
 		}
+		// The state as the store's is now is the one that is given, until
+		// it is written again.
+		let read = (Stored::of(&store), kept.snapshot(), 0);
+		queue.wrote(read, kept.coming());
 		let _ = self.updates.set(updates.clone());
-		// And what the store has of outputs that were coming when the
-		// node last ran is kept no longer: it asks for them again.
-		updates.keep(Keep::Unstage);
-		// The store is the one thread's alone: the others send it what
-		// is to be written, and do not wait for the disk.
+		// The store and the state are the one thread's alone: the others
+		// send it what is to be written, and do not wait for the disk.
 		let log = || main.share();
 		let (mut main_log, mut full_log) = (log()?, log()?);
 		let store_path = self.data_path.join(STORE_FILE);
@@ -2251,7 +2262,7 @@ impl Server {
 		start("writer", &stopped, log()?, move || {
 			// What stops it is told of here, where it is known what it
 			// was that could not be written to.
-			write(store, queue, every, |told| full_log.log(&told)).map_err(|err| {
+			write((store, kept), queue, every, |told| full_log.log(&told)).map_err(|err| {
 				let what = format!("Cannot write to the store '{}'", store_path.display());
 				main_log.failed(&what, err)
 			})
@@ -2586,42 +2597,27 @@ fn painted(warning: &str, colour: bool) -> String {
 	}
 }
 
-/// How many keys of what is of no state are taken out of the store
-/// at once.
-const SWEEP: usize = 1 << 12;
-
-/// What the thread that writes does: puts in `store` what the other
-/// threads send it, for as long as there are threads to send. All that
-/// is waiting when it looks is written in one transaction, and it does
-/// not look again until `every` has gone by: what is to be written
-/// meanwhile waits, and is written together. It returns before there are
-/// no more threads to send only on an error. `tell` is told when there
-/// was no room for something to wait, and for how many.
+/// What the thread that writes does: puts in the store and the state,
+/// `kept`, what the other threads send it, for as long as there are
+/// threads to send. All that is waiting when it looks is written in one
+/// transaction of the store, and then what is of the state is done to the
+/// state: so that the store has every header and block that the state is
+/// after before the state is. It does not look again until `every` has
+/// gone by: what is to be written meanwhile waits, and is written
+/// together. It returns before there are no more threads to send only on
+/// an error. `tell` is told when there was no room for something to wait,
+/// and for how many.
 fn write(
-	mut store: Store,
+	(mut store, mut kept): (Store, Kept<FileBackend>),
 	updates: Queue,
 	every: Duration,
 	mut tell: impl FnMut(String),
 ) -> Result<(), Error> {
 	let mut from = Instant::now();
-	// The number of the last change to the state that the store has,
+	// The number of the last change to the state that the state has,
 	// of those that this chain has made since it was read.
 	let mut seq = 0;
-	// And how many pieces of outputs that are coming it was given.
-	let mut pieces = 0;
-	// Whether the store may have what is of no state, to be taken out
-	// of it: as it may when the node begins, having been stopped
-	// before that was done.
-	let mut sweeping = true;
-	loop {
-		// That is done some at a time, while there is nothing else to
-		// write: there may be a whole state of it.
-		while sweeping && !updates.waits(from) {
-			sweeping = chain::sweep(&mut store, SWEEP)?;
-		}
-		let Some((waiting, dropped)) = updates.take(from) else {
-			break;
-		};
+	while let Some((waiting, dropped)) = updates.take(from) {
 		if dropped > 0 {
 			tell(store_full_line(dropped));
 		}
@@ -2633,38 +2629,36 @@ fn write(
 				Update::Anchors(anchors) => peers::save_anchors(&mut txn, &anchors)?,
 			}
 		}
-		// And what is to be kept of the chain, with it.
-		let kept = updates.kept();
-		let any = !kept.is_empty();
-		for keep in kept {
+		// And what is to be kept of the chain, with it: of the state,
+		// after.
+		let kept_now = updates.kept();
+		let any = !kept_now.is_empty();
+		let mut state = Vec::new();
+		for keep in kept_now {
 			match keep {
 				Keep::Header(header) => chain::save_header(&mut txn, &header)?,
 				Keep::Body(id, bytes) => chain::save_encoded(&mut txn, &id, &bytes)?,
 				Keep::Forget(id) => chain::forget_body(&mut txn, &id)?,
-				Keep::State(change) => {
-					chain::save_state(&mut txn, &change)?;
-					seq = change.seq;
-					sweeping |= change.anew;
-				}
-				Keep::Piece(piece) => {
-					chain::save_piece(&mut txn, &piece)?;
-					pieces += 1;
-				}
-				Keep::Unstage => {
-					chain::unstage(&mut txn)?;
-					sweeping = true;
-				}
 				Keep::Leaves(id, leaves) => auxiliary::save(&mut txn, &id, &leaves)?,
 				Keep::OwnLeaves(leaves) => auxiliary::save_own(&mut txn, &leaves)?,
 				Keep::File(hash, bytes) => consensus::save(&mut txn, &hash, &bytes)?,
 				Keep::Unfile(hash) => consensus::forget(&mut txn, &hash)?,
+				Keep::State(change) => {
+					seq = change.seq;
+					state.push(Keep::State(change));
+				}
+				keep @ (Keep::Want(..) | Keep::Piece(..) | Keep::Names(..) | Keep::Unstage) => {
+					state.push(keep)
+				}
 			}
 		}
 		txn.commit()?;
-		// Whoever has the chain is told that the store has it: what it
-		// had in mind of that, it reads from here now.
+		kept.keep(state)?;
+		// Whoever has the chain is told that the store and the state have
+		// it: what it had in mind of that, it reads from there now.
 		if any {
-			updates.wrote(Stored::of(&store), seq, pieces);
+			let written = (Stored::of(&store), kept.snapshot(), seq);
+			updates.wrote(written, kept.coming());
 		}
 		from = Instant::now() + every;
 	}
@@ -3001,8 +2995,8 @@ impl Listener {
 	/// is done by whoever has the chain, before it does anything with
 	/// it.
 	fn rebase(&self, chain: &mut Chain) {
-		if let Some((stored, seq)) = self.updates.stored() {
-			chain.rebase((stored.clone(), stored.clone()), stored, seq);
+		if let Some((stored, state, seq)) = self.updates.stored() {
+			chain.rebase((state.clone(), state), stored, seq);
 		}
 	}
 
@@ -3018,14 +3012,12 @@ impl Listener {
 		}
 	}
 
-	/// Tells `sync` of what the store has of the outputs that are
-	/// coming to it, if any are: so that the chain begins from them
-	/// when all are there.
+	/// Tells `sync` of what has come of a state that is coming, if one
+	/// is: so that the chain begins from it when all of it is there.
 	fn staged(&self, sync: &mut Sync) {
-		let pieces = Some(()).filter(|()| sync.stages());
-		if let Some((stored, pieces)) = pieces.and_then(|()| self.updates.pieces()) {
-			let staged = stored.staged();
-			sync.staged((staged.clone(), staged), pieces);
+		let coming = Some(()).filter(|()| sync.stages());
+		if let Some((coming, done)) = coming.and_then(|()| self.updates.coming()) {
+			sync.staged(coming, done);
 		}
 	}
 
@@ -3227,9 +3219,9 @@ impl Listener {
 	/// The parts that the peer at `from` asks for of the roots, or of
 	/// a piece, of the outputs and the names as they were after a
 	/// block: `asked` is the block, which piece, the tag, and the
-	/// runs. The chain is held for as long as it takes to copy out
-	/// the outputs as they are and what takes back the blocks since:
-	/// they are taken back, and the piece made, with it let go.
+	/// runs. The chain is held for as long as it takes to find the
+	/// block's height: the piece is made of the state as it was last
+	/// written, with it let go ([`Past`]).
 	fn state(
 		&mut self,
 		shared: &Shared,
@@ -3246,15 +3238,15 @@ impl Listener {
 		let (check, bytes) = match self.served.get(&id) {
 			Some(served) => served,
 			None => {
-				let unwound = || chained(shared).chain.unwound(block);
-				let view = self.served.view(block, || Some(unwound()?.view()))?;
-				let bytes = match sync::names_wanted(piece) {
-					false => sync::outputs_piece(&view.0, piece)?,
-					true => {
-						let parts = self.served.cuts(block, &view.1);
-						sync::named_piece(&view, &parts, piece)?
-					}
+				let height = chained(shared).chain.header(block)?.height;
+				// Of the state as it was after that block, if it is the
+				// block of that height that the state was after.
+				let then = |state: &Arc<Snapshot<FileBackend>>| {
+					let past = state.past(height).ok()??;
+					(past.tip() == (height, *block)).then_some(past)
 				};
+				let past = self.updates.past(block, then)?;
+				let bytes = sync::state_bytes(&past, piece).ok()??;
 				self.served.put(id, bytes)
 			}
 		};
@@ -5234,6 +5226,7 @@ mod scenarios;
 #[cfg(test)]
 mod test {
 	use crate::auxiliary;
+	use crate::backend::FileBackend;
 	use crate::body::{self, Body};
 	use crate::chain::test::Stamped;
 	use crate::chain::{self, COIN, Chain, Network, Proofs};
@@ -5244,6 +5237,7 @@ mod test {
 	use crate::error::{Code, Error};
 	use crate::hash::Digest;
 	use crate::header::Header;
+	use crate::kept::{self, Kept};
 	use crate::logger::Config;
 	use crate::message::{self, Message};
 	use crate::name::{Name, Op, Record};
@@ -5255,8 +5249,8 @@ mod test {
 	use crate::pool::{Pool, Unwanted};
 	use crate::request::{self, Request};
 	use crate::server::{
-		Chained, Listener, MainLog, Server, Shared, Update, came, chained, coloured, filled,
-		painted, purse, start, store_full_line, updates, worked, write,
+		Chained, Listener, MainLog, STORE_FILE, Server, Shared, Update, came, chained, coloured,
+		filled, painted, purse, start, store_full_line, updates, worked, write,
 	};
 	use crate::signature::{PLAIN, Secret};
 	use crate::stats::Stats;
@@ -5865,8 +5859,12 @@ mod test {
 		// With room for every address that is sent of: the thread that
 		// writes may not have taken any of them when the last is sent.
 		let (updates, queue) = updates(1000);
-		let writer =
-			thread::spawn(move || write(store, queue, Duration::ZERO, |told| panic!("{}", told)));
+		let kept = state_in(&dir, [0; 32]);
+		let writer = thread::spawn(move || {
+			write((store, kept), queue, Duration::ZERO, |told| {
+				panic!("{}", told)
+			})
+		});
 		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
 		for n in 0..100u16 {
 			let peer = Peer {
@@ -5981,7 +5979,9 @@ mod test {
 		let store = Store::open(&path).unwrap();
 		let (updates, queue) = updates(100);
 		let every = Duration::from_secs(600);
-		let writer = thread::spawn(move || write(store, queue, every, |told| panic!("{}", told)));
+		let kept = state_in(&dir, [0; 32]);
+		let writer =
+			thread::spawn(move || write((store, kept), queue, every, |told| panic!("{}", told)));
 		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
 		let peer = |n: u16| Peer {
 			id: [n as u8; 32],
@@ -6026,7 +6026,8 @@ mod test {
 		}
 		drop(updates);
 		let mut told = Vec::new();
-		write(store, queue, Duration::ZERO, |line| told.push(line)).unwrap();
+		let kept = state_in(&dir, [0; 32]);
+		write((store, kept), queue, Duration::ZERO, |line| told.push(line)).unwrap();
 		assert_eq!(told, ["Store queue was full: 8 peer updates not stored"]);
 		let store = Store::open(&dir.join("store")).unwrap();
 		let stored = peers::load(&store).unwrap();
@@ -6867,6 +6868,7 @@ mod test {
 	pub(super) fn network(began: u64) -> Network {
 		let first = Target::of_zeros(4);
 		Network {
+			start: None,
 			began,
 			named: [7; 32],
 			nonce: [0; 32],
@@ -6961,14 +6963,30 @@ mod test {
 			&& body.made[..made] == transaction.outputs
 	}
 
-	/// Copies the store of `server`, which runs, to the file `to`:
-	/// whether it did. The node has the file to itself, and where
-	/// the system holds every other to that, no other can read it:
-	/// so it is copied by the file as the node has it open. Nothing,
-	/// of a store that was not yet written to.
+	/// Copies the store and the state of `server`, which runs, to the
+	/// directory `to`, as they were last written together: whether it
+	/// did. The node has the files to itself, and where the system
+	/// holds every other to that, no other can read them: so each is
+	/// copied by the file as the node has it open.
 	fn copied(server: &Server, to: &Path) -> Option<()> {
-		let (stored, _) = server.updates.get()?.pieces()?;
-		stored.copy_file(to).ok()
+		let (stored, state) = server.updates.get()?.written()?;
+		fs::create_dir_all(to).ok()?;
+		stored.copy_file(&to.join(STORE_FILE)).ok()?;
+		state.copy_file(&to.join(kept::STATE_FILE)).ok()
+	}
+
+	/// What was copied of a node of `network` ([`copied`]), opened: its
+	/// store, and its state.
+	fn opened_copy(copy: &Path, network: &Network) -> Option<(Store, Kept<FileBackend>)> {
+		let store = Store::open(&copy.join(STORE_FILE)).ok()?;
+		let kept = kept::open(copy, network.beginning().id(), chain::UNDO).ok()?;
+		Some((store, kept))
+	}
+
+	/// The state in the directory `dir`, as a node whose chain begins with
+	/// the header `first` opens it.
+	fn state_in(dir: &Path, first: Digest) -> Kept<FileBackend> {
+		kept::open(dir, first, chain::UNDO).unwrap()
 	}
 
 	pub(super) fn block_at(server: &Server, height: u32) -> Option<[u8; 32]> {
@@ -7054,13 +7072,13 @@ mod test {
 			let copy = dir.join(format!("{}.copy", name));
 			let read = || {
 				copied(server, &copy)?;
-				let mut store = Store::open(&copy).ok()?;
+				let (mut store, kept) = opened_copy(&copy, &network)?;
 				let mut txn = store.begin();
 				for at in 1..=last {
 					chain::forget_body(&mut txn, &block_at(&miner, at)?).ok()?;
 				}
 				txn.commit().ok()?;
-				let loaded = chain::load(&store, network, None, chain::UNDO).ok()?;
+				let loaded = chain::load(&store, kept.state(), network, None).ok()?;
 				let state = &loaded.chain;
 				let had = (state.outputs().root(), state.outputs().next());
 				Some((loaded.bodies, state.height(), state.best(), had))
@@ -7143,7 +7161,7 @@ mod test {
 		let copy = dir.join("follower.copy");
 		let read = || {
 			copied(&follower, &copy)?;
-			let store = Store::open(&copy).ok()?;
+			let store = Store::open(&copy.join(STORE_FILE)).ok()?;
 			consensus::load_held(&store).ok()
 		};
 		assert!(wait_long(|| read() == Some(vec![hash])), "{:?}", read());
@@ -7625,7 +7643,7 @@ mod test {
 			let copy = dir.join(format!("{}.copy", name));
 			let read = || {
 				copied(server, &copy)?;
-				let store = Store::open(&copy).ok()?;
+				let store = Store::open(&copy.join(STORE_FILE)).ok()?;
 				let leaves = store.table(auxiliary::TABLE).ok()?.get(&id).ok()??;
 				Some((
 					auxiliary::from_bytes(&leaves)?,
@@ -7939,13 +7957,13 @@ mod test {
 			let copy = dir.join(format!("{}.copy", name));
 			let read = || {
 				copied(server, &copy)?;
-				let store = Store::open(&copy).ok()?;
+				let (store, kept) = opened_copy(&copy, &network)?;
 				let proofs: Arc<dyn Proofs> = Arc::new(Padded {
 					size: 64,
 					makes: Duration::ZERO,
 					checks: Duration::ZERO,
 				});
-				let loaded = chain::load(&store, network, Some(proofs), chain::UNDO).ok()?;
+				let loaded = chain::load(&store, kept.state(), network, Some(proofs)).ok()?;
 				let (chain, outputs) = (&loaded.chain, loaded.chain.outputs());
 				let had = (outputs.root(), outputs.next(), outputs.record(0));
 				Some((chain.height(), chain.best(), had))
@@ -8085,11 +8103,7 @@ mod test {
 		// A node of a copy of the store, and of the pool's file.
 		let other = dir.join("other");
 		fs::create_dir_all(&other).unwrap();
-		assert!(wait_long(|| copied(
-			&server,
-			&other.join(super::STORE_FILE)
-		)
-		.is_some()));
+		assert!(wait_long(|| copied(&server, &other).is_some()));
 		fs::copy(&file, other.join(super::POOL_FILE)).unwrap();
 		let mut again = Server::new(local(), other.clone(), other.clone());
 		again.network = Some(network);
@@ -8277,8 +8291,8 @@ mod test {
 		let best = block_at(&server, at);
 		let copy = dir.join("copy");
 		copied(&server, &copy).unwrap();
-		let store = Store::open(&copy).unwrap();
-		let loaded = chain::load(&store, network, None, chain::UNDO).unwrap();
+		let (store, kept) = opened_copy(&copy, &network).unwrap();
+		let loaded = chain::load(&store, kept.state(), network, None).unwrap();
 		assert_eq!(
 			(loaded.chain.height(), Some(loaded.chain.best())),
 			(at, best)
@@ -8810,8 +8824,8 @@ mod test {
 		let copy = dir.join("copy");
 		let read = || {
 			copied(&server, &copy)?;
-			let store = Store::open(&copy).ok()?;
-			let loaded = chain::load(&store, network, None, chain::UNDO).ok()?;
+			let (store, kept) = opened_copy(&copy, &network)?;
+			let loaded = chain::load(&store, kept.state(), network, None).ok()?;
 			Some((
 				loaded.chain.height(),
 				loaded.chain.names().record(&alice.name),
@@ -8896,9 +8910,9 @@ mod test {
 		let copy = dir.join("copy");
 		let read = || {
 			copied(&follower, &copy)?;
-			let store = Store::open(&copy).ok()?;
-			let loaded =
-				chain::load(&store, network, Some(Stamped::new(true)), chain::UNDO).ok()?;
+			let (store, kept) = opened_copy(&copy, &network)?;
+			let proofs = Some(Stamped::new(true) as Arc<dyn Proofs>);
+			let loaded = chain::load(&store, kept.state(), network, proofs).ok()?;
 			Some((
 				loaded.chain.height(),
 				loaded.chain.base(),
@@ -9067,9 +9081,9 @@ mod test {
 		let copy = dir.join("copy");
 		let read = || {
 			copied(&follower, &copy)?;
-			let store = Store::open(&copy).ok()?;
-			let loaded =
-				chain::load(&store, network, Some(Stamped::new(true)), chain::UNDO).ok()?;
+			let (store, kept) = opened_copy(&copy, &network)?;
+			let proofs = Some(Stamped::new(true) as Arc<dyn Proofs>);
+			let loaded = chain::load(&store, kept.state(), network, proofs).ok()?;
 			let names = loaded.chain.names();
 			Some((
 				loaded.chain.height(),
@@ -9100,8 +9114,9 @@ mod test {
 		let store = Store::open(&path).unwrap();
 		let (updates, queue) = updates(100);
 		// It does not wait for the time that the peers are written at.
+		let kept = state_in(&dir, network.beginning().id());
 		let writer = thread::spawn(move || {
-			write(store, queue, Duration::from_secs(3600), |told| {
+			write((store, kept), queue, Duration::from_secs(3600), |told| {
 				panic!("{}", told)
 			})
 		});
@@ -9117,7 +9132,8 @@ mod test {
 		// And with them, transactions that are not the second block's:
 		// which are taken out when the node starts.
 		let mut store = Store::open(&path).unwrap();
-		let loaded = chain::load(&store, network, None, chain::UNDO).unwrap();
+		let kept = state_in(&dir, network.beginning().id());
+		let loaded = chain::load(&store, kept.state(), network, None).unwrap();
 		assert_eq!(
 			(loaded.headers, loaded.bodies, loaded.chain.height()),
 			(3, 2, 2)
@@ -9135,7 +9151,7 @@ mod test {
 		};
 		chain::save_body(&mut txn, &blocks[1].header.id(), &Body::of(&[other])).unwrap();
 		txn.commit().unwrap();
-		drop(loaded);
+		drop((loaded, kept));
 		drop(store);
 
 		let mut config = local();
@@ -9149,7 +9165,7 @@ mod test {
 		let line = "] Chain is at height 1: 3 headers and 1 blocks kept, 0 not of this chain passed over, 1 blocks that do not hold taken out";
 		assert!(told.lines().last().unwrap().ends_with(line), "{}", told);
 		// What did not hold is in the store no longer.
-		let loaded = chain::load(&opened.store, network, None, chain::UNDO).unwrap();
+		let loaded = chain::load(&opened.store, opened.kept.state(), network, None).unwrap();
 		assert!(loaded.bad.is_empty());
 		// A node of another network has none of it.
 		drop(loaded);

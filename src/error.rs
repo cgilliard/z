@@ -46,6 +46,9 @@ pub enum Code {
 	StoreKeyLen,
 	/// A value that is too long for the store.
 	StoreValueLen,
+	/// A store whose last commit failed part way, so that what its file
+	/// holds is no longer known here: it is to be opened again.
+	StoreFailed,
 	/// A file that is not a wallet's, or is one that is not whole.
 	WalletCorrupt,
 	/// A wallet whose password was not the one given, or none was.
@@ -72,6 +75,10 @@ impl fmt::Display for Code {
 			Code::StoreLocked => write!(f, "in use"),
 			Code::StoreKeyLen => write!(f, "the key is too long"),
 			Code::StoreValueLen => write!(f, "the value is too long"),
+			Code::StoreFailed => write!(
+				f,
+				"a commit failed part way, and the store must be opened again"
+			),
 			Code::WalletCorrupt => write!(f, "not a wallet, or not whole"),
 			Code::WalletPassword => write!(f, "that is not the wallet's password"),
 			Code::WalletExists => write!(f, "there is a wallet there already"),
@@ -218,6 +225,10 @@ mod test {
 		assert_eq!(told(Code::StoreLocked), "in use");
 		assert_eq!(told(Code::StoreKeyLen), "the key is too long");
 		assert_eq!(told(Code::StoreValueLen), "the value is too long");
+		assert_eq!(
+			told(Code::StoreFailed),
+			"a commit failed part way, and the store must be opened again"
+		);
 		assert_eq!(told(Code::WalletCorrupt), "not a wallet, or not whole");
 		assert_eq!(
 			told(Code::Io(io::ErrorKind::UnexpectedEof)),

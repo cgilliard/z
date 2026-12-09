@@ -983,6 +983,7 @@ mod test {
 
 	fn network(work: Params) -> Network {
 		Network {
+			start: None,
 			began: 1_000_000,
 			named: [0xaa; 32],
 			nonce: [0; 32],
