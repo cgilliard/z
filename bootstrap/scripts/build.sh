@@ -40,20 +40,60 @@ run() {
         return $r_status
 }
 
+# load PROGRAM OUT IN... -- the same, but the INs are loaded into memory
+# with PROGRAM rather than read from the serial port: at 0x80100000, and
+# in the 12 bytes under it the mark 0x494D4146 ("FAMI"), their length,
+# and the length's complement, as src/fam.S looks for them.  The serial
+# port takes a byte at a time, some 18 microseconds each under QEMU;
+# loaded, the input costs nothing.  The serial port gives PROGRAM only
+# the 4 0x04, so that one that does not look for loaded input ends
+# rather than waits.  bin/build.in is where the input is put together;
+# it is left there.
+load() {
+        l_program=$1; l_out=$2; shift 2
+        [ -s bin/end.bin ] || printf '\004\004\004\004' > bin/end.bin
+        cat "$@" > bin/build.in
+        l_len=$(($(wc -c < bin/build.in)))
+        qemu-system-riscv32 \
+                -machine virt -m "$MEM" -cpu "$CPU" \
+                -display none -bios none \
+                -chardev file,id=ser0,path="$l_out",input-path=bin/end.bin \
+                -serial chardev:ser0 \
+                -device loader,file=bin/build.in,addr=0x80100000,force-raw=on \
+                -device loader,addr=0x800FFFF4,data=0x494D4146,data-len=4 \
+                -device loader,addr=0x800FFFF8,data=$l_len,data-len=4 \
+                -device loader,addr=0x800FFFFC,data=$((~l_len & 0xFFFFFFFF)),data-len=4 \
+                -device loader,file="$l_program",addr=0x80000000
+}
+
+# made COMMAND... -- run COMMAND, which makes $out.  A program that fails
+# exits with 1, its message where its output goes.  Show it, empty $out
+# so it is not taken for fresh, and stop.
+made() {
+        if ! "$@"; then
+                echo "build.sh: $out: error:" >&2
+                cat "$out" >&2
+                : > "$out"
+                exit 1
+        fi
+}
+
 # compile OUT PROGRAM IN... -- make OUT by running PROGRAM over the INs.
 # Skipped if OUT is fresh.
 compile() {
         out=$1; program=$2; shift 2
         if fresh "$out" "$program" "$@"; then return 0; fi
         echo "Building $* → $out" >&2
-        # A program that fails exits with 1, its message where its output
-        # goes.  Show it, empty OUT so it is not taken for fresh, and stop.
-        if ! run "$program" "$out" "$@"; then
-                echo "build.sh: $out: error:" >&2
-                cat "$out" >&2
-                : > "$out"
-                exit 1
-        fi
+        made run "$program" "$out" "$@"
+}
+
+# fam OUT IN... -- make OUT by compiling the INs, one after another, with
+# bin/fam, the INs loaded (see load).  Skipped if OUT is fresh.
+fam() {
+        out=$1; shift
+        if fresh "$out" bin/fam "$@"; then return 0; fi
+        echo "Building $* → $out" >&2
+        made load bin/fam "$out" "$@"
 }
 
 # pack OUT IN -- make OUT, the fam binary IN packed: it unpacks itself and
@@ -90,3 +130,4 @@ same() {
 compile bin/fam0	fam0.seed	src/fam0.fam0
 compile bin/cmp		fam0.seed	src/cmp.fam0
 same	bin/fam0	fam0.seed
+compile bin/fam		bin/fam0	src/fam.fam0
