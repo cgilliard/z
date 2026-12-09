@@ -7519,7 +7519,7 @@ mod test {
 	#[test]
 	fn sync_pulls_probe() {
 		let began = std::time::Instant::now();
-		let mut net = held_by(6, 8_000, 3);
+		let mut net = held_by(6, 8_000, 5);
 		eprintln!("built in {:?}", began.elapsed());
 		net.lag = vec![20; 6];
 		told(&mut net);
@@ -7533,7 +7533,7 @@ mod test {
 				.map(|(at, p)| (*at, p.len()))
 				.collect::<Vec<_>>()
 		);
-		let mut net = held_by(2, 8_000, 3);
+		let mut net = held_by(2, 8_000, 5);
 		net.lag = vec![20; 2];
 		told(&mut net);
 		let took = net.run(600_000, caught);

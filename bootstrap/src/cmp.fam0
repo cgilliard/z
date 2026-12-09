@@ -1,0 +1,96 @@
+# MIT License
+#
+# Copyright (c) 2026 Christopher Gilliard
+#
+# Permission is hereby granted, free of charge, to any person obtaining a copy
+# of this software and associated documentation files (the "Software"), to deal
+# in the Software without restriction, including without limitation the rights
+# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+# copies of the Software, and to permit persons to whom the Software is
+# furnished to do so, subject to the following conditions:
+#
+# The above copyright notice and this permission notice shall be included in all
+# copies or substantial portions of the Software.
+#
+# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+# SOFTWARE.
+
+# ──────────────────────────────────────────────────────────────────────────────
+# cmp -- are two files the same?  It replaces cmp(1) in scripts/build.sh.
+#
+# Input (serial port):   FILE1  04 04 04 04  FILE2  04 04 04 04
+# Output: none.  Exit status, through the test finisher: 0 if the files are
+# the same, 1 if they differ.
+#
+# FILE1 and its four EOTs are stored at 0x80100000; then FILE2 and its four
+# EOTs are checked against that, a byte at a time as they arrive.  The first
+# byte that is not the stored one exits 1; reaching FILE2's four EOTs with
+# every byte the same exits 0.  The EOTs are compared like any other bytes,
+# so a file that is only the start of the other one differs from it.
+#
+# Limits: neither file may hold four 04 bytes in a row, or end with a 04.
+# (Rv32i code never holds four in a row: one of them would be an
+# instruction's lowest byte, and that always ends in binary 11.  A file
+# that ends with a 04 is reported as different, whatever the other is.)
+# ──────────────────────────────────────────────────────────────────────────────
+
+# _start:
+B7 0A 00 10	# lui	s5,0x10000 ; Constant: UART base address
+B7 04 10 80	# lui	s1,0x80100 ; s1 = 0x80100000 = compare pointer (FILE1 start)
+13 89 04 00	# addi	s2,s1,0 ; s2 = store pointer
+13 0B 40 00	# addi	s6,zero,4 ; Constant: EOT, and how many of them end a file
+93 09 00 00	# addi	s3,zero,0 ; s3 = EOTs seen in a row
+
+# Store FILE1, and the four EOTs after it
+# read1:
+03 CF 5A 00	# lbu	t5,5(s5) ; Read Line Status Register
+13 7F 1F 00	# andi	t5,t5,1 ; Mask: Data Ready bit
+E3 0C 0F FE	# beq	t5,zero,read1 ; Wait if no data
+03 C3 0A 00	# lbu	t1,0(s5) ; Read byte from Receive Buffer
+23 00 69 00	# sb	t1,0(s2) ; Store it
+13 09 19 00	# addi	s2,s2,1 ; Increment store pointer
+93 89 19 00	# addi	s3,s3,1 ; Count it as one more EOT in a row ...
+63 04 63 01	# beq	t1,s6,more1
+93 09 00 00	# addi	s3,zero,0 ; ... unless it is not an EOT: none in a row
+
+# more1:
+E3 9E 69 FD	# bne	s3,s6,read1 ; Until four EOTs in a row
+93 09 00 00	# addi	s3,zero,0 ; None in a row again, for FILE2
+
+# Check FILE2, and the four EOTs after it, against what was stored
+# read2:
+03 CF 5A 00	# lbu	t5,5(s5) ; Read Line Status Register
+13 7F 1F 00	# andi	t5,t5,1 ; Mask: Data Ready bit
+E3 0C 0F FE	# beq	t5,zero,read2 ; Wait if no data
+03 C3 0A 00	# lbu	t1,0(s5) ; Read byte from Receive Buffer
+83 C3 04 00	# lbu	t2,0(s1) ; Load the stored byte it should be
+93 84 14 00	# addi	s1,s1,1 ; Increment compare pointer
+63 10 73 02	# bne	t1,t2,differ ; Not the same: the files differ
+93 89 19 00	# addi	s3,s3,1 ; Count it as one more EOT in a row ...
+63 04 63 01	# beq	t1,s6,more2
+93 09 00 00	# addi	s3,zero,0 ; ... unless it is not an EOT: none in a row
+
+# more2:
+E3 9C 69 FD	# bne	s3,s6,read2 ; Until four EOTs in a row
+
+# Everything was the same, the EOTs too
+37 53 00 00	# lui	t1,0x5 ; Power-off command, exit status 0
+13 03 53 55	# addi	t1,t1,1365
+6F 00 C0 00	# jal	zero,exit
+
+# differ:
+37 33 01 00	# lui	t1,0x13 ; Fail command, exit status 1
+13 03 33 33	# addi	t1,t1,819
+
+# Shutdown
+# exit:
+B7 0A 10 00	# lui	s5,0x100 ; QEMU Virt Device address
+23 A0 6A 00	# sw	t1,0(s5) ; Exit
+
+# spin:
+6F 00 00 00	# jal	zero,spin ; Until QEMU has exited
