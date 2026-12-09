@@ -7316,29 +7316,28 @@ mod test {
 		// that she sent it: each as it comes.
 		let log =
 			|name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap_or_default();
+		// (What each node told of, if this does not come to pass: to see
+		// where it stopped.)
+		let logs = || {
+			let names = ["alice", "bob", "relay"];
+			let told = |name: &&str| format!("--- {}\n{}", name, log(name));
+			names.iter().map(told).collect::<Vec<_>>().join("\n")
+		};
 		let received = format!(
 			"] Payment {} received: 3 to this wallet, unverified until a block has it",
 			payment
 		);
-		assert!(
-			wait_long(|| log("bob").contains(&received)),
-			"{}",
-			log("bob")
-		);
+		assert!(wait_long(|| log("bob").contains(&received)), "{}", logs());
 		let answered = format!(
 			"] Payment {} answered by wallet {}: signed and sent, transaction ",
 			payment, to
 		);
-		assert!(
-			wait_long(|| log("alice").contains(&answered)),
-			"{}",
-			log("alice")
-		);
+		assert!(wait_long(|| log("alice").contains(&answered)), "{}", logs());
 		let passed = format!(
 			"] Payment {} passed on to wallet {}: its answer is waited for",
 			payment, to
 		);
-		assert!(log("alice").contains(&passed), "{}", log("alice"));
+		assert!(log("alice").contains(&passed), "{}", logs());
 		mining(&alice, true);
 		// And once a block has it, it is Bob's: and each is told that
 		// a block has it.
