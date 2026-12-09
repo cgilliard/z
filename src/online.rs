@@ -118,6 +118,10 @@ pub enum Event {
 	/// What became of a transaction of the wallet's that it gave to a
 	/// relay to be told of: its id, and whether the relay took it.
 	Published(Digest, bool),
+	/// (Of the node.) The peer at this address sent what no honest peer
+	/// sends: an announcement that is forged, or not of the wallet that
+	/// was asked for ([`crate::subname::forged`]).
+	Misled(SocketAddr),
 }
 
 /// A slate that came, and how its answer goes back.
@@ -307,6 +311,12 @@ impl Online {
 	/// The points of the names under names that the wallet is reached by.
 	pub fn names(&self) -> impl Iterator<Item = &Digest> {
 		self.names.keys()
+	}
+
+	/// The certificate of the name under a name of the point `point`
+	/// that the wallet is reached by ([`Online::hold`]).
+	pub fn cert(&self, point: &Digest) -> Option<&[u8]> {
+		self.names.get(point).map(|alias| &alias.cert[..])
 	}
 
 	/// What is announced for `id`, its hash and its length: of the
@@ -623,7 +633,23 @@ impl Online {
 		};
 		let (to, named) = (self.paying[i].to, self.paying[i].named);
 		let reached = subname::reached(bytes, now / 1000, values);
-		let reached = reached.filter(|(at, _, cert)| *at == to && cert.is_some() == named);
+		// One that is forged, or that holds and is not of the wallet that
+		// was asked for, is what no honest node gives. (One that has run
+		// out, or of a name that stands for another key now, may be.)
+		let other = |(at, _, cert): &(Digest, _, Option<_>)| *at != to || cert.is_some() != named;
+		let misled = match &reached {
+			Some(reached) => other(reached),
+			None => subname::forged(bytes),
+		};
+		if misled {
+			let (outs, mut events) = self.next(
+				i,
+				now,
+				"what the node gave was not the wallet's announcement",
+			);
+			events.push(Event::Misled(from));
+			return (outs, events);
+		}
 		let sealed = reached.and_then(|(_, read, _)| {
 			let reply = mlkem::keygen(&chance64(chance)?);
 			let (kind, body) = match &self.paying[i].what {
@@ -1270,7 +1296,38 @@ mod test {
 		let (out, events) =
 			alice.announcement(relay_at, (&hash, &carols), &none, now, &mut chance());
 		assert!(out.is_empty());
-		assert!(matches!(&events[..], [Event::Failed(..)]));
+		// And the node that gave it is told of, as one that misled.
+		assert!(matches!(&events[..], [Event::Failed(..), Event::Misled(at)] if *at == relay_at));
+		// Forged: a bit of Bob's announcement other than it was.
+		alice
+			.pay((bob_id, false), slate(5), vec![relay_at], now)
+			.unwrap();
+		alice.tick(&[], now, &mut chance());
+		let mut forged = bob.object(&bob.hash).unwrap().to_vec();
+		forged[mldsa::PK_LEN + 3] ^= 1;
+		let hash = sealed::announce_hash(&forged);
+		alice.announced_is(relay_at, &bob_id, &hash, now);
+		let (_, events) = alice.announcement(relay_at, (&hash, &forged), &none, now, &mut chance());
+		assert!(
+			matches!(&events[..], [Event::Failed(..), Event::Misled(_)]),
+			"{:?}",
+			events
+		);
+		// Run out: not told of, as an honest node may give that.
+		alice
+			.pay((bob_id, false), slate(5), vec![relay_at], now)
+			.unwrap();
+		alice.tick(&[], now, &mut chance());
+		let bobs = bob.object(&bob.hash).unwrap();
+		let hash = sealed::announce_hash(&bobs);
+		alice.announced_is(relay_at, &bob_id, &hash, now);
+		let late = now + 3 * 3_600_000;
+		let (_, events) = alice.announcement(relay_at, (&hash, &bobs), &none, late, &mut chance());
+		assert!(
+			!events.iter().any(|event| matches!(event, Event::Misled(_))),
+			"{:?}",
+			events
+		);
 		// Sealed to Bob: Carol answers in his place, and is not taken.
 		alice
 			.pay((bob_id, false), slate(5), vec![relay_at], now)

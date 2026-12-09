@@ -514,6 +514,10 @@ pub struct Consensus {
 	/// What is in force, and the boundary it was decided at.
 	current: Current,
 	at: u32,
+	/// The boundary that last decided, while what is in force is known:
+	/// the same as [`Consensus::at`] or later, the same file being
+	/// decided again.
+	decided_at: u32,
 	/// The file before, and its hash, while a change lasts: none for
 	/// init mode.
 	before: Option<(Option<(Digest, File)>, u32)>,
@@ -546,6 +550,7 @@ impl Consensus {
 			drop: Vec::new(),
 			current: Current::default(),
 			at: 0,
+			decided_at: 0,
 			before: None,
 			lacking: None,
 			running: Votes::default(),
@@ -616,6 +621,12 @@ impl Consensus {
 		(&self.current, self.at)
 	}
 
+	/// The boundary that last decided what is in force, while it is known
+	/// ([`Consensus::current`] says the one at which it came to be).
+	pub fn decided_at(&self) -> u32 {
+		self.decided_at
+	}
+
 	/// The file in force before, while a change lasts, and the boundary
 	/// at which it was no longer: with whether the new one is preferred
 	/// at the height `height`.
@@ -678,6 +689,7 @@ impl Consensus {
 		};
 		let current = Current::decide(&self.decided, WINDOW, |hash| self.file(chain, hash));
 		let lacking = current.undecided(&self.decided, WINDOW);
+		let was_lacking = self.lacking.is_some();
 		if let Some((files, missing)) = lacking.as_ref().filter(|_| lacking != self.lacking) {
 			looked.said.push(format!(
 				"Consensus not known: {} files and the votes of {} blocks are wanted",
@@ -703,6 +715,18 @@ impl Consensus {
 					.push(format!("Consensus at block {}: {}", at, current.said()));
 			}
 			(self.current, self.at, self.known) = (current, end, true);
+		} else if self.lacking.is_none() && was_lacking {
+			// Known again, and as it was: which is told, as its not
+			// being known was.
+			let at = display::commas(u64::from(end));
+			looked.said.push(format!(
+				"Consensus known again at block {}: {}",
+				at,
+				self.current.said()
+			));
+		}
+		if self.lacking.is_none() {
+			self.decided_at = end;
 		}
 		if self
 			.before
@@ -1178,6 +1202,16 @@ mod test {
 		assert_eq!(looked.said.len(), 1);
 		assert_eq!(consensus.current().0.winner, Some((hash, EPOCH)));
 		assert_eq!(votes(&chain, &aux, EPOCH, WINDOW).range, (1, EPOCH));
+		assert_eq!(consensus.decided_at(), EPOCH);
+		// Not known again, and then known again, as it was: each is told.
+		let looked = consensus.look(&chain, &followed);
+		assert_eq!(looked.said.len(), 1);
+		assert!(looked.said[0].starts_with("Consensus not known: "));
+		let looked = consensus.look(&chain, &aux);
+		assert_eq!(looked.said.len(), 1);
+		let again = format!("Consensus known again at block {}: ", EPOCH);
+		assert!(looked.said[0].starts_with(&again), "{:?}", looked.said);
+		assert_eq!(consensus.current().0.winner, Some((hash, EPOCH)));
 	}
 
 	#[test]

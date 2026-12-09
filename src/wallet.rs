@@ -903,6 +903,12 @@ fn row_bytes(bytes: &mut Vec<u8>, row: &Row) {
 	}
 }
 
+/// How many inputs a payment of all that can be spent has at the most
+/// ([`Wallet::all`]): half of what a block of a miner as it is by default
+/// has room for ([`crate::pool::BLOCK_INPUTS`]), so that it is mined
+/// beside others.
+pub const ALL_INPUTS: usize = crate::pool::BLOCK_INPUTS / 2;
+
 /// A key as the wallet's file has it: what all may know of it; which of
 /// its one-time keys signed; whether it was paid to or given out;
 /// whether it was found again (0 if not, and if it was, one more than
@@ -2292,6 +2298,40 @@ impl Wallet {
 			memo: [0; MEMO],
 		};
 		self.spend(vec![paid], Vec::new(), fee, Signing::of(Kind::Sent, amount))
+	}
+
+	/// What a payment of all that can be spent pays, and leaves, at `fee`:
+	/// in one output, with no change. Of the keys that hold the most
+	/// first, as many as [`ALL_INPUTS`] inputs take at the most, so that
+	/// the payment fits a block beside others.
+	pub fn all(&self, fee: Fee) -> Result<(u64, u64), Unable> {
+		let mut held: BTreeMap<u32, (u64, usize)> = BTreeMap::new();
+		for owned in self.outputs.values() {
+			let signs = self.leaf(owned.key).is_some();
+			if owned.state == State::Unspent && signs && self.ripe(owned.made) {
+				let of_key = held.entry(owned.key).or_default();
+				(of_key.0, of_key.1) = (of_key.0.saturating_add(owned.amount), of_key.1 + 1);
+			}
+		}
+		let mut by_sum: Vec<(u32, u64, usize)> = (held.into_iter())
+			.map(|(key, (sum, inputs))| (key, sum, inputs))
+			.collect();
+		by_sum.sort_by_key(|(key, sum, _)| (std::cmp::Reverse(*sum), *key));
+		let (mut sum, mut inputs) = (0u64, 0usize);
+		for (_, of_key, count) in by_sum {
+			// (No further: so that what then chooses what it spends,
+			// which goes by the same order, chooses these.)
+			if inputs + count > ALL_INPUTS {
+				break;
+			}
+			sum = sum.saturating_add(of_key);
+			inputs += count;
+		}
+		let leaves = fee.of(Weights::DEFAULT.of(inputs, 1));
+		match sum.checked_sub(leaves).filter(|paid| *paid >= DUST) {
+			Some(paid) => Ok((paid, leaves)),
+			None => Err(self.short(sum, 0)),
+		}
 	}
 
 	/// The keys whose outputs a transaction that makes `outputs`
@@ -3738,8 +3778,8 @@ mod test {
 	use crate::target::{Schedule, Target};
 	use crate::testing::scratch;
 	use crate::wallet::{
-		ANSWERED_FOR, Ask, Balance, Fee, HALF, Held, Key, Kind, MEMO, NONCE, ONE, ROWS, Settled,
-		Signing, Stage, State, Unable, Wallet, memo_in,
+		ALL_INPUTS, ANSWERED_FOR, Ask, Balance, Fee, HALF, Held, Key, Kind, MEMO, NONCE, ONE, ROWS,
+		Settled, Signing, Stage, State, Unable, Wallet, memo_in,
 	};
 	use crate::work::Params;
 	use std::fs;
@@ -4808,6 +4848,40 @@ mod test {
 		let mut again = Wallet::new([2; 16]);
 		again.scan(&chain);
 		assert_eq!(again.balance().spendable, paid.balance().spendable);
+	}
+
+	#[test]
+	fn wallet_all() {
+		// All that can be spent, less the fee, in one output: of the keys
+		// that hold the most first, so many inputs at the most.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		paid.follow(&chain);
+		assert_eq!(payer.all(Fee::Total(10)).err(), Some(Unable::Short(0)));
+		for _ in 0..3 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+		}
+		payer.follow(&chain);
+		let have = payer.balance().spendable;
+		assert_eq!(payer.all(Fee::Total(10)), Ok((have - 10, 10)));
+		let (amount, fee) = payer.all(Fee::PerUnit(2)).unwrap();
+		assert_eq!(amount + fee, have);
+		let slate = payer.begin(amount, Fee::Total(fee), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
+		let payment = payer.finish(&answer, None).unwrap();
+		assert_eq!((payment.inputs.len(), payment.outputs.len()), (3, 1));
+		assert_eq!((payment.outputs[0].amount, payment.fee()), (amount, fee));
+		// No more inputs than so many: the rest are left.
+		let mut many = Wallet::new([3; 16]);
+		many.follow(&chain);
+		for _ in 0..ALL_INPUTS + 2 {
+			grow_own(&mut chain, &mut many, Vec::new());
+			many.follow(&chain);
+		}
+		let each = subsidy(chain.height());
+		let (amount, fee) = many.all(Fee::Total(0)).unwrap();
+		assert_eq!((amount, fee), (each * ALL_INPUTS as u64, 0));
 	}
 
 	#[test]

@@ -153,6 +153,32 @@ pub fn reached<'a>(
 	sound.then(|| (cert.point(), read, Some(cert)))
 }
 
+/// Whether an announcement, `bytes`, with a certificate after it or not,
+/// is forged: not whole, or not signed by the keys in it, or with a
+/// certificate of another wallet. Not whether it holds now, nor whether
+/// the name stands for the key that signed its certificate: which are of
+/// the time and of the chain, and may be otherwise for an honest one.
+pub fn forged(bytes: &[u8]) -> bool {
+	let Some((announce, cert)) = bytes.split_at_checked(ANNOUNCE_LEN) else {
+		return true;
+	};
+	// (Of no time that it has run out by.)
+	let Some(read) = Announced::read(announce, 0) else {
+		return true;
+	};
+	if cert.is_empty() {
+		return false;
+	}
+	let signed = cert.len() == CERT_LEN
+		&& mldsa::verify(
+			&cert[112..SIGNED],
+			&cert[..SIGNED],
+			CTX_CERT,
+			&cert[SIGNED..],
+		);
+	!signed || cert[64..96] != read.id()
+}
+
 #[cfg(test)]
 mod test {
 	use crate::mldsa;

@@ -3326,7 +3326,8 @@ that it does not have is stopped by the system.
 | `finalize FILE` | makes the payment that an answered slate is of, and gives it to the node |
 | `seed` | the wallet's phrase, its 12 words: asked for with its password, if it has one |
 | `password` | gives the wallet a password, changes it, or takes it away: the one it has asked for first |
-| `relays` | the nodes that the wallet is reached at, and whether each has it (`status` says how many) |
+| `relays` | where the wallet is reached, for its address and for each name under a name it holds: each node, by its relay's id in onion mode and whether the way to it is open, and whether it has the wallet's announcement (`status` says how many, in all) |
+| `supply` | what the blocks so far were given, by the schedule, and what the unspent outputs come to, which are to be the same; and how much of it is burned. It reads every output |
 | `pay AMOUNT TO [FEE] ["NOTE"]` | pays a wallet online: TO is its address (`tab1…`), `@name`, or `label@name`. A slate goes to it through the nodes it is reached at, and its answer back (section 12b, "Paying online"). NOTE as for `send` |
 | `payments` | the payments made by slate and the coins burned: the block that has each, and whether its proof is ready |
 | `payment-proof ROW [FILE]`, `burn-proof ROW [FILE]` | the proof of a payment, or of a burn, as text: said, or written to FILE (which is not written over) |
@@ -4232,7 +4233,15 @@ a strike against it ([`Peers::strike`](../src/peers.rs)):
 - a transaction that is unsigned, not whole, or pays out other than
   it takes in. A transaction that merely holds no longer, or not yet,
   is no strike: an honest peer may send one;
-- leaves that are not those of their block's header.
+- leaves that are not those of their block's header;
+- a block that is found not to hold once it is applied, after waiting
+  for those before it or for its proof to be checked: whoever sent it
+  is remembered until the chain goes by it;
+- an announcement that is forged (not signed by the keys in it, or with
+  a certificate of another wallet), or that is not of the wallet, number
+  or way that the peer said it was. One that has run out, or of a name
+  that stands for another key now, is no strike: an honest peer may
+  give that.
 
 What fails before a peer has shown its cookie is not struck against
 it, as anyone may send that in another's name. A host whose strikes
@@ -4247,12 +4256,25 @@ of what a node sends, are not sent as they are made: they wait in a
 line for each host ([`Serve`](../src/serve.rs)), and one thread sends
 them, a host's part in turn, at no more than
 `--serve-chunks-per-second` (8,192) in all, and after a while that none
-went, no more than 32 at once. No more than `--serve-queue` (16,384)
-wait in all, and `--serve-queue-per-peer` (4,096) of one host: what is
-asked for past that is not answered, and is asked for again as a lost
-part is. So one peer that asks for much gets no more than its turn,
-and the node sends no faster for it. These are counts of parts, of up
-to some 1,200 bytes, where the reference counts askings.
+went, no more than 32 at once. What waits is counted in askings, as the
+reference counts it: the parts that answer one asking (one tag, to one
+peer) are one job. No more than `--serve-queue` (256) jobs wait in all,
+`--serve-queue-per-peer` (32) of one host, and 4,096 parts of one host:
+what is asked for past that is not answered, and is asked for again as
+a lost part is. So one peer that asks for much gets no more than its
+turn, and the node sends no faster for it.
+
+**Not mining while behind.** A block made on a chain about to be
+replaced is work thrown away. So the miner waits while the outputs it
+is to begin from are coming, and while a chain of more work is known of
+of which it has not two blocks or more ([`Sync::behind`](../src/sync.rs)):
+"Not mining: a chain ahead is coming in, to block N". But it waits no
+longer than three blocks' time (ten seconds at the least) for any one
+such chain, by its last header, and then mines on, "Mining again", until
+a chain ahead with another last header is known of. Waiting wrongly
+costs the network a miner; mining wrongly costs the miner its own work.
+One block known of and not had is no reason to wait: it may be long in
+coming, or not what its header says.
 
 **The pool kept.** Every 30 seconds, if it changed, the pool is written
 to `pool` in the data directory (to `pool.new`, then put in its place):
@@ -4272,6 +4294,18 @@ whose commitment is in one, only when it has `--min-confirmations`
 blocks over it, counting the block it is in (6, unless the node is told
 otherwise; the tests use 1). What is younger is shown as confirming,
 with how many blocks it waits, and a payment that needs it says so.
+
+**All of it.** `pay all …` and `send all …` pay all that can be spent,
+less the fee, in one output with no change: of the keys that hold the
+most first, thirty inputs at the most ([`Wallet::all`](../src/wallet.rs)),
+half of what a block of a miner as it is by default has room for, so
+that it is mined beside others. What is past that is left for another.
+
+**The supply.** Nothing makes coins but what each block is given, and
+nothing ends them but their being spent: so what is unspent is, to the
+unit, what the blocks so far were given ([`issued`](../src/chain.rs)).
+`supply` reads every output and says both, with how much is burned
+(paid to the key that no key is), and says if they are not the same.
 
 ### A block is what it spends, makes and names
 
@@ -4479,7 +4513,13 @@ have them of it from the first.
 Each second a node asks for the leaves of the blocks that votes are
 counted over (below): the last 144, and the window that decided what
 is in force, which ends at the last boundary. That is up to 287
-blocks back, and 143 KiB of leaves at the most.
+blocks back, and 143 KiB of leaves at the most. Each block's are asked
+of one peer after another, every two seconds, sixteen times; and after
+that once a minute, for as long as the block is of a window, so that a
+node that comes far behind and asks for many at once does not give up
+on what its peers have. Every node keeps the leaves it has, and gives
+them to whoever asks: they do not depend on the miner that made them
+being there.
 
 ### The consensus file
 
@@ -4525,9 +4565,13 @@ first boundary nothing is decided.
 A node that lacks a file that could be in force, or the votes of
 blocks that could change the count, does not decide: it keeps to what
 it went by, asks for what it lacks, and says so in its main log
-("Consensus not known: ..."). Deciding without them would have it go
-by another file than the rest do, or none, for as long as a peer
-cared to keep them back. When what is in force changes, it says so
+("Consensus not known: ..."), and says so again when it has them
+("Consensus known again at block 720: ..."), if what is in force is as
+it was. Deciding without them would have it go by another file than the
+rest do, or none, for as long as a peer cared to keep them back. The
+same file is decided again at each boundary while the votes keep to it:
+`consensus` says when it came to be in force, and the last boundary
+that decided it ("decided at block 144, and again at block 720"). When what is in force changes, it says so
 ("Consensus at block 288: onion mode, by the file ... of 120 votes,
 with 40 relays"), and the one before stands beside it from the
 boundary for `GRACE` blocks, the new one preferred from `SWITCH`

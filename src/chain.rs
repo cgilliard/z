@@ -84,6 +84,17 @@ pub const GIVEN: [(u32, u32, u64); 4] = [
 	(2 * SPAN + 52_560_001, HIGHEST, 0),
 ];
 
+/// What the blocks up to the height `height` were given in all
+/// ([`GIVEN`]): which is what every output that is not spent comes to,
+/// as nothing else makes coins, and nothing but spending ends them.
+pub fn issued(height: u32) -> u128 {
+	let span = |&(first, last, amount): &(u32, u32, u64)| {
+		let blocks = height.min(last).saturating_sub(first.saturating_sub(1));
+		u128::from(blocks) * u128::from(amount)
+	};
+	GIVEN.iter().map(span).sum()
+}
+
 /// What a block of the height `height` is given ([`GIVEN`]). The
 /// beginning is given nothing.
 pub fn subsidy(height: u32) -> u64 {
@@ -3223,6 +3234,22 @@ pub(crate) mod test {
 		assert!(chain.mine(&mut block.header, 0, 10_000));
 		assert_eq!(taken(chain, &block), Ok(true));
 		block.header.id()
+	}
+
+	#[test]
+	fn chain_issued() {
+		// What the blocks were given in all, over the spans of what each
+		// is given.
+		use crate::chain::{COIN, GIVEN, issued, subsidy};
+		assert_eq!(issued(0), 0);
+		assert_eq!(issued(1), u128::from(1500 * COIN));
+		let span = GIVEN[0].1;
+		let first = u128::from(span) * u128::from(1500 * COIN);
+		assert_eq!(issued(span), first);
+		assert_eq!(issued(span + 1), first + u128::from(500 * COIN));
+		let summed: u128 = (0..=1000).map(|height| u128::from(subsidy(height))).sum();
+		assert_eq!(issued(1000), summed);
+		assert_eq!(issued(crate::chain::HIGHEST), issued(GIVEN[3].0));
 	}
 
 	#[test]

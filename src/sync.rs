@@ -1125,14 +1125,109 @@ impl Fetch {
 	}
 }
 
+/// Whether a node is behind ([`Sync::behind`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Behind {
+	No,
+	/// The outputs that it is to begin from are coming.
+	State,
+	/// A chain of more work is known of, of which it has not two blocks
+	/// or more: which ends in the header `best`, at `height`.
+	Blocks {
+		best: Digest,
+		height: u32,
+	},
+}
+
+/// What the miner is to do, of a chain ahead of the node's
+/// ([`HoldOff::ask`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Now {
+	Mine,
+	/// Wait: `first`, the first time of asking that it is so of this
+	/// chain ahead.
+	Wait {
+		first: bool,
+	},
+	/// Mine though a chain ahead is known of, whose blocks have not come
+	/// in the time allowed. `first` as above.
+	MineAnyway {
+		first: bool,
+	},
+}
+
+/// When a node that knows of a chain ahead of its own stops mining, and
+/// for how long.
+///
+/// A block made on a chain about to be replaced is work thrown away, so
+/// a node behind waits. But a node that waits for ever for blocks that
+/// do not come makes none: so it waits so long for the blocks of any one
+/// chain ahead (by its last header), and then mines on until a chain
+/// ahead with another last header is known of. Waiting wrongly costs the
+/// network a miner; mining wrongly costs the miner its own work.
+pub struct HoldOff {
+	/// How long the blocks of a chain ahead are waited for, in
+	/// milliseconds.
+	limit: u64,
+	/// The chain ahead being waited for, by its last header, and since
+	/// when.
+	waiting: Option<(Digest, u64)>,
+	/// The chain ahead that was waited for long enough.
+	given_up: Option<Digest>,
+}
+
+impl HoldOff {
+	/// For a chain whose blocks are `spacing` seconds apart: three blocks'
+	/// time is waited, ten seconds at the least.
+	pub fn new(spacing: u64) -> Self {
+		Self {
+			limit: spacing.saturating_mul(3).max(10).saturating_mul(1000),
+			waiting: None,
+			given_up: None,
+		}
+	}
+
+	/// How long it waits, in milliseconds.
+	pub fn limit(&self) -> u64 {
+		self.limit
+	}
+
+	/// What to do at the time `now`, where the chain ahead that is known
+	/// of ends in the header `ahead`: none, if there is none.
+	pub fn ask(&mut self, ahead: Option<Digest>, now: u64) -> Now {
+		let Some(ahead) = ahead else {
+			(self.waiting, self.given_up) = (None, None);
+			return Now::Mine;
+		};
+		if self.given_up == Some(ahead) {
+			return Now::MineAnyway { first: false };
+		}
+		match self.waiting {
+			Some((chain, since)) if chain == ahead => {
+				if now.saturating_sub(since) < self.limit {
+					return Now::Wait { first: false };
+				}
+				(self.waiting, self.given_up) = (None, Some(ahead));
+				Now::MineAnyway { first: true }
+			}
+			_ => {
+				self.waiting = Some((ahead, now));
+				Now::Wait { first: true }
+			}
+		}
+	}
+}
+
 /// What a node does about the chain's messages.
 #[derive(Default)]
 pub struct Sync {
 	seeks: HashMap<SocketAddr, Seek>,
 	fetches: HashMap<Digest, Fetch>,
-	/// The blocks whose proofs are being checked, each with the peer it
-	/// came of: who sent a block whose proof does not hold.
-	proving: HashMap<Digest, SocketAddr>,
+	/// The blocks whose transactions were taken, each with the peer that
+	/// sent them, until the chain has gone by them: who sent a block that
+	/// is found not to hold, though it waited first for the blocks before
+	/// it, or for its proof to be checked ([`Sync::forget`]).
+	bodied: HashMap<Digest, SocketAddr>,
 	/// What is known of the way to each peer that parts were asked
 	/// of: and the tag of the last thing that was asked for.
 	links: HashMap<SocketAddr, Link>,
@@ -1626,6 +1721,31 @@ impl Sync {
 		self.unanswered.remove(id);
 	}
 
+	/// Whether the node is behind, at the time `now` ([`Behind`]): taking
+	/// the outputs that it is to begin from, or with a chain of more work
+	/// known of, two blocks or more of which it has not.
+	pub fn behind(&self, chain: &Chain, now: u64) -> Behind {
+		let taking = |quick: &Quick| quick.state.is_some();
+		if self.quick_to.as_ref().is_some_and(taking) {
+			return Behind::State;
+		}
+		let spurned = (self.spurned.iter())
+			.filter(|(_, until)| **until > now)
+			.map(|(id, _)| *id)
+			.collect();
+		let Some((best, height)) = chain.heaviest(&spurned) else {
+			return Behind::No;
+		};
+		// One block known of and not had is no reason: it may be long in
+		// coming, or not what its header says, and one found at the same
+		// height as the node's own replaces nothing.
+		let parted = chain.parted(&best).unwrap_or(height);
+		match height.saturating_sub(parted) > 1 {
+			true => Behind::Blocks { best, height },
+			false => Behind::No,
+		}
+	}
+
 	/// The blocks that are spurned at the time `now`.
 	fn spurned(&mut self, now: u64) -> HashSet<Digest> {
 		self.spurned.retain(|_, until| *until > now);
@@ -2101,11 +2221,22 @@ impl Sync {
 
 	/// What `chain` has forgotten is to be kept no longer: and has
 	/// failed.
+	///
+	/// A block that the chain forgot did not hold of itself: those before
+	/// it held. Whoever sent it sent what no honest peer sends.
 	fn forget(&mut self, chain: &mut Chain, now: u64, outcome: &mut Outcome) {
 		for id in chain.forgotten() {
 			self.fail(&id, now);
 			outcome.keep.push(Keep::Forget(id));
+			outcome.strikes.extend(self.bodied.remove(&id));
 		}
+		// Those that the chain has gone by, or has not, are waited on no
+		// longer.
+		let applied = |id: &Digest| {
+			let height = chain.header(id).map(|header| header.height);
+			height.is_some_and(|height| chain.at(height) == Some(*id))
+		};
+		self.bodied.retain(|id, _| chain.has(id) && !applied(id));
 	}
 
 	/// Takes `message`, which came from `from` at the time `now`, in
@@ -2469,6 +2600,9 @@ impl Sync {
 		outcome.whole = Some(whole_of("BLOCK", &bytes, parts));
 		let held = check_of(&bytes) == check;
 		let was = chain.best();
+		if held {
+			self.bodied.insert(id, from);
+		}
 		let taken = held.then(|| chain.take_packed(&id, &bytes));
 		// The chain may be at another block though a block on the way
 		// did not hold: as far as the blocks before that one.
@@ -2487,9 +2621,7 @@ impl Sync {
 			// Its proof is to be checked first, by whoever has the
 			// chain: it is kept when that is done, if it holds
 			// ([`Sync::verified`]).
-			true if chain.awaits(&id) => {
-				self.proving.insert(id, from);
-			}
+			true if chain.awaits(&id) => {}
 			true => {
 				outcome.keep.push(Keep::Body(id, bytes));
 				self.source.remove(&id);
@@ -2515,11 +2647,11 @@ impl Sync {
 	) -> Outcome {
 		let mut outcome = Outcome::default();
 		let was = chain.best();
-		// A proof that was checked and does not hold: what no honest peer
-		// sends. (None, where no proof could be checked here.)
-		let by = self.proving.remove(id);
-		if held == Some(false) {
-			outcome.strikes.extend(by);
+		// A proof that was checked and does not hold is what no honest
+		// peer sends ([`Sync::forget`]): but one that could not be checked
+		// here (none) is no peer's doing.
+		if held.is_none() {
+			self.bodied.remove(id);
 		}
 		let _ = chain.verified(id, proof, held.unwrap_or(false));
 		outcome.moved = chain.best() != was;
@@ -3689,7 +3821,54 @@ mod test {
 			message,
 			NOW,
 		);
+		node.kept.extend(outcome.keep);
 		outcome.strikes
+	}
+
+	#[test]
+	fn sync_hold_off() {
+		// A chain ahead is waited for so long, then mined on: until one
+		// with another last header is known of, which is waited for
+		// anew. And none, none.
+		use crate::sync::{HoldOff, Now};
+		let mut hold = HoldOff::new(2);
+		assert_eq!(hold.limit(), 10_000);
+		assert_eq!(hold.ask(None, 0), Now::Mine);
+		assert_eq!(hold.ask(Some([1; 32]), 0), Now::Wait { first: true });
+		assert_eq!(hold.ask(Some([1; 32]), 9_999), Now::Wait { first: false });
+		assert_eq!(
+			hold.ask(Some([1; 32]), 10_000),
+			Now::MineAnyway { first: true }
+		);
+		assert_eq!(
+			hold.ask(Some([1; 32]), 20_000),
+			Now::MineAnyway { first: false }
+		);
+		assert_eq!(hold.ask(Some([2; 32]), 20_000), Now::Wait { first: true });
+		assert_eq!(hold.ask(None, 20_000), Now::Mine);
+		assert_eq!(HoldOff::new(600).limit(), 1_800_000);
+	}
+
+	#[test]
+	fn sync_behind() {
+		// Behind: by a chain of two blocks or more that the node has not;
+		// not by one.
+		use crate::sync::Behind;
+		let mut net = Net::new(2);
+		let sync = Sync::new();
+		assert_eq!(sync.behind(&net.nodes[1].chain, NOW), Behind::No);
+		let first = net.grow(0, vec![reward(1)]);
+		let header = *net.nodes[0].chain.header(&first).unwrap();
+		net.nodes[1].chain.take_header(&header, NOW / 1000).unwrap();
+		assert_eq!(sync.behind(&net.nodes[1].chain, NOW), Behind::No);
+		let second = net.grow(0, vec![reward(2)]);
+		let header = *net.nodes[0].chain.header(&second).unwrap();
+		net.nodes[1].chain.take_header(&header, NOW / 1000).unwrap();
+		let behind = Behind::Blocks {
+			best: second,
+			height: 2,
+		};
+		assert_eq!(sync.behind(&net.nodes[1].chain, NOW), behind);
 	}
 
 	#[test]
@@ -3898,7 +4077,8 @@ mod test {
 		for failed in 1..=TRIES {
 			assert!(net.nodes[1].sync.fetches.contains_key(&first));
 			let tag = net.nodes[1].sync.fetches[&first].tagged();
-			answered(&mut net, 1, 0, part(tag));
+			// Each time, a strike against the peer that sent it.
+			assert_eq!(struck(&mut net, 1, 0, part(tag)), [addr(0)]);
 			// The last time, it is spurned: with nothing against it
 			// when it is wanted again.
 			let counted = net.nodes[1].sync.failed.get(&first).copied();

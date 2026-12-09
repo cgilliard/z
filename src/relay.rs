@@ -207,6 +207,21 @@ fn notice(to: Where, id: &Digest, notice: Notice) -> Act {
 	}
 }
 
+/// What came of an announcement that came whole ([`Relay::announced`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Heard {
+	/// Held, for the wallet whose it is.
+	Held,
+	/// Not held: not asked for of that peer, older than one held, run
+	/// out, or of a name that stands for another key now; as may be so of
+	/// what an honest peer sends.
+	Ignored,
+	/// Not held, as what no honest peer sends: not the wallet's that the
+	/// peer said, or not of the number or way said, or not signed by the
+	/// keys in it ([`subname::forged`]).
+	Forged,
+}
+
 /// What a relay holds.
 #[derive(Debug)]
 pub struct Relay {
@@ -322,19 +337,23 @@ impl Relay {
 		bytes: Vec<u8>,
 		values: Values,
 		now: u64,
-	) -> bool {
+	) -> Heard {
 		let Some(asked) = self.asked.get(hash).copied() else {
-			return false;
+			return Heard::Ignored;
 		};
 		if asked.from != from {
-			return false;
+			return Heard::Ignored;
 		}
 		self.asked.remove(hash);
 		let Some((id, read, cert)) = subname::reached(&bytes, now / 1000, values) else {
-			return false;
+			return match subname::forged(&bytes) {
+				true => Heard::Forged,
+				false => Heard::Ignored,
+			};
 		};
+		// Not what the peer said it was: of another wallet, number or way.
 		if id != asked.id || read.seq() != asked.seq || read.bind() != 0 {
-			return false;
+			return Heard::Forged;
 		}
 		let cert = cert.map(|cert| (cert.seq, cert.expires));
 		let order = (cert.map_or(0, |cert| cert.0), asked.seq);
@@ -344,7 +363,7 @@ impl Relay {
 			.get(&asked.id)
 			.is_some_and(|held| held.order() >= order)
 		{
-			return false;
+			return Heard::Ignored;
 		}
 		let session = Session {
 			at: Where::Addr(from),
@@ -355,7 +374,7 @@ impl Relay {
 			cert,
 		};
 		self.sessions.insert(asked.id, session);
-		true
+		Heard::Held
 	}
 
 	/// The wallet at the end of the way `way`, whose number is `bind`,
@@ -651,7 +670,7 @@ mod test {
 	use crate::mlkem;
 	use crate::name::Name;
 	use crate::relay::Values;
-	use crate::relay::{Act, EACH_HOST, IDLE, KEPT, Notice, Relay, Where};
+	use crate::relay::{Act, EACH_HOST, Heard, IDLE, KEPT, Notice, Relay, Where};
 	use crate::sealed::{self, KIND_SLATE};
 	use crate::subname;
 	use crate::sync::Object;
@@ -684,7 +703,7 @@ mod test {
 		let hash = sealed::announce_hash(&bytes);
 		let (_, asked) = relay.said(at, (w.2, seq, hash), 1000);
 		assert_eq!(asked, Some(Act::Fetch(at, Object::Announce, hash)));
-		assert!(relay.announced(at, &hash, bytes, &none, 1000));
+		assert_eq!(relay.announced(at, &hash, bytes, &none, 1000), Heard::Held);
 	}
 
 	/// No name stands for anything.
@@ -706,8 +725,14 @@ mod test {
 			(0, Some(Act::Fetch(at, Object::Announce, hash)))
 		);
 		// Not of another node than was asked.
-		assert!(!relay.announced(elsewhere, &hash, bytes.clone(), &none, 1000));
-		assert!(relay.announced(at, &hash, bytes.clone(), &none, 1000));
+		assert_eq!(
+			relay.announced(elsewhere, &hash, bytes.clone(), &none, 1000),
+			Heard::Ignored
+		);
+		assert_eq!(
+			relay.announced(at, &hash, bytes.clone(), &none, 1000),
+			Heard::Held
+		);
 		assert_eq!(relay.said(at, (alice.2, 5, hash), 2000), (5, None));
 		assert_eq!(
 			relay.announcement(&alice.2),
@@ -725,19 +750,33 @@ mod test {
 			asked,
 			Some(Act::Fetch(elsewhere, Object::Announce, later_hash))
 		);
-		assert!(relay.announced(elsewhere, &later_hash, later, &none, 2000));
+		assert_eq!(
+			relay.announced(elsewhere, &later_hash, later, &none, 2000),
+			Heard::Held
+		);
 		assert_eq!(relay.session(&alice.2).unwrap().at, Where::Addr(elsewhere));
 		// One that is not the wallet's that was said, or not of the
 		// number said, or past its time, is not held.
 		let bob = wallet(2);
 		let bobs = announced(&bob, 1);
 		let bobs_hash = sealed::announce_hash(&bobs);
+		// The first two are what no honest peer sends; the last may be.
 		relay.said(at, (alice.2, 7, bobs_hash), 3000);
-		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), &none, 3000));
+		let heard = relay.announced(at, &bobs_hash, bobs.clone(), &none, 3000);
+		assert_eq!(heard, Heard::Forged);
 		relay.said(at, (bob.2, 2, bobs_hash), 3000);
-		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), &none, 3000));
+		let heard = relay.announced(at, &bobs_hash, bobs.clone(), &none, 3000);
+		assert_eq!(heard, Heard::Forged);
 		relay.said(at, (bob.2, 1, bobs_hash), 3000);
-		assert!(!relay.announced(at, &bobs_hash, bobs.clone(), &none, 10_000_000));
+		let heard = relay.announced(at, &bobs_hash, bobs.clone(), &none, 10_000_000);
+		assert_eq!(heard, Heard::Ignored);
+		// Nor one whose signature is not of what it says.
+		let mut wrong = bobs.clone();
+		wrong[mldsa::PK_LEN + 3] ^= 1;
+		let wrong_hash = sealed::announce_hash(&wrong);
+		relay.said(at, (bob.2, 1, wrong_hash), 3000);
+		let heard = relay.announced(at, &wrong_hash, wrong, &none, 3000);
+		assert_eq!(heard, Heard::Forged);
 		// And a wallet that says nothing is forgotten.
 		relay.tick(2000 + IDLE - 1);
 		assert_eq!(relay.sessions(), 1);
@@ -771,7 +810,7 @@ mod test {
 			let bytes = [announced(w, seq), cert].concat();
 			let hash = sealed::announce_hash(&bytes);
 			let (_, asked) = relay.said(at, (point, seq, hash), now);
-			asked.is_some() && relay.announced(at, &hash, bytes, values, now)
+			asked.is_some() && relay.announced(at, &hash, bytes, values, now) == Heard::Held
 		};
 		assert!(present(
 			&mut relay,

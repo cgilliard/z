@@ -759,7 +759,12 @@ fn came_whole(
 	}
 	if let Some(relay) = relay {
 		match object {
-			Object::Announce => drop(relay.announced(from, &hash, bytes, values, now)),
+			Object::Announce => {
+				let heard = relay.announced(from, &hash, bytes, values, now);
+				if heard == crate::relay::Heard::Forged {
+					events.push(Event::Misled(from));
+				}
+			}
 			Object::Sealed => acts.extend(relay.came(from, &hash, bytes, now)),
 			Object::File | Object::Step => {}
 		}
@@ -3458,6 +3463,10 @@ impl Listener {
 					self.published(shared, &id, took);
 					continue;
 				}
+				Event::Misled(from) => {
+					self.strike(&from, now);
+					continue;
+				}
 				event => event,
 			};
 			let Some(wallet) = self.wallet.clone() else {
@@ -3637,7 +3646,7 @@ impl Listener {
 					);
 					self.main_log.log(&told);
 				}
-				Event::Publish(..) | Event::Published(..) => {}
+				Event::Publish(..) | Event::Published(..) | Event::Misled(..) => {}
 			}
 		}
 	}
@@ -4440,10 +4449,12 @@ impl Listener {
 		let (mut table, mut anew) = self.table_read(kept, &work, work.log_items_at(next(&shared)));
 		let mut wrong = false;
 		let mut number = 0u64;
+		let spacing = chained(&shared).chain.network().schedule.spacing;
+		let mut hold_off = sync::HoldOff::new(spacing);
 		loop {
 			// A thread of the node does not end: while it is not to
 			// mine, it waits, and says that it does.
-			{
+			let behind = {
 				let mut guard = chained(&shared);
 				guard.idle = !guard.mining;
 				if !guard.mining {
@@ -4451,6 +4462,42 @@ impl Listener {
 					thread::sleep(Duration::from_millis(100));
 					continue;
 				}
+				guard.sync.behind(&guard.chain, time::now())
+			};
+			// Nor while the outputs it is to begin from are coming; nor,
+			// for a while, while the blocks of a chain ahead of its own
+			// are ([`sync::HoldOff`]).
+			let ahead = match behind {
+				sync::Behind::State => {
+					thread::sleep(Duration::from_millis(100));
+					continue;
+				}
+				sync::Behind::Blocks { best, height } => Some((best, height)),
+				sync::Behind::No => None,
+			};
+			let asked = hold_off.ask(ahead.map(|(best, _)| best), time::now());
+			match (asked, ahead) {
+				(sync::Now::Wait { first }, Some((best, height))) => {
+					if first {
+						self.main_log.log(&format!(
+							"Not mining: a chain ahead is coming in, to block {} ({})",
+							display::commas(u64::from(height)),
+							display::hex(&best[..4])
+						));
+					}
+					thread::sleep(Duration::from_millis(100));
+					continue;
+				}
+				(sync::Now::MineAnyway { first: true }, Some((best, height))) => {
+					self.main_log.log(&format!(
+						"Mining again: the blocks of the chain ahead, to block {} ({}), have not \
+						 come in {}",
+						display::commas(u64::from(height)),
+						display::hex(&best[..4]),
+						display::age(hold_off.limit())
+					));
+				}
+				_ => {}
 			}
 			// More items first, if the next block is of an epoch that
 			// the table has not the items for.
@@ -4733,14 +4780,14 @@ impl Listener {
 	fn send(&mut self, to: SocketAddr, message: &Message) -> Option<usize> {
 		// A part of what a peer asked for waits its turn: or is not sent,
 		// if too much waits ([`crate::serve`]).
-		if let (Message::Part { .. }, Some(serving)) = (message, &self.serving) {
+		if let (Message::Part { tag, .. }, Some(serving)) = (message, &self.serving) {
 			let bytes = message.encode();
 			let length = bytes.len();
 			let taken = serving
 				.serve
 				.lock()
 				.unwrap_or_else(PoisonError::into_inner)
-				.offer(to, bytes);
+				.offer(to, *tag, bytes);
 			if !taken {
 				self.log_debug(|| format!("{} to {} not sent: too much waits", message.name(), to));
 				return None;
@@ -7019,8 +7066,17 @@ mod test {
 			said(&bob, "address"),
 			format!("{}\n", crate::address::encode(&bob_id))
 		);
-		let has = || said(&bob, "relays").contains(&format!("{}, which has it", at));
+		let has = || said(&bob, "relays").contains(&format!("  {}  has it\n", at));
 		assert!(wait_long(has), "{}", said(&bob, "relays"));
+		let paid_as = format!(
+			"Paid as {} (this wallet's address): reached at 1 of 1\n",
+			crate::address::short(&bob_id)
+		);
+		assert!(
+			said(&bob, "relays").starts_with(&paid_as),
+			"{}",
+			said(&bob, "relays")
+		);
 		assert!(said(&bob, "status").contains("Online:  reached at 1 of "));
 		let none = "this node has no wallet: it was started with --no-wallet\n";
 		assert_eq!(said(&relay, "address"), none);
@@ -7213,6 +7269,14 @@ mod test {
 			console::Reply::Said(said) => said,
 			other => panic!("{:?}", other),
 		};
+		// Bob's prompt says so: the relay, by its id, reached by a way.
+		let relays_of_bob = || said(&bob, "relays");
+		let by_way = format!("  {}  by a way, has it\n", point);
+		assert!(
+			wait_long(|| relays_of_bob().contains(&by_way)),
+			"{}",
+			relays_of_bob()
+		);
 		let alices = alice.console().unwrap().wallet.unwrap();
 		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
 		// (Alice, who mines, mines no more until her payment is told of,

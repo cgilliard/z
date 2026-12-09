@@ -956,8 +956,8 @@ Networking options:
   --ban-strikes <n>               Wrong answers in ten minutes that ban a peer's host [default: {strikes}]
   --ban-seconds <n>               How long a host is banned for [default: {ban}]
   --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: {serve_rate}]
-  --serve-queue <n>               Most parts waiting to be sent [default: {serve_queue}]
-  --serve-queue-per-peer <n>      Most of those for one host [default: {serve_each}]
+  --serve-queue <n>               Most askings waiting to be served [default: {serve_queue}]
+  --serve-queue-per-peer <n>      Most of those of one host [default: {serve_each}]
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
@@ -1639,11 +1639,11 @@ mod test {
 		);
 		assert_eq!(
 			lines[37],
-			"  --serve-queue <n>               Most parts waiting to be sent [default: 16,384]"
+			"  --serve-queue <n>               Most askings waiting to be served [default: 256]"
 		);
 		assert_eq!(
 			lines[38],
-			"  --serve-queue-per-peer <n>      Most of those for one host [default: 4,096]"
+			"  --serve-queue-per-peer <n>      Most of those of one host [default: 32]"
 		);
 		assert_eq!(lines[39], "");
 		assert_eq!(lines[40], "Debugging options:");

@@ -82,14 +82,18 @@ Commands:
                     Begin a payment by file: write a slate to FILE (a name that ends in '.slate'),
                     for the wallet that is to be paid to 'receive'. Its answer is then given to
                     'finalize' here. NOTE, between quotes, is what the payment is for (an
-                    invoice, a deposit): the wallet that is paid signs for it
+                    invoice, a deposit): the wallet that is paid signs for it. AMOUNT, here
+                    and for 'pay', may be 'all': all that can be spent, less the fee, in one
+                    output, of thirty inputs at the most
   receive FILE [OUT]
                     Answer a slate: say what is to be paid, a key of this wallet's. Written to
                     OUT, or to FILE with '.answer' before its '.slate'
   finalize FILE     Make the payment that an answered slate is of, and give it to the node
   seed              The wallet's phrase, its 12 words: asked for with its password, if it has one
   password          Give the wallet a password, or change it, or take it away
-  relays            The nodes that the wallet is reached at, and whether each has it
+  relays            Where the wallet is reached, for its address and each name under a name
+                    it holds: each node (by its relay's id, in onion mode, and whether the way to
+                    it is open), and whether it has the wallet's announcement
   pay AMOUNT TO [FEE] [\"NOTE\"]
                     Pay AMOUNT coins online to TO: a wallet's address (tab1…), or @NAME, a name
                     on the chain, paid at the address it stands for. A slate goes to the wallet
@@ -133,6 +137,9 @@ Commands:
                     output of the wallet's that it would not find again from its seed (paid
                     under a memo that is not its own) back to itself, under its own
   scan              Find the wallet's outputs and names again, by reading all that the chain has
+  supply            What the blocks so far were given, by the schedule, and what the unspent
+                    outputs come to: the two are the same, or it says by how much they are not.
+                    And how much of it is burned. It reads every output: slow on a long chain
   help              This
   quit              Stop the node
 ";
@@ -410,6 +417,7 @@ impl Console {
 			("sweep", [position]) => self.sweep(position, None),
 			("sweep", [position, fee]) => self.sweep(position, Some(fee)),
 			("scan", []) => self.scan(),
+			("supply", []) => self.supply(),
 			(command, _) if HELP.lines().any(|line| is_of(line, command)) => {
 				Err(format!("'{}' is not given so: see 'help'", command))
 			}
@@ -476,15 +484,15 @@ impl Console {
 		// Where the wallet is reached online, and what passes through
 		// this node, if it is a relay.
 		if let Some(online) = &guard.online {
-			let nodes = guard.reached_at(&online.id());
-			let has = nodes
-				.iter()
-				.filter(|node| {
-					let point = online.point(node, &online.id());
-					point.is_some_and(|point| point.held == online.seq())
-				})
-				.count();
-			told += &format!("Online:  reached at {} of {} nodes", has, nodes.len());
+			let all = reached(&guard, &self.peers, online);
+			let nodes: usize = all.iter().map(|reached| reached.nodes.len()).sum();
+			let has: usize = all.iter().map(Reached::has).sum();
+			told += &format!("Online:  reached at {} of {} nodes", has, nodes);
+			// (As its address, and as each name under a name it holds.)
+			if all.len() > 1 {
+				let names = counted(all.len() - 1, "name", "names");
+				told += &format!(", for its address and {}", names);
+			}
 			if online.paying() > 0 {
 				let paying = counted(online.paying(), "payment", "payments");
 				told += &format!(", {} being made", paying);
@@ -670,6 +678,18 @@ impl Console {
 		}
 	}
 
+	/// What `sum` says is to be paid, and what is to be left (`fee`, as
+	/// [`Console::fee`] says it): of `all`, all that the wallet can spend,
+	/// less the fee, in one output ([`Wallet::all`]).
+	fn paid_of(&self, wallet: &Purse, sum: &str, fee: Option<&str>) -> Result<(u64, Fee), String> {
+		let fee = self.fee(fee)?;
+		if sum != "all" {
+			return Ok((Self::amount_of(sum)?, fee));
+		}
+		let (paid, leaves) = purse(wallet).all(fee).map_err(unable)?;
+		Ok((paid, Fee::Total(leaves)))
+	}
+
 	/// The amount that `sum` says, in coins.
 	fn amount_of(sum: &str) -> Result<u64, String> {
 		amount(sum).ok_or_else(|| format!("'{}' is no amount of coins", sum))
@@ -693,7 +713,7 @@ impl Console {
 	fn send(&self, sum: &str, fee: Option<&str>, file: &str, note: &str) -> Result<String, String> {
 		slate_named(file)?;
 		let wallet = self.wallet()?;
-		let (paid, fee) = (Self::amount_of(sum)?, self.fee(fee)?);
+		let (paid, fee) = self.paid_of(wallet, sum, fee)?;
 		let slate = purse(wallet)
 			.begin(paid, fee, note.as_bytes(), b"")
 			.map_err(unable)?;
@@ -767,31 +787,46 @@ impl Console {
 
 	/// The nodes that the wallet is reached at, and whether each has
 	/// what it last announced.
+	/// Where the wallet is reached, for each that it is paid as: its
+	/// address, and each name under a name that it holds. Of each node:
+	/// the relay it is, by its id, in onion mode, and whether the way to
+	/// it is open; and whether it has the wallet's announcement.
 	fn relays(&self) -> Result<String, String> {
 		self.wallet()?;
 		let guard = chained(&self.chain);
 		let online = guard.online.as_ref().ok_or("the node has no wallet")?;
-		let nodes = guard.reached_at(&online.id());
-		if nodes.is_empty() {
-			return Ok(String::from(
-				"Reached at no node: none that wallets are reached at is looked up yet\n",
-			));
-		}
 		let mut told = String::new();
-		for node in nodes {
-			let state = match online.point(&node, &online.id()) {
-				Some(point) if point.held == online.seq() => "has it",
-				Some(point) if point.answered => "is told of it again",
-				_ => "is being told of it",
-			};
-			told += &format!("{}, which {}\n", node, state);
+		for reached in reached(&guard, &self.peers, online) {
+			told += &format!(
+				"Paid as {}: reached at {} of {}\n",
+				reached.said,
+				reached.has(),
+				reached.nodes.len()
+			);
+			if reached.nodes.is_empty() {
+				told += "  none: no node that wallets are reached at is looked up yet\n";
+			}
+			for (at, relay, way, has) in &reached.nodes {
+				let relay =
+					relay.map_or_else(String::new, |id| format!("{}  ", address::short(&id)));
+				let how = match way {
+					Some(true) => "by a way, ",
+					Some(false) => "by a way that is opening, ",
+					None => "",
+				};
+				let state = match has {
+					true => "has it",
+					false => "is being told of it",
+				};
+				told += &format!("  {}{}  {}{}\n", relay, at, how, state);
+			}
 		}
 		Ok(told)
 	}
 
 	fn pay(&self, sum: &str, to: &str, fee: Option<&str>, note: &str) -> Result<String, String> {
 		let wallet = self.wallet()?;
-		let (paid, fee) = (Self::amount_of(sum)?, self.fee(fee)?);
+		let (paid, fee) = self.paid_of(wallet, sum, fee)?;
 		let payee = self.payee(to)?;
 		// The name it is paid to, as it is written: for the receipt to
 		// say, if the wallet that is paid says it is its own.
@@ -1585,6 +1620,63 @@ impl Console {
 		Ok(told)
 	}
 
+	/// What the blocks were given and what is unspent, which are to be
+	/// the same ([`crate::chain::issued`]): read of the outputs copied out
+	/// of the chain, with it let go.
+	fn supply(&self) -> Result<String, String> {
+		const AT_ONCE: u64 = 1 << 12;
+		let seen = chained(&self.chain).chain.seen(0, &[]);
+		let (outputs, height) = (seen.outputs(), seen.height());
+		let expected = crate::chain::issued(height);
+		let (mut unspent, mut burned, mut count) = (0u128, 0u128, 0u64);
+		let mut from = 0;
+		while from < outputs.next() {
+			for (_, record) in outputs.range(from, from + AT_ONCE) {
+				if record.amount == 0 {
+					continue;
+				}
+				count += 1;
+				unspent += u128::from(record.amount);
+				let nobodys = crate::payment::commitment(&crate::proofs::BURN_KEY, record.amount);
+				if record.commitment == nobodys {
+					burned += u128::from(record.amount);
+				}
+			}
+			from += AT_ONCE;
+		}
+		let big = |amount: u128| coins(u64::try_from(amount).unwrap_or(u64::MAX));
+		let mut told = format!(
+			"Block:        {}\nExpected:     {}  (what the blocks so far were given)\n",
+			display::commas(u64::from(height)),
+			big(expected)
+		);
+		told += &format!(
+			"Unspent:      {}  (in {})\n",
+			big(unspent),
+			counted(count as usize, "output", "outputs")
+		);
+		told += &format!(
+			"Burned:       {}  (of them, which nobody can spend)\nCirculating:  {}\n",
+			big(burned),
+			big(unspent - burned)
+		);
+		match unspent.cmp(&expected) {
+			std::cmp::Ordering::Equal => told += "The supply is as expected\n",
+			order => {
+				let which = match order {
+					std::cmp::Ordering::Greater => "more",
+					_ => "less",
+				};
+				told += &format!(
+					"THE SUPPLY IS WRONG: the unspent outputs come to {} {} than was given\n",
+					big(unspent.abs_diff(expected)),
+					which
+				);
+			}
+		}
+		Ok(told)
+	}
+
 	fn scan(&self) -> Result<String, String> {
 		let mut wallet = purse(self.wallet()?);
 		// All that the chain has is read with the chain let go: by
@@ -1844,7 +1936,15 @@ impl Console {
 		let consensus = &guard.consensus;
 		let height = guard.chain.height();
 		let (current, at) = consensus.current();
-		let at = display::commas(u64::from(at));
+		// Decided again since, of the same file: each day's window does.
+		let at = match consensus.decided_at() {
+			again if again > at => format!(
+				"{}, and again at block {}",
+				display::commas(u64::from(at)),
+				display::commas(u64::from(again))
+			),
+			_ => display::commas(u64::from(at)),
+		};
 		let mut told = match (&current.winner, &current.file) {
 			(Some((hash, votes)), Some(file)) => format!(
 				"In force:  {} mode, by the file {} of {} votes, with {}: decided at block {}\n",
@@ -2196,6 +2296,71 @@ const SLATE: &str = ".slate";
 
 /// Whether `file` is named as a slate's file is: what is before its
 /// '.slate', if it is.
+/// What the wallet is paid as ([`Console::relays`]): as it is said, and
+/// each node it is reached at for that, with the id of the relay that it
+/// is (of onion mode), whether the way to it is open (none, where it is
+/// reached directly), and whether it has the wallet's announcement.
+struct Reached {
+	said: String,
+	nodes: Vec<(SocketAddr, Option<Digest>, Option<bool>, bool)>,
+}
+
+impl Reached {
+	fn has(&self) -> usize {
+		self.nodes.iter().filter(|(_, _, _, has)| *has).count()
+	}
+}
+
+/// Where the wallet `online` is reached, by the chain as `guard` has it
+/// and the peers `peers`: for its address, and for each name under a name
+/// that it holds.
+fn reached(
+	guard: &crate::server::Chained,
+	peers: &Peers,
+	online: &crate::online::Online,
+) -> Vec<Reached> {
+	let peers: Vec<SocketAddr> = peers.reachable().iter().map(|(at, _)| *at).collect();
+	let open = guard.routed.ends(crate::way::Purpose::Session);
+	let mut ids = vec![(
+		online.id(),
+		format!("{} (this wallet's address)", address::short(&online.id())),
+	)];
+	for point in online.names() {
+		let cert = online.cert(point).unwrap_or_default();
+		let name = |at: usize| {
+			cert.get(at..at + 32)
+				.and_then(|bytes| Name::from_bytes(bytes.try_into().ok()?))
+		};
+		let said = match (name(0), name(32)) {
+			(Some(label), Some(name)) => format!("{}@{}", label, name),
+			_ => String::from("a name under a name"),
+		};
+		ids.push((*point, said));
+	}
+	let has = |at: &SocketAddr, id: &Digest| {
+		online
+			.point(at, id)
+			.is_some_and(|point| point.held == online.seq())
+	};
+	ids.into_iter()
+		.map(|(id, said)| {
+			let (ways, direct) = guard.own_points(&id, &peers);
+			let ways = ways.into_iter().map(|(relay, at)| {
+				let ready = open
+					.iter()
+					.find(|(end, _)| *end == at)
+					.map(|(_, ready)| *ready);
+				(at, Some(relay), Some(ready.unwrap_or(false)), has(&at, &id))
+			});
+			let direct = direct.into_iter().map(|at| (at, None, None, has(&at, &id)));
+			Reached {
+				said,
+				nodes: ways.chain(direct).collect(),
+			}
+		})
+		.collect()
+}
+
 /// How many confirmations a block of the height `made` has, of a chain
 /// at the height `height`: as it is said.
 fn confirmations(height: u32, made: u32) -> String {
@@ -2628,7 +2793,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 43);
+		assert_eq!(commands.len(), 44);
 		assert!(commands.contains(&"send") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
@@ -3578,6 +3743,26 @@ mod test {
 		assert!(shown.ends_with("(2 confirmations)\n"), "{}", shown);
 		// A quote not closed.
 		assert_eq!(said(&payer, "burn 10 \"a bond"), "a quote is not closed\n");
+		// The supply: all that the blocks were given is unspent, and ten
+		// of it burned.
+		let supply = said(&payer, "supply");
+		let lines: Vec<&str> = supply.lines().collect();
+		assert_eq!(lines[0], "Block:        3");
+		assert_eq!(
+			lines[1],
+			"Expected:     4,500  (what the blocks so far were given)"
+		);
+		assert!(
+			lines[2].starts_with("Unspent:      4,500  (in "),
+			"{}",
+			supply
+		);
+		assert_eq!(
+			lines[3],
+			"Burned:       10  (of them, which nobody can spend)"
+		);
+		assert_eq!(lines[4], "Circulating:  4,490");
+		assert_eq!(lines[5], "The supply is as expected");
 	}
 
 	#[test]

@@ -57,11 +57,15 @@ pub const NONE: Leaves = [[0; 32]; LEAVES];
 /// leaves of: a day of them.
 pub const WINDOW: u32 = 144;
 /// How long, in milliseconds, a node waits for the leaves of a block
-/// before it asks another peer, and how many times it asks before it
-/// asks no more. A block's leaves may be had by its miner alone, or
-/// by nobody, its miner having stopped.
+/// before it asks another peer, and how many times it asks so; and how
+/// long it waits after that, between askings, for as long as the block
+/// is of the window. A block's leaves may be had by its miner alone, or
+/// by nobody, its miner having stopped: but a node that is not told
+/// them soon, as one that comes far behind and asks for many at once,
+/// is not to give up on what its peers have.
 pub const RETRY: u64 = 2_000;
 pub const TRIES: u32 = 16;
+pub const LATER: u64 = 60_000;
 /// The most blocks whose leaves are asked for at once.
 pub const AT_ONCE: usize = 8;
 
@@ -317,10 +321,15 @@ impl Aux {
 						continue;
 					}
 				}
-				Some(asked) if asked.tries >= TRIES || now < asked.at.saturating_add(RETRY) => {
-					continue;
+				Some(asked) => {
+					let wait = match asked.tries >= TRIES {
+						true => LATER,
+						false => RETRY,
+					};
+					if now < asked.at.saturating_add(wait) {
+						continue;
+					}
 				}
-				Some(_) => {}
 			}
 			self.turn = self.turn.wrapping_add(1);
 			let (peer, echo) = peers[self.turn % peers.len()];
@@ -342,8 +351,8 @@ impl Aux {
 #[cfg(test)]
 mod test {
 	use super::{
-		AT_ONCE, Aux, BYTES, LEAVES, Leaves, NONE, RETRY, Refused, TRIES, WINDOW, from_bytes,
-		load_own, path, root, save, save_own, shown, to_bytes,
+		AT_ONCE, Aux, BYTES, LATER, LEAVES, Leaves, NONE, RETRY, Refused, TRIES, WINDOW,
+		from_bytes, load_own, path, root, save, save_own, shown, to_bytes,
 	};
 	use crate::chain::Chain;
 	use crate::chain::test::{grown_with, network};
@@ -496,12 +505,19 @@ mod test {
 		let left = aux.wanted(&chain, &peers, 2 * RETRY);
 		assert_eq!(left.len(), 1);
 		assert!(matches!(left[0].1, Message::GetLeaves { id, .. } if id == ids[1]));
-		// A block whose leaves never come is asked for so many times.
+		// A block whose leaves never come is asked for so many times, and
+		// then less often, for as long as it is of the window: never given
+		// up on.
 		let mut times = 3;
 		for at in 3..3 + u64::from(TRIES) {
 			times += aux.wanted(&chain, &peers, at * RETRY).len();
 		}
 		assert_eq!(times, TRIES as usize);
+		let end = (3 + u64::from(TRIES)) * RETRY;
+		assert!(aux.wanted(&chain, &peers, end + RETRY).is_empty());
+		assert_eq!(aux.wanted(&chain, &peers, end + LATER).len(), 1);
+		assert!(aux.wanted(&chain, &peers, end + LATER + RETRY).is_empty());
+		assert_eq!(aux.wanted(&chain, &peers, end + 2 * LATER).len(), 1);
 		// A block that has none, and one of no chain, have none to take.
 		let none = aux.came(&chain, &addr(1), &ids[0], &NONE);
 		assert_eq!(none, Err(Refused::Unasked));
