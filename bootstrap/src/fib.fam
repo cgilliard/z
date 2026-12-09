@@ -1,0 +1,48 @@
+\ Fibonacci demo — recursive fib with a small hex-digit printer.
+\
+\ Both functions exercise self-recursion via `:` runtime calls. fib
+\ also makes two recursive calls per non-base case, so fib(n) does
+\ ~2^n calls — fib(7) = 144 invocations. The RID stack handles the
+\ depth fine (max ~7 deep × 4 bytes).
+
+: fib                          \ ( n -- fib(n) )
+dup  2 lit  u<
+if
+\ base case: fib(0) = 0, fib(1) = 1, so return n unchanged
+else
+dup  1 lit  -   fib        \ stack: ( n  fib(n-1) )
+swap  2 lit  -  fib        \ stack: ( fib(n-1)  fib(n-2) )
++
+then
+;
+
+: phex                         \ ( digit -- )  print one hex digit (0-15)
+dup  A lit  u<             \ A = 0xA = 10 (hex literal, no 0x prefix)
+if
+'0' lit  +  putc           \ 0-9 → '0'-'9'
+else
+A lit  -
+'A' lit  +  putc           \ 10-15 → 'A'-'F'
+then
+;
+
+\ Print fib(0) through fib(7) — values 0, 1, 1, 2, 3, 5, 8, 13.
+\ All fit in one hex digit ('0'..'9','A'..'F').
+8 lit  0 lit  do
+i  fib  phex
+20 lit putc                  \ space separator (0x20)
+loop
+'\n' lit putc
+bye
+
+Test {
+	fib0 {
+		0 lit fib 0 lit asrt_eq
+	}
+	fib1 {
+		1 lit fib 1 lit asrt_eq
+	}
+	fib7 {
+		7 lit fib D lit asrt_eq
+	}
+}
