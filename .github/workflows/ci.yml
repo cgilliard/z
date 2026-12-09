@@ -99,6 +99,20 @@ jobs:
           - server::scenarios::scenario_caught_up_by_proof
           - server::scenarios::scenario_reorganised
           - server::scenarios::scenario_onion_away
+          - sync::test::sync_pulls_spread
+          - sync::test::sync_pulls_one_peer
+          - sync::test::sync_pulls_joins
+          - sync::test::sync_pulls_unanswered
+          - sync::test::sync_pulls_bad
+          - sync::test::sync_pulls_slow
+          - sync::test::sync_pulls_withheld
+          - sync::test::sync_pulls_teller_silent
+          - sync::test::sync_pulls_trickle
+          - sync::test::sync_pulls_headers
+          - sync::test::sync_pulls_withheld_headers
+          - sync::test::sync_pulls_headers_latency
+          - server::scenarios::scenario_peer_appears_later
+          - server::scenarios::scenario_headers_once
           - table::test::table_main
           - chain::test::chain_full
     steps:

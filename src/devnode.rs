@@ -454,11 +454,18 @@ mod test {
 		assert!(until(
 			|| height(&b) == 12 && block_at(&b, 12) == block_at(&a, 12)
 		));
-		let told = log(&dir.join("b"));
+		// (What it tells of the blocks it applied is written after the
+		// chain is at them: and so is waited for.)
 		let point = hex(&block_at(&a, 8).unwrap()[..8]);
 		let begun = format!("Chain begun from the proof of block {}", point);
-		assert!(told.contains(&begun), "{}", told);
-		assert!(told.contains("debug apply: block "), "{}", told);
+		let has = |what: &str| log(&dir.join("b")).contains(what);
+		assert!(until(|| has(&begun)), "{}", log(&dir.join("b")));
+		assert!(
+			until(|| has("debug apply: block ")),
+			"{}",
+			log(&dir.join("b"))
+		);
+		let told = log(&dir.join("b"));
 		assert!(!told.contains("Mined block"));
 		for server in [&a, &b] {
 			server.quit.store(true, Ordering::Relaxed);

@@ -60,8 +60,20 @@ fn started(
 	network: Network,
 	(mine, relay): (bool, bool),
 ) -> (Server, Running, SocketAddr) {
+	started_at(dir, seeds, network, (mine, relay), None)
+}
+
+/// The same, listening at `at` if it is given.
+fn started_at(
+	dir: &Path,
+	seeds: &[SocketAddr],
+	network: Network,
+	(mine, relay): (bool, bool),
+	at: Option<SocketAddr>,
+) -> (Server, Running, SocketAddr) {
 	fs::create_dir_all(dir).unwrap();
 	let mut config = local();
+	config.listener = at.unwrap_or(config.listener);
 	config.peers = seeds.to_vec();
 	(config.no_mine, config.no_wallet, config.relay) = (!mine, false, relay);
 	config.sync_point = crate::config::DEFAULT_SYNC_POINT;
@@ -569,5 +581,61 @@ fn scenario_onion_away() {
 		"in onion mode, caught up in {:?}, standing still {:?} at the most",
 		took, stood
 	);
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn scenario_peer_appears_later() {
+	// A node whose only peer is away, with nothing at its address, keeps
+	// trying it, each time a while longer after the last, and never
+	// stops: and when a node comes to that address with a chain, it
+	// takes the chain of it.
+	let dir = fresh("scenario_peer_appears_later");
+	let network = network(1000);
+	let (alice, alices, at) = start(&dir.join("alice"), &[], network, true);
+	mining(&alice, false);
+	mine_to(&alice, 30);
+	stop(alice, alices);
+	let (bob, _bobs, _) = start(&dir.join("bob"), &[at], network, false);
+	// Twenty seconds with nothing there: tried at the start, and two,
+	// six and fourteen seconds after.
+	sleep(Duration::from_secs(20));
+	assert_eq!(height(&bob), 0);
+	let (alice, _alices, again) =
+		started_at(&dir.join("alice"), &[], network, (false, false), Some(at));
+	assert_eq!(again, at);
+	let (took, _) = caught_up(&bob, &alice);
+	println!("taken {:?} after the peer came", took);
+	let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn scenario_headers_once() {
+	// A node that catches up by the blocks from four peers, which are
+	// asked for the runs of headers together, and each run of two once
+	// none is left that nobody is asked for: the work of each header is
+	// done once, however many peers send it.
+	let dir = fresh("scenario_headers_once");
+	let network = network(2000);
+	let (alice, _alices, at) = start(&dir.join("alice"), &[], network, true);
+	mining(&alice, false);
+	mine_to(&alice, 150);
+	let mut seeds = vec![at];
+	let mut others = Vec::new();
+	for name in ["bob", "carol", "dave"] {
+		let (other, others_running, addr) = start(&dir.join(name), &[at], network, false);
+		caught_up(&other, &alice);
+		seeds.push(addr);
+		others.push((other, others_running));
+	}
+	let (erin, _erins, _) = start(&dir.join("erin"), &seeds, network, false);
+	caught_up(&erin, &alice);
+	let checked = chained(&erin.chain().unwrap()).sync.checked.clone();
+	for height in 1..=150 {
+		let id = block_at(&alice, height).unwrap();
+		assert_eq!(checked.get(&id).copied(), Some(1), "header {}", height);
+	}
 	let _ = fs::remove_dir_all(&dir);
 }
