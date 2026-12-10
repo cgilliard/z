@@ -1,0 +1,7 @@
+error: mismatched types: expected `i32`, found `u32`
+ --> tests/err_ty_mismatch.fam:1:36
+  |
+1 | fn main() -> i32 { let x: u32 = 1; x }
+  |                                    ^
+
+error: aborting due to previous error

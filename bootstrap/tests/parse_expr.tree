@@ -1,0 +1,177 @@
+(program
+  (fn main !3
+    (params ()
+    (type i32)
+    (block { !1
+      (let a !2
+        (binary - /34
+          (binary + /33
+            (number 1)
+            (binary * /35
+              (number 2)
+              (number 3)))
+          (number 4)))
+      (let x /1 !3
+        (type u32)
+        (binary | /43
+          (binary << /11
+            (path a
+              (seg a))
+            (number 2))
+          (binary ^ /42
+            (binary & /41
+              (path b
+                (seg b))
+              (path c
+                (seg c)))
+            (path d
+              (seg d)))))
+      (assign = /40
+        (path x
+          (seg x))
+        (assign = /40
+          (path y
+            (seg y))
+          (ternary ?
+            (path c
+              (seg c))
+            (number 1)
+            (number 2))))
+      (assign += /13
+        (path x
+          (seg x))
+        (ternary ?
+          (path c
+            (seg c))
+          (number 1)))
+      (let t !2
+        (ternary ?
+          (path c1
+            (seg c1))
+          (path a
+            (seg a))
+          (ternary ?
+            (path c2
+              (seg c2))
+            (path b
+              (seg b))
+            (assign = /40
+              (path d
+                (seg d))
+              (path e
+                (seg e))))))
+      (binary || /10
+        (binary && /9
+          (binary == /7
+            (binary < /38
+              (path a
+                (seg a))
+              (path b
+                (seg b)))
+            (binary >= /6
+              (path c
+                (seg c))
+              (path d
+                (seg d))))
+          (unary ! /31
+            (path e
+              (seg e))))
+        (binary != /8
+          (path f
+            (seg f))
+          (path g
+            (seg g))))
+      (binary * /35
+        (cast as
+          (unary - /34
+            (path x
+              (seg x)))
+          (type i64))
+        (unary ~ /44
+          (path y
+            (seg y))))
+      (assign = /40
+        (unary * /35
+          (path p
+            (seg p)))
+        (binary + /33
+          (unary & /41
+            (path x
+              (seg x)))
+          (unary & /45
+            (path y
+              (seg y)))))
+      (dot i
+        (index [
+          (dot h
+            (method g
+              (call (
+                (call (
+                  (path f
+                    (seg f))
+                  (number 1)
+                  (number 2))
+                (number 3))
+              (number 4)))
+          (number 5)))
+      (call (
+        (path Pair
+          (seg Pair
+            (type u32))
+          (seg new))
+        (path a
+          (seg a))
+        (path b
+          (seg b)))
+      (dot x
+        (struct-lit {
+          (path Point
+            (seg Point))
+          (field-init x
+            (number 1))
+          (field-init y
+            (number 2))))
+      (binary + /33
+        (index [
+          (array [
+            (number 1)
+            (number 2)
+            (number 3))
+          (number 0))
+        (index [
+          (array-rep [
+            (number 0)
+            (number 16))
+          (number 1)))
+      (loop loop
+        (block {
+          (break break)))
+      (loop loop
+        (block { !1
+          (break break
+            (binary + /33
+              (path x
+                (seg x))
+              (number 1)))))
+      (block { !1
+        (unit ())
+      (block format_args
+        (method "x={}" /1
+          (path out
+            (seg out))
+          (string "x={))
+        (method x /2
+          (path x
+            (seg x))
+          (reborrow out /45
+            (path out
+              (seg out)))))
+      (return return
+        (binary / /36
+          (binary % /37
+            (path a
+              (seg a))
+            (path b
+              (seg b)))
+          (path c
+            (seg c)))))))

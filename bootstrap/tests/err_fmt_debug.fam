@@ -1,0 +1,1 @@
+struct P { a: u32 } fn main() { let p = P { a: 1 }; println!("{:?}", p); }

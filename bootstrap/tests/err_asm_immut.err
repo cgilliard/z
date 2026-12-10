@@ -1,0 +1,7 @@
+error: cannot assign twice to immutable variable `x`
+ --> tests/err_asm_immut.fam:1:51
+  |
+1 | fn main() { let x: u32 = 1; asm!("nop", out("a0") x); }
+  |                                                   ^
+
+error: aborting due to previous error

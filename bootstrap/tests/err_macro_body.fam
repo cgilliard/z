@@ -1,0 +1,2 @@
+macro bad(x) { x + }
+fn main() { bad!(1); }

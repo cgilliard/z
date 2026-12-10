@@ -1,0 +1,7 @@
+error: cannot assign to a field of `p`, which is not declared as mutable
+ --> tests/err_ty_s_immut.fam:1:55
+  |
+1 | struct P { x: i32 } fn main() { let p = P { x: 1 }; p.x = 2; }
+  |                                                       ^
+
+error: aborting due to previous error

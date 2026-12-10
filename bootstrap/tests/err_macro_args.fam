@@ -1,0 +1,2 @@
+macro sq(x) { x * x }
+fn main() { sq!(1, 2); }

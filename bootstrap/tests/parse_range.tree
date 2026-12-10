@@ -1,0 +1,35 @@
+(program
+  (fn main !3
+    (params ()
+    (type i32)
+    (block { !1
+      (let a !2
+        (array [
+          (number 1)
+          (number 2)
+          (number 3)))
+      (let s !2
+        (unary & /41
+          (index [ /3
+            (path a
+              (seg a))
+            (number 1))))
+      (let t !2
+        (unary & /41
+          (index [ /5
+            (path a
+              (seg a))
+            (number 2))))
+      (let u !2
+        (unary & /41
+          (index [ /1
+            (path a
+              (seg a)))))
+      (let v !2
+        (unary & /41
+          (index [ /7
+            (path a
+              (seg a))
+            (number 0)
+            (number 1))))
+      (number 0))))

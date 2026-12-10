@@ -1,0 +1,7 @@
+error: expected expression, found `<eof>`
+ --> tests/err_eof.fam:2:1
+  |
+2 | 
+  | ^
+
+error: aborting due to previous error

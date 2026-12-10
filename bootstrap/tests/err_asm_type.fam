@@ -1,0 +1,1 @@
+fn main() { let x: u64 = 1; asm!("nop", in("a0") x); }

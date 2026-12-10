@@ -1,0 +1,7 @@
+error: no method named `sum` found for `[u8; 2]`
+ --> tests/err_ty_impl_arr.fam:1:138
+  |
+1 | trait Sum { fn sum(&self) -> u32; } impl<T> Sum for [T; 3] { fn sum(&self) -> u32 { 3 } } fn main() { let a = [1u8, 2]; println!("{}", a.sum()); }
+  |                                                                                                                                          ^^^
+
+error: aborting due to previous error

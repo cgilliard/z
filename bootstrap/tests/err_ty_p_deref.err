@@ -1,0 +1,7 @@
+error: type `{integer}` cannot be dereferenced
+ --> tests/err_ty_p_deref.fam:1:31
+  |
+1 | fn main() -> i32 { let x = 5; *x }
+  |                               ^
+
+error: aborting due to previous error

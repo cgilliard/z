@@ -1,0 +1,1 @@
+fn main() -> i32 { let b = "AZ\n".as_bytes(); (b[0] + b[1] + b[2]) as i32 - 150 }

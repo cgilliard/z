@@ -1,0 +1,2 @@
+fn pick<A, B>(c: bool, a: A, b: B) -> A { c ? a : a }
+fn main() -> i32 { pick(false, 3, true) + pick(true, 4u8, 9) as i32 }

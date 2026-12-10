@@ -1,0 +1,2 @@
+struct In { v: u8 } struct Out { i: In }
+fn main() -> i32 { var o = Out { i: In { v: 1 } }; let r = &mut o; r.i.v = 99; let q = &o.i; q.v as i32 }

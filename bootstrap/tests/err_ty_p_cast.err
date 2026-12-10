@@ -1,0 +1,7 @@
+error: non-primitive cast: `P` as `u32`
+ --> tests/err_ty_p_cast.fam:1:63
+  |
+1 | struct P { v: i32 } fn main() { let p = P { v: 1 }; let n = p as u32; }
+  |                                                               ^^
+
+error: aborting due to previous error

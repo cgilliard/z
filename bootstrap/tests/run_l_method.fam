@@ -1,0 +1,3 @@
+struct M { a: u64, b: u64 }
+impl M { fn total(self) -> u64 { self.a + self.b } fn scaled(&self, k: u64) -> M { M { a: self.a * k, b: self.b * k } } }
+fn main() { let m = M { a: 3, b: 4 }; let n = m.scaled(10); println!("{} {}", n.total(), m.total()); }

@@ -1,0 +1,7 @@
+error: the size for values of type `str` cannot be known at compilation time
+ --> tests/err_ty_r_bare_str.fam:1:37
+  |
+1 | fn main() { let s = "abc"; let t = s[1..]; }
+  |                                     ^
+
+error: aborting due to previous error

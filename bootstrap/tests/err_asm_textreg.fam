@@ -1,0 +1,1 @@
+fn main() { asm!("add a0, a0, q1"); }

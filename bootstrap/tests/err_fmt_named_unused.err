@@ -1,0 +1,7 @@
+error: named argument never used
+ --> tests/err_fmt_named_unused.fam:1:36
+  |
+1 | fn main() { println!("{0}", 1, a = 2); }
+  |                                    ^
+
+error: aborting due to previous error

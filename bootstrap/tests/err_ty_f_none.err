@@ -1,0 +1,7 @@
+error: 1 positional argument in format string, but no arguments were given
+ --> tests/err_ty_f_none.fam:1:22
+  |
+1 | fn main() { println!("{}"); }
+  |                      ^^^^
+
+error: aborting due to previous error

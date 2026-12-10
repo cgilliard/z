@@ -1,0 +1,1 @@
+fn main() -> i32 { let q = 0x90000000 as *const u32; *q as i32 }

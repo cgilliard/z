@@ -1,0 +1,3 @@
+struct KV<K, V> { k: K, v: V }
+impl<K: Display, V: Display> KV<K, V> { fn show(&self) { println!("{}={}", self.k, self.v); } }
+fn main() { let a = KV { k: "n", v: 42 }; a.show(); let b = KV { k: true, v: "yes" }; b.show(); }

@@ -1,0 +1,7 @@
+error: cannot assign to data behind a `&` reference
+ --> tests/err_ty_a_refimmut.fam:1:23
+  |
+1 | fn f(a: &[i32; 2]) { a[0] = 1; } fn main() {}
+  |                       ^
+
+error: aborting due to previous error

@@ -1,0 +1,7 @@
+error: recursion limit reached while expanding `r!`
+ --> tests/err_macro_deep.fam:1:14
+  |
+1 | macro r(x) { r!(x) }
+  |              ^
+
+error: aborting due to previous error

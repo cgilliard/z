@@ -1,0 +1,7 @@
+error: the size for values of type `[{integer}]` cannot be known at compilation time
+ --> tests/err_ty_r_bare.fam:1:41
+  |
+1 | fn main() { let a = [1, 2, 3]; let s = a[1..]; }
+  |                                         ^
+
+error: aborting due to previous error

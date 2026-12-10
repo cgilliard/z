@@ -1,0 +1,1 @@
+fn main() { let a: u64 = 0xF0F0F0F0F0F0F0F0; println!("{} {} {} {}", a >> 4, a << 4, a & 0xFFFF, !true); let s: i64 = -256; println!("{} {} {}", s >> 4, ~s, (a ^ a) | 7); let sh: u32 = 36; println!("{} {}", 1u64 << sh, a >> 63); }

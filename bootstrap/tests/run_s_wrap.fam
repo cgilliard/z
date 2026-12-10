@@ -1,0 +1,2 @@
+struct C { n: u8 }
+fn main() -> i32 { var c = C { n: 250 }; c.n += 10; c.n as i32 }

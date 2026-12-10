@@ -1,0 +1,7 @@
+error: mismatched types: expected `&mut i32`, found `&{integer}`
+ --> tests/err_ty_p_mismatch.fam:1:47
+  |
+1 | fn f(p: &mut i32) {} fn main() { var x = 1; f(&x); }
+  |                                               ^
+
+error: aborting due to previous error

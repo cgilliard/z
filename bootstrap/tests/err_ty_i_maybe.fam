@@ -1,0 +1,2 @@
+fn f(c: bool) -> i32 { let x: i32; c ? x = 1; x }
+fn main() -> i32 { f(true) }

@@ -1,0 +1,2 @@
+fn first(s: &[i32]) -> &[i32] { s }
+fn main() -> i32 { let a = [3, 4]; let s = first(&a); s[1] }

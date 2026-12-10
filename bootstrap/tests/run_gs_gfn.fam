@@ -1,0 +1,4 @@
+struct Pair<T> { a: T, b: T }
+fn sum_of(p: Pair<u32>) -> u32 { p.a + p.b }
+fn mk<T>(x: T) -> Pair<T> { Pair { a: x, b: x } }
+fn main() -> i32 { sum_of(mk(21)) as i32 }

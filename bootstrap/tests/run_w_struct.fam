@@ -1,0 +1,3 @@
+struct S { a: u32, w: u64, b: u8 }
+fn sum(s: &S) -> u64 { s.w + s.a as u64 + s.b as u64 }
+fn main() { var s = S { a: 1, w: 1 << 50, b: 2 }; s.w += 7; var arr = [0u64; 3]; arr[2] = s.w * 2; println!("{} {} {}", sum(&s), arr[2], arr[0]); }

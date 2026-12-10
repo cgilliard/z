@@ -1,0 +1,7 @@
+error: expected a register, found `q1`
+ --> tests/err_asm_textreg.fam:1:31
+  |
+1 | fn main() { asm!("add a0, a0, q1"); }
+  |                               ^^
+
+error: aborting due to previous error

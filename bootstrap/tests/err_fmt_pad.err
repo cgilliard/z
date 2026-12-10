@@ -1,0 +1,7 @@
+error: `P` doesn't implement `Display`
+ --> tests/err_fmt_pad.fam:1:71
+  |
+1 | struct P { a: u32 } fn main() { let p = P { a: 1 }; println!("{:>5}", p); }
+  |                                                                       ^
+
+error: aborting due to previous error

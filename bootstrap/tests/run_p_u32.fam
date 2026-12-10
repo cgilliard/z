@@ -1,0 +1,1 @@
+fn main() -> i32 { var x = 7; let a = &mut x as *mut i32 as u32; let p = a as *mut i32; *p = 42; x }

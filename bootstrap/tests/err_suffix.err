@@ -1,0 +1,7 @@
+error: invalid suffix `u7` for number literal
+ --> tests/err_suffix.fam:1:9
+  |
+1 | let x = 10u7;
+  |         ^^^^
+
+error: aborting due to previous error

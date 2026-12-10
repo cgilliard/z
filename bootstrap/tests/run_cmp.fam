@@ -1,0 +1,1 @@
+fn main() -> i32 { let a: u32 = 0xFFFFFFFF; let b: i32 = -1; (a > 1 ? 1 : 0) + (b < 1 ? 10 : 0) + (a == 0xFFFFFFFF ? 100 : 0) }

@@ -1,0 +1,7 @@
+error: cannot use value of type `u64` for inline assembly
+ --> tests/err_asm_type.fam:1:50
+  |
+1 | fn main() { let x: u64 = 1; asm!("nop", in("a0") x); }
+  |                                                  ^
+
+error: aborting due to previous error

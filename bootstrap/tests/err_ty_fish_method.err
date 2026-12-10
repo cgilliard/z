@@ -1,0 +1,7 @@
+error: method takes 0 generic arguments but 1 generic argument was supplied
+ --> tests/err_ty_fish_method.fam:1:62
+  |
+1 | struct P; impl P { fn h(&self) {} } fn main() { let p = P; p.h::<u8>(); }
+  |                                                              ^
+
+error: aborting due to previous error

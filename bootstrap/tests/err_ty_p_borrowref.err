@@ -1,0 +1,7 @@
+error: cannot borrow data behind a `&` reference as mutable
+ --> tests/err_ty_p_borrowref.fam:1:80
+  |
+1 | struct P { v: i32 } fn main() { var p = P { v: 1 }; let r = &p; let m = &mut r.v; }
+  |                                                                                ^
+
+error: aborting due to previous error

@@ -1,0 +1,1 @@
+fn g<A, B>(a: A) -> A { a } fn main() { g::<u8>(1); }

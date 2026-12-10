@@ -1,0 +1,7 @@
+error: expected one of `(`, `)`, `,`, `.`, `?`, `[`, `as`, or an operator, found `b`
+ --> tests/err_after_args.fam:1:17
+  |
+1 | fn main() { f(1 b); }
+  |                 ^
+
+error: aborting due to previous error

@@ -1,0 +1,7 @@
+error: field `x` specified more than once
+ --> tests/err_ty_s_twice.fam:1:51
+  |
+1 | struct P { x: i32 } fn main() { let p = P { x: 1, x: 2 }; }
+  |                                                   ^
+
+error: aborting due to previous error

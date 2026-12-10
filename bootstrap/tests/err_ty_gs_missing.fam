@@ -1,0 +1,1 @@
+struct Pair<T> { a: T, b: T } fn f(p: Pair) {} fn main() {}

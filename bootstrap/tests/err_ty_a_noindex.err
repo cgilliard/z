@@ -1,0 +1,7 @@
+error: cannot index into a value of type `{integer}`
+ --> tests/err_ty_a_noindex.fam:1:32
+  |
+1 | fn main() -> i32 { let x = 5; x[0] }
+  |                                ^
+
+error: aborting due to previous error

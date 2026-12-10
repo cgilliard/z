@@ -1,0 +1,7 @@
+error: expected value, found function `f`
+ --> tests/err_ty_fnvalue.fam:1:31
+  |
+1 | fn f() {} fn main() { let x = f; }
+  |                               ^
+
+error: aborting due to previous error

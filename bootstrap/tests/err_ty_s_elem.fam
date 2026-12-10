@@ -1,0 +1,1 @@
+fn f(s: &[u8]) {} fn main() { let a = [1u32]; f(&a); }

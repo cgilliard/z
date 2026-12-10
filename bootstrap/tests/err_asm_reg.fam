@@ -1,0 +1,1 @@
+fn main() { asm!("nop", in("q7") 1); }

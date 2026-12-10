@@ -1,0 +1,7 @@
+error: cannot assign to data behind a `&` reference
+ --> tests/err_ty_p_reffield.fam:1:67
+  |
+1 | struct P { v: i32 } fn main() { var p = P { v: 1 }; let r = &p; r.v = 2; }
+  |                                                                   ^
+
+error: aborting due to previous error

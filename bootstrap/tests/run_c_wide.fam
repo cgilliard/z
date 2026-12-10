@@ -1,0 +1,1 @@
+let BIG: u64 = 1099511627776; fn main() { println!("{}", BIG + 1); }

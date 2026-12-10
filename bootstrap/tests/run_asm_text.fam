@@ -1,0 +1,39 @@
+fn add(x: u32, y: u32) -> u32 {
+    var r: u32;
+    asm!("add a0, a0, a1", in("a0") x, in("a1") y, out("a0") r);
+    r
+}
+fn swap_scratch(new: u32) -> u32 {
+    asm!("csrrw a0, mscratch, a0")
+}
+fn sub(a: u32, b: u32) -> u32 { asm!("sub a0, a0, a1") }
+// 1 + 2 + ... + n, by a loop with a local label
+fn sum(n: u32) -> u32 {
+    asm!("li t0, 0",
+         "1: beqz a0, 2f",
+         "add t0, t0, a0; addi a0, a0, -1",
+         "j 1b",
+         "2: mv a0, t0   # the sum")
+}
+fn main() {
+    var v: u32 = 21;
+    asm!("slli a0, a0, 1", inout("a0") v);
+    var back: u32 = 0;
+    asm!("csrw mscratch, a0\ncsrr a1, mscratch", in("a0") 1234, out("x11") back);
+    var id: u32 = 7;
+    asm!("csrr a0, mhartid", out("a0") id);
+    var arr = [0u32; 2];
+    asm!("li t0, 5", out("t0") arr[1]);
+    var big: u32 = 0;
+    asm!("li a0, 0x12345678", out("a0") big);
+    var neg: i32 = 0;
+    asm!("li a0, -3000", out("a0") neg);
+    var m = [1u32, 2, 3];
+    var t: u32 = 0;
+    asm!("lw t1, 4(a0); lw t2, 8(a0); add t1, t1, t2; sw t1, 0(a0); mv a1, t1",
+         in("a0") &mut m[0] as *mut u32, out("a1") t);
+    swap_scratch(10);
+    println!("{} {} {} {} {}", add(40, 2), v, back, id, arr[1]);
+    println!("{} {} {:#x} {} {} {}", swap_scratch(20), sub(50, 8), big, neg, sum(10), t);
+    println!("{:?}", m);
+}

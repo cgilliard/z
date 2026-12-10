@@ -1,0 +1,3 @@
+struct Pair<T> { a: T, b: T }
+struct Box1<T> { v: T }
+fn main() -> i32 { let n = Box1 { v: Pair { a: 3, b: 4 } }; let r: &Box1<Pair<i32>> = &n; r.v.a * r.v.b }

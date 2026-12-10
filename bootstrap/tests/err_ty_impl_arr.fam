@@ -1,0 +1,1 @@
+trait Sum { fn sum(&self) -> u32; } impl<T> Sum for [T; 3] { fn sum(&self) -> u32 { 3 } } fn main() { let a = [1u8, 2]; println!("{}", a.sum()); }

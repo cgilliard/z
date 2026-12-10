@@ -1,0 +1,3 @@
+struct P { x: i32, y: i32 }
+fn f(a: i32, p: P, b: i32) -> i32 { a + p.x * 100 + p.y * 10 + b }
+fn main() -> i32 { f(1, P { x: 2, y: 3 }, 4) - 200 }

@@ -1,0 +1,7 @@
+error: argument never used
+ --> tests/err_fmt_unused_pos.fam:1:32
+  |
+1 | fn main() { println!("{0}", 1, 2); }
+  |                                ^
+
+error: aborting due to previous error

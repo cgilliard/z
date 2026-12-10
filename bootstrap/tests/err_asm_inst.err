@@ -1,0 +1,7 @@
+error: unknown instruction `addd`
+ --> tests/err_asm_inst.fam:1:19
+  |
+1 | fn main() { asm!("addd a0, a0, a1"); }
+  |                   ^^^^
+
+error: aborting due to previous error

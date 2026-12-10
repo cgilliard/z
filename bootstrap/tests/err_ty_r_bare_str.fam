@@ -1,0 +1,1 @@
+fn main() { let s = "abc"; let t = s[1..]; }

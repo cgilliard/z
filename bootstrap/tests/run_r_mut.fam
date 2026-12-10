@@ -1,0 +1,1 @@
+fn main() -> i32 { var a = [0u8; 6]; let s = &mut a[2..5]; s[0] = 7; s[2] = 9; (a[2] + a[4] + s.len() as u8) as i32 }

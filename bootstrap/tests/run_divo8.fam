@@ -1,0 +1,7 @@
+fn main() {
+    let m: i8 = -128;
+    let n: i8 = -1;
+    let k: u8 = 128;
+    println!("{} {} {}", m / 2, (m + 1) / n, k / 255);
+    println!("{}", m / n);
+}

@@ -1,0 +1,7 @@
+error: attempt to use a non-constant value in a constant
+ --> tests/err_c_local.fam:1:36
+  |
+1 | fn main() { let n = 3; let a = [0; n]; }
+  |                                    ^
+
+error: aborting due to previous error

@@ -1,0 +1,7 @@
+error: invalid reference to positional argument 1 (there is 1 argument)
+ --> tests/err_fmt_badref.fam:1:22
+  |
+1 | fn main() { println!("{1}", 1); }
+  |                      ^^^^^
+
+error: aborting due to previous error

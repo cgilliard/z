@@ -1,0 +1,7 @@
+error: expected one of `!`, `(`, `.`, `::`, `;`, `?`, `[`, `{`, `}`, `as`, or an operator, found `b`
+ --> tests/err_stmt.fam:1:15
+  |
+1 | fn main() { a b }
+  |               ^
+
+error: aborting due to previous error

@@ -1,0 +1,7 @@
+error: struct takes 0 generic arguments but 1 generic argument was supplied
+ --> tests/err_ty_gs_fish0.fam:2:21
+  |
+2 | fn main() { let p = P::<u8> { a: 1 }; }
+  |                     ^
+
+error: aborting due to previous error

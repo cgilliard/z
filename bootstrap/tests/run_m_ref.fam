@@ -1,0 +1,4 @@
+struct C { n: u32 }
+impl C { fn inc(&mut self) { self.n += 1; } fn get(&self) -> u32 { self.n } }
+fn bump(c: &mut C) { c.inc(); c.inc(); }
+fn main() -> i32 { var c = C { n: 40 }; bump(&mut c); c.get() as i32 }

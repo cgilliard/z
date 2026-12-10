@@ -1,0 +1,7 @@
+error: expected `mut` or `const` keyword in raw pointer type, found `u8`
+ --> tests/err_ptr.fam:1:9
+  |
+1 | let p: *u8 = 0;
+  |         ^^
+
+error: aborting due to previous error

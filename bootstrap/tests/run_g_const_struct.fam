@@ -1,0 +1,9 @@
+struct Buf<const N: u32> { a: [u8; N], n: u32 }
+impl<const N: u32> Buf<N> {
+    fn cap(&self) -> u32 { N }
+}
+fn main() {
+    let b = Buf { a: [0; 5], n: 2 };
+    let c = Buf::<3> { a: [1, 2, 3], n: 1 };
+    println!("{} {} {} {} {:?}", b.cap(), b.a.len(), b.n, c.cap(), c.a);
+}

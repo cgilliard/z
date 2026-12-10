@@ -1,0 +1,7 @@
+error: requires at least a format string argument
+ --> tests/err_ty_f_empty.fam:1:13
+  |
+1 | fn main() { format_args!(); }
+  |             ^^^^^^^^^^^
+
+error: aborting due to previous error

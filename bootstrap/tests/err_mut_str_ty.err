@@ -1,0 +1,7 @@
+error: mismatched types: expected `&mut str`, found `&str`
+ --> tests/err_mut_str_ty.fam:1:29
+  |
+1 | fn f(s: &str) -> &mut str { s } fn main() {}
+  |                             ^
+
+error: aborting due to previous error

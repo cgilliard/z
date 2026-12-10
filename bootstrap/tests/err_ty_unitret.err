@@ -1,0 +1,7 @@
+error: mismatched types: expected `i32`, found `()`
+ --> tests/err_ty_unitret.fam:1:18
+  |
+1 | fn main() -> i32 { }
+  |                  ^
+
+error: aborting due to previous error

@@ -1,0 +1,2 @@
+fn fact<T>(n: u32, t: T) -> u32 { n == 0 ? 1 : n * fact(n - 1, t) }
+fn main() -> i32 { fact(5, true) as i32 }

@@ -1,0 +1,1 @@
+fn main() { let a: u32 = 4000000000; let b = a as u64 * 2; let c: i32 = -5; let d = c as i64; let e = b as u32; let f = d as u8; println!("{} {} {} {}", b, d, e, f); }

@@ -1,0 +1,2 @@
+fn sum(s: &[i32]) -> i32 { var t = 0; var i: u32 = 0; loop { i == s.len() ? break; t += s[i]; i += 1; } t }
+fn main() -> i32 { let a = [1, 2, 3, 4]; let b = [10, 20]; sum(&a) + sum(&b) }

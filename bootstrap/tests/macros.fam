@@ -1,0 +1,18 @@
+macro square(x) { x * x }
+macro twice(f, v) { f(f(v)) }
+macro sum(first, rest...) { add(first, rest...) }
+macro nested(a) { square!(a) + 1 }
+macro body(a) { let t = a; t }
+
+fn main() {
+    let a = square!(1 + 2);
+    let b = twice!(g, 3);
+    let c = sum!(1, 2, 3);
+    let d = sum!(1);
+    let e = nested!(y);
+    let f = body!(later!());
+    let g = square!(h(1, [2, 3]));
+    format_args!(out, "x={}", x);
+}
+
+macro later() { 7 }

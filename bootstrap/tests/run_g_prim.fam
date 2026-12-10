@@ -1,0 +1,4 @@
+trait Dbl { fn dbl(&self) -> u32; }
+impl Dbl for u32 { fn dbl(&self) -> u32 { *self * 2 } }
+impl Dbl for bool { fn dbl(&self) -> u32 { *self ? 2 : 0 } }
+fn main() -> i32 { let x: u32 = 4; (x.dbl() + 10u32.dbl() + true.dbl()) as i32 }

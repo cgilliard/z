@@ -1,0 +1,4 @@
+struct A { n: u8, b: B }
+struct B { a: A }
+fn f(a: A) {}
+fn main() {}

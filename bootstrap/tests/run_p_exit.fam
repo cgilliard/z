@@ -1,0 +1,1 @@
+fn main() { println!("bye"); exit(3); println!("not here"); }

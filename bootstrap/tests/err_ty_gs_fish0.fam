@@ -1,0 +1,2 @@
+struct P { a: u8 }
+fn main() { let p = P::<u8> { a: 1 }; }

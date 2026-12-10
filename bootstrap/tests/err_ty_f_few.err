@@ -1,0 +1,7 @@
+error: 2 positional arguments in format string, but there is 1 argument
+ --> tests/err_ty_f_few.fam:1:22
+  |
+1 | fn main() { println!("{} and {}", 1); }
+  |                      ^^^^^^^^^^^
+
+error: aborting due to previous error

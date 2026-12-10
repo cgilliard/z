@@ -1,0 +1,16 @@
+trait Sum { fn sum(&self) -> u32; }
+impl<T: Copy3> Sum for [T; 3] {
+    fn sum(&self) -> u32 { self[0].val() + self[1].val() + self[2].val() }
+}
+trait Copy3 { fn val(&self) -> u32; }
+impl Copy3 for u8 { fn val(&self) -> u32 { *self as u32 } }
+impl Copy3 for u32 { fn val(&self) -> u32 { *self * 10 } }
+trait Count { fn count(&self) -> u32; }
+impl<T> Count for &[T] { fn count(&self) -> u32 { self.len() } }
+impl<T> Count for &mut [T] { fn count(&self) -> u32 { self.len() + 100 } }
+fn main() {
+    let a = [1u8, 2, 3];
+    let b = [1u32, 2, 3];
+    var c = [7u16; 5];
+    println!("{} {} {} {}", a.sum(), b.sum(), (&a[..]).count(), (&mut c[1..]).count());
+}

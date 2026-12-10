@@ -1,0 +1,7 @@
+error: literal out of range for `u8`
+ --> tests/err_ty_constbad.fam:1:13
+  |
+1 | let A: u8 = 300; fn main() {}
+  |             ^^^
+
+error: aborting due to previous error

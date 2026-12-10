@@ -1,0 +1,2 @@
+struct Acc { total: u32, n: u32 }
+fn main() -> i32 { var a = Acc { total: 0, n: 0 }; loop { a.n == 10 ? break; a.n += 1; a.total += a.n; } a.total as i32 }

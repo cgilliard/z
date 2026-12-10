@@ -1,0 +1,1 @@
+struct P { x: i32 } struct Q { x: i32 } fn main() { let p: P = Q { x: 1 }; }

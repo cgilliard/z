@@ -1,0 +1,7 @@
+trait Area { fn area(&self) -> u32; }
+struct Sq { s: u32 }
+struct Re { w: u32, h: u32 }
+impl Area for Sq { fn area(&self) -> u32 { self.s * self.s } }
+impl Area for Re { fn area(&self) -> u32 { self.w * self.h } }
+fn total<T: Area, U: Area>(a: &T, b: &U) -> u32 { a.area() + b.area() }
+fn main() -> i32 { let s = Sq { s: 3 }; let r = Re { w: 2, h: 5 }; total(&s, &r) as i32 + total(&r, &r) as i32 }

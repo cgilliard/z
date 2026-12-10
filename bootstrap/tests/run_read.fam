@@ -1,0 +1,12 @@
+fn main() {
+    var s = Serial;
+    var buf = [0u8; 16];
+    var lines: u32 = 0;
+    loop {
+        let n = s.read_line(&mut buf[..]);
+        n < 0 ? break;
+        lines += 1;
+        println!("{}: [{}]", lines, str_from(&buf[0] as *const u8, n as u32));
+    }
+    println!("{} lines", lines);
+}

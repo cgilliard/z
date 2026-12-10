@@ -1,0 +1,7 @@
+error: mismatched types: expected `u8`, found `bool`
+ --> tests/err_ty_g_mismatch.fam:2:23
+  |
+2 | fn main() { same(1u8, true); }
+  |                       ^^^^
+
+error: aborting due to previous error

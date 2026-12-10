@@ -1,0 +1,119 @@
+(program
+  (let PAGE !3
+    (type u32)
+    (number 4096))
+  (let MASK !2
+    (binary - /34
+      (path PAGE
+        (seg PAGE))
+      (number 1)))
+  (struct Pair
+    (generics <
+      (gparam T))
+    (field a
+      (type T))
+    (field b
+      (type T)))
+  (struct Many
+    (field r
+      (ref &
+        (type u8)))
+    (field m
+      (ref & /1
+        (type u32)))
+    (field s
+      (ref &
+        (slice [
+          (type u8))))
+    (field t
+      (ref &
+        (type str)))
+    (field c
+      (ptr *
+        (type u8)))
+    (field p
+      (ptr * /1
+        (type Pair
+          (type Vec
+            (type u32)))))
+    (field a
+      (array-type [
+        (type u8)
+        (number 16)))
+    (field u
+      (unit-type ()))
+  (trait Shape
+    (fn area !1
+      (params (
+        (self & /1))
+      (type u32))
+    (fn grow !2
+      (params (
+        (self & /2)
+        (param by
+          (type u32)))
+      (block {
+        (assign += /13
+          (dot size
+            (path self
+              (seg self)))
+          (path by
+            (seg by))))))
+  (impl impl /1
+    (generics <
+      (gparam T
+        (type Display)
+        (type Copy))
+      (gparam U))
+    (type Display)
+    (type Pair
+      (type T))
+    (fn fmt !2
+      (generics <
+        (gparam W
+          (type Write)))
+      (params (
+        (self & /1)
+        (param out
+          (ref & /1
+            (type W))))
+      (block {
+        (method fmt
+          (dot a
+            (path self
+              (seg self)))
+          (path out
+            (seg out))))))
+  (impl impl
+    (type Point)
+    (fn new !3
+      (params (
+        (param x
+          (type u32))
+        (param y
+          (type u32)))
+      (type Self)
+      (block { !1
+        (struct-lit {
+          (path Point
+            (seg Point))
+          (field-init x
+            (path x
+              (seg x)))
+          (field-init y
+            (path y
+              (seg y))))))
+    (fn take !2
+      (params (
+        (self self))
+      (block {)))
+  (macro square
+    (mparam x)
+    (body x !3))
+  (macro println !1
+    (mparam fmt)
+    (mparam args)
+    (body format_args !14))
+  (fn main !2
+    (params ()
+    (block {)))

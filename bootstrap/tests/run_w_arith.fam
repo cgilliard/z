@@ -1,0 +1,1 @@
+fn main() { let a: u64 = 1 << 40; let b = a + 5; let c = b * 3; let d = c / 7; let e = c % 7; println!("{} {} {} {} {}", a, b, c, d, e); let x: i64 = -100; println!("{} {} {} {}", x / 7, x % 7, x * x * x * x * x, -x); }

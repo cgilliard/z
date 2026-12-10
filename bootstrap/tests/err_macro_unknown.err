@@ -1,0 +1,7 @@
+error: cannot find macro `nope` in this scope
+ --> tests/err_macro_unknown.fam:1:13
+  |
+1 | fn main() { nope!(1); }
+  |             ^^^^
+
+error: aborting due to previous error

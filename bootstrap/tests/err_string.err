@@ -1,0 +1,7 @@
+error: unterminated double quote string
+ --> tests/err_string.fam:1:9
+  |
+1 | let s = "abc;
+  |         ^
+
+error: aborting due to previous error

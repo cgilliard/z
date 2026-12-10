@@ -1,0 +1,7 @@
+error: expected item, found `x`
+ --> tests/err_item.fam:1:1
+  |
+1 | x;
+  | ^
+
+error: aborting due to previous error

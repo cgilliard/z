@@ -1,0 +1,7 @@
+error: no method named `size` found for `&str`
+ --> tests/err_ty_s_nolen.fam:1:28
+  |
+1 | fn main() { let s = "x"; s.size(); }
+  |                            ^^^^
+
+error: aborting due to previous error

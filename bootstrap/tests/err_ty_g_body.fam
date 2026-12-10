@@ -1,0 +1,2 @@
+fn bad<T>(a: T) -> u32 { a + 1 }
+fn main() { bad(true); }

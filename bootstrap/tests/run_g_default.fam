@@ -1,0 +1,6 @@
+trait Named { fn id(&self) -> u32; fn twice(&self) -> u32 { self.id() * 2 } }
+struct A { n: u32 }
+struct B { n: u32 }
+impl Named for A { fn id(&self) -> u32 { self.n } }
+impl Named for B { fn id(&self) -> u32 { self.n + 100 } fn twice(&self) -> u32 { 1 } }
+fn main() -> i32 { let a = A { n: 5 }; let b = B { n: 0 }; (a.twice() + b.twice()) as i32 }

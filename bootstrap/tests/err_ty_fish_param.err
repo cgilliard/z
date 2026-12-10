@@ -1,0 +1,7 @@
+error: type arguments are not allowed on type parameter `T`
+ --> tests/err_ty_fish_param.fam:1:92
+  |
+1 | trait K { fn k() -> u32; } impl K for u8 { fn k() -> u32 { 1 } } fn g<T: K>() -> u32 { T::<u8>::k() } fn main() { g::<u8>(); }
+  |                                                                                            ^^
+
+error: aborting due to previous error

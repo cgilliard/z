@@ -1,0 +1,2 @@
+fn zero(s: &mut [u8]) { var i: u32 = 0; loop { i == s.len() ? break; s[i] = 0; i += 1; } }
+fn main() -> i32 { var a = [5u8; 6]; a[5] = 9; zero(&mut a); (a[0] + a[4] + 3) as i32 }

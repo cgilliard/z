@@ -1,0 +1,1 @@
+struct P<T> { a: T } impl<T> P<T> { fn k() -> u32 { 1 } fn m() -> u32 { Self::<u8>::k() } } fn main() { P::<u8>::m(); }

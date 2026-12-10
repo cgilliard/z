@@ -1,0 +1,7 @@
+error: `Self` is only available in impls
+ --> tests/err_ty_m_selfout.fam:1:11
+  |
+1 | fn f() -> Self { 1 } fn main() {}
+  |           ^^^^
+
+error: aborting due to previous error

@@ -1,0 +1,7 @@
+error: cannot find type `u33` in this scope
+ --> tests/err_ty_notype.fam:1:20
+  |
+1 | fn main() { let x: u33 = 1; }
+  |                    ^^^
+
+error: aborting due to previous error

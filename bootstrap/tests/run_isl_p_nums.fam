@@ -1,0 +1,1 @@
+fn main() { let a: u32 = 4294967295; let b = -2147483648; println!("a={} b={} c={} {}", a, b, 0u8, true); println!("{}{}", 255u8, -7i16); }

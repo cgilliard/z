@@ -1,0 +1,7 @@
+error: mismatched types: expected `bool`, found `{integer}`
+ --> tests/err_ty_mismatch2.fam:1:27
+  |
+1 | fn main() { let x: bool = 5; }
+  |                           ^
+
+error: aborting due to previous error

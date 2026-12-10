@@ -1,0 +1,3 @@
+struct Pair<T> { a: T, b: T }
+impl<T> Pair<T> { fn new(a: T, b: T) -> Pair<T> { Pair { a: a, b: b } } }
+fn main() { let p = Pair::<u8, u8>::new(200, 100); }

@@ -1,0 +1,2 @@
+struct S { a: i8, b: i16 }
+fn main() -> i32 { let s = S { a: -1, b: -2 }; (s.a as i32) + (s.b as i32) + 10 }

@@ -1,0 +1,7 @@
+error: cannot write into `u32`
+ --> tests/err_ty_f_nowrite.fam:1:45
+  |
+1 | fn main() { var n: u32 = 0; format_args!(n, "x"); }
+  |                                             ^^^
+
+error: aborting due to previous error

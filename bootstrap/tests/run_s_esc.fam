@@ -1,0 +1,1 @@
+fn main() -> i32 { let b = "\x41\t\\\"\0".as_bytes(); (b.len() + b[0] as u32 + b[1] as u32) as i32 }

@@ -1,0 +1,7 @@
+error: label `3f` is not defined
+ --> tests/err_asm_label.fam:1:21
+  |
+1 | fn main() { asm!("j 3f"); }
+  |                     ^^
+
+error: aborting due to previous error

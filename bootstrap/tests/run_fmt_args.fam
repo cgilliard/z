@@ -1,0 +1,10 @@
+fn next(n: u32) -> u32 { n + 1 }
+fn main() {
+    let x = 42;
+    let name = "fam";
+    println!("{0} {1} {0} {}", 1, 2);
+    println!("{x} {name:?} [{x:>6}] {x:#x}");
+    println!("{a}-{b}-{a} {}", a = next(1), b = "B");
+    println!("{0:>4}|{0:<4}|{1:03}", 7, 5);
+    println!("{} {}", 3, x);
+}

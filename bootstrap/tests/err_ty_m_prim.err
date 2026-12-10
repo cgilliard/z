@@ -1,0 +1,7 @@
+error: no method named `foo` found for `{integer}`
+ --> tests/err_ty_m_prim.fam:1:26
+  |
+1 | fn main() { let x = 5; x.foo(); }
+  |                          ^^^
+
+error: aborting due to previous error

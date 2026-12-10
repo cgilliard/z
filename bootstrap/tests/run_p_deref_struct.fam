@@ -1,0 +1,2 @@
+struct P { x: i32, y: i32 }
+fn main() -> i32 { let p = P { x: 6, y: 7 }; let r = &p; let c = *r; c.x * c.y }

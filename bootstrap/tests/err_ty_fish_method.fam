@@ -1,0 +1,1 @@
+struct P; impl P { fn h(&self) {} } fn main() { let p = P; p.h::<u8>(); }

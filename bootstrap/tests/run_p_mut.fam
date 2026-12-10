@@ -1,0 +1,2 @@
+fn bump(p: &mut i32) { *p += 1; }
+fn main() -> i32 { var x = 5; bump(&mut x); bump(&mut x); x }

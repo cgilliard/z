@@ -1,0 +1,7 @@
+error: format argument must be a string literal
+ --> tests/err_ty_f_literal.fam:1:35
+  |
+1 | fn main() { let s = "x"; println!(s); }
+  |                                   ^
+
+error: aborting due to previous error

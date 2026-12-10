@@ -1,0 +1,7 @@
+error: no method named `nope` found for `C`
+ --> tests/err_ty_m_nomethod.fam:1:55
+  |
+1 | struct C { n: i32 } fn main() { let c = C { n: 1 }; c.nope(); }
+  |                                                       ^^^^
+
+error: aborting due to previous error

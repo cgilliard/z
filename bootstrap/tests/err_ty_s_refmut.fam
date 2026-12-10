@@ -1,0 +1,1 @@
+fn f(s: &mut [u8]) {} fn main() { let a = [1u8]; f(&a); }

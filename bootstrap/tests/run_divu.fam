@@ -1,0 +1,1 @@
+fn main() -> i32 { let a: u32 = 0xFFFFFFFF; (a / 0x10000000) as i32 }

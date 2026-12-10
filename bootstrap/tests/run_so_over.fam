@@ -1,0 +1,2 @@
+fn down(n: u32) -> u32 { n == 0 ? 0 : 1 + down(n - 1) }
+fn main() -> i32 { down(1000000) as i32 }

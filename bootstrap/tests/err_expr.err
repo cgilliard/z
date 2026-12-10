@@ -1,0 +1,7 @@
+error: expected expression, found `;`
+ --> tests/err_expr.fam:1:21
+  |
+1 | fn main() { let x = ; }
+  |                     ^
+
+error: aborting due to previous error

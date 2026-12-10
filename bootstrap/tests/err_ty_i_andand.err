@@ -1,0 +1,7 @@
+error: used binding `x` is possibly-uninitialized
+ --> tests/err_ty_i_andand.fam:1:63
+  |
+1 | fn f(c: bool) -> bool { let x: bool; c && { x = true; true }; x }
+  |                                                               ^
+
+error: aborting due to previous error

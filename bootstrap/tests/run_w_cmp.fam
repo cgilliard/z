@@ -1,0 +1,1 @@
+fn main() { let a: u64 = 0x100000000; let b: u64 = 0xFFFFFFFF; let x: i64 = -1; let y: i64 = 1; println!("{} {} {} {} {} {}", a > b, a < b, a == b, a != b, x < y, x as u64 > y as u64); println!("{} {} {}", a >= a, b <= a, x >= y); }

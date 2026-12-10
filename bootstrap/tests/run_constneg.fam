@@ -1,0 +1,2 @@
+let N: i8 = -128;
+fn main() -> i32 { N as i32 + 200 }

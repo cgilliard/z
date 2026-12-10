@@ -1,0 +1,13 @@
+// every kind of token, and comments, and a line ended by \r\n
+fn main() -> i32 {
+    /* a comment /* within */ one */
+    let x: u32 = 0x1F + 0b1010 + 1_000 + 10u8 as u32 + 0xffu64;
+    var s = "x={}\n\t\\\"\0\x41";
+    let c = b'a'; let d = b'\'';
+    x <<= 2; x >>= 1; x == x != x && x || x;
+    Pair::<u32>::new(...) -> [a] {b} , ; : . ! ? + - * / % < > = & ^ | ~;
+    x += 1; x -= 1; x *= 1; x /= 1; x %= 1; x &= 1; x ^= 1; x |= 1;
+    x <= x >= x << x >> x;
+    loop { break; } return true; false; self Self mut const macro struct trait impl as _under b
+}
+let crlf = 1;

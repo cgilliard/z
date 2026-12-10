@@ -1,0 +1,2 @@
+struct W<T> { x: u8, v: T, y: u8 }
+fn main() -> i32 { let a = W { x: 1, v: 7u32, y: 2 }; let b = W { x: 3, v: 9u8, y: 4 }; let c: W<u64> = W { x: 5, v: 11, y: 6 }; (a.x + a.y + b.x + b.y + c.x + c.y) as i32 + a.v as i32 + b.v as i32 + c.v as i32 }

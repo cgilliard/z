@@ -1,0 +1,7 @@
+error: function takes 0 generic arguments but 1 generic argument was supplied
+ --> tests/err_ty_fish_fn0.fam:1:33
+  |
+1 | fn f() -> u32 { 1 } fn main() { f::<u8>(); }
+  |                                 ^
+
+error: aborting due to previous error

@@ -1,0 +1,7 @@
+error: used binding `x` is possibly-uninitialized
+ --> tests/err_ty_i_maybe.fam:1:47
+  |
+1 | fn f(c: bool) -> i32 { let x: i32; c ? x = 1; x }
+  |                                               ^
+
+error: aborting due to previous error

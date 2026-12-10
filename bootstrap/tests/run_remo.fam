@@ -1,0 +1,8 @@
+fn r(a: i16, b: i16) -> i16 { a % b }
+fn main() {
+    let m: i16 = -32768;
+    println!("{} {}", r(m, 7), r(m + 1, -1));
+    var x = m;
+    x %= -1;
+    println!("{}", x);
+}

@@ -1,0 +1,7 @@
+error: unterminated block comment
+ --> tests/err_comment.fam:2:1
+  |
+2 | /* not /* ended */
+  | ^^
+
+error: aborting due to previous error

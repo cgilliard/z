@@ -1,0 +1,7 @@
+error: `Foo` doesn't implement `Display`
+ --> tests/err_ty_f_nodisplay.fam:1:58
+  |
+1 | struct Foo {} fn main() { let f = Foo {}; println!("{}", f); }
+  |                                                          ^
+
+error: aborting due to previous error

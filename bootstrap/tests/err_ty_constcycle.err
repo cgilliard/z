@@ -1,0 +1,7 @@
+error: cycle detected when evaluating `A`
+ --> tests/err_ty_constcycle.fam:1:5
+  |
+1 | let A = B; let B = A; fn main() {}
+  |     ^
+
+error: aborting due to previous error

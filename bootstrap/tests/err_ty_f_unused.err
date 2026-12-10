@@ -1,0 +1,7 @@
+error: argument never used
+ --> tests/err_ty_f_unused.fam:1:27
+  |
+1 | fn main() { println!("x", 1); }
+  |                           ^
+
+error: aborting due to previous error

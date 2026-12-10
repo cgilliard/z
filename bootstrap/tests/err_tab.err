@@ -1,0 +1,7 @@
+error: unknown start of token: `@`
+  --> tests/err_tab.fam:10:6
+   |
+10 | 	x = @;
+   | 	    ^
+
+error: aborting due to previous error

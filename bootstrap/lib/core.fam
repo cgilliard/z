@@ -1,0 +1,599 @@
+// lib/core.fam -- the library: compiled with each program, before its
+// files (docs/stdlib.md 4.6, 5.8).  What a program writes, and how it
+// stops.
+
+// The serial port (QEMU's virt machine: a 16550 at 0x10000000).
+struct Serial;
+
+// What may be written to.  A number's text, and its sign, are written by
+// write_num: as by write_str, unless the writer is to know them (FmtCount
+// and FmtPad, which pad a number as Rust does).
+trait Write {
+    fn write_str(&mut self, s: &str);
+    fn write_num(&mut self, s: &str) { self.write_str(s); }
+    // Whether a number's Debug is to be in hex: 1 of {:x?}, 2 of {:X?}
+    // (FmtCount and FmtPad, of such a spec, say so); 0, as it is.
+    fn hex(&self) -> u8 { 0 }
+}
+
+impl Write for Serial {
+    fn write_str(&mut self, s: &str) {
+        let b = s.as_bytes();
+        let data = 0x10000000 as *mut u8;
+        let status = 0x10000005 as *const u8;
+        var i: u32 = 0;
+        loop {
+            i == b.len() ? break;
+            loop { (*status & 0x20) != 0 ? break; }
+            *data = b[i];
+            i += 1;
+        }
+    }
+}
+
+// What is read from the serial port (docs/stdlib.md 4.8): each byte
+// waited for.  Its end is a 0x04 (the build ends the input with four, as
+// it does fam's; and a terminal's Ctrl-D is one): so it is for text.
+impl Serial {
+    // The next byte; or -1, at the end.
+    fn read_byte(&mut self) -> i32 {
+        let data = 0x10000000 as *const u8;
+        let status = 0x10000005 as *const u8;
+        loop { (*status & 0x01) != 0 ? break; }
+        let b = *data;
+        b == 4 ? -1 : b as i32
+    }
+
+    // A line, into buf, to its newline (which is not kept) or buf's end:
+    // how many bytes; or -1, at the end, if there were none.
+    fn read_line(&mut self, buf: &mut [u8]) -> i32 {
+        var n: u32 = 0;
+        loop {
+            n == buf.len() ? break;
+            let b = self.read_byte();
+            b < 0 ? return n == 0 ? -1 : n as i32;
+            b == 10 ? break;
+            buf[n] = b as u8;
+            n += 1;
+        }
+        n as i32
+    }
+}
+
+// What may be written: format_args! gives each value of {} to its fmt;
+// of {:?} to Debug's, of {:x} {:X} {:o} {:b} to LowerHex's, UpperHex's,
+// Octal's, Binary's (docs/stdlib.md 4.6).
+trait Display {
+    fn fmt<W: Write>(&self, out: &mut W);
+}
+trait Debug {
+    fn fmt<W: Write>(&self, out: &mut W);
+}
+trait LowerHex {
+    fn fmt<W: Write>(&self, out: &mut W);
+}
+trait UpperHex {
+    fn fmt<W: Write>(&self, out: &mut W);
+}
+trait Octal {
+    fn fmt<W: Write>(&self, out: &mut W);
+}
+trait Binary {
+    fn fmt<W: Write>(&self, out: &mut W);
+}
+
+// The two words of a &str, as a structure, to make one of bytes.
+struct StrParts {
+    p: *const u8,
+    n: u32,
+}
+
+// The &str of the n bytes at p.
+fn str_from(p: *const u8, n: u32) -> &str {
+    let parts = StrParts { p: p, n: n };
+    *(&parts as *const StrParts as *const &str)
+}
+
+// n, in decimal.
+fn fmt_u32<W: Write>(out: &mut W, n: u32) {
+    var digits = [0u8; 10];
+    var m = n;
+    var i: u32 = 10;
+    loop {
+        i -= 1;
+        digits[i] = (m % 10) as u8 + b'0';
+        m /= 10;
+        m == 0 ? break;
+    }
+    out.write_num(str_from(&digits[i] as *const u8, 10 - i));
+}
+
+fn fmt_u64<W: Write>(out: &mut W, n: u64) {
+    var digits = [0u8; 20];
+    var m = n;
+    var i: u32 = 20;
+    loop {
+        i -= 1;
+        digits[i] = (m % 10) as u8 + b'0';
+        m /= 10;
+        m == 0 ? break;
+    }
+    out.write_num(str_from(&digits[i] as *const u8, 20 - i));
+}
+
+// n, in the base 1 << bits: its digits after 9 from a (b'a', or b'A').
+fn fmt_radix<W: Write>(out: &mut W, n: u64, bits: u64, a: u8) {
+    var digits = [0u8; 64];
+    var m = n;
+    var i: u32 = 64;
+    let mask = (1 << bits) - 1;
+    loop {
+        i -= 1;
+        let d = (m & mask) as u8;
+        digits[i] = d < 10 ? d + b'0' : d - 10 + a;
+        m = m >> bits;
+        m == 0 ? break;
+    }
+    out.write_num(str_from(&digits[i] as *const u8, 64 - i));
+}
+
+impl Display for &str {
+    fn fmt<W: Write>(&self, out: &mut W) { out.write_str(*self); }
+}
+impl Display for &mut str {
+    fn fmt<W: Write>(&self, out: &mut W) { out.write_str(*self); }
+}
+impl Display for bool {
+    fn fmt<W: Write>(&self, out: &mut W) { out.write_str(*self ? "true" : "false"); }
+}
+impl Display for u32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_u32(out, *self); }
+}
+impl Display for i32 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        *self < 0 ? out.write_num("-");
+        fmt_u32(out, *self < 0 ? 0 - *self as u32 : *self as u32);
+    }
+}
+impl Display for u64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_u64(out, *self); }
+}
+impl Display for i64 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        *self < 0 ? out.write_num("-");
+        fmt_u64(out, *self < 0 ? 0 - *self as u64 : *self as u64);
+    }
+}
+impl Display for u8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_u32(out, *self as u32); }
+}
+impl Display for u16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_u32(out, *self as u32); }
+}
+impl Display for i8 {
+    fn fmt<W: Write>(&self, out: &mut W) { (*self as i32).fmt(out); }
+}
+impl Display for i16 {
+    fn fmt<W: Write>(&self, out: &mut W) { (*self as i32).fmt(out); }
+}
+
+// {:?}: a number, a bool, as {}; a &str, a &mut str, in quotes, with
+// Rust's escapes (fmt_str).
+impl Debug for &str {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_str(out, *self); }
+}
+impl Debug for &mut str {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_str(out, *self); }
+}
+
+// {:?} of a slice: [a, b, c], each by its own Debug.
+impl<T: Debug> Debug for &[T] {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        let s = *self;
+        out.write_str("[");
+        var i: u32 = 0;
+        loop {
+            i == s.len() ? break;
+            i != 0 ? out.write_str(", ");
+            format_args!(out, "{:?}", s[i]);
+            i += 1;
+        }
+        out.write_str("]");
+    }
+}
+impl<T: Debug, const N: u32> Debug for [T; N] {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        format_args!(out, "{:?}", &self[..]);
+    }
+}
+impl<T: Debug> Debug for &mut [T] {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        let s: &[T] = *self;
+        format_args!(out, "{:?}", s);
+    }
+}
+
+// s, as {:?} writes it: in quotes, with Rust's escapes.
+fn fmt_str<W: Write>(out: &mut W, s: &str) {
+    let b = s.as_bytes();
+    out.write_str("\"");
+    var from: u32 = 0;
+    var i: u32 = 0;
+    loop {
+        i == b.len() ? break;
+        let c = b[i];
+        c < 0x20 || c == 0x7f || c == b'"' || c == b'\\' ? {
+            out.write_str(&s[from..i]);
+            from = i + 1;
+            c == b'"' ? out.write_str("\\\"")
+            : c == b'\\' ? out.write_str("\\\\")
+            : c == b'\n' ? out.write_str("\\n")
+            : c == 13 ? out.write_str("\\r")
+            : c == b'\t' ? out.write_str("\\t")
+            : c == 0 ? out.write_str("\\0")
+            : {
+                let hex = "0123456789abcdef";
+                let h = (c >> 4) as u32;
+                let l = (c & 15) as u32;
+                out.write_str("\\u{");
+                h != 0 ? out.write_str(&hex[h..h + 1]);
+                out.write_str(&hex[l..l + 1]);
+                out.write_str("}");
+            };
+        };
+        i += 1;
+    }
+    out.write_str(&s[from..]);
+    out.write_str("\"");
+}
+
+impl Debug for bool {
+    fn fmt<W: Write>(&self, out: &mut W) { out.write_str(*self ? "true" : "false"); }
+}
+impl Debug for u32 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self as u64) ? return;
+        fmt_u32(out, *self);
+    }
+}
+impl Debug for i32 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self as u32 as u64) ? return;
+        *self < 0 ? out.write_num("-");
+        fmt_u32(out, *self < 0 ? 0 - *self as u32 : *self as u32);
+    }
+}
+impl Debug for u64 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self) ? return;
+        fmt_u64(out, *self);
+    }
+}
+impl Debug for i64 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self as u64) ? return;
+        *self < 0 ? out.write_num("-");
+        fmt_u64(out, *self < 0 ? 0 - *self as u64 : *self as u64);
+    }
+}
+impl Debug for u8 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self as u64) ? return;
+        fmt_u32(out, *self as u32);
+    }
+}
+impl Debug for u16 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self as u64) ? return;
+        fmt_u32(out, *self as u32);
+    }
+}
+impl Debug for i8 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self as u8 as u64) ? return;
+        let n = *self as i32;
+        n < 0 ? out.write_num("-");
+        fmt_u32(out, n < 0 ? 0 - n as u32 : n as u32);
+    }
+}
+impl Debug for i16 {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        fmt_hex(out, *self as u16 as u64) ? return;
+        let n = *self as i32;
+        n < 0 ? out.write_num("-");
+        fmt_u32(out, n < 0 ? 0 - n as u32 : n as u32);
+    }
+}
+
+// Of {:x?} {:X?} (out.hex()): the bits n, in hex, written; true if so.
+fn fmt_hex<W: Write>(out: &mut W, n: u64) -> bool {
+    let h = out.hex();
+    h != 0 ? fmt_radix(out, n, 4, h == 1 ? b'a' : b'A');
+    h != 0
+}
+
+// {:x} {:X} {:o} {:b}: a signed number as the bits it is (-1i8: ff).
+impl LowerHex for u8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'a'); }
+}
+impl LowerHex for u16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'a'); }
+}
+impl LowerHex for u32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'a'); }
+}
+impl LowerHex for u64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self, 4, b'a'); }
+}
+impl LowerHex for i8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u8 as u64, 4, b'a'); }
+}
+impl LowerHex for i16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u16 as u64, 4, b'a'); }
+}
+impl LowerHex for i32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u32 as u64, 4, b'a'); }
+}
+impl LowerHex for i64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'a'); }
+}
+impl UpperHex for u8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'A'); }
+}
+impl UpperHex for u16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'A'); }
+}
+impl UpperHex for u32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'A'); }
+}
+impl UpperHex for u64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self, 4, b'A'); }
+}
+impl UpperHex for i8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u8 as u64, 4, b'A'); }
+}
+impl UpperHex for i16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u16 as u64, 4, b'A'); }
+}
+impl UpperHex for i32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u32 as u64, 4, b'A'); }
+}
+impl UpperHex for i64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 4, b'A'); }
+}
+impl Octal for u8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 3, b'a'); }
+}
+impl Octal for u16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 3, b'a'); }
+}
+impl Octal for u32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 3, b'a'); }
+}
+impl Octal for u64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self, 3, b'a'); }
+}
+impl Octal for i8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u8 as u64, 3, b'a'); }
+}
+impl Octal for i16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u16 as u64, 3, b'a'); }
+}
+impl Octal for i32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u32 as u64, 3, b'a'); }
+}
+impl Octal for i64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 3, b'a'); }
+}
+impl Binary for u8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 1, b'a'); }
+}
+impl Binary for u16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 1, b'a'); }
+}
+impl Binary for u32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 1, b'a'); }
+}
+impl Binary for u64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self, 1, b'a'); }
+}
+impl Binary for i8 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u8 as u64, 1, b'a'); }
+}
+impl Binary for i16 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u16 as u64, 1, b'a'); }
+}
+impl Binary for i32 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u32 as u64, 1, b'a'); }
+}
+impl Binary for i64 {
+    fn fmt<W: Write>(&self, out: &mut W) { fmt_radix(out, *self as u64, 1, b'a'); }
+}
+
+// A value of format_args! with a spec ({:*^8}, {:+05}, {:#x}, {:.3}) is
+// written twice: to a FmtCount, which counts it, then to a FmtPad, which
+// writes it, padded (docs/stdlib.md 4.6).  fmt_count reads the spec, as
+// it is written after the `:` ([[fill]align][+]['#']['0'][width]
+// ['.' precision][type]), when it is written: a width or precision that
+// is a value's (1$, name$, and .*) is w, p.
+struct FmtCount {
+    fill: u8,
+    align: u8,          // b'<', b'^', b'>'; or 0: a number's is >, else <
+    plus: bool,         // +: a number of no sign, given one
+    zero: bool,         // 0: a number's 0s, after its sign
+    width: u32,
+    prec: u32,          // .n: no more bytes of what is not a number
+    prefix: &str,       // #: 0x, 0o, 0b, of {:#x} {:#o} {:#b}
+    hex: u8,            // 1 of {:x?}, 2 of {:X?} (Write's hex)
+    n: u32,             // what was written: how many bytes,
+    any: bool,          //   whether anything was,
+    num: bool,          //   whether it began with a number,
+    neg: bool,          //   and with its -
+}
+
+// The end of a value's name or place before a `$` (name$, 1$) at i, or i.
+fn fmt_dollar(s: &[u8], i: u32) -> u32 {
+    var j = i;
+    loop {
+        j == s.len() ? break;
+        let c = s[j];
+        c >= b'0' && c <= b'9' || c >= b'a' && c <= b'z' || c >= b'A' && c <= b'Z' || c == b'_' ? j += 1 : break;
+    }
+    j < s.len() && s[j] == b'$' ? j + 1 : i
+}
+
+fn fmt_count(spec: &str, w: u32, p: u32) -> FmtCount {
+    let s = spec.as_bytes();
+    let len = s.len();
+    var c = FmtCount { fill: b' ', align: 0, plus: false, zero: false, width: 0,
+        prec: 0xFFFFFFFF, prefix: "", hex: 0, n: 0, any: false, num: false, neg: false };
+    var i: u32 = 0;
+    len >= 2 && (s[1] == b'<' || s[1] == b'^' || s[1] == b'>') ? {
+        c.fill = s[0];
+        c.align = s[1];
+        i = 2;
+    } : len >= 1 && (s[0] == b'<' || s[0] == b'^' || s[0] == b'>') ? {
+        c.align = s[0];
+        i = 1;
+    };
+    i < len && s[i] == b'+' ? { c.plus = true; i += 1; };
+    i < len && s[i] == b'-' ? i += 1;
+    var alt = false;
+    i < len && s[i] == b'#' ? { alt = true; i += 1; };
+    i < len && s[i] == b'0' && !(i + 1 < len && s[i + 1] == b'$') ? { c.zero = true; i += 1; };
+    let wd = fmt_dollar(s, i);
+    wd != i ? {
+        c.width = w;
+        i = wd;
+    } : loop {
+        i == len || s[i] < b'0' || s[i] > b'9' ? break;
+        c.width = c.width * 10 + (s[i] - b'0') as u32;
+        i += 1;
+    };
+    i < len && s[i] == b'.' ? {
+        i += 1;
+        c.prec = 0;
+        let pd = fmt_dollar(s, i);
+        i < len && s[i] == b'*' ? {
+            c.prec = p;
+            i += 1;
+        } : pd != i ? {
+            c.prec = p;
+            i = pd;
+        } : loop {
+            i == len || s[i] < b'0' || s[i] > b'9' ? break;
+            c.prec = c.prec * 10 + (s[i] - b'0') as u32;
+            i += 1;
+        };
+    };
+    alt && i < len ? {
+        let t = s[i];
+        c.prefix = t == b'x' || t == b'X' ? "0x" : t == b'o' ? "0o" : t == b'b' ? "0b" : "";
+    };
+    i + 1 < len && s[i + 1] == b'?' ? c.hex = s[i] == b'x' ? 1 : s[i] == b'X' ? 2 : 0;
+    c
+}
+
+impl Write for FmtCount {
+    fn hex(&self) -> u8 { self.hex }
+    fn write_str(&mut self, s: &str) {
+        let room = self.prec - self.n;
+        self.n += self.num || s.len() <= room ? s.len() : room;
+        self.any = true;
+    }
+    fn write_num(&mut self, s: &str) {
+        !self.any ? {
+            self.num = true;
+            self.neg = s.len() > 0 && s.as_bytes()[0] == b'-';
+        };
+        self.n += s.len();
+        self.any = true;
+    }
+}
+
+// What writes a value, counted, to out: the fill before it (as many as
+// before), and a number's sign, prefix and 0s, as it begins; no more of
+// what is not a number than its precision; and the fill after (end).
+struct FmtPad<W> {
+    out: *mut W,
+    c: FmtCount,
+    before: u32,
+    after: u32,
+    zeros: u32,
+    first: bool,
+    n: u32,
+}
+
+fn fmt_pad<W: Write>(out: &mut W, c: &FmtCount) -> FmtPad<W> {
+    let sign: u32 = c.num && c.plus && !c.neg ? 1 : 0;
+    let len = c.n + sign + c.prefix.len();
+    let pad = c.width > len ? c.width - len : 0;
+    let align = c.align != 0 ? c.align : c.num ? b'>' : b'<';
+    let zeros = c.num && c.zero ? pad : 0;
+    let fill = pad - zeros;
+    let before = align == b'>' ? fill : align == b'^' ? fill / 2 : 0;
+    FmtPad { out: out as *mut W, c: *c, before: before, after: fill - before,
+        zeros: zeros, first: true, n: 0 }
+}
+
+// n of the byte b, written to out.
+fn fmt_fill<W: Write>(out: *mut W, b: u8, n: u32) {
+    var i: u32 = 0;
+    loop {
+        i == n ? break;
+        (*out).write_str(str_from(&b as *const u8, 1));
+        i += 1;
+    }
+}
+
+impl<W: Write> Write for FmtPad<W> {
+    fn hex(&self) -> u8 { self.c.hex }
+    fn write_str(&mut self, s: &str) {
+        self.first ? {
+            self.first = false;
+            fmt_fill(self.out, self.c.fill, self.before);
+        };
+        let room = self.c.prec - self.n;
+        let k = self.c.num || s.len() <= room ? s.len() : room;
+        self.n += k;
+        (*self.out).write_str(&s[..k]);
+    }
+    fn write_num(&mut self, s: &str) {
+        var t = s;
+        self.first ? {
+            self.first = false;
+            fmt_fill(self.out, self.c.fill, self.before);
+            self.c.plus && !self.c.neg ? (*self.out).write_str("+");
+            self.c.neg ? {
+                (*self.out).write_str("-");
+                t = &s[1..];
+            };
+            (*self.out).write_str(self.c.prefix);
+            fmt_fill(self.out, b'0', self.zeros);
+        };
+        (*self.out).write_str(t);
+    }
+}
+
+impl<W: Write> FmtPad<W> {
+    fn end(&mut self) {
+        self.first ? fmt_fill(self.out, self.c.fill, self.before);
+        fmt_fill(self.out, self.c.fill, self.after);
+    }
+}
+
+macro print(fmt, args...) {
+    format_args!(Serial, fmt, args...)
+}
+
+macro println(fmt, args...) {
+    format_args!(Serial, fmt, args...);
+    Serial.write_str("\n")
+}
+
+// The program stopped, with the status code (QEMU's test finisher).
+fn exit(code: i32) {
+    let finisher = 0x100000 as *mut u32;
+    *finisher = code == 0 ? 0x5555 : (code as u32) << 16 | 0x3333;
+    loop {}
+}

@@ -1,0 +1,7 @@
+error: mismatched types: expected `&mut [u8]`, found `&[u8; 1]`
+ --> tests/err_ty_s_refmut.fam:1:52
+  |
+1 | fn f(s: &mut [u8]) {} fn main() { let a = [1u8]; f(&a); }
+  |                                                    ^
+
+error: aborting due to previous error

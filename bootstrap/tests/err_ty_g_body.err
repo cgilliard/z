@@ -1,0 +1,7 @@
+error: mismatched types: expected `u32`, found `bool`
+ --> tests/err_ty_g_body.fam:1:26
+  |
+1 | fn bad<T>(a: T) -> u32 { a + 1 }
+  |                          ^
+
+error: aborting due to previous error

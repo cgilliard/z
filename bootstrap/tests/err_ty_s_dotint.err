@@ -1,0 +1,7 @@
+error: no field `x` on type `{integer}`
+ --> tests/err_ty_s_dotint.fam:1:33
+  |
+1 | fn main() -> i32 { let n = 5; n.x }
+  |                                 ^
+
+error: aborting due to previous error

@@ -1,0 +1,1 @@
+fn main() -> i32 { var t = 0; var i = 0; loop { i == 4 ? break; let k: i32; k = i * i; t += k; i += 1; } t }

@@ -1,0 +1,7 @@
+error: used binding `y` isn't initialized
+ --> tests/err_ty_i_var_use.fam:1:32
+  |
+1 | fn main() -> i32 { var y: i32; y += 1; y }
+  |                                ^
+
+error: aborting due to previous error

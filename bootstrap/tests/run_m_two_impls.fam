@@ -1,0 +1,4 @@
+struct A { v: i32 } struct B { v: i32 }
+impl A { fn get(&self) -> i32 { self.v } }
+impl B { fn get(&self) -> i32 { self.v * 100 } fn mkA(&self) -> A { A { v: self.v + 1 } } }
+fn main() -> i32 { let b = B { v: 1 }; b.get() + b.mkA().get() }

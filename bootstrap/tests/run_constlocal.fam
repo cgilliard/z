@@ -1,0 +1,2 @@
+let X = 5;
+fn main() -> i32 { let X = 7; X }

@@ -1,0 +1,1 @@
+fn main() { asm!("j 3f"); }

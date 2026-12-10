@@ -1,0 +1,7 @@
+error: cannot assign twice to immutable variable `x`
+ --> tests/err_ty_twice.fam:1:24
+  |
+1 | fn main() { let x = 1; x = 2; }
+  |                        ^
+
+error: aborting due to previous error

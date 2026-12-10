@@ -1,0 +1,7 @@
+error: positional arguments cannot follow named arguments
+ --> tests/err_fmt_after_named.fam:1:35
+  |
+1 | fn main() { println!("{}", a = 1, 2); }
+  |                                   ^
+
+error: aborting due to previous error

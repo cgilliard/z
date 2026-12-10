@@ -1,0 +1,19 @@
+struct MutParts { p: *mut u8, n: u32 }
+fn upper(s: &mut str) {
+    let b = s.as_bytes_mut();
+    var i: u32 = 0;
+    loop {
+        i == b.len() ? break;
+        b[i] >= b'a' && b[i] <= b'z' ? b[i] -= 32;
+        i += 1;
+    }
+}
+fn show(s: &str) -> u32 { s.len() }
+fn main() {
+    var bytes = [b'h', b'e', b'l', b'l', b'o', b'!'];
+    let parts = MutParts { p: &mut bytes[0] as *mut u8, n: 6 };
+    let s: &mut str = *(&parts as *const MutParts as *const &mut str);
+    upper(&mut s[1..3]);
+    let t: &str = &s[..5];
+    println!("{} {} {} {:?} [{:>8}] {}", s, t, show(s), s, s, s.as_bytes().len());
+}

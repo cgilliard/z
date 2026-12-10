@@ -1,0 +1,7 @@
+error: `new` is an associated function, not a method
+ --> tests/err_ty_m_notmethod.fam:1:93
+  |
+1 | struct C { n: i32 } impl C { fn new() -> C { C { n: 1 } } } fn main() { let c = C::new(); c.new(); }
+  |                                                                                             ^^^
+
+error: aborting due to previous error

@@ -1,0 +1,2 @@
+let SMALL: u8 = 200;
+fn main() -> i32 { let y = SMALL + 100; y as i32 }

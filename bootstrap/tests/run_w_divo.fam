@@ -1,0 +1,9 @@
+fn main() {
+    let m: i64 = -9223372036854775807 - 1;
+    let n: i64 = -1;
+    let z: u64 = 0;
+    println!("{} {} {}", m / 2, (m + 1) / n, m % 3);
+    let big: u64 = 18446744073709551615;
+    println!("{}", big / 1);
+    println!("{}", m % n + z as i64);
+}

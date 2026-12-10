@@ -1,0 +1,3 @@
+fn big<T: Display>(x: T) -> T { println!("{}", x); x }
+fn twice(x: u64) -> u64 { x * 2 }
+fn main() -> i32 { let a = big(5000000000u64); let b = twice(a); let c: i64 = big(-3); println!("{} {}", b, c); (b > a) as i32 }

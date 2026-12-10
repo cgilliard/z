@@ -1,0 +1,3 @@
+struct Pair<T> { a: T, b: T }
+impl<T: Display> Display for Pair<T> { fn fmt<W: Write>(&self, out: &mut W) { format_args!(out, "({}, {})", self.a, self.b); } }
+fn main() { let p = Pair { a: 1u8, b: 2 }; let q = Pair { a: "x", b: "y" }; let r = Pair { a: 5000000000u64, b: 0 }; println!("{} {} {}", p, q, r); }

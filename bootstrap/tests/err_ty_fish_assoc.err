@@ -1,0 +1,7 @@
+error: associated function takes 0 generic arguments but 2 generic arguments were supplied
+ --> tests/err_ty_fish_assoc.fam:1:47
+  |
+1 | struct P; impl P { fn k() {} } fn main() { P::k::<u8, u8>(); }
+  |                                               ^
+
+error: aborting due to previous error

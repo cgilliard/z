@@ -1,0 +1,7 @@
+error: invalid register `q7`: unknown register
+ --> tests/err_asm_reg.fam:1:29
+  |
+1 | fn main() { asm!("nop", in("q7") 1); }
+  |                             ^^
+
+error: aborting due to previous error

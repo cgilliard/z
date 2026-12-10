@@ -1,0 +1,2 @@
+fn count(s: &str, c: u8) -> u32 { let b = s.as_bytes(); var n: u32 = 0; var i: u32 = 0; loop { i == b.len() ? break; b[i] == c ? n += 1; i += 1; } n }
+fn main() -> i32 { count("a banana, a bandana", 97) as i32 }

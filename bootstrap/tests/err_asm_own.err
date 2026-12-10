@@ -1,0 +1,7 @@
+error: invalid register `sp`: the compiler's own (zero, sp, s0, s10, s11), which an operand cannot be
+ --> tests/err_asm_own.fam:1:29
+  |
+1 | fn main() { asm!("nop", in("sp") 1); }
+  |                             ^^
+
+error: aborting due to previous error

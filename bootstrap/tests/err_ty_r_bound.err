@@ -1,0 +1,7 @@
+error: the trait bound `Foo: Display` is not satisfied
+ --> tests/err_ty_r_bound.fam:3:14
+  |
+3 | fn never() { show(Foo); }
+  |              ^^^^
+
+error: aborting due to previous error

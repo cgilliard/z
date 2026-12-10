@@ -1,0 +1,7 @@
+error: the trait bound `Sq: Area` is not satisfied
+ --> tests/err_ty_g_bound.fam:4:34
+  |
+4 | fn main() { let s = Sq { s: 1 }; total(&s); }
+  |                                  ^^^^^
+
+error: aborting due to previous error

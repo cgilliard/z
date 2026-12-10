@@ -1,0 +1,7 @@
+error: this macro takes 1 argument but 2 arguments were supplied
+ --> tests/err_macro_args.fam:2:13
+  |
+2 | fn main() { sq!(1, 2); }
+  |             ^^
+
+error: aborting due to previous error

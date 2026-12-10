@@ -1,0 +1,7 @@
+error: no method named `only` found for `Pair<bool>`
+ --> tests/err_ty_gs_nomethod.fam:3:50
+  |
+3 | fn main() { let p = Pair { a: true, b: true }; p.only(); }
+  |                                                  ^^^^
+
+error: aborting due to previous error

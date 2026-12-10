@@ -1,0 +1,7 @@
+error: mismatched types: expected `P`, found `Q`
+ --> tests/err_ty_s_mismatch.fam:1:66
+  |
+1 | struct P { x: i32 } struct Q { x: i32 } fn main() { let p: P = Q { x: 1 }; }
+  |                                                                  ^
+
+error: aborting due to previous error

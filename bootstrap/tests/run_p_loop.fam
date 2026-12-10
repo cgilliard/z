@@ -1,0 +1,1 @@
+fn main() { var i: u32 = 1; loop { i > 5 ? break; print!("{} ", i * i); i += 1; } println!(""); }

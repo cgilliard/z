@@ -1,0 +1,4 @@
+struct Foo;
+fn show<T: Display>(t: T) { println!("{}", t); }
+fn never() { show(Foo); }
+fn main() {}

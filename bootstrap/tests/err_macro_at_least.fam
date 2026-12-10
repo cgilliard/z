@@ -1,0 +1,2 @@
+macro m(a, b, rest...) { a }
+fn main() { m!(1); }

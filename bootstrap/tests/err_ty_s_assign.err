@@ -1,0 +1,7 @@
+error: cannot assign to data behind a `&` reference
+ --> tests/err_ty_s_assign.fam:1:19
+  |
+1 | fn f(s: &[u8]) { s[0] = 1; } fn main() {}
+  |                   ^
+
+error: aborting due to previous error

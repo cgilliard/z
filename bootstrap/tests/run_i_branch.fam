@@ -1,0 +1,2 @@
+fn pick(c: bool) -> i32 { let x: i32; c ? x = 1 : x = 2; x + 10 }
+fn main() -> i32 { pick(true) + pick(false) }

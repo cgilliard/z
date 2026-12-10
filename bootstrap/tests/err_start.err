@@ -1,0 +1,7 @@
+error: unknown start of token: `@`
+ --> tests/err_start.fam:2:9
+  |
+2 |     x = @y;
+  |         ^
+
+error: aborting due to previous error

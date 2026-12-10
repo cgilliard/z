@@ -1,0 +1,7 @@
+error: cannot assign twice to immutable variable `x`
+ --> tests/err_ty_i_compound_let.fam:1:39
+  |
+1 | fn main() -> i32 { let x: i32; x = 1; x += 1; x }
+  |                                       ^
+
+error: aborting due to previous error

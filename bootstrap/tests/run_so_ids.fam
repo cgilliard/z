@@ -1,0 +1,2 @@
+fn f(n: u32) -> u32 { n }
+fn main() -> i32 { var i: u32 = 0; var t: u32 = 0; loop { i == 300000 ? break; t += f(i) & 1; i += 1; } (t - 149990) as i32 }

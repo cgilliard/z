@@ -1,0 +1,3 @@
+struct C { n: i32 }
+impl C { fn get(&self) -> i32 { self.n } fn dbl(self) -> i32 { self.n * 2 } }
+fn main() -> i32 { let c = C { n: 21 }; C::get(&c) + C::dbl(c) - 21 }

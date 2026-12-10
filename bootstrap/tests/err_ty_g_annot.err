@@ -1,0 +1,7 @@
+error: type annotations needed
+ --> tests/err_ty_g_annot.fam:2:13
+  |
+2 | fn main() { make(); }
+  |             ^^^^
+
+error: aborting due to previous error

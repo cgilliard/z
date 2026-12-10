@@ -1,0 +1,1 @@
+struct P { x: i32, y: u8, z: u64 } let ORIGIN: P = P { x: -5, y: 200, z: 5000000000 }; fn main() { let p = ORIGIN; println!("{} {} {}", p.x, ORIGIN.y, p.z); }

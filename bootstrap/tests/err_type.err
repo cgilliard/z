@@ -1,0 +1,7 @@
+error: expected type, found `=`
+ --> tests/err_type.fam:1:8
+  |
+1 | let x: = 1;
+  |        ^
+
+error: aborting due to previous error

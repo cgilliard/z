@@ -1,0 +1,3 @@
+struct V { x: i32, y: i32, z: i32 }
+fn f(a: V, n: i32, b: V, c: V) -> i32 { a.x + b.y + c.z + n }
+fn main() -> i32 { f(V { x: 1, y: 0, z: 0 }, 10, V { x: 0, y: 2, z: 0 }, V { x: 0, y: 0, z: 3 }) }

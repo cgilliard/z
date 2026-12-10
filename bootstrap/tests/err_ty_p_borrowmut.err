@@ -1,0 +1,7 @@
+error: cannot borrow `x` as mutable, as it is not declared as mutable
+ --> tests/err_ty_p_borrowmut.fam:1:37
+  |
+1 | fn main() { let x = 1; let r = &mut x; }
+  |                                     ^
+
+error: aborting due to previous error

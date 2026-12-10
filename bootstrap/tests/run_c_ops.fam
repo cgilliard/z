@@ -1,0 +1,27 @@
+let BIG: u64 = 1 << 40;
+let MASK: u64 = (1 << 40) - 1 | 0xFF00000000000000;
+let N: u32 = 3;
+let M: u32 = N * 2 + 1;
+let NEG: i64 = -(BIG as i64) / 3;
+let R: i32 = -17 % 5;
+let S: i8 = -128 >> 2;
+let U: u8 = 200 >> 3;
+let W: u16 = 0xFFFF + 2;
+let B: bool = N < M && !(M == 7) || N >= 3;
+let T: u32 = N > 2 ? 10 : 20;
+let C: u8 = b'A' + 2;
+let X: i32 = ~5 ^ 3;
+let H: u32 = (BIG >> 20) as u32;
+let ARR: [u32; M] = [N; M];
+struct P { a: u64, b: i16 }
+let PP: P = P { a: BIG * 3 + 1, b: -(N as i16) * 1000 };
+fn main() {
+    println!("{} {} {} {}", BIG, MASK, N, M);
+    println!("{} {} {} {} {}", NEG, R, S, U, W);
+    println!("{} {} {} {} {}", B, T, C, X, H);
+    let a = [1u8; N * 2];
+    println!("{} {} {}", a.len(), ARR.len(), ARR[6]);
+    println!("{} {}", PP.a, PP.b);
+    let q: [u32; M - 1] = [0; 6];
+    println!("{}", q.len());
+}

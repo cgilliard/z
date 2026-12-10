@@ -1,0 +1,100 @@
+(program
+  (macro square
+    (mparam x)
+    (body x !3))
+  (macro twice
+    (mparam f)
+    (mparam v)
+    (body f !7))
+  (macro sum !1
+    (mparam first)
+    (mparam rest)
+    (body add !7))
+  (macro nested
+    (mparam a)
+    (body square !7))
+  (macro body
+    (mparam a)
+    (body let !6))
+  (fn main !2
+    (params ()
+    (block {
+      (let a !2
+        (block { !1
+          (binary * /35
+            (binary + /33
+              (number 1)
+              (number 2))
+            (binary + /33
+              (number 1)
+              (number 2)))))
+      (let b !2
+        (block { !1
+          (call (
+            (path g
+              (seg g))
+            (call (
+              (path g
+                (seg g))
+              (number 3)))))
+      (let c !2
+        (block { !1
+          (call (
+            (path add
+              (seg add))
+            (number 1)
+            (number 2)
+            (number 3))))
+      (let d !2
+        (block { !1
+          (call (
+            (path add
+              (seg add))
+            (number 1))))
+      (let e !2
+        (block { !1
+          (binary + /33
+            (block { !1
+              (binary * /35
+                (path y
+                  (seg y))
+                (path y
+                  (seg y))))
+            (number 1))))
+      (let f !2
+        (block { !1
+          (let t !2
+            (block { !1
+              (number 7)))
+          (path t
+            (seg t))))
+      (let g !2
+        (block { !1
+          (binary * /35
+            (call (
+              (path h
+                (seg h))
+              (number 1)
+              (array [
+                (number 2)
+                (number 3)))
+            (call (
+              (path h
+                (seg h))
+              (number 1)
+              (array [
+                (number 2)
+                (number 3))))))
+      (block format_args
+        (method "x={}" /1
+          (path out
+            (seg out))
+          (string "x={))
+        (method x /2
+          (path x
+            (seg x))
+          (reborrow out /45
+            (path out
+              (seg out)))))))
+  (macro later
+    (body 7 !1)))

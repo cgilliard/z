@@ -1,0 +1,7 @@
+error: cannot borrow `c` as mutable, as it is not declared as mutable
+ --> tests/err_ty_m_mutself.fam:1:99
+  |
+1 | struct C { n: i32 } impl C { fn inc(&mut self) { self.n += 1; } } fn main() { let c = C { n: 1 }; c.inc(); }
+  |                                                                                                   ^
+
+error: aborting due to previous error

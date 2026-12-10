@@ -1,0 +1,7 @@
+error: unknown character escape: `q`
+ --> tests/err_escape.fam:1:12
+  |
+1 | let s = "a\qb";
+  |            ^
+
+error: aborting due to previous error

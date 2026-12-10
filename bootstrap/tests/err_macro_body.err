@@ -1,0 +1,7 @@
+error: expected expression, found `}`
+ --> tests/err_macro_body.fam:1:20
+  |
+1 | macro bad(x) { x + }
+  |                    ^
+
+error: aborting due to previous error

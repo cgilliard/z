@@ -1,0 +1,6 @@
+trait Sink { fn put(&mut self, v: u32); }
+struct Acc { t: u32 }
+impl Sink for Acc { fn put(&mut self, v: u32) { self.t += v; } }
+struct Num { v: u32 }
+impl Num { fn send<S: Sink>(&self, s: &mut S) { s.put(self.v); s.put(1); } }
+fn main() -> i32 { var a = Acc { t: 0 }; let n = Num { v: 20 }; n.send(&mut a); n.send(&mut a); a.t as i32 }

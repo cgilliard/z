@@ -1,0 +1,7 @@
+error: no function or associated item named `nope` found for `C`
+ --> tests/err_ty_m_noassoc.fam:1:40
+  |
+1 | struct C { n: i32 } fn main() { C::nope(); }
+  |                                        ^
+
+error: aborting due to previous error

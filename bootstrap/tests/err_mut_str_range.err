@@ -1,0 +1,7 @@
+error: cannot borrow data behind a `&` reference as mutable
+ --> tests/err_mut_str_range.fam:1:30
+  |
+1 | fn f(s: &str) { let t = &mut s[..]; } fn main() {}
+  |                              ^
+
+error: aborting due to previous error

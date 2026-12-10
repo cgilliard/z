@@ -1,0 +1,4 @@
+trait Area { fn area(&self) -> u32; }
+struct Sq { s: u32 }
+fn total<T: Area>(a: &T) -> u32 { a.area() }
+fn main() { let s = Sq { s: 1 }; total(&s); }

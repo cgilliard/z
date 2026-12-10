@@ -1,0 +1,7 @@
+error: unterminated byte constant
+ --> tests/err_byte.fam:1:9
+  |
+1 | let c = b'ab';
+  |         ^^
+
+error: aborting due to previous error

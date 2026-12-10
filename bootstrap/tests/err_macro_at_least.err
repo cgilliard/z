@@ -1,0 +1,7 @@
+error: this macro takes at least 2 arguments but 1 argument was supplied
+ --> tests/err_macro_at_least.fam:2:13
+  |
+2 | fn main() { m!(1); }
+  |             ^
+
+error: aborting due to previous error

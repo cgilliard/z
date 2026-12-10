@@ -1,0 +1,7 @@
+error: literal out of range for `u8`
+ --> tests/err_ty_range.fam:1:25
+  |
+1 | fn main() { let x: u8 = 256; }
+  |                         ^^^
+
+error: aborting due to previous error

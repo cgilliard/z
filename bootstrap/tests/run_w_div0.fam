@@ -1,0 +1,1 @@
+fn main() { let a: u64 = 5; let z: u64 = 0; println!("{}", a / z); }

@@ -1,0 +1,3 @@
+let PAGE: u32 = 4096;
+let MASK = PAGE - 1;
+fn main() -> i32 { ((0x12345 & MASK) / 256) as i32 }

@@ -1,0 +1,75 @@
+#!/bin/sh
+# tools/famc [-o OUTPUT] FILE... -- compile a program of the language
+# (docs/stdlib.md) with fam and the stdlib, under QEMU (tools/q32).
+#
+# The FILEs are the program's, in order; the library, lib/core.fam, is
+# put before them, as scripts/steps.sh's famc puts it, each with the line
+# that names it (a 0x01 byte, the name, a newline), so that an error says
+# which file it is in.  What is made is OUTPUT: by default the first
+# FILE's name less its .fam (src/main.fam: src/main).  An error is written
+# to the standard error, as rustc writes it, and no OUTPUT is made; the
+# exit code is then 1.
+#
+#   tools/famc -o main.bin src/main.fam
+#   tools/q32 main.bin
+#
+# bin/fam is made first if it is not there (scripts/build.sh).  MEM and
+# CPU are as tools/q32 takes them.
+#
+# It needs what tools/q32 does, and what scripts/build.sh does.
+
+usage() {
+	echo "usage: famc [-o OUTPUT] FILE..." >&2
+	exit 2
+}
+
+output=
+while [ $# -gt 0 ]; do
+	case $1 in
+	-o)	[ $# -ge 2 ] || usage
+		output=$2
+		shift 2 ;;
+	-o*)	output=${1#-o}
+		shift ;;
+	-h|--help)
+		usage ;;
+	--)	shift
+		break ;;
+	-*)	echo "famc: unknown option $1" >&2
+		usage ;;
+	*)	break ;;
+	esac
+done
+[ $# -ge 1 ] || usage
+for f; do
+	[ -r "$f" ] || { echo "famc: cannot read $f" >&2; exit 2; }
+done
+[ -n "$output" ] || output=${1%.fam}
+[ "$output" != "$1" ] || { echo "famc: $1 would be its own output: give -o" >&2; exit 2; }
+
+# the repository's bootstrap/, from where this is
+case $0 in */*) root=${0%/*}/.. ;; *) root=.. ;; esac
+[ -s "$root/bin/fam" ] || sh "$root/scripts/build.sh" >&2 || exit 1
+
+# The input in one file: the stdlib, then the library and each FILE, each
+# with its line.
+input=$(mktemp) || exit 2
+made=$(mktemp) || exit 2
+trap 'rm -f "$input" "$made"' EXIT
+trap 'exit 130' INT TERM
+{
+	cat "$root/lib/stdlib.fam"
+	printf '\001%s\n' lib/core.fam
+	cat "$root/lib/core.fam"
+	for f; do
+		printf '\001%s\n' "$f"
+		cat "$f"
+	done
+} > "$input" || exit 2
+
+if "$root/tools/q32" "$root/bin/fam" "$input" > "$made" < /dev/null; then
+	cp "$made" "$output" || exit 2
+else
+	cat "$made" >&2
+	exit 1
+fi

@@ -1,0 +1,1 @@
+struct P; impl P { fn k() {} } fn main() { P::k::<u8, u8>(); }

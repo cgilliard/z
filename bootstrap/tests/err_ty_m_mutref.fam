@@ -1,0 +1,1 @@
+struct C { n: i32 } impl C { fn inc(&mut self) { self.n += 1; } } fn f(c: &C) { c.inc(); } fn main() {}

@@ -1,0 +1,2 @@
+struct P { x: i32, y: i32 }
+fn main() -> i32 { var ps = [P { x: 1, y: 2 }, P { x: 3, y: 4 }]; ps[1].y = 40; ps[0].x + ps[1].y }

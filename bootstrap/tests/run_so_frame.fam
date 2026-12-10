@@ -1,0 +1,2 @@
+fn big(n: u32) -> u32 { var a = [0u32; 100]; a[n % 100] = n; n == 0 ? 0 : a[n % 100] - n + big(n - 1) + 1 }
+fn main() -> i32 { big(1000000) as i32 }

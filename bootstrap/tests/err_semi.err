@@ -1,0 +1,7 @@
+error: expected one of `(`, `.`, `;`, `?`, `[`, `as`, or an operator, found `_x`
+ --> tests/err_semi.fam:2:16
+  |
+2 |     var _x = 0 _x = ok(_x);
+  |                ^^
+
+error: aborting due to previous error

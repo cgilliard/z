@@ -1,0 +1,7 @@
+error: evaluation of constant value failed
+ --> tests/err_c_div0.fam:1:16
+  |
+1 | let A: u32 = 1 / (2 - 2); fn main() { println!("{}", A); }
+  |                ^
+
+error: aborting due to previous error

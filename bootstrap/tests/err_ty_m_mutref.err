@@ -1,0 +1,7 @@
+error: cannot borrow data behind a `&` reference as mutable
+ --> tests/err_ty_m_mutref.fam:1:81
+  |
+1 | struct C { n: i32 } impl C { fn inc(&mut self) { self.n += 1; } } fn f(c: &C) { c.inc(); } fn main() {}
+  |                                                                                 ^
+
+error: aborting due to previous error

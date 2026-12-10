@@ -43,6 +43,9 @@ def every(check):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     bad = 0
     for inp in sorted(glob.glob(os.path.join(root, "src", "*.S"))):
+        # (One written as immediates, as src/stdlib.S is, is s2fam.py's.)
+        if any(re.match(r"^#:I\s", line) for line in open(inp)):
+            continue
         out = inp[:-2] + ".fam0"
         name = os.path.relpath(out, root)
         if not check:

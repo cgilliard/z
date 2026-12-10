@@ -1,0 +1,2 @@
+fn f<T>(a: T) { a.go(); }
+fn main() { f(3u8); }

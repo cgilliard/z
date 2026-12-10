@@ -1,0 +1,1 @@
+let A = B; let B = A; fn main() {}

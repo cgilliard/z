@@ -1,0 +1,17 @@
+struct P { a: u32, b: i8 }
+impl Debug for P {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        out.write_str("P { a: ");
+        self.a.fmt(out);
+        out.write_str(", b: ");
+        self.b.fmt(out);
+        out.write_str(" }");
+    }
+}
+impl Display for P {
+    fn fmt<W: Write>(&self, out: &mut W) { out.write_str("p"); }
+}
+fn main() {
+    let p = P { a: 7, b: -1 };
+    println!("{} {:?} [{:>4}] [{:<9?}] {:x}", p, p, p, "x", p.b);
+}

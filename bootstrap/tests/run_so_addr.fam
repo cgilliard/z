@@ -1,0 +1,1 @@
+fn main() -> i32 { let p = 0x80000000 as *const u32; let w = *p; (w & 0x7F) as i32 }

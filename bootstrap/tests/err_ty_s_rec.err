@@ -1,0 +1,7 @@
+error: recursive type `A` has infinite size
+ --> tests/err_ty_s_rec.fam:1:8
+  |
+1 | struct A { n: u8, b: B }
+  |        ^
+
+error: aborting due to previous error

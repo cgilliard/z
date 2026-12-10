@@ -1,0 +1,1 @@
+fn main() -> i32 { let x = "one"; let y = "three"; let z = x; (z.len() * 10 + y.len()) as i32 }

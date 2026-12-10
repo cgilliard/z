@@ -1,0 +1,1 @@
+fn t() -> bool { true } fn main() -> i32 { var n = 0; false && t(); n += (true || false) as i32; n += (!false && t()) as i32; n }

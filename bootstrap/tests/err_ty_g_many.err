@@ -1,0 +1,7 @@
+error: function takes 1 generic argument but 2 generic arguments were supplied
+ --> tests/err_ty_g_many.fam:2:13
+  |
+2 | fn main() { f::<u8, u8>(1); }
+  |             ^
+
+error: aborting due to previous error

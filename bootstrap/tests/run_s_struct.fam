@@ -1,0 +1,2 @@
+struct W { s: &str, n: u32 }
+fn main() -> i32 { let w = W { s: "abcdefg", n: 2 }; (w.s.len() + w.n) as i32 }

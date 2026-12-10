@@ -1,0 +1,7 @@
+error: immediate out of range for this instruction: `5000`
+ --> tests/err_asm_range.fam:1:32
+  |
+1 | fn main() { asm!("addi a0, a0, 5000"); }
+  |                                ^^^^
+
+error: aborting due to previous error

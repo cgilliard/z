@@ -1,0 +1,1 @@
+fn main() -> i32 { let a = b'A'; let n = b'\n'; let x = b'\x7f'; let q = b'\''; (a as i32) + (n as i32) + (x as i32) + (q as i32) - 200 }

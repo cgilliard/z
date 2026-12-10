@@ -1,0 +1,7 @@
+error: `Pair<Foo>` doesn't implement `Display`
+ --> tests/err_ty_gs_bound.fam:4:61
+  |
+4 | fn main() { let p = Pair { a: Foo, b: Foo }; println!("{}", p); }
+  |                                                             ^
+
+error: aborting due to previous error

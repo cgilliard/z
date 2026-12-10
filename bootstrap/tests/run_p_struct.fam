@@ -1,0 +1,4 @@
+struct P { x: i32, y: i32 }
+fn sum(p: &P) -> i32 { p.x + p.y }
+fn set(p: &mut P) { p.x = 30; p.y = 12; }
+fn main() -> i32 { var p = P { x: 1, y: 2 }; set(&mut p); sum(&p) }

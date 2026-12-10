@@ -1,0 +1,1 @@
+fn main() -> i32 { var a = [0u32; 10]; var i: u32 = 0; loop { i == 10 ? break; a[i] = i * i; i += 1; } var s: u32 = 0; i = 0; loop { i == 10 ? break; s += a[i]; i += 1; } (s - 200) as i32 }

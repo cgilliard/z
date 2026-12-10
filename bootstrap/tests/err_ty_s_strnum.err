@@ -1,0 +1,7 @@
+error: mismatched types: expected `&str`, found `{integer}`
+ --> tests/err_ty_s_strnum.fam:1:27
+  |
+1 | fn main() { let s: &str = 5; }
+  |                           ^
+
+error: aborting due to previous error

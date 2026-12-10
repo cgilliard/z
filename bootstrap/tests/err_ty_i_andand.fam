@@ -1,0 +1,2 @@
+fn f(c: bool) -> bool { let x: bool; c && { x = true; true }; x }
+fn main() {}

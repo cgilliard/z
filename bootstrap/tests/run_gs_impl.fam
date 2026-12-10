@@ -1,0 +1,3 @@
+struct Pair<T> { a: T, b: T }
+impl<T> Pair<T> { fn new(a: T, b: T) -> Pair<T> { Pair { a: a, b: b } } fn first(&self) -> T { self.a } fn swap(&mut self) { let t = self.a; self.a = self.b; self.b = t; } }
+fn main() -> i32 { var p = Pair::new(1, 2); p.swap(); let q = Pair::new(true, false); q.first() ? p.first() * 10 + p.b : 0 }

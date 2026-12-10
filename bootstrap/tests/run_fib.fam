@@ -1,0 +1,2 @@
+fn fib(n: u32) -> u32 { n < 2 ? n : fib(n - 1) + fib(n - 2) }
+fn main() -> i32 { fib(10) as i32 }

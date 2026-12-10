@@ -1,0 +1,7 @@
+error: evaluation of constant value failed
+ --> tests/err_c_divo.fam:1:18
+  |
+1 | let A: i8 = -128 / -1; fn main() { println!("{}", A); }
+  |                  ^
+
+error: aborting due to previous error

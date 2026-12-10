@@ -1,0 +1,3 @@
+fn size<T>() -> u32 { 0 }
+fn conv<T>(x: u32) -> T { x as T }
+fn main() -> i32 { let a = conv::<u8>(300); a as i32 }

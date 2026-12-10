@@ -1,0 +1,5 @@
+trait Make { fn make() -> Self; }
+struct Z { v: u32 }
+impl Make for Z { fn make() -> Self { Z { v: 9 } } }
+fn get<T: Make>() -> T { T::make() }
+fn main() -> i32 { let z: Z = get(); z.v as i32 }

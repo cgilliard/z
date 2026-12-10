@@ -1,0 +1,7 @@
+error: `break` outside of a loop
+ --> tests/err_ty_brk.fam:1:13
+  |
+1 | fn main() { break; }
+  |             ^^^^^
+
+error: aborting due to previous error

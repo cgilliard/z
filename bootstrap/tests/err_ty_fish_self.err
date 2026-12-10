@@ -1,0 +1,7 @@
+error: type arguments are not allowed on self type
+ --> tests/err_ty_fish_self.fam:1:80
+  |
+1 | struct P<T> { a: T } impl<T> P<T> { fn k() -> u32 { 1 } fn m() -> u32 { Self::<u8>::k() } } fn main() { P::<u8>::m(); }
+  |                                                                                ^^
+
+error: aborting due to previous error

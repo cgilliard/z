@@ -1,0 +1,1 @@
+fn main() { let a = [1, 2, 3]; var i: u32 = 3; let s = &a[i..2]; }

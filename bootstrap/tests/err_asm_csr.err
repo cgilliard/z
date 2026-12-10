@@ -1,0 +1,7 @@
+error: unknown CSR `mfoo`
+ --> tests/err_asm_csr.fam:1:28
+  |
+1 | fn main() { asm!("csrr a0, mfoo"); }
+  |                            ^^^^
+
+error: aborting due to previous error

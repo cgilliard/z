@@ -1,0 +1,1 @@
+fn main() -> i32 { let x: u8 = 250; let y = x + 10; y as i32 }

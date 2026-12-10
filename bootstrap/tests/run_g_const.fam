@@ -1,0 +1,19 @@
+trait Total { fn total(&self) -> u32; }
+impl<const N: u32> Total for [u8; N] {
+    fn total(&self) -> u32 {
+        var t: u32 = 0;
+        var i: u32 = 0;
+        loop { i == N ? break; t += self[i] as u32; i += 1; }
+        t * 1000 + N
+    }
+}
+fn first<T: Copy2, const N: u32>(a: [T; N]) -> u32 { a[0].v() + N * 100 }
+trait Copy2 { fn v(&self) -> u32; }
+impl Copy2 for u16 { fn v(&self) -> u32 { *self as u32 } }
+fn zeros<const N: u32>() -> [u8; N] { [0; N] }
+fn main() {
+    let a = [1u8, 2, 3];
+    let b = [5u8; 7];
+    let z = zeros::<4>();
+    println!("{} {} {} {}", a.total(), b.total(), first([9u16, 8]), z.len());
+}

@@ -1,0 +1,4 @@
+struct Unit;
+impl Unit { fn seven(&self) -> i32 { 7 } fn eight(self) -> i32 { 8 } }
+fn take(u: Unit) -> i32 { u.eight() }
+fn main() -> i32 { let u = Unit; Unit.seven() + take(u) + take(Unit) }

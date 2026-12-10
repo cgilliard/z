@@ -1,0 +1,7 @@
+error: struct takes 1 generic argument but 2 generic arguments were supplied
+ --> tests/err_ty_gs_fish.fam:3:21
+  |
+3 | fn main() { let p = Pair::<u8, u8>::new(200, 100); }
+  |                     ^^^^
+
+error: aborting due to previous error

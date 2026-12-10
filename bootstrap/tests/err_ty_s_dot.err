@@ -1,0 +1,7 @@
+error: no field `w` on type `P`
+ --> tests/err_ty_s_dot.fam:1:62
+  |
+1 | struct P { x: i32 } fn main() -> i32 { let p = P { x: 1 }; p.w }
+  |                                                              ^
+
+error: aborting due to previous error

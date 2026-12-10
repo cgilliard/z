@@ -1,0 +1,4 @@
+struct P { x: i32, y: i32 }
+fn sum(p: P) -> i32 { p.x + p.y }
+fn swap(p: P) -> P { P { x: p.y, y: p.x } }
+fn main() -> i32 { let p = swap(P { x: 1, y: 2 }); sum(p) * 10 + p.x }

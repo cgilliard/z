@@ -1,0 +1,4 @@
+struct Pair<T> { a: T, b: T }
+impl<T: Display> Display for Pair<T> { fn fmt<W: Write>(&self, out: &mut W) { format_args!(out, "{}", self.a); } }
+struct Foo;
+fn main() { let p = Pair { a: Foo, b: Foo }; println!("{}", p); }

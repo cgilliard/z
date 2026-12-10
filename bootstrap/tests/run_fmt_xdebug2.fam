@@ -1,0 +1,12 @@
+struct P { a: u32, b: [u8; 2] }
+impl Debug for P {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        format_args!(out, "P {{ a: {:?}, b: {:?} }}", self.a, self.b);
+    }
+}
+fn main() {
+    let p = P { a: 255, b: [16, 1] };
+    println!("{:x?} {:X?} [{:>6x?}] {:#x?} {:x?}", 255, 255u8, 10, 4096, -1i8);
+    println!("{:x?} {:X?} {:?} {:x?}", [255u8, 16], &[171u32, 12][..], [255u8, 16], ["a", "b"]);
+    println!("{:x?} {:?}", p, p);
+}

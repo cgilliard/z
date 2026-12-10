@@ -1,0 +1,7 @@
+error: literal out of range for `u64`
+ --> tests/err_ty_w_range1.fam:1:26
+  |
+1 | fn main() { let a: u64 = 18446744073709551616; }
+  |                          ^^^^^^^^^^^^^^^^^^^^
+
+error: aborting due to previous error

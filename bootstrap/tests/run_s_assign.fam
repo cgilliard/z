@@ -1,0 +1,2 @@
+struct Point { x: i32, y: i32 }
+fn main() -> i32 { var p = Point { y: 1, x: 2 }; p.x = 7; p.y += 5; p.x + p.y }

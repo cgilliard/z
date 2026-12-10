@@ -1,0 +1,7 @@
+error: mismatched types: expected `u8`, found `u32`
+ --> tests/err_ty_s_elem.fam:1:49
+  |
+1 | fn f(s: &[u8]) {} fn main() { let a = [1u32]; f(&a); }
+  |                                                 ^
+
+error: aborting due to previous error

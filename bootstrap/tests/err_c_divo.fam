@@ -1,0 +1,1 @@
+let A: i8 = -128 / -1; fn main() { println!("{}", A); }

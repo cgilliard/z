@@ -1,0 +1,11 @@
+struct Pair<T> { a: T, b: T }
+impl<T> Pair<T> {
+    fn new(a: T, b: T) -> Pair<T> { Pair { a: a, b: b } }
+    fn conv<U>(&self, u: U) -> U { u }
+    fn make<U>(u: U) -> U { u }
+}
+fn id<T>(t: T) -> T { t }
+fn main() {
+    let p = Pair::<u8>::new(1, 2);
+    println!("{} {} {} {}", p.conv::<u8>(200) + 100, Pair::<u16>::make::<u8>(250) + 10, id::<u8>(255) + 2, p.conv(7));
+}

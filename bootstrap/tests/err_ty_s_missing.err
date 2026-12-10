@@ -1,0 +1,7 @@
+error: missing field `y` in initializer of `P`
+ --> tests/err_ty_s_missing.fam:1:51
+  |
+1 | struct P { x: i32, y: i32 } fn main() { let p = P { x: 1 }; }
+  |                                                   ^
+
+error: aborting due to previous error

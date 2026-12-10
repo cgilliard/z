@@ -1,0 +1,2 @@
+fn get(s: &[u8], i: u32) -> u8 { s[i] }
+fn main() -> i32 { let a = [1u8, 2, 3]; get(&a, 7) as i32 }

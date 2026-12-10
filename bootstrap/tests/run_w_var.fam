@@ -1,0 +1,2 @@
+fn fib(n: u32) -> u64 { var a: u64 = 0; var b: u64 = 1; var i: u32 = 0; loop { i == n ? break; let t = a + b; a = b; b = t; i += 1; } a }
+fn main() { println!("{}", fib(90)); var x: u64 = 10; x += 5; x *= 1000000000000; x -= 1; x <<= 1; println!("{}", x); }

@@ -1,0 +1,7 @@
+error: cannot assign to data behind a `&` reference
+ --> tests/err_ty_p_assignref.fam:1:36
+  |
+1 | fn main() { var x = 1; let r = &x; *r = 2; }
+  |                                    ^
+
+error: aborting due to previous error

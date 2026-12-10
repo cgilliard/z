@@ -1,0 +1,3 @@
+struct B { lo: u8, hi: u8 }
+fn mk(a: u8, b: u8) -> B { B { lo: a, hi: b } }
+fn main() -> i32 { let b = mk(250, 3); (b.lo as i32) + (b.hi as i32) }

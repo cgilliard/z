@@ -1,0 +1,2 @@
+macro r(x) { r!(x) }
+fn main() { r!(1); }

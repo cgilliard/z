@@ -1,0 +1,7 @@
+error: invalid format string: unmatched `}` found
+ --> tests/err_ty_f_unmatched.fam:1:22
+  |
+1 | fn main() { println!("a } b"); }
+  |                      ^^^^^^^
+
+error: aborting due to previous error

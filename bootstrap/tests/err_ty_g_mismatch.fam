@@ -1,0 +1,2 @@
+fn same<T>(a: T, b: T) {}
+fn main() { same(1u8, true); }

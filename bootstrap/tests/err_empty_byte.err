@@ -1,0 +1,7 @@
+error: empty character literal
+ --> tests/err_empty_byte.fam:1:9
+  |
+1 | let c = b'';
+  |         ^^^
+
+error: aborting due to previous error

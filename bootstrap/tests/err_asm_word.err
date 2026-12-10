@@ -1,0 +1,7 @@
+error: expected a string, or in, out, inout, found `0x13`
+ --> tests/err_asm_word.fam:1:18
+  |
+1 | fn main() { asm!(0x13); }
+  |                  ^^^^
+
+error: aborting due to previous error

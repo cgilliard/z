@@ -1,0 +1,7 @@
+error: mismatched types: expected `u8`, found `bool`
+ --> tests/err_ty_gs_mismatch.fam:1:71
+  |
+1 | struct Pair<T> { a: T, b: T } fn main() { let p: Pair<u8> = Pair { a: true, b: false }; }
+  |                                                                       ^^^^
+
+error: aborting due to previous error

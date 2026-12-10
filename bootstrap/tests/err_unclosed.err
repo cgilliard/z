@@ -1,0 +1,7 @@
+error: this file contains an unclosed delimiter
+ --> tests/err_unclosed.fam:1:11
+  |
+1 | macro m() { x
+  |           ^
+
+error: aborting due to previous error

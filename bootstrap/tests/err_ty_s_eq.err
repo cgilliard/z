@@ -1,0 +1,7 @@
+error: binary operation `==` cannot be applied to type `P`
+ --> tests/err_ty_s_eq.fam:1:63
+  |
+1 | struct P { x: i32 } fn main() { let p = P { x: 1 }; let b = p == p; }
+  |                                                               ^^
+
+error: aborting due to previous error

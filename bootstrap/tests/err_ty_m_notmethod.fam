@@ -1,0 +1,1 @@
+struct C { n: i32 } impl C { fn new() -> C { C { n: 1 } } } fn main() { let c = C::new(); c.new(); }

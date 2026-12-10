@@ -1,0 +1,38 @@
+let PAGE: u32 = 4096;
+let MASK = PAGE - 1;
+
+struct Pair<T> {
+    a: T,
+    b: T,
+}
+
+struct Many {
+    r: &u8, m: &mut u32, s: &[u8], t: &str,
+    c: *const u8, p: *mut Pair<Vec<u32>>, a: [u8; 16], u: (),
+}
+
+trait Shape {
+    fn area(&self) -> u32;
+    fn grow(&mut self, by: u32) { self.size += by; }
+}
+
+impl<T: Display + Copy, U> Display for Pair<T> {
+    fn fmt<W: Write>(&self, out: &mut W) {
+        self.a.fmt(out);
+    }
+}
+
+impl Point {
+    fn new(x: u32, y: u32) -> Self { Point { x: x, y: y } }
+    fn take(self) {}
+}
+
+macro square(x) {
+    x * x
+}
+
+macro println(fmt, args...) {
+    format_args!(Serial, fmt, args...); { nested }
+}
+
+fn main() {}

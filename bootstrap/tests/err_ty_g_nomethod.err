@@ -1,0 +1,7 @@
+error: no method named `go` found for `u8`
+ --> tests/err_ty_g_nomethod.fam:1:19
+  |
+1 | fn f<T>(a: T) { a.go(); }
+  |                   ^^
+
+error: aborting due to previous error

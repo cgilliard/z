@@ -1,0 +1,7 @@
+error: cannot borrow `a` as mutable, as it is not declared as mutable
+ --> tests/err_ty_r_imm.fam:1:45
+  |
+1 | fn main() { let a = [1, 2, 3]; let s = &mut a[1..]; }
+  |                                             ^
+
+error: aborting due to previous error
