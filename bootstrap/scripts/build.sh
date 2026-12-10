@@ -40,15 +40,19 @@ run() {
         return $r_status
 }
 
-# load PROGRAM OUT IN... -- the same, but the INs are loaded into memory
-# with PROGRAM rather than read from the serial port: at 0x80100000, and
-# in the 12 bytes under it the mark 0x494D4146 ("FAMI"), their length,
-# and the length's complement, as src/fam.S looks for them.  The serial
-# port takes a byte at a time, some 18 microseconds each under QEMU;
-# loaded, the input costs nothing.  The serial port gives PROGRAM only
-# the 4 0x04, so that one that does not look for loaded input ends
-# rather than waits.  bin/build.in is where the input is put together;
-# it is left there.
+# load PROGRAM OUT IN... -- the same, but neither way through the serial
+# port, which takes a byte at a time (some 18 microseconds a byte read
+# under QEMU, and 2 written).  The INs are loaded into memory with
+# PROGRAM: at 0x80100000, and in the 12 bytes under it the mark
+# 0x484D4146 ("FAMH"), their length, and the length's complement, as
+# src/fam.S looks for them.  The mark says to write the output to the
+# host as well, all at once, by QEMU's semihosting: it comes out on
+# QEMU's standard output.  OUT is that, and then whatever PROGRAM wrote
+# to the serial port (an error, or all of the output of a program that
+# does not look for loaded input).  The serial port gives PROGRAM only
+# the 4 0x04, so that such a program ends rather than waits.
+# bin/build.in is where the input is put together, and bin/build.serial
+# what was written to the serial port; they are left there.
 load() {
         l_program=$1; l_out=$2; shift 2
         [ -s bin/end.bin ] || printf '\004\004\004\004' > bin/end.bin
@@ -57,13 +61,18 @@ load() {
         qemu-system-riscv32 \
                 -machine virt -m "$MEM" -cpu "$CPU" \
                 -display none -bios none \
-                -chardev file,id=ser0,path="$l_out",input-path=bin/end.bin \
+                -chardev file,id=ser0,path=bin/build.serial,input-path=bin/end.bin \
                 -serial chardev:ser0 \
+                -semihosting-config enable=on,target=native \
                 -device loader,file=bin/build.in,addr=0x80100000,force-raw=on \
-                -device loader,addr=0x800FFFF4,data=0x494D4146,data-len=4 \
+                -device loader,addr=0x800FFFF4,data=0x484D4146,data-len=4 \
                 -device loader,addr=0x800FFFF8,data=$l_len,data-len=4 \
                 -device loader,addr=0x800FFFFC,data=$((~l_len & 0xFFFFFFFF)),data-len=4 \
-                -device loader,file="$l_program",addr=0x80000000
+                -device loader,file="$l_program",addr=0x80000000 \
+                > "$l_out"
+        l_status=$?
+        cat bin/build.serial >> "$l_out"
+        return $l_status
 }
 
 # made COMMAND... -- run COMMAND, which makes $out.  A program that fails

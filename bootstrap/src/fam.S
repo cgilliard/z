@@ -5,11 +5,18 @@
 # prints "?\n" and exits 1.
 #
 # Or the source is loaded into memory with the core, at INPUT, and is
-# not read: the 12 bytes before INPUT hold the mark LOADED, the source's
-# length, and the length's complement (tools/q32 FILE... loads them so).
-# Under QEMU this is some 20 times faster than the serial port, which
-# takes a byte at a time.  Memory that holds other things only matches
-# all three by a chance of one in 2^64; the mark is cleared once taken.
+# not read: the 12 bytes before INPUT hold a mark, the source's length,
+# and the length's complement (tools/q32 FILE... and scripts/build.sh's
+# load put them so).  The mark is LOADED, or HOSTED if the output is to
+# be written to the host as well: in one go, by QEMU's semihosting (with
+# -semihosting-config enable=on,target=native), to QEMU's own standard
+# output.  Under QEMU the serial port takes a byte at a time, some 18
+# microseconds a byte read and 2 written; loaded and written to the host,
+# a megabyte costs some milliseconds.  Memory that holds other things
+# only matches all three by a chance of one in 2^64; the mark is cleared
+# once taken.  On an error, "?\n" is written to the serial port still.
+# (A core that is not told HOSTED never makes the semihosting call,
+# which, where there is no host to take it, traps.)
 #
 # Tokens are separated by bytes <= 0x20.  The core knows:
 #
@@ -96,6 +103,7 @@
 	.equ DSTACK_END, 0x85000000
 	.equ STACK_TOP,  0x88000000
 	.equ LOADED,     0x494D4146        # "FAMI": the input is loaded
+	.equ HOSTED,     0x484D4146        # "FAMH": and the output to the host
 
 	.equ TARGET,     0
 	.equ OUT,        4
@@ -113,6 +121,7 @@
 	.equ NAME,       52                # private: the open :I's name,
 	.equ NAMELEN,    56                #   its length,
 	.equ START,      60                #   and where its code starts
+	.equ HOST,       64                # private: the output to the host
 
 	.equ N_NAME,     0
 	.equ N_LEN,      4
@@ -142,6 +151,7 @@ _start:
 	sw      zero, ROOT(s0)
 	sw      zero, WANTNAME(s0)
 	sw      zero, ENDED(s0)
+	sw      zero, HOST(s0)
 
 	li      t0, INPUT
 	sw      t0, POS(s0)
@@ -149,15 +159,21 @@ _start:
 
 	lw      t1, -12(t0)                 # loaded already? the mark,
 	li      t2, LOADED
+	beq     t1, t2, 4f
+	li      t2, HOSTED
 	bne     t1, t2, 3f
-	lw      t1, -8(t0)                  # the length,
+4:	lw      t3, -8(t0)                  # the length,
 	lw      t2, -4(t0)                  # and the length's complement
 	not     t2, t2
-	bne     t1, t2, 3f
+	bne     t3, t2, 3f
 	li      t2, OUTPUT - INPUT
-	bgtu    t1, t2, die                 # input too big
+	bgtu    t3, t2, die                 # input too big
 	sw      zero, -12(t0)               # not to be taken again
-	add     t0, t0, t1
+	li      t2, HOSTED                  # the output to the host?
+	sub     t1, t1, t2
+	seqz    t1, t1
+	sw      t1, HOST(s0)
+	add     t0, t0, t3
 	j       2f
 
 3:	li      t1, UART                    # else read it, up to EOT
@@ -417,6 +433,8 @@ finish:
 	bne     t0, t1, die
 	li      t0, OUTPUT                  # write the output
 	lw      t1, OUT(s0)
+	lw      t2, HOST(s0)
+	bnez    t2, host
 	li      t2, UART
 1:	bgeu    t0, t1, 3f
 	lbu     a0, 0(t0)
@@ -427,6 +445,39 @@ finish:
 	addi    t0, t0, 1
 	j       1b
 3:	li      t1, 0x5555                  # exit 0
+	j       exit
+
+# The output to the host, by semihosting: QEMU's standard output opened
+# (SYS_OPEN of ":tt", to write), and all of it written to that at once
+# (SYS_WRITE).  Each call is a0 the call, a1 its arguments, then the
+# three instructions QEMU knows a call by; a0 is its answer.  The name
+# and the arguments are put on the stack, as words: no data in the core.
+host:
+	addi    sp, sp, -16
+	li      t3, 0x0074743A              # ":tt", and its NUL
+	sw      t3, 0(sp)
+	sw      sp, 4(sp)                   # SYS_OPEN: the name,
+	li      t3, 4                       #   "w",
+	sw      t3, 8(sp)
+	li      t3, 3                       #   the name's length
+	sw      t3, 12(sp)
+	li      a0, 0x01
+	addi    a1, sp, 4
+	slli    zero, zero, 0x1f
+	ebreak
+	srai    zero, zero, 7
+	bltz    a0, die                     # not opened
+	sw      a0, 4(sp)                   # SYS_WRITE: the handle,
+	sw      t0, 8(sp)                   #   the output,
+	sub     t3, t1, t0                  #   its length
+	sw      t3, 12(sp)
+	li      a0, 0x05
+	addi    a1, sp, 4
+	slli    zero, zero, 0x1f
+	ebreak
+	srai    zero, zero, 7
+	bnez    a0, die                     # not all of it written
+	li      t1, 0x5555                  # exit 0
 	j       exit
 
 die:

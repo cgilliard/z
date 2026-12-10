@@ -8,9 +8,11 @@
 # With FILEs, they are the input instead, one after another, loaded into
 # memory with the binary (and no EOT is wanted after them): at 0x80100000,
 # with the mark, the length and its complement in the 12 bytes under it,
-# as src/fam.S reads them.  The serial port takes a byte at a time, some
-# 18 microseconds each; loaded, the input costs nothing.  A binary that
-# does not look for loaded input reads the serial port as ever.
+# as src/fam.S reads them.  The mark (HOSTED) says to write the output by
+# QEMU's semihosting too, all at once, to q32's standard output.  The
+# serial port takes a byte at a time, some 18 microseconds a byte read
+# and 2 written; this way a megabyte costs some milliseconds.  A binary
+# that does not look for loaded input uses the serial port as ever.
 #
 #   tools/q32 bin/fam lib/stdlibc.fam src/fib.c > fibc.bin
 #
@@ -24,7 +26,7 @@ zawrs=false,zfa=false,zfh=false,zfhmin=false,zcb=false,\
 zcd=false,zcf=false,zcmp=false,zcmt=false,zifencei=false}"
 
 INPUT=0x80100000
-LOADED=0x494D4146
+HOSTED=0x484D4146
 
 [ $# -ge 1 ] || { echo "usage: q32 BINARY [FILE...]" >&2; exit 2; }
 for f; do
@@ -60,7 +62,8 @@ qemu-system-riscv32 \
 	-machine virt -m "$MEM" -cpu "$CPU" \
 	-display none -bios none \
 	-chardev stdio,id=ser0 -serial chardev:ser0 \
+	-semihosting-config enable=on,target=native \
 	-device loader,file="$(opt "$input")",addr=$INPUT,force-raw=on \
-	-device loader,addr=$((INPUT - 12)),data=$LOADED,data-len=4 \
+	-device loader,addr=$((INPUT - 12)),data=$HOSTED,data-len=4 \
 	-device loader,addr=$((INPUT - 8)),data="$head",data-len=8 \
 	-device loader,file="$(opt "$binary")",addr=0x80000000
