@@ -682,7 +682,22 @@ impl Peers {
 			Message::HelloAck { id, echo, cookie } => {
 				if id != self.id && self.kind_ok(SOUGHT, &from, &echo, now) {
 					let asked = Some(Asked::Asking);
+					// (One that is a peer already is shown to be there by
+					// this, and not to have this node for a peer, as only
+					// its answer to a PING shows: the pings that it has
+					// left unanswered are unanswered still.)
+					let quiet = |state: &State| {
+						let live = state.live.get(&from)?;
+						Some((live.peer.last_seen, live.pings))
+					};
+					let was = quiet(&self.state.lock().unwrap());
 					self.confirm(&mut outcome, from, Some(id), Some(cookie), now, asked);
+					if let Some((seen, pings)) = was.filter(|(_, pings)| *pings > 0) {
+						let mut state = self.state.lock().unwrap();
+						if let Some(live) = state.live.get_mut(&from) {
+							(live.peer.last_seen, live.pings) = (seen, pings);
+						}
+					}
 					if outcome.confirmed.is_some() {
 						let get = Message::GetPeers {
 							id: self.id,
@@ -789,18 +804,24 @@ impl Peers {
 			}
 			// With no such cookie, it is not known whom it is from.
 			Message::Peers { .. } => {}
-			// Answered whatever address it is from, as HELLO is. With the
-			// cookie that the peer at `from` was given, it shows that the
-			// peer is there, as its answer to a PING would.
+			// Answered if it is from a peer, and from no other: so that
+			// a node that has this one for a peer, and is none of this
+			// one's, as when this one has started again or had no room
+			// for it, is told so by having no answer, and makes itself
+			// known again ([`Peers::tick`]). With the cookie that the
+			// peer at `from` was given, it shows that the peer is there,
+			// as its answer to a PING would.
 			Message::Ping { cookie, echo } => {
 				if self.cookie_ok(&from, &echo, now) {
 					self.confirm(&mut outcome, from, None, Some(cookie), now, None);
 				}
-				let pong = Message::Pong {
-					echo: cookie,
-					cookie: self.cookie(&from, now / COOKIE_WINDOW),
-				};
-				outcome.send.push((from, pong));
+				if self.state.lock().unwrap().live.contains_key(&from) {
+					let pong = Message::Pong {
+						echo: cookie,
+						cookie: self.cookie(&from, now / COOKIE_WINDOW),
+					};
+					outcome.send.push((from, pong));
+				}
 			}
 			// The peer at `from` is still there.
 			Message::Pong { echo, cookie } => {
@@ -1184,6 +1205,13 @@ impl Peers {
 					continue;
 				}
 				tick.send.push((*addr, self.ping(addr, live.theirs, now)));
+				// One that left a PING unanswered may be there, and have
+				// this node for a peer no longer: it is begun with again,
+				// which makes this node its peer if it has room.
+				if live.pings > 0 {
+					tick.send.push((*addr, self.hello(addr, now)));
+					live.asked = now;
+				}
 				live.pings += 1;
 			}
 			// To ask a peer for its peers is to begin again with it: it
@@ -2057,21 +2085,25 @@ mod test {
 		assert_eq!(tick(&nodes, 1, now + second).0, NONE);
 		assert_eq!(tick(&nodes, 1, now + PING_AFTER).0, ["PING to 2"]);
 
-		// The messages themselves: a PING is answered by anyone, with
-		// what it came with and a cookie; and a PONG is taken only with
-		// the cookie that was sent, from the address it was sent to, of
-		// a peer.
+		// The messages themselves: a PING is answered by a node that
+		// has whoever sent it for a peer, with what it came with and a
+		// cookie, and by no other, which says so by its silence; and a
+		// PONG is taken only with the cookie that was sent, from the
+		// address it was sent to, of a peer.
 		let now = now + 3 * PING_AFTER;
 		let ping = a.tick(now).send.remove(0).1;
 		let Message::Ping { cookie, .. } = ping.clone() else {
 			panic!("not a PING");
 		};
 		let stranger = node(9);
-		let outcome = stranger.handle(addr(1), ping, now);
+		assert_eq!(
+			stranger.handle(addr(1), ping.clone(), now),
+			Outcome::default()
+		);
+		let outcome = b.handle(addr(1), ping, now);
 		assert_eq!(outcome.send.len(), 1);
 		assert_eq!(outcome.send[0].0, addr(1));
 		assert!(matches!(outcome.send[0].1, Message::Pong { echo, .. } if echo == cookie));
-		assert_eq!(outcome.confirmed, None);
 		let pong = Message::Pong {
 			echo: cookie,
 			cookie: [0; 16],
@@ -2089,8 +2121,13 @@ mod test {
 		assert_eq!(confirmed.peer.id, [2; 32]);
 		// A PONG makes no peer of one that is not.
 		let c = node(3);
-		let ping = c.ping(&addr(2), None, now);
-		let pong = b.handle(addr(3), ping, now).send.remove(0).1;
+		let Message::Ping { cookie, .. } = c.ping(&addr(2), None, now) else {
+			panic!("not a PING");
+		};
+		let pong = Message::Pong {
+			echo: cookie,
+			cookie: [0; 16],
+		};
 		assert_eq!(c.handle(addr(2), pong, now), Outcome::default());
 		assert!(c.is_empty());
 	}
@@ -2098,8 +2135,8 @@ mod test {
 	#[test]
 	fn peers_ping_proves() {
 		// A PING with the cookie that the peer was last given shows the
-		// peer to be there. One without it is answered, and shows
-		// nothing.
+		// peer to be there. One of a peer without it is answered, and
+		// shows nothing.
 		let (a, b) = (node(1), node(2));
 		let nodes = [(1, &a), (2, &b)];
 		carry(&nodes, 1, addr(2), a.hello(&addr(2), NOW));
@@ -2121,11 +2158,10 @@ mod test {
 		assert!(b.handle(addr(1), pong, now).confirmed.is_some());
 		assert_eq!(seen(&b), now);
 
-		// From another address it is answered, and shows nothing; and
-		// so it is when it is too old, or has no cookie, or the wrong
-		// one.
-		let outcome = a.handle(addr(9), ping.clone(), now);
-		assert_eq!((outcome.send.len(), outcome.confirmed), (1, None));
+		// From an address that is no peer's it is not answered; and
+		// from the peer's it is answered, and shows nothing, when it is
+		// too old, or has no cookie, or the wrong one.
+		assert_eq!(a.handle(addr(9), ping.clone(), now), Outcome::default());
 		let late = now + 2 * COOKIE_WINDOW;
 		let outcome = a.handle(addr(2), ping.clone(), late);
 		assert_eq!((outcome.send.len(), outcome.confirmed), (1, None));
@@ -2172,9 +2208,61 @@ mod test {
 	}
 
 	#[test]
+	fn peers_again() {
+		// A peer that has started again has this node for a peer no
+		// longer, and answers no PING of it: the node makes itself known
+		// to it again beside the next, is its peer, and has its answer
+		// to the one after.
+		let (a, b) = (node(1), node(2));
+		carry(&[(1, &a), (2, &b)], 1, addr(2), a.hello(&addr(2), NOW));
+		assert_eq!((a.len(), b.len()), (1, 1));
+		let b = node(2);
+		let nodes = [(1, &a), (2, &b)];
+		let seen = |node: &Peers| node.peers()[0].1.last_seen;
+		assert_eq!(tick(&nodes, 1, NOW + PING_AFTER).0, ["PING to 2"]);
+		assert_eq!((seen(&a), b.len()), (NOW, 0));
+		let now = NOW + PING_AFTER + PING_AGAIN;
+		assert_eq!(tick(&nodes, 1, now).0, ["HELLO to 2", "PING to 2"]);
+		// (Its answer to the HELLO does not show that it has this node
+		// for a peer: its answer to a PING does.)
+		assert_eq!((seen(&a), b.len()), (NOW, 1));
+		let now = now + PING_AGAIN;
+		assert_eq!(tick(&nodes, 1, now).0, ["HELLO to 2", "PING to 2"]);
+		assert_eq!((seen(&a), a.len()), (now, 1));
+		for second in 1..PING_AFTER / 1000 {
+			assert_eq!(
+				tick(&nodes, 1, now + second * 1000),
+				(Vec::new(), Vec::new())
+			);
+		}
+
+		// One that has no room for the node answers its HELLO each
+		// time, and no PING: and is a peer no more, as one that is gone.
+		// (It is then tried as any address that was of a peer is, and
+		// taken for one again while it answers that.)
+		let (a, b) = (node(1), node(2));
+		carry(&[(1, &a), (2, &b)], 1, addr(2), a.hello(&addr(2), NOW));
+		let b = node(2).with_limits(Limits {
+			live: 0,
+			..Limits::default()
+		});
+		let nodes = [(1, &a), (2, &b)];
+		let mut dropped_at = None;
+		for second in 1..=90u64 {
+			let (_, dropped) = tick(&nodes, 1, NOW + second * 1000);
+			if !dropped.is_empty() {
+				assert_eq!(dropped_at.replace(second), None);
+			}
+		}
+		assert_eq!((dropped_at, a.len(), b.len()), (Some(90), 0, 0));
+	}
+
+	#[test]
 	fn peers_dropped() {
 		// A peer that answers no PING is sent three, and then is a peer
-		// no more. It is tried again as an address that was of a peer.
+		// no more: with a HELLO beside each after the first, as it may
+		// be there and have this node for a peer no longer. It is tried
+		// again as an address that was of a peer.
 		let (a, b) = (node(1), node(2));
 		carry(&[(1, &a), (2, &b)], 1, addr(2), a.hello(&addr(2), NOW));
 		// b is gone: nothing that a sends is answered.
@@ -2198,7 +2286,9 @@ mod test {
 			sent,
 			[
 				(30, "PING to 2"),
+				(50, "HELLO to 2"),
 				(50, "PING to 2"),
+				(70, "HELLO to 2"),
 				(70, "PING to 2"),
 				(92, "HELLO to 2"),
 				(96, "HELLO to 2"),
@@ -2376,9 +2466,12 @@ mod test {
 			{
 				tried.push(second);
 			}
+			// (With the cookie that each was given: which shows that
+			// it has this node for a peer, as its answer to a HELLO
+			// does not.)
 			if second % 20 == 0 {
-				answer(2, now);
-				answer(3, now);
+				comes(&a, addr(2), now);
+				comes(&a, addr(3), now);
 			}
 			if second == 200 {
 				assert_eq!((a.len(), a.known_len()), (2, 2));
@@ -2386,7 +2479,8 @@ mod test {
 		}
 		assert_eq!(dropped.len(), 1);
 		assert_eq!(dropped[0].0, addr(4));
-		assert_eq!(tried.len(), 8);
+		// (Twice beside a PING, before it was a peer no more.)
+		assert_eq!(tried.len(), 2 + 8);
 		assert!(*tried.last().unwrap() < 1000);
 		let outcome = answer(4, NOW + 2_001_000);
 		assert!(outcome.confirmed.unwrap().new);

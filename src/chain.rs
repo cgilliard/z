@@ -1900,6 +1900,63 @@ impl Chain {
 		Vec::new()
 	}
 
+	/// The same, of every chain that is known of and is of more work
+	/// than the one that is kept to, and not of the one of the most
+	/// work alone: the chain of the most work first, `most` headers of
+	/// each at the most. So that a chain whose blocks do not come, or
+	/// do not hold, keeps a node from none that is of less work and
+	/// can be had: any who has done the work of some headers can send
+	/// them and nothing after.
+	///
+	/// What two chains share is of the first of them. And a chain that
+	/// leaves another at a block that is not had is not among them
+	/// until that block is: nothing of it can be applied before.
+	pub fn ways(&self, most: usize, spurned: &HashSet<Digest>) -> Vec<Vec<Digest>> {
+		let least = self.known[&self.best()].sum;
+		let mut ahead: Vec<(&Digest, &Known)> = self
+			.known
+			.iter()
+			.filter(|(_, known)| known.sum > least)
+			.collect();
+		ahead.sort_by(|a, b| b.1.sum.cmp(&a.1.sum).then(a.0.cmp(b.0)));
+		// Of each header that has been gone by: whether all from the
+		// chain to it is had, or nothing if it leads back to none.
+		let mut gone: HashMap<Digest, Option<bool>> = HashMap::new();
+		let mut ways = Vec::new();
+		for (id, _) in ahead {
+			// Back from it to the chain, or to where a chain of more
+			// work was gone by.
+			let (mut back, mut at) = (Vec::new(), *id);
+			let joins = loop {
+				if self.kept(&at) {
+					break Some(true);
+				}
+				if spurned.contains(&at) {
+					break None;
+				}
+				if let Some(joins) = gone.get(&at) {
+					break *joins;
+				}
+				back.push(at);
+				at = self.known[&at].header.before;
+			};
+			let mut had = joins;
+			let mut way = Vec::new();
+			for at in back.into_iter().rev() {
+				if !self.known[&at].had() {
+					way.push(at);
+					had = had.map(|_| false);
+				}
+				gone.insert(at, had);
+			}
+			if joins == Some(true) && !way.is_empty() {
+				way.truncate(most);
+				ways.push(way);
+			}
+		}
+		ways
+	}
+
 	/// The headers whose transactions were taken and then forgotten,
 	/// for not holding, since this was last asked: for whoever keeps
 	/// what is taken, to keep those no longer. They are not always of
@@ -3271,6 +3328,58 @@ pub(crate) mod test {
 		assert!(ours.wanted(8, &second).is_empty());
 		let first = HashSet::from([ids[0]]);
 		assert!(ours.wanted(8, &first).is_empty());
+	}
+
+	#[test]
+	fn chain_ways() {
+		// The blocks that are wanted of every chain of more work than
+		// the one that is kept to: the chain of the most work first.
+		let given = 1500 * COIN;
+		let (mut ours, mut long, mut short) = (
+			Chain::new(network()),
+			Chain::new(network()),
+			Chain::new(network()),
+		);
+		let none = HashSet::new();
+		assert!(ours.ways(4, &none).is_empty());
+		let made = |chain: &mut Chain, memos: std::ops::RangeInclusive<u8>| -> Vec<Block> {
+			memos
+				.map(|memo| {
+					let block = mined(chain, vec![reward(given, memo)]);
+					taken(chain, &block).unwrap();
+					block
+				})
+				.collect()
+		};
+		let (long, short) = (made(&mut long, 1..=5), made(&mut short, 101..=102));
+		let id = |block: &Block| block.header.id();
+		let (longs, shorts): (Vec<Digest>, Vec<Digest>) = (
+			long.iter().map(id).collect(),
+			short.iter().map(id).collect(),
+		);
+		for block in long.iter().chain(&short) {
+			ours.take_header(&block.header, due(6)).unwrap();
+		}
+		assert_eq!(ours.ways(8, &none), [longs.clone(), shorts.clone()]);
+		assert_eq!(ours.ways(3, &none), [longs[..3].to_vec(), shorts.clone()]);
+		assert_eq!(ours.wanted(8, &none), longs);
+		// With a header of the one spurned, the other is all that is
+		// wanted: and what is had of it is wanted no longer.
+		let spurned = HashSet::from([longs[0]]);
+		assert_eq!(ours.ways(8, &spurned), std::slice::from_ref(&shorts));
+		assert_eq!(ours.take_body(&shorts[0], short[0].body.clone()), Ok(true));
+		assert_eq!(ours.ways(8, &none), [longs.clone(), shorts[1..].to_vec()]);
+		// A chain that leaves another at a block that is not had is
+		// not wanted until that block is.
+		let mut forked = Chain::new(network());
+		for block in &long[..2] {
+			taken(&mut forked, block).unwrap();
+		}
+		let fork = made(&mut forked, 201..=204);
+		for block in &fork {
+			ours.take_header(&block.header, due(6)).unwrap();
+		}
+		assert_eq!(ours.ways(8, &none).len(), 2);
 	}
 
 	#[test]

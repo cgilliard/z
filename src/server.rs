@@ -6670,7 +6670,9 @@ mod test {
 		assert!(matches!(&queue.now()[..], [Update::Peer(addr, _)] if *addr == peer_addr));
 
 		// Nothing more is sent until it has been quiet for a while. Then
-		// it is sent PING three times, and answers none of them. How long
+		// it is sent PING three times, and answers none of them: with a
+		// HELLO after each but the first, as it may be there and have
+		// this node for a peer no longer. How long
 		// it has been quiet is counted from when its answer was taken,
 		// which is a little after the tick that tried it.
 		let start = listener.peers.peers()[0].1.last_seen;
@@ -6683,6 +6685,9 @@ mod test {
 		for second in [30, 50, 70] {
 			listener.tick(start + second * 1000);
 			assert_eq!(received(&peer).name(), "PING");
+			if second > 30 {
+				assert_eq!(received(&peer).name(), "HELLO");
+			}
 		}
 		assert_eq!(listener.peers.len(), 1);
 		listener.tick(start + 90_000);
@@ -7518,6 +7523,91 @@ mod test {
 		let addr = opened.listener.local_addr().unwrap();
 		let (stopped, peers) = server.run(opened).unwrap();
 		(server, Running { stopped, peers }, addr)
+	}
+
+	#[test]
+	fn server_paid_by_subname() {
+		// A wallet is paid by a name under a name, through a relay that
+		// all have for a seed: the wallet that the name is registered
+		// to gives the name under it, the wallet that is given it is
+		// reached by it at the relay, which holds its announcement with
+		// the certificate after it, and what is paid to the name comes
+		// to that wallet.
+		let dir = fresh("server_paid_by_subname");
+		let network = network(time::now() / 1000);
+		let (relay, _relaying, at) = wallet_node(&dir.join("relay"), &[], network, (false, true));
+		let (alice, _mining, _) = wallet_node(&dir.join("alice"), &[at], network, (true, false));
+		let (bob, _following, _) = wallet_node(&dir.join("bob"), &[at], network, (false, false));
+		let said = |server: &Server, line: &str| match server.console().unwrap().run(line) {
+			console::Reply::Said(said) => said,
+			other => panic!("{:?}", other),
+		};
+		let log =
+			|name: &str| fs::read_to_string(dir.join(name).join("main.log")).unwrap_or_default();
+		let logs = || {
+			let names = ["alice", "bob", "relay"];
+			let told = |name: &&str| format!("--- {}\n{}", name, log(name));
+			names.iter().map(told).collect::<Vec<_>>().join("\n")
+		};
+		let bob_id = {
+			let shared = bob.chain().unwrap();
+			let guard = chained(&shared);
+			guard.online.as_ref().unwrap().id()
+		};
+		let relayed = relay.chain().unwrap();
+		let held = |id: &Digest| {
+			let guard = chained(&relayed);
+			guard.relay.as_ref().unwrap().session(id).is_some()
+		};
+		assert!(wait_long(|| held(&bob_id)));
+		// Alice registers a name: committed to in one block, and
+		// revealed in a later one.
+		let alices = alice.console().unwrap().wallet.unwrap();
+		assert!(wait_long(|| purse(&alices).balance().spendable >= 10 * COIN));
+		let told = said(&alice, "name-commit church");
+		assert!(
+			told.starts_with("Committed to the name 'church'"),
+			"{}",
+			told
+		);
+		let revealed = std::cell::Cell::new(false);
+		let reveal = || {
+			let done =
+				revealed.get() || said(&alice, "name-reveal church").starts_with("Revealed ");
+			revealed.set(done);
+			done
+		};
+		assert!(wait_long(reveal), "{}", logs());
+		let registered = "] Name 'church' registered: ";
+		let known = || {
+			["alice", "bob", "relay"]
+				.iter()
+				.all(|name| log(name).contains(registered))
+		};
+		assert!(wait_long(known), "{}", logs());
+		// And gives Bob a name under it: which he is told of, and is
+		// reached by at the relay.
+		let address = crate::address::encode(&bob_id);
+		let told = said(&alice, &format!("subname set bob@church {}", address));
+		assert!(told.starts_with("Name bob@church given to "), "{}", told);
+		let given = "] Name bob@church is this wallet's, given by wallet ";
+		assert!(wait_long(|| log("bob").contains(given)), "{}", logs());
+		let point = {
+			let name = |text: &str| Name::new(text).unwrap();
+			crate::subname::point(&name("bob"), &name("church"))
+		};
+		assert!(wait_long(|| held(&point)), "{}", logs());
+		// What is paid to the name comes to Bob.
+		mining(&alice, false);
+		let told = said(&alice, "pay 3 bob@church");
+		assert!(told.contains(" begun: 3 to bob@church "), "{}", told);
+		let received = ": 3 to this wallet, unverified until a block has it";
+		assert!(wait_long(|| log("bob").contains(received)), "{}", logs());
+		mining(&alice, true);
+		let bobs = bob.console().unwrap().wallet.unwrap();
+		let paid = || purse(&bobs).balance().spendable == 3 * COIN;
+		assert!(wait_long(paid), "{:?}\n{}", purse(&bobs).balance(), logs());
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]

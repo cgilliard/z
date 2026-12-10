@@ -59,6 +59,12 @@ use std::sync::Arc;
 /// How often, in milliseconds, a wallet says to each node it is
 /// reached at that it is there.
 pub const SAY_EVERY: u64 = 30_000;
+/// How soon it says so again to a node that holds an older announcement
+/// than its last, or none, which is to ask for the last: and twice as
+/// long each time after, up to [`SAY_EVERY`], while the node holds it
+/// still. A node that will not hold it, having no room, or holding the
+/// announcement to be none, is not asked every second for ever.
+pub const SAY_AGAIN: u64 = 1_000;
 /// How often a new key to seal to is made, and announced.
 pub const RENEW: u64 = 30 * 60_000;
 /// How long an announcement holds, in milliseconds: and a key to seal
@@ -212,6 +218,10 @@ pub struct Point {
 	pub said: u64,
 	/// Whether it ever said what it holds.
 	pub answered: bool,
+	/// How long it is before the node is told again, while what it
+	/// holds is older than the wallet's last ([`SAY_AGAIN`]): nothing,
+	/// when it has not been told so yet.
+	pub again: u64,
 }
 
 /// A wallet online.
@@ -377,6 +387,10 @@ impl Online {
 		self.announce = Arc::new(announce);
 		(self.seq, self.expires) = (seq, expires);
 		self.bound.clear();
+		// (Each node is told of it, and soon again until it holds it.)
+		for point in self.points.values_mut() {
+			point.again = 0;
+		}
 		// The names it is reached by, announced with the new key.
 		let names: Vec<(Digest, Arc<Vec<u8>>)> = (self.names.iter())
 			.map(|(point, alias)| (*point, Arc::clone(&alias.cert)))
@@ -468,10 +482,16 @@ impl Online {
 				continue;
 			};
 			let point = self.points.entry((*node, *id)).or_default();
-			let due = now.saturating_sub(point.said) >= SAY_EVERY;
 			let behind = point.answered && point.held < self.seq;
-			if due || (behind && now.saturating_sub(point.said) >= 1000) {
+			let wait = match behind {
+				true => point.again.clamp(SAY_AGAIN, SAY_EVERY),
+				false => SAY_EVERY,
+			};
+			if now.saturating_sub(point.said) >= wait {
 				point.said = now;
+				if behind {
+					point.again = wait.saturating_mul(2).min(SAY_EVERY);
+				}
 				out.push(Out::Session(*node, *id, self.seq, hash, len));
 			}
 		}
@@ -544,6 +564,10 @@ impl Online {
 		let point = self.points.get_mut(&(from, *id))?;
 		point.held = seq;
 		point.answered = true;
+		// (One that holds the last is told as soon as ever of the next.)
+		if seq >= self.seq {
+			point.again = 0;
+		}
 		// Of a higher number than this wallet made: another node has
 		// it, which is told of once.
 		if *id == self.id && seq > self.seq && !self.twin {
@@ -966,6 +990,41 @@ mod test {
 			receipt: Some(receipt),
 			..slate
 		}
+	}
+
+	#[test]
+	fn online_says_again() {
+		// A node that holds none of the wallet's announcements, or an
+		// older one, is told again a second after it said so, and then
+		// after twice as long each time, as seldom at last as any node
+		// is told: and as soon as ever again when it has held the last.
+		let now = 1_000_000;
+		let mut alice = online(1, now);
+		let id = alice.id();
+		let nodes = [(addr(1), id)];
+		assert_eq!(alice.tick(&nodes, now, &mut chance()).0.len(), 1);
+		let mut said = Vec::new();
+		for second in 1..=100u64 {
+			let at = now + second * 1000;
+			assert_eq!(alice.state(addr(1), &id, 0), None);
+			if !alice.tick(&nodes, at, &mut chance()).0.is_empty() {
+				said.push(second);
+			}
+		}
+		assert_eq!(said, [1, 3, 7, 15, 31, 61, 91]);
+		// It holds the last: and is told as often as any is.
+		let seq = alice.seq();
+		assert_eq!(alice.state(addr(1), &id, seq), None);
+		assert_eq!(alice.point(&addr(1), &id).unwrap().again, 0);
+		let later = now + 91_000 + SAY_EVERY;
+		assert!(alice.tick(&nodes, later - 1, &mut chance()).0.is_empty());
+		assert_eq!(alice.tick(&nodes, later, &mut chance()).0.len(), 1);
+		// And of a later one, a second after it says that it holds
+		// the one before.
+		alice.renew(later, &mut chance()).unwrap();
+		assert_eq!(alice.state(addr(1), &id, seq), None);
+		assert!(alice.tick(&nodes, later + 999, &mut chance()).0.is_empty());
+		assert_eq!(alice.tick(&nodes, later + 1000, &mut chance()).0.len(), 1);
 	}
 
 	#[test]
