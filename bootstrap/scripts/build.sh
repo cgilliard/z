@@ -1,5 +1,7 @@
 #!/bin/sh
 
+# needs: sh (with test -nt), cat, wc, printf, qemu-system-riscv32 (8.2.2 tested)
+
 set -e
 
 # to the repository's root, from wherever this is run

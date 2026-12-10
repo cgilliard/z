@@ -24,10 +24,10 @@
 # (riscv64-unknown-elf-as, riscv64-unknown-elf-ld,
 # riscv64-unknown-elf-objdump).
 #
-# The .S is linked as buildfam.sh links it, at 0x80000000, before it is
-# read back: what the assembler leaves to the linker (the low half of an
-# `lla`) is filled in, and what fam0 makes of the .fam0 is the very
-# binary buildfam.sh makes, byte for byte.
+# The .S is linked at 0x80000000, where it runs, before it is read back:
+# what the assembler leaves to the linker (the low half of an `lla`) is
+# filled in, and what fam0 makes of the .fam0 is the very binary that
+# the assembler and linker make of the .S, byte for byte.
 
 import os, re, subprocess, sys
 

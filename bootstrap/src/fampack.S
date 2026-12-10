@@ -40,7 +40,12 @@
 #
 # Memory: the input is put at 0x80100000, and the packed binary is made
 # just after it (at the next address that is a multiple of 4) before any of
-# it is written.
+# it is written.  No more than MOST is packed, however it comes, so that
+# both are in the 128 MiB the machine has.
+#
+# A trap (an instruction or an address the machine has not) writes "?\n"
+# to the serial port and exits with 1: with no trap vector set, it would
+# trap to 0, and again there, and never stop.
 #
 # There are no calls and no jalr: one loop reads, one writes.
 #
@@ -63,13 +68,15 @@
 .equ    HEAD_SIZE, 16 + UNPACKER_SIZE   # what is before the packed data
 .equ    LOADED, 0x494D4146              # "FAMI": the input is loaded
 .equ    HOSTED, 0x484D4146              # "FAMH": and the output to the host
-.equ    MOST_LOADED, 0x03000000         # the most that is packed, loaded
+.equ    MOST, 0x03000000                # the most that is packed
 .equ    BLOCK, 0x800FFF00               # where semihosting's arguments go
 
     .global _start
 _start:
     li      s5, 0x10000000              # UART base
     li      s0, 0x80100000              # where the input goes
+    lla     t0, fault                   # a trap: "?", exit 1
+    csrw    mtvec, t0
     li      s1, 0                       # N is not known yet
     li      s11, 0                      # written to the serial port
     # loaded already?  the mark, the length, and its complement
@@ -83,7 +90,7 @@ _start:
     not     t5, t5
     bne     t4, t5, serial
     beqz    t4, refuse                  # nothing to pack
-    li      t5, MOST_LOADED
+    li      t5, MOST
     bgtu    t4, t5, refuse              # too much
     sw      zero, -12(s0)               # not to be taken again
     li      t3, HOSTED                  # written to the host?
@@ -133,8 +140,26 @@ read_done:
     addi    s1, s1, 16                  # N = 16 + HI + LO
     li      t3, 24
     bltu    s1, t3, refuse
+    li      t3, MOST
+    bgtu    s1, t3, refuse              # more than is packed
     add     t1, s0, s1                  # read up to the input's end
     j       read
+
+# fault -- a trap: "?\n" to the serial port, and exit with 1.  Straight
+# to the port, and from no memory: the trap may be of an address that
+# is not there.
+fault:
+    li      a0, '?'
+1:  lbu     t1, 5(s5)                   # Line Status Register
+    andi    t1, t1, 0x20                # room to write a byte?
+    beqz    t1, 1b
+    sb      a0, 0(s5)
+    li      t0, '\n'
+    beq     a0, t0, 2f
+    mv      a0, t0
+    j       1b
+2:  li      s4, 0x00013333              # fail, with exit status 1
+    j       exit
 
 # refuse -- the input is not a fam binary: say so, and exit with 1.  The
 # message is put where the input was, for write to write.
@@ -426,3 +451,9 @@ u_done:
     addi    t1, t1, 326                 # 12c  "FAM!"
     sw      t1, 8(t0)                   # 130
     j       . + 0xECC                   # 134  to 0x80001000
+
+# The unpacker is copied as UNPACKER_SIZE bytes, and the packed data
+# comes after them: it may be no longer, or the assembler stops here
+# ("attempt to move .org backwards").  One that is shorter is made that
+# long with zeros, which it never runs.
+    .org    unpacker + UNPACKER_SIZE

@@ -52,6 +52,12 @@
 # reads.  The exit is the QEMU virt test finisher; on a board, the store
 # to FINISHER does whatever that address does, and the core then spins.
 #
+# A trap -- an instruction the machine does not have, a load or store it
+# cannot make, an `ebreak` with no host to take it -- goes to `die`:
+# "?\n", exit 1.  So does one in an immediate.  (With no trap vector set,
+# the machine would trap to 0, and again there, and never stop.)  Setting
+# it takes Zicsr, which the machine fam is run on has.
+#
 # Every region has a limit.  The input is checked as it is read; the
 # output, code area, dictionary and value stack are checked each time
 # control comes back to the main loop -- after `,`, `:I`, and every
@@ -65,6 +71,16 @@
 # They may change any register (the core keeps nothing in registers) and
 # must not return: they end by reaching the end of their body.  The
 # core's state is the data below, which they may read and write.
+#
+# What an immediate is to keep to, that the core does not check:
+#   - sp is as it found it when it ends.  The core sets sp once, and
+#     never again; nothing bounds it.
+#   - The input is not written over.  The names in the dictionary are
+#     where their tokens are, in the input.
+#   - The memory from 0x85000000 up to the stack is the immediates' own:
+#     the core never uses it.  A stdlib keeps what it makes there.
+# And of the machine: at least 128 MiB of memory at 0x80000000 (the map
+# below), and one hart.
 #
 # ctx, at CTX:
 #   +0   target   address of the pointer `,` writes through: ctx+4
@@ -87,7 +103,7 @@
 # Memory (MEM=128M):
 #   0x80000000  the core           0x83000000  dictionary nodes
 #   0x80010000  code area          0x84000000  ctx; 0x84000100 value stack
-#   0x80100000  input              0x85000000  free, up to the stack
+#   0x80100000  input              0x85000000  the immediates', up to the stack
 #               (mark, length, complement just under it, if loaded)
 #   0x82000000  output             0x88000000  top of sp
 
@@ -133,6 +149,11 @@
 
 # 	.global _start
 # _start:
+# 	lla     t0, die                     # a trap: "?", exit 1
+97 02 00 00	# auipc t0,0x0
+93 82 42 50	# addi t0,t0,1284 # 80000504 <die>
+# 	csrw    mtvec, t0
+73 90 52 30	# csrw mtvec,t0
 # 	li      sp, STACK_TOP
 37 01 00 88	# lui sp,0x88000
 # 	li      s0, CTX
@@ -160,7 +181,7 @@ B7 02 00 83	# lui t0,0x83000
 23 24 54 02	# sw t0,40(s0)
 # 	lla     t0, tramp                   # tramp starts as `j builtin_hex`
 97 02 00 00	# auipc t0,0x0
-93 82 C2 23	# addi t0,t0,572 # 80000270 <tramp>
+93 82 C2 23	# addi t0,t0,572 # 8000027c <tramp>
 # 	lw      t0, 0(t0)
 83 A2 02 00	# lw t0,0(t0)
 # 	sw      t0, HANDLER(s0)
@@ -187,12 +208,12 @@ B7 0E 00 82	# lui t4,0x82000
 B7 43 4D 49	# lui t2,0x494d4
 93 83 63 14	# addi t2,t2,326 # 494d4146 <LOADED>
 # 	beq     t1, t2, 4f
-63 08 73 00	# beq t1,t2,8000007c <_start+0x7c>
+63 08 73 00	# beq t1,t2,80000088 <_start+0x88>
 # 	li      t2, HOSTED
 B7 43 4D 48	# lui t2,0x484d4
 93 83 63 14	# addi t2,t2,326 # 484d4146 <HOSTED>
 # 	bne     t1, t2, 3f
-63 1E 73 02	# bne t1,t2,800000b4 <_start+0xb4>
+63 1E 73 02	# bne t1,t2,800000c0 <_start+0xc0>
 # 4:	lw      t3, -8(t0)                  # the length,
 03 AE 82 FF	# lw t3,-8(t0)
 # 	lw      t2, -4(t0)                  # and the length's complement
@@ -200,11 +221,11 @@ B7 43 4D 48	# lui t2,0x484d4
 # 	not     t2, t2
 93 C3 F3 FF	# not t2,t2
 # 	bne     t3, t2, 3f
-63 16 7E 02	# bne t3,t2,800000b4 <_start+0xb4>
+63 16 7E 02	# bne t3,t2,800000c0 <_start+0xc0>
 # 	li      t2, OUTPUT - INPUT
 B7 03 F0 01	# lui t2,0x1f00
 # 	bgtu    t3, t2, die                 # input too big
-63 E4 C3 47	# bltu t2,t3,800004f8 <die>
+63 E4 C3 47	# bltu t2,t3,80000504 <die>
 # 	sw      zero, -12(t0)               # not to be taken again
 23 AA 02 FE	# sw zero,-12(t0)
 # 	li      t2, HOSTED                  # the output to the host?
@@ -219,7 +240,7 @@ B7 43 4D 48	# lui t2,0x484d4
 # 	add     t0, t0, t3
 B3 82 C2 01	# add t0,t0,t3
 # 	j       2f
-6F 00 00 03	# j 800000e0 <_start+0xe0>
+6F 00 00 03	# j 800000ec <_start+0xec>
 
 # 3:	li      t1, UART                    # else read it, up to EOT
 37 03 00 10	# lui t1,0x10000
@@ -230,19 +251,19 @@ B3 82 C2 01	# add t0,t0,t3
 # 	andi    t3, t3, 1
 13 7E 1E 00	# andi t3,t3,1
 # 	beqz    t3, 1b
-E3 0C 0E FE	# beqz t3,800000bc <_start+0xbc>
+E3 0C 0E FE	# beqz t3,800000c8 <_start+0xc8>
 # 	lbu     t3, 0(t1)
 03 4E 03 00	# lbu t3,0(t1)
 # 	beq     t3, t2, 2f
-63 0A 7E 00	# beq t3,t2,800000e0 <_start+0xe0>
+63 0A 7E 00	# beq t3,t2,800000ec <_start+0xec>
 # 	bgeu    t0, t4, die                 # input too big
-63 F4 D2 43	# bgeu t0,t4,800004f8 <die>
+63 F4 D2 43	# bgeu t0,t4,80000504 <die>
 # 	sb      t3, 0(t0)
 23 80 C2 01	# sb t3,0(t0)
 # 	addi    t0, t0, 1
 93 82 12 00	# addi t0,t0,1
 # 	j       1b
-6F F0 1F FE	# j 800000bc <_start+0xbc>
+6F F0 1F FE	# j 800000c8 <_start+0xc8>
 # 2:	sw      t0, END(s0)
 23 2A 54 00	# sw t0,20(s0)
 
@@ -254,30 +275,30 @@ E3 0C 0E FE	# beqz t3,800000bc <_start+0xbc>
 # 	li      t1, DICT
 37 03 00 83	# lui t1,0x83000
 # 	bgtu    t0, t1, die
-63 64 53 40	# bltu t1,t0,800004f8 <die>
+63 64 53 40	# bltu t1,t0,80000504 <die>
 # 	lw      t0, CODE(s0)
 83 22 84 00	# lw t0,8(s0)
 # 	li      t1, INPUT
 37 03 10 80	# lui t1,0x80100
 # 	bgtu    t0, t1, die
-63 6E 53 3E	# bltu t1,t0,800004f8 <die>
+63 6E 53 3E	# bltu t1,t0,80000504 <die>
 # 	lw      t0, DFREE(s0)
 83 22 84 02	# lw t0,40(s0)
 # 	li      t1, CTX
 37 03 00 84	# lui t1,0x84000
 # 	bgtu    t0, t1, die
-63 68 53 3E	# bltu t1,t0,800004f8 <die>
+63 68 53 3E	# bltu t1,t0,80000504 <die>
 # 	lw      t0, DSP(s0)
 83 22 C4 00	# lw t0,12(s0)
 # 	li      t1, DSTACK
 37 03 00 84	# lui t1,0x84000
 13 03 03 10	# addi t1,t1,256 # 84000100 <DSTACK>
 # 	bltu    t0, t1, die
-63 E0 62 3E	# bltu t0,t1,800004f8 <die>
+63 E0 62 3E	# bltu t0,t1,80000504 <die>
 # 	li      t1, DSTACK_END
 37 03 00 85	# lui t1,0x85000
 # 	bgtu    t0, t1, die
-63 6C 53 3C	# bltu t1,t0,800004f8 <die>
+63 6C 53 3C	# bltu t1,t0,80000504 <die>
 
 # 	lw      t0, POS(s0)
 83 22 04 01	# lw t0,16(s0)
@@ -286,25 +307,25 @@ E3 0C 0E FE	# beqz t3,800000bc <_start+0xbc>
 # 	li      t2, ' '
 93 03 00 02	# li t2,32
 # 1:	bgeu    t0, t1, at_end              # skip separators
-63 F2 62 14	# bgeu t0,t1,80000274 <at_end>
+63 F2 62 14	# bgeu t0,t1,80000280 <at_end>
 # 	lbu     t3, 0(t0)
 03 CE 02 00	# lbu t3,0(t0)
 # 	bgtu    t3, t2, 2f
-63 E6 C3 01	# bltu t2,t3,80000144 <main_loop+0x60>
+63 E6 C3 01	# bltu t2,t3,80000150 <main_loop+0x60>
 # 	addi    t0, t0, 1
 93 82 12 00	# addi t0,t0,1
 # 	j       1b
-6F F0 1F FF	# j 80000130 <main_loop+0x4c>
+6F F0 1F FF	# j 8000013c <main_loop+0x4c>
 # 2:	mv      a0, t0                      # the token: a0, length a1
 13 85 02 00	# mv a0,t0
 # 3:	addi    t0, t0, 1
 93 82 12 00	# addi t0,t0,1
 # 	bgeu    t0, t1, 4f
-63 F6 62 00	# bgeu t0,t1,80000158 <main_loop+0x74>
+63 F6 62 00	# bgeu t0,t1,80000164 <main_loop+0x74>
 # 	lbu     t3, 0(t0)
 03 CE 02 00	# lbu t3,0(t0)
 # 	bgtu    t3, t2, 3b
-E3 EA C3 FF	# bltu t2,t3,80000148 <main_loop+0x64>
+E3 EA C3 FF	# bltu t2,t3,80000154 <main_loop+0x64>
 # 4:	sw      t0, POS(s0)
 23 28 54 00	# sw t0,16(s0)
 # 	sub     a1, t0, a0
@@ -319,7 +340,7 @@ B3 85 A2 40	# sub a1,t0,a0
 # 	lw      t0, WANTNAME(s0)            # the name after `:I`?
 83 22 C4 02	# lw t0,44(s0)
 # 	beqz    t0, 5f
-63 82 02 02	# beqz t0,80000194 <main_loop+0xb0>
+63 82 02 02	# beqz t0,800001a0 <main_loop+0xb0>
 # 	sw      zero, WANTNAME(s0)
 23 26 04 02	# sw zero,44(s0)
 # 	sw      a0, NAME(s0)
@@ -335,48 +356,48 @@ B3 85 A2 40	# sub a1,t0,a0
 # 	sw      t0, TARGET(s0)
 23 20 54 00	# sw t0,0(s0)
 # 	j       main_loop
-6F F0 5F F5	# j 800000e4 <main_loop>
+6F F0 5F F5	# j 800000f0 <main_loop>
 
 # 5:	li      t0, 1                       # ","
 93 02 10 00	# li t0,1
 # 	bne     a1, t0, 6f
-63 9A 55 00	# bne a1,t0,800001ac <main_loop+0xc8>
+63 9A 55 00	# bne a1,t0,800001b8 <main_loop+0xc8>
 # 	lbu     t1, 0(a0)
 03 43 05 00	# lbu t1,0(a0)
 # 	li      t2, ','
 93 03 C0 02	# li t2,44
 # 	beq     t1, t2, comma
-63 06 73 0E	# beq t1,t2,80000290 <comma>
+63 06 73 0E	# beq t1,t2,8000029c <comma>
 # 	j       lookup
-6F 00 C0 03	# j 800001e4 <lookup>
+6F 00 C0 03	# j 800001f0 <lookup>
 # 6:	li      t0, 2                       # ":I"
 93 02 20 00	# li t0,2
 # 	bne     a1, t0, lookup
-63 9A 55 02	# bne a1,t0,800001e4 <lookup>
+63 9A 55 02	# bne a1,t0,800001f0 <lookup>
 # 	lbu     t1, 0(a0)
 03 43 05 00	# lbu t1,0(a0)
 # 	li      t2, ':'
 93 03 A0 03	# li t2,58
 # 	bne     t1, t2, lookup
-63 14 73 02	# bne t1,t2,800001e4 <lookup>
+63 14 73 02	# bne t1,t2,800001f0 <lookup>
 # 	lbu     t1, 1(a0)
 03 43 15 00	# lbu t1,1(a0)
 # 	li      t2, 'I'
 93 03 90 04	# li t2,73
 # 	bne     t1, t2, lookup
-63 1E 73 00	# bne t1,t2,800001e4 <lookup>
+63 1E 73 00	# bne t1,t2,800001f0 <lookup>
 # 	lw      t0, TARGET(s0)
 83 22 04 00	# lw t0,0(s0)
 # 	addi    t1, s0, CODE
 13 03 84 00	# addi t1,s0,8
 # 	beq     t0, t1, close
-63 88 62 0E	# beq t0,t1,800002c4 <close>
+63 88 62 0E	# beq t0,t1,800002d0 <close>
 # 	li      t0, 1                       # open
 93 02 10 00	# li t0,1
 # 	sw      t0, WANTNAME(s0)
 23 26 54 02	# sw t0,44(s0)
 # 	j       main_loop
-6F F0 5F F0	# j 800000e4 <main_loop>
+6F F0 5F F0	# j 800000f0 <main_loop>
 
 # lookup:
 # 	li      s1, 0                       # walk for a token
@@ -390,7 +411,7 @@ B3 85 A2 40	# sub a1,t0,a0
 # 1:	lw      a4, 0(a5)
 03 A7 07 00	# lw a4,0(a5)
 # 	beqz    a4, 5f
-63 0E 07 04	# beqz a4,8000024c <walk+0x64>
+63 0E 07 04	# beqz a4,80000258 <walk+0x64>
 # 	lw      a2, N_NAME(a4)
 03 26 07 00	# lw a2,0(a4)
 # 	lw      a3, N_LEN(a4)
@@ -398,7 +419,7 @@ B3 85 A2 40	# sub a1,t0,a0
 # 	mv      t0, a1                      # compare min(a1, a3) bytes
 93 82 05 00	# mv t0,a1
 # 	bgeu    a3, a1, 2f
-63 F4 B6 00	# bgeu a3,a1,80000208 <walk+0x20>
+63 F4 B6 00	# bgeu a3,a1,80000214 <walk+0x20>
 # 	mv      t0, a3
 93 82 06 00	# mv t0,a3
 # 2:	mv      t4, a0
@@ -406,7 +427,7 @@ B3 85 A2 40	# sub a1,t0,a0
 # 	mv      t5, a2
 13 0F 06 00	# mv t5,a2
 # 3:	beqz    t0, 4f
-63 82 02 02	# beqz t0,80000234 <walk+0x4c>
+63 82 02 02	# beqz t0,80000240 <walk+0x4c>
 # 	lbu     t1, 0(t4)
 03 C3 0E 00	# lbu t1,0(t4) # 82000000 <OUTPUT>
 # 	lbu     t2, 0(t5)
@@ -418,29 +439,29 @@ B3 85 A2 40	# sub a1,t0,a0
 # 	addi    t0, t0, -1
 93 82 F2 FF	# addi t0,t0,-1
 # 	beq     t1, t2, 3b
-E3 04 73 FE	# beq t1,t2,80000210 <walk+0x28>
+E3 04 73 FE	# beq t1,t2,8000021c <walk+0x28>
 # 	sub     t1, t1, t2
 33 03 73 40	# sub t1,t1,t2
 # 	j       6f
-6F 00 80 00	# j 80000238 <walk+0x50>
+6F 00 80 00	# j 80000244 <walk+0x50>
 # 4:	sub     t1, a1, a3                  # equal so far: by length
 33 83 D5 40	# sub t1,a1,a3
 # 6:	beqz    t1, 5f
-63 0A 03 00	# beqz t1,8000024c <walk+0x64>
+63 0A 03 00	# beqz t1,80000258 <walk+0x64>
 # 	addi    a5, a4, N_LEFT
 93 07 87 00	# addi a5,a4,8
 # 	bltz    t1, 1b
-E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
+E3 46 03 FA	# bltz t1,800001f8 <walk+0x4>
 # 	addi    a5, a4, N_RIGHT
 93 07 C7 00	# addi a5,a4,12
 # 	j       1b
-6F F0 5F FA	# j 800001ec <walk+0x4>
+6F F0 5F FA	# j 800001f8 <walk+0x4>
 # 5:	bnez    s1, close_link
-63 92 04 0C	# bnez s1,80000310 <close_link>
+63 92 04 0C	# bnez s1,8000031c <close_link>
 # 	lw      t0, HANDLER(s0)             # unknown: the handler
 83 22 04 02	# lw t0,32(s0)
 # 	beqz    a4, 7f
-63 04 07 00	# beqz a4,8000025c <walk+0x74>
+63 04 07 00	# beqz a4,80000268 <walk+0x74>
 # 	lw      t0, N_JUMP(a4)              # known: the immediate
 83 22 47 01	# lw t0,20(a4)
 # 7:	li      a0, 0
@@ -449,23 +470,23 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 # invoke:
 # 	lla     t1, tramp
 17 03 00 00	# auipc t1,0x0
-13 03 03 01	# addi t1,t1,16 # 80000270 <tramp>
+13 03 03 01	# addi t1,t1,16 # 8000027c <tramp>
 # 	sw      t0, 0(t1)
 23 20 53 00	# sw t0,0(t1)
 	# fence.i                           # a core with an instruction cache:
 	                                    #   see "Running code it has just
 	                                    #   written" at the top
 # 	j       tramp                       # a taken jump: fetch sees the store
-6F 00 40 00	# j 80000270 <tramp>
+6F 00 40 00	# j 8000027c <tramp>
 # tramp:
 # 	j       builtin_hex                 # patched before each use
-6F 00 00 15	# j 800003c0 <builtin_hex>
+6F 00 00 15	# j 800003cc <builtin_hex>
 
 # at_end:
 # 	lw      t0, ENDED(s0)               # the handler has had its call
 83 22 04 03	# lw t0,48(s0)
 # 	bnez    t0, finish
-63 96 02 1A	# bnez t0,80000424 <finish>
+63 96 02 1A	# bnez t0,80000430 <finish>
 # 	li      t0, 1
 93 02 10 00	# li t0,1
 # 	sw      t0, ENDED(s0)
@@ -475,7 +496,7 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 # 	li      a0, 1
 13 05 10 00	# li a0,1
 # 	j       invoke
-6F F0 5F FD	# j 80000260 <invoke>
+6F F0 5F FD	# j 8000026c <invoke>
 
 # comma:
 # 	lw      t0, DSP(s0)
@@ -484,7 +505,7 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 37 03 00 84	# lui t1,0x84000
 13 03 03 10	# addi t1,t1,256 # 84000100 <DSTACK>
 # 	beq     t0, t1, die                 # nothing to emit
-63 8E 62 24	# beq t0,t1,800004f8 <die>
+63 8E 62 24	# beq t0,t1,80000504 <die>
 # 	addi    t0, t0, -4
 93 82 C2 FF	# addi t0,t0,-4
 # 	sw      t0, DSP(s0)
@@ -502,7 +523,7 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 # 	sw      t1, 0(t0)
 23 A0 62 00	# sw t1,0(t0)
 # 	j       main_loop
-6F F0 5F E2	# j 800000e4 <main_loop>
+6F F0 5F E2	# j 800000f0 <main_loop>
 
 # close:
 # 	li      s2, 0                       # append `j main_loop`
@@ -511,9 +532,9 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 83 25 84 00	# lw a1,8(s0)
 # 	lla     a2, main_loop
 17 06 00 00	# auipc a2,0x0
-13 06 86 E1	# addi a2,a2,-488 # 800000e4 <main_loop>
+13 06 86 E1	# addi a2,a2,-488 # 800000f0 <main_loop>
 # 	j       enc
-6F 00 00 0A	# j 80000374 <enc>
+6F 00 00 0A	# j 80000380 <enc>
 # enc0:	lw      t1, CODE(s0)
 03 23 84 00	# lw t1,8(s0)
 # 	sw      a0, 0(t1)
@@ -526,11 +547,11 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 13 09 10 00	# li s2,1
 # 	lla     a1, tramp
 97 05 00 00	# auipc a1,0x0
-93 85 45 F8	# addi a1,a1,-124 # 80000270 <tramp>
+93 85 45 F8	# addi a1,a1,-124 # 8000027c <tramp>
 # 	lw      a2, START(s0)
 03 26 C4 03	# lw a2,60(s0)
 # 	j       enc
-6F 00 C0 07	# j 80000374 <enc>
+6F 00 C0 07	# j 80000380 <enc>
 # enc1:	mv      s3, a0
 93 09 05 00	# mv s3,a0
 # 	lw      a0, NAME(s0)                # find its place in the tree
@@ -540,10 +561,10 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 # 	li      s1, 1
 93 04 10 00	# li s1,1
 # 	j       walk
-6F F0 DF ED	# j 800001e8 <walk>
+6F F0 DF ED	# j 800001f4 <walk>
 # close_link:
 # 	bnez    a4, 1f                      # new name: a new node
-63 12 07 02	# bnez a4,80000334 <close_link+0x24>
+63 12 07 02	# bnez a4,80000340 <close_link+0x24>
 # 	lw      a4, DFREE(s0)
 03 27 84 02	# lw a4,40(s0)
 # 	addi    t0, a4, N_SIZE
@@ -569,21 +590,21 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 # 	li      t0, 3                       # "???" becomes the handler
 93 02 30 00	# li t0,3
 # 	bne     a1, t0, 2f
-63 92 55 02	# bne a1,t0,80000368 <close_link+0x58>
+63 92 55 02	# bne a1,t0,80000374 <close_link+0x58>
 # 	li      t1, '?'
 13 03 F0 03	# li t1,63
 # 	lbu     t0, 0(a0)
 83 42 05 00	# lbu t0,0(a0)
 # 	bne     t0, t1, 2f
-63 9C 62 00	# bne t0,t1,80000368 <close_link+0x58>
+63 9C 62 00	# bne t0,t1,80000374 <close_link+0x58>
 # 	lbu     t0, 1(a0)
 83 42 15 00	# lbu t0,1(a0)
 # 	bne     t0, t1, 2f
-63 98 62 00	# bne t0,t1,80000368 <close_link+0x58>
+63 98 62 00	# bne t0,t1,80000374 <close_link+0x58>
 # 	lbu     t0, 2(a0)
 83 42 25 00	# lbu t0,2(a0)
 # 	bne     t0, t1, 2f
-63 94 62 00	# bne t0,t1,80000368 <close_link+0x58>
+63 94 62 00	# bne t0,t1,80000374 <close_link+0x58>
 # 	sw      s3, HANDLER(s0)
 23 20 34 03	# sw s3,32(s0)
 # 2:	addi    t0, s0, OUT
@@ -591,7 +612,7 @@ E3 46 03 FA	# bltz t1,800001ec <walk+0x4>
 # 	sw      t0, TARGET(s0)
 23 20 54 00	# sw t0,0(s0)
 # 	j       main_loop
-6F F0 5F D7	# j 800000e4 <main_loop>
+6F F0 5F D7	# j 800000f0 <main_loop>
 
 # enc: a0 = `jal x0, a2 - a1`.  Back to enc0 or enc1 by s2.
 # enc:
@@ -630,14 +651,14 @@ B3 02 B6 40	# sub t0,a2,a1
 # 	ori     a0, a0, 0x6f
 13 65 F5 06	# ori a0,a0,111
 # 	beqz    s2, enc0
-E3 00 09 F2	# beqz s2,800002d8 <enc0>
+E3 00 09 F2	# beqz s2,800002e4 <enc0>
 # 	j       enc1
-6F F0 1F F4	# j 800002fc <enc1>
+6F F0 1F F4	# j 80000308 <enc1>
 
 # The handler until `???` is defined: push an 8-digit hex token.
 # builtin_hex:
 # 	bnez    a0, main_loop               # end of input: nothing to do
-E3 12 05 D2	# bnez a0,800000e4 <main_loop>
+E3 12 05 D2	# bnez a0,800000f0 <main_loop>
 # 	li      s0, CTX
 37 04 00 84	# lui s0,0x84000
 # 	lw      a1, TOK(s0)
@@ -647,7 +668,7 @@ E3 12 05 D2	# bnez a0,800000e4 <main_loop>
 # 	li      t0, 8
 93 02 80 00	# li t0,8
 # 	bne     a2, t0, die
-63 12 56 12	# bne a2,t0,800004f8 <die>
+63 12 56 12	# bne a2,t0,80000504 <die>
 # 	add     t4, a1, a2
 B3 8E C5 00	# add t4,a1,a2
 # 	li      t3, 0
@@ -659,13 +680,13 @@ B3 8E C5 00	# add t4,a1,a2
 # 	li      t2, 10
 93 03 A0 00	# li t2,10
 # 	bltu    t1, t2, 2f
-63 6A 73 00	# bltu t1,t2,80000400 <builtin_hex+0x40>
+63 6A 73 00	# bltu t1,t2,8000040c <builtin_hex+0x40>
 # 	addi    t1, t1, '0' - 'A'           # A-F
 13 03 F3 FE	# addi t1,t1,-17
 # 	li      t2, 6
 93 03 60 00	# li t2,6
 # 	bgeu    t1, t2, die
-63 70 73 10	# bgeu t1,t2,800004f8 <die>
+63 70 73 10	# bgeu t1,t2,80000504 <die>
 # 	addi    t1, t1, 10
 13 03 A3 00	# addi t1,t1,10
 # 2:	slli    t3, t3, 4
@@ -675,7 +696,7 @@ B3 8E C5 00	# add t4,a1,a2
 # 	addi    a1, a1, 1
 93 85 15 00	# addi a1,a1,1
 # 	bne     a1, t4, 1b
-E3 9A D5 FD	# bne a1,t4,800003e0 <builtin_hex+0x20>
+E3 9A D5 FD	# bne a1,t4,800003ec <builtin_hex+0x20>
 # 	lw      t0, DSP(s0)
 83 22 C4 00	# lw t0,12(s0)
 # 	sw      t3, 0(t0)
@@ -685,26 +706,26 @@ E3 9A D5 FD	# bne a1,t4,800003e0 <builtin_hex+0x20>
 # 	sw      t0, DSP(s0)
 23 26 54 00	# sw t0,12(s0)
 # 	j       main_loop
-6F F0 5F CC	# j 800000e4 <main_loop>
+6F F0 5F CC	# j 800000f0 <main_loop>
 
 # finish:
 # 	lw      t0, WANTNAME(s0)            # an :I left open
 83 22 C4 02	# lw t0,44(s0)
 # 	bnez    t0, die
-63 98 02 0C	# bnez t0,800004f8 <die>
+63 98 02 0C	# bnez t0,80000504 <die>
 # 	lw      t0, TARGET(s0)
 83 22 04 00	# lw t0,0(s0)
 # 	addi    t1, s0, CODE
 13 03 84 00	# addi t1,s0,8
 # 	beq     t0, t1, die
-63 82 62 0C	# beq t0,t1,800004f8 <die>
+63 82 62 0C	# beq t0,t1,80000504 <die>
 # 	lw      t0, DSP(s0)                 # a value never emitted
 83 22 C4 00	# lw t0,12(s0)
 # 	li      t1, DSTACK
 37 03 00 84	# lui t1,0x84000
 13 03 03 10	# addi t1,t1,256 # 84000100 <DSTACK>
 # 	bne     t0, t1, die
-63 9A 62 0A	# bne t0,t1,800004f8 <die>
+63 9A 62 0A	# bne t0,t1,80000504 <die>
 # 	li      t0, OUTPUT                  # write the output
 B7 02 00 82	# lui t0,0x82000
 # 	lw      t1, OUT(s0)
@@ -712,11 +733,11 @@ B7 02 00 82	# lui t0,0x82000
 # 	lw      t2, HOST(s0)
 83 23 04 04	# lw t2,64(s0)
 # 	bnez    t2, host
-63 9A 03 02	# bnez t2,80000488 <host>
+63 9A 03 02	# bnez t2,80000494 <host>
 # 	li      t2, UART
 B7 03 00 10	# lui t2,0x10000
 # 1:	bgeu    t0, t1, 3f
-63 F0 62 02	# bgeu t0,t1,8000047c <finish+0x58>
+63 F0 62 02	# bgeu t0,t1,80000488 <finish+0x58>
 # 	lbu     a0, 0(t0)
 03 C5 02 00	# lbu a0,0(t0) # 82000000 <OUTPUT>
 # 2:	lbu     t3, 5(t2)                   # LSR: room to send?
@@ -724,18 +745,18 @@ B7 03 00 10	# lui t2,0x10000
 # 	andi    t3, t3, 0x20
 13 7E 0E 02	# andi t3,t3,32
 # 	beqz    t3, 2b
-E3 0C 0E FE	# beqz t3,80000464 <finish+0x40>
+E3 0C 0E FE	# beqz t3,80000470 <finish+0x40>
 # 	sb      a0, 0(t2)
 23 80 A3 00	# sb a0,0(t2)
 # 	addi    t0, t0, 1
 93 82 12 00	# addi t0,t0,1
 # 	j       1b
-6F F0 5F FE	# j 8000045c <finish+0x38>
+6F F0 5F FE	# j 80000468 <finish+0x38>
 # 3:	li      t1, 0x5555                  # exit 0
 37 53 00 00	# lui t1,0x5
 13 03 53 55	# addi t1,t1,1365 # 5555 <HOST+0x5515>
 # 	j       exit
-6F 00 40 0A	# j 80000528 <exit>
+6F 00 40 0A	# j 80000534 <exit>
 
 # The output to the host, by semihosting: QEMU's standard output opened
 # (SYS_OPEN of ":tt", to write), and all of it written to that at once
@@ -771,7 +792,7 @@ E3 0C 0E FE	# beqz t3,80000464 <finish+0x40>
 # 	srai    zero, zero, 7
 13 50 70 40	# srai zero,zero,0x7
 # 	bltz    a0, die                     # not opened
-63 4C 05 02	# bltz a0,800004f8 <die>
+63 4C 05 02	# bltz a0,80000504 <die>
 # 	sw      a0, 4(sp)                   # SYS_WRITE: the handle,
 23 22 A1 00	# sw a0,4(sp)
 # 	sw      t0, 8(sp)                   #   the output,
@@ -791,12 +812,12 @@ E3 0C 0E FE	# beqz t3,80000464 <finish+0x40>
 # 	srai    zero, zero, 7
 13 50 70 40	# srai zero,zero,0x7
 # 	bnez    a0, die                     # not all of it written
-63 18 05 00	# bnez a0,800004f8 <die>
+63 18 05 00	# bnez a0,80000504 <die>
 # 	li      t1, 0x5555                  # exit 0
 37 53 00 00	# lui t1,0x5
 13 03 53 55	# addi t1,t1,1365 # 5555 <HOST+0x5515>
 # 	j       exit
-6F 00 40 03	# j 80000528 <exit>
+6F 00 40 03	# j 80000534 <exit>
 
 # die:
 # 	li      t2, UART
@@ -808,17 +829,17 @@ B7 03 00 10	# lui t2,0x10000
 # 	andi    t3, t3, 0x20
 13 7E 0E 02	# andi t3,t3,32
 # 	beqz    t3, 1b
-E3 0C 0E FE	# beqz t3,80000500 <die+0x8>
+E3 0C 0E FE	# beqz t3,8000050c <die+0x8>
 # 	sb      a0, 0(t2)
 23 80 A3 00	# sb a0,0(t2)
 # 	li      t0, '\n'
 93 02 A0 00	# li t0,10
 # 	beq     a0, t0, 2f
-63 06 55 00	# beq a0,t0,80000520 <die+0x28>
+63 06 55 00	# beq a0,t0,8000052c <die+0x28>
 # 	mv      a0, t0
 13 85 02 00	# mv a0,t0
 # 	j       1b
-6F F0 5F FE	# j 80000500 <die+0x8>
+6F F0 5F FE	# j 8000050c <die+0x8>
 # 2:	li      t1, 0x13333                 # exit 1
 37 33 01 00	# lui t1,0x13
 13 03 33 33	# addi t1,t1,819 # 13333 <HOST+0x132f3>
@@ -828,4 +849,4 @@ B7 02 10 00	# lui t0,0x100
 # 	sw      t1, 0(t0)
 23 A0 62 00	# sw t1,0(t0) # 100000 <FINISHER>
 # 3:	j       3b
-6F 00 00 00	# j 80000530 <exit+0x8>
+6F 00 00 00	# j 8000053c <exit+0x8>

@@ -52,6 +52,12 @@
 # reads.  The exit is the QEMU virt test finisher; on a board, the store
 # to FINISHER does whatever that address does, and the core then spins.
 #
+# A trap -- an instruction the machine does not have, a load or store it
+# cannot make, an `ebreak` with no host to take it -- goes to `die`:
+# "?\n", exit 1.  So does one in an immediate.  (With no trap vector set,
+# the machine would trap to 0, and again there, and never stop.)  Setting
+# it takes Zicsr, which the machine fam is run on has.
+#
 # Every region has a limit.  The input is checked as it is read; the
 # output, code area, dictionary and value stack are checked each time
 # control comes back to the main loop -- after `,`, `:I`, and every
@@ -65,6 +71,16 @@
 # They may change any register (the core keeps nothing in registers) and
 # must not return: they end by reaching the end of their body.  The
 # core's state is the data below, which they may read and write.
+#
+# What an immediate is to keep to, that the core does not check:
+#   - sp is as it found it when it ends.  The core sets sp once, and
+#     never again; nothing bounds it.
+#   - The input is not written over.  The names in the dictionary are
+#     where their tokens are, in the input.
+#   - The memory from 0x85000000 up to the stack is the immediates' own:
+#     the core never uses it.  A stdlib keeps what it makes there.
+# And of the machine: at least 128 MiB of memory at 0x80000000 (the map
+# below), and one hart.
 #
 # ctx, at CTX:
 #   +0   target   address of the pointer `,` writes through: ctx+4
@@ -87,7 +103,7 @@
 # Memory (MEM=128M):
 #   0x80000000  the core           0x83000000  dictionary nodes
 #   0x80010000  code area          0x84000000  ctx; 0x84000100 value stack
-#   0x80100000  input              0x85000000  free, up to the stack
+#   0x80100000  input              0x85000000  the immediates', up to the stack
 #               (mark, length, complement just under it, if loaded)
 #   0x82000000  output             0x88000000  top of sp
 
@@ -133,6 +149,8 @@
 
 	.global _start
 _start:
+	lla     t0, die                     # a trap: "?", exit 1
+	csrw    mtvec, t0
 	li      sp, STACK_TOP
 	li      s0, CTX
 	addi    t0, s0, OUT
