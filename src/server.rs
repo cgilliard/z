@@ -591,6 +591,36 @@ fn payment(slate: &Slate) -> String {
 	display::hex(&slate.id[..4])
 }
 
+/// What the relay does, `acts`, as the debug lines of the main log say
+/// it: each with whom it is to.
+fn acted(acts: &[Act]) -> String {
+	let told = |act: &Act| match act {
+		Act::Fetch(of, _, id) => format!("{} asked of {}", display::hex(&id[..4]), of),
+		Act::Offer(to, _, id, len) => {
+			format!(
+				"{} offered on to {} ({} bytes)",
+				display::hex(&id[..4]),
+				to,
+				len
+			)
+		}
+		Act::Notice(to, id, notice) => {
+			format!(
+				"{} told {} that it was {}",
+				to,
+				display::hex(&id[..4]),
+				notice.name()
+			)
+		}
+		Act::Say((before, _), _) => format!("said down a way, by {}", before),
+		Act::Publish((before, _), _) => format!("published down a way, by {}", before),
+	};
+	match acts.is_empty() {
+		true => "nothing done".to_string(),
+		false => acts.iter().map(told).collect::<Vec<_>>().join("; "),
+	}
+}
+
 /// Random bytes, where a wallet online wants them: none, if the system
 /// gives none.
 fn chance() -> Option<[u8; 32]> {
@@ -2961,7 +2991,14 @@ impl Listener {
 					}
 					let values =
 						|name: &Name| chain.names().record(name).map(|record| record.value);
+					let (kind, id, of) = (came.0, came.1, came.3);
 					let (out, act, more) = came_whole((relay, online), came, &values, now);
+					if relay.is_some() && kind == Object::Sealed {
+						self.log_debug(|| {
+							let (id, done) = (display::hex(&id[..4]), acted(&act));
+							format!("relay: {} came of {}: {}", id, of, done)
+						});
+					}
 					outs.extend(out);
 					acts.extend(act);
 					events.extend(more);
@@ -3426,6 +3463,14 @@ impl Listener {
 				Message::GetAnnounce { id, .. } => {
 					if let Some(relay) = relay {
 						let (hash, length) = relay.announcement(&id).unwrap_or(([0; 32], 0));
+						self.log_debug(|| {
+							let held = if length == 0 { "none held" } else { "held" };
+							let wallet = display::hex(&id[..4]);
+							format!(
+								"relay: {} asks for the announcement of {}: {}",
+								from, wallet, held
+							)
+						});
 						let say = |echo| Message::Announce {
 							echo,
 							id,
@@ -3452,7 +3497,13 @@ impl Listener {
 					match (mine, relay.as_mut()) {
 						(Some(out), _) => outs.push(out),
 						(None, Some(relay)) => {
-							acts.push(relay.offered(from, (to, id, length), now))
+							let act = relay.offered(from, (to, id, length), now);
+							self.log_debug(|| {
+								let (id, to) = (display::hex(&id[..4]), display::hex(&to[..4]));
+								let done = acted(act.as_slice());
+								format!("relay: {} offers {} for {}: {}", from, id, to, done)
+							});
+							acts.extend(act)
 						}
 						(None, None) => {}
 					}
@@ -3465,7 +3516,13 @@ impl Listener {
 							events.extend(more);
 						}
 						if let Some(relay) = relay {
-							acts.extend(relay.noticed(from, &id, notice));
+							let act = relay.noticed(from, &id, notice);
+							self.log_debug(|| {
+								let (said, done) = (notice.name(), acted(act.as_slice()));
+								let id = display::hex(&id[..4]);
+								format!("relay: {} says {} was {}: {}", from, id, said, done)
+							});
+							acts.extend(act);
 						}
 					}
 				}
@@ -5208,6 +5265,9 @@ impl Listener {
 				let acts = relay
 					.as_mut()
 					.map_or_else(Vec::new, |relay| relay.tick(now));
+				if !acts.is_empty() {
+					self.log_debug(|| format!("relay: in time: {}", acted(&acts)));
+				}
 				if let Some(relay) = relay.as_mut() {
 					relay.ways_gone(|way| !routed.holds(way));
 				}
@@ -7290,6 +7350,9 @@ mod test {
 		let seed = |seed: &SocketAddr| format!("localhost:{}", seed.port());
 		config.seeds = seeds.iter().map(seed).collect();
 		(config.no_mine, config.no_wallet, config.relay) = (!mine, relay, relay);
+		// The relay tells, in its main log, of each step of what it passes
+		// on: so that where a payment stopped is seen, if one does.
+		config.debug = relay;
 		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
 		server.network = Some(network);
 		let opened = server.open().unwrap();

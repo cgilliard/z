@@ -31,9 +31,18 @@
 //! then offers it there, and keeps it until it is taken or a while has
 //! gone by. Whoever offered a message is told what became of it
 //! (NOTICE): passed on, or not, and why.
+//!
+//! Any datagram of this may be lost on the way: so each offer is made
+//! again, every so often ([`RESEND`]), until it is said what became of
+//! it. The relay offers on again what it passed on to an address and was
+//! not told was taken; and an offer made to it again by whoever made it
+//! is gone on with where it stopped: the message asked for again, if it
+//! has not come, or whoever offered it told again that it was passed
+//! on, if it was.
 
 use crate::hash::Digest;
 use crate::name::Name;
+use crate::online::RESEND;
 use crate::sealed::{self, MAX_SEALED};
 use crate::subname;
 use crate::sync::Object;
@@ -170,7 +179,9 @@ struct Held {
 	/// It, once it has come; and to whom it was passed on.
 	bytes: Option<Arc<Vec<u8>>>,
 	passed: Option<Where>,
+	/// When it was offered or given, and when it was last offered on.
 	at: u64,
+	offered: u64,
 }
 
 /// What is to be done: something to be asked for of a node (an
@@ -464,22 +475,37 @@ impl Relay {
 	/// bytes, for `to`: a wallet that holds a session here, or the
 	/// message it answers, which was passed on here. It is asked for,
 	/// if it can be passed on; and if not, whoever offered it is told.
+	/// Offered again by the same node, it is gone on with where it
+	/// stopped: asked for again, if it has not come; nothing, if it is
+	/// being passed on; and whoever offered it is told again that it was
+	/// passed on, if it was.
 	pub fn offered(
 		&mut self,
 		from: SocketAddr,
 		(to, id, len): (Digest, Digest, u32),
 		now: u64,
-	) -> Act {
+	) -> Option<Act> {
+		if let Some(held) = self.held.get(&id) {
+			if held.from != Where::Addr(from) {
+				return Some(Act::Notice(from, id, Notice::Refused));
+			}
+			let coming = held.bytes.is_none() && held.passed.is_none();
+			return coming.then_some(Act::Fetch(from, Object::Sealed, id));
+		}
+		if self
+			.routes
+			.get(&id)
+			.is_some_and(|route| route.0 == Where::Addr(from))
+		{
+			return Some(Act::Notice(from, id, Notice::Passed));
+		}
 		let reached = self.sessions.contains_key(&to) || self.routes.contains_key(&to);
 		if !reached {
-			return Act::Notice(from, id, Notice::Offline);
-		}
-		if self.held.contains_key(&id) {
-			return Act::Notice(from, id, Notice::Refused);
+			return Some(Act::Notice(from, id, Notice::Offline));
 		}
 		let long = len as usize > MAX_SEALED || len == 0;
 		if long || self.held.len() >= MOST_HELD {
-			return Act::Notice(from, id, Notice::Refused);
+			return Some(Act::Notice(from, id, Notice::Refused));
 		}
 		let held = Held {
 			from: Where::Addr(from),
@@ -488,9 +514,10 @@ impl Relay {
 			bytes: None,
 			passed: None,
 			at: now,
+			offered: now,
 		};
 		self.held.insert(id, held);
-		Act::Fetch(from, Object::Sealed, id)
+		Some(Act::Fetch(from, Object::Sealed, id))
 	}
 
 	/// The sealed message `bytes`, of the id `id`, came of `from`: it
@@ -569,6 +596,7 @@ impl Relay {
 					bytes: None,
 					passed: Some(whom),
 					at: now,
+					offered: now,
 				};
 				self.held.insert(*id, held);
 				vec![Act::Say((before, circuit), made(way::TAKE, &[&bytes]))]
@@ -582,6 +610,7 @@ impl Relay {
 					bytes: Some(Arc::new(bytes)),
 					passed: Some(whom),
 					at: now,
+					offered: now,
 				};
 				self.held.insert(*id, held);
 				vec![Act::Offer(addr, to, *id, len)]
@@ -630,7 +659,9 @@ impl Relay {
 	/// Forgets, at the time `now`, the wallets that have said nothing for
 	/// a while, what was asked for and has not come, the messages that
 	/// were not taken, and whom messages long passed on came of. Whoever
-	/// gave a message that was not taken is told.
+	/// gave a message that was not taken is told; and what was passed on
+	/// to an address and is not yet said to be taken is offered there
+	/// again, if it is time ([`RESEND`]).
 	pub fn tick(&mut self, now: u64) -> Vec<Act> {
 		// (A name under a name whose certificate ran out is let go.)
 		let holds = |session: &Session| session.cert.is_none_or(|cert| cert.1 > now / 1000);
@@ -649,7 +680,16 @@ impl Relay {
 		let mut told = Vec::new();
 		for id in gone {
 			let held = self.held.remove(&id).expect("a message that was found");
+			// (No answer comes to one that was not taken.)
+			self.routes.remove(&id);
 			told.push(notice(held.from, &id, Notice::Offline));
+		}
+		for (id, held) in &mut self.held {
+			let again = now.saturating_sub(held.offered) >= RESEND;
+			if let (Some(_), Some(Where::Addr(addr)), true) = (&held.bytes, held.passed, again) {
+				held.offered = now;
+				told.push(Act::Offer(addr, held.to, *id, held.len));
+			}
 		}
 		told
 	}
@@ -896,11 +936,11 @@ mod test {
 		let nobody = [9; 32];
 		assert_eq!(
 			relay.offered(alice_at, (nobody, id, len), 1000),
-			Act::Notice(alice_at, id, Notice::Offline)
+			Some(Act::Notice(alice_at, id, Notice::Offline))
 		);
 		assert_eq!(
 			relay.offered(alice_at, (bob.2, id, len), 1000),
-			Act::Fetch(alice_at, Object::Sealed, id)
+			Some(Act::Fetch(alice_at, Object::Sealed, id))
 		);
 		// Of whom it was asked, and none other.
 		assert!(relay.came(carol_at, &id, sent.clone(), 1000).is_empty());
@@ -924,7 +964,7 @@ mod test {
 		let (answer_id, answer_len) = (sealed::sealed_id(&answer), answer.len() as u32);
 		assert_eq!(
 			relay.offered(bob_at, (id, answer_id, answer_len), 2000),
-			Act::Fetch(bob_at, Object::Sealed, answer_id)
+			Some(Act::Fetch(bob_at, Object::Sealed, answer_id))
 		);
 		let passed = relay.came(bob_at, &answer_id, answer, 2000);
 		assert_eq!(passed, [Act::Offer(alice_at, id, answer_id, answer_len)]);
@@ -945,11 +985,11 @@ mod test {
 		let long = sealed::MAX_SEALED as u32 + 1;
 		assert_eq!(
 			relay.offered(alice_at, (bob.2, id, long), 1000),
-			Act::Notice(alice_at, id, Notice::Refused)
+			Some(Act::Notice(alice_at, id, Notice::Refused))
 		);
 		assert_eq!(
 			relay.offered(alice_at, (bob.2, id, 0), 1000),
-			Act::Notice(alice_at, id, Notice::Refused)
+			Some(Act::Notice(alice_at, id, Notice::Refused))
 		);
 		// One that is for another than it was said to be, or of
 		// another length, is refused when it comes.
@@ -957,7 +997,7 @@ mod test {
 		hold(&mut relay, &carol, addr(3, 1), 1);
 		assert_eq!(
 			relay.offered(alice_at, (carol.2, id, len), 1000),
-			Act::Fetch(alice_at, Object::Sealed, id)
+			Some(Act::Fetch(alice_at, Object::Sealed, id))
 		);
 		assert_eq!(
 			relay.came(alice_at, &id, sent.clone(), 1000),
@@ -965,7 +1005,7 @@ mod test {
 		);
 		assert_eq!(
 			relay.offered(alice_at, (bob.2, id, len + 1), 1000),
-			Act::Fetch(alice_at, Object::Sealed, id)
+			Some(Act::Fetch(alice_at, Object::Sealed, id))
 		);
 		assert_eq!(
 			relay.came(alice_at, &id, sent.clone(), 1000),
@@ -974,10 +1014,14 @@ mod test {
 		// One that is not taken is let go, and whoever offered it told.
 		assert_eq!(
 			relay.offered(alice_at, (bob.2, id, len), 1000),
-			Act::Fetch(alice_at, Object::Sealed, id)
+			Some(Act::Fetch(alice_at, Object::Sealed, id))
 		);
 		assert_eq!(relay.came(alice_at, &id, sent, 1000).len(), 1);
-		assert!(relay.tick(1000 + KEPT - 1).is_empty());
+		// (Offered to Bob again, meanwhile.)
+		assert_eq!(
+			relay.tick(1000 + KEPT - 1),
+			[Act::Offer(bob_at, bob.2, id, len)]
+		);
 		assert_eq!(
 			relay.tick(1000 + KEPT),
 			[Act::Notice(alice_at, id, Notice::Offline)]

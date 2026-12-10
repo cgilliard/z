@@ -67,6 +67,12 @@ pub const LASTS: u64 = 2 * 3600 * 1000;
 /// How long each step of a payment is waited for before the node is
 /// passed over for the next.
 pub const WAIT: u64 = 20_000;
+/// How often, in milliseconds, what a step waits on is asked for again
+/// while it waits: a datagram may be lost on the way, and one that is,
+/// and is not asked for again, would have the step wait it out. (What
+/// is asked again is answered as it was the first time: whoever has it
+/// already is told again, and asks for nothing twice.)
+pub const RESEND: u64 = 2_000;
 /// How long what this wallet gives is kept to be asked for: a sealed
 /// message, or an answer.
 pub const KEPT: u64 = 300_000;
@@ -170,10 +176,22 @@ struct Paying {
 	nodes: Vec<SocketAddr>,
 	tried: usize,
 	stage: Stage,
-	/// When the stage began.
+	/// When the stage began, and when what it waits on was last asked
+	/// for again.
 	at: u64,
+	again: u64,
 	/// The key the answer is to be sealed to.
 	reply: Option<mlkem::SecretKey>,
+}
+
+/// An answer that this wallet gave, offered to the node that the slate
+/// came by until that node says what became of it: for whom (the id of
+/// the message it answers), how long it is, and when it was last offered.
+struct Answering {
+	by: SocketAddr,
+	whom: Digest,
+	len: u32,
+	offered: u64,
 }
 
 /// A name under a name that this wallet is reached by: its certificate,
@@ -220,6 +238,9 @@ pub struct Online {
 	/// What this wallet gives, to be asked for: by id, with when it
 	/// was made.
 	giving: HashMap<Digest, (Arc<Vec<u8>>, u64)>,
+	/// The answers among them, by id, that no node has said what became
+	/// of yet.
+	answering: HashMap<Digest, Answering>,
 	/// The messages that came, and when: each is taken once.
 	taken: HashMap<Digest, u64>,
 	/// Whether another node was told of, as announcing this wallet.
@@ -258,6 +279,7 @@ impl Online {
 			names: HashMap::new(),
 			paying: Vec::new(),
 			giving: HashMap::new(),
+			answering: HashMap::new(),
 			taken: HashMap::new(),
 			twin: false,
 		};
@@ -334,6 +356,12 @@ impl Online {
 	/// How many payments are being made.
 	pub fn paying(&self) -> usize {
 		self.paying.len()
+	}
+
+	/// How many answers this wallet gave that no node has said what
+	/// became of yet.
+	pub fn answering(&self) -> usize {
+		self.answering.len()
 	}
 
 	/// Makes another key to seal to, and announces it: of a number
@@ -430,6 +458,8 @@ impl Online {
 			.retain(|(_, made)| now.saturating_sub(*made) < LASTS + RENEW);
 		self.giving
 			.retain(|_, (_, made)| now.saturating_sub(*made) < KEPT);
+		let giving = &self.giving;
+		self.answering.retain(|id, _| giving.contains_key(id));
 		self.taken
 			.retain(|_, came| now.saturating_sub(*came) < KEPT);
 		self.points.retain(|at, _| nodes.contains(at));
@@ -449,8 +479,38 @@ impl Online {
 		for paying in &mut self.paying {
 			if paying.stage == Stage::Begun {
 				paying.stage = Stage::Looking;
-				paying.at = now;
+				(paying.at, paying.again) = (now, now);
 				out.push(Out::GetAnnounce(paying.nodes[0], paying.to));
+			}
+		}
+		// What a step waits on, asked for again, while it waits; and each
+		// answer, offered again, until the node says what became of it.
+		for paying in &mut self.paying {
+			let stepped = now.saturating_sub(paying.at);
+			if stepped >= WAIT || now.saturating_sub(paying.again) < RESEND {
+				continue;
+			}
+			let Some(node) = paying.nodes.get(paying.tried).copied() else {
+				continue;
+			};
+			let again = match paying.stage {
+				Stage::Looking => Some(Out::GetAnnounce(node, paying.to)),
+				Stage::Fetching(hash) => Some(Out::Fetch(node, Object::Announce, hash)),
+				Stage::Offered(id) => giving
+					.get(&id)
+					.map(|(sealed, _)| Out::Offer(node, paying.to, id, sealed.len() as u32)),
+				Stage::Begun | Stage::Passed(_) => None,
+			};
+			if let Some(again) = again {
+				paying.again = now;
+				out.push(again);
+			}
+		}
+		for (id, answering) in &mut self.answering {
+			if now.saturating_sub(answering.offered) >= RESEND {
+				answering.offered = now;
+				let (by, whom, len) = (answering.by, answering.whom, answering.len);
+				out.push(Out::Offer(by, whom, *id, len));
 			}
 		}
 		let mut i = 0;
@@ -541,6 +601,7 @@ impl Online {
 			tried: 0,
 			stage: Stage::Begun,
 			at: now,
+			again: now,
 			reply: None,
 		};
 		self.paying.push(paying);
@@ -569,7 +630,7 @@ impl Online {
 	fn next(&mut self, i: usize, now: u64, why: &str) -> (Vec<Out>, Vec<Event>) {
 		let paying = &mut self.paying[i];
 		paying.tried += 1;
-		paying.at = now;
+		(paying.at, paying.again) = (now, now);
 		paying.reply = None;
 		let Some(node) = paying.nodes.get(paying.tried).copied() else {
 			let paying = self.paying.remove(i);
@@ -609,7 +670,7 @@ impl Online {
 		}
 		let paying = &mut self.paying[i];
 		paying.stage = Stage::Fetching(*hash);
-		paying.at = now;
+		(paying.at, paying.again) = (now, now);
 		(vec![Out::Fetch(from, Object::Announce, *hash)], Vec::new())
 	}
 
@@ -670,7 +731,7 @@ impl Online {
 		paying.reply = Some(reply);
 		paying.holder = Some(holder);
 		paying.stage = Stage::Offered(id);
-		paying.at = now;
+		(paying.at, paying.again) = (now, now);
 		(vec![Out::Offer(from, to, id, len)], Vec::new())
 	}
 
@@ -682,6 +743,16 @@ impl Online {
 		notice: Notice,
 		now: u64,
 	) -> (Vec<Out>, Vec<Event>) {
+		// Of an answer that this wallet gave: it is offered no more,
+		// whatever became of it.
+		if self
+			.answering
+			.get(id)
+			.is_some_and(|answering| answering.by == from)
+		{
+			self.answering.remove(id);
+			return (Vec::new(), Vec::new());
+		}
 		let offered = |stage: &Stage| *stage == Stage::Offered(*id);
 		let Some(i) = self.find(from, offered) else {
 			return (Vec::new(), Vec::new());
@@ -694,7 +765,7 @@ impl Online {
 			}
 			let paying = &mut self.paying[i];
 			paying.stage = Stage::Passed(*id);
-			paying.at = now;
+			(paying.at, paying.again) = (now, now);
 			let What::Slate(slate) = paying.what.clone() else {
 				return (Vec::new(), Vec::new());
 			};
@@ -706,7 +777,9 @@ impl Online {
 
 	/// The node at `from` offers the sealed message `id`, of `len`
 	/// bytes, for `whom`: asked for, if it is for this wallet, or is an
-	/// answer to a message that this wallet sent, and has not come.
+	/// answer to a message that this wallet sent, and has not come. One
+	/// that came already is offered again where the node was not told
+	/// that it was taken: it is told again.
 	pub fn offered(
 		&mut self,
 		from: SocketAddr,
@@ -714,7 +787,10 @@ impl Online {
 		id: &Digest,
 		len: u32,
 	) -> Option<Out> {
-		if self.taken.contains_key(id) || len as usize > sealed::MAX_SEALED {
+		if self.taken.contains_key(id) {
+			return Some(Out::Notice(from, *id, Notice::Taken));
+		}
+		if len as usize > sealed::MAX_SEALED {
 			return None;
 		}
 		let answers = |paying: &Paying| match paying.stage {
@@ -832,6 +908,13 @@ impl Online {
 		let id = sealed::sealed_id(&sealed);
 		let len = sealed.len() as u32;
 		self.giving.insert(id, (Arc::new(sealed), now));
+		let answering = Answering {
+			by: asked.by,
+			whom: asked.id,
+			len,
+			offered: now,
+		};
+		self.answering.insert(id, answering);
 		Some(Out::Offer(asked.by, asked.id, id, len))
 	}
 }
@@ -841,12 +924,13 @@ mod test {
 	use crate::hash::Digest;
 	use crate::mldsa;
 	use crate::name::Name;
-	use crate::online::{Event, KEPT, Online, Out, RENEW, SAY_EVERY, WAIT};
+	use crate::online::{Event, KEPT, Online, Out, RENEW, RESEND, SAY_EVERY, WAIT};
 	use crate::relay::{Act, Notice, Relay, Values};
 	use crate::sealed;
 	use crate::slate::Slate;
 	use crate::subname;
 	use crate::sync::Object;
+	use std::collections::VecDeque;
 	use std::net::SocketAddr;
 
 	fn addr(host: u8) -> SocketAddr {
@@ -997,7 +1081,10 @@ mod test {
 					events.extend(evs.into_iter().map(|event| (w, event)));
 				}
 				Out::Offer(_, whom, id, len) => {
-					let mut acts = vec![relay.offered(from, (whom, id, len), now)];
+					let mut acts: Vec<Act> = relay
+						.offered(from, (whom, id, len), now)
+						.into_iter()
+						.collect();
 					while let Some(act) = acts.pop() {
 						match act {
 							Act::Fetch(of, _, id) => {
@@ -1374,5 +1461,201 @@ mod test {
 		let (out, events) = alice.sealed(relay_at, &right, &right_bytes, now);
 		assert_eq!(out, [Out::Notice(relay_at, right, Notice::Taken)]);
 		assert_eq!(events, [Event::Answered(answered, bob_id)]);
+	}
+
+	/// A datagram on its way between the wallets and the relay, in
+	/// [`lossy`]: what a wallet says to the relay, what the relay says to
+	/// a wallet, or the relay's answer to GET_ANNOUNCE.
+	enum Gram {
+		Up(SocketAddr, Out),
+		Down(Act),
+		Announce(SocketAddr, Digest, Digest),
+	}
+
+	/// The kind of `gram`, by which it may be lost: none, for what is
+	/// asked for by its hash, which is the node's to ask for again
+	/// ([`crate::sync::Sync::fetch_object`]), and for saying that a
+	/// wallet is there, which is said again every so often.
+	fn kind(gram: &Gram) -> Option<&'static str> {
+		match gram {
+			Gram::Up(_, Out::GetAnnounce(..)) => Some("get announce"),
+			Gram::Announce(..) => Some("announce"),
+			Gram::Up(_, Out::Offer(..)) => Some("offer"),
+			Gram::Up(_, Out::Notice(..)) => Some("taken"),
+			Gram::Down(Act::Offer(..)) => Some("offer on"),
+			Gram::Down(Act::Notice(..)) => Some("notice"),
+			_ => None,
+		}
+	}
+
+	/// Of Alice and Bob, whichever is at `at`.
+	fn pick<'a>(
+		(alice, alice_at): (&'a mut Online, SocketAddr),
+		bob: &'a mut Online,
+		at: SocketAddr,
+	) -> &'a mut Online {
+		if at == alice_at { alice } else { bob }
+	}
+
+	/// Alice pays Bob through a relay, each of the three ticking every
+	/// second, where the first `times` datagrams of the kind `lose` are
+	/// lost on the way: how long it was until Alice had Bob's answer and
+	/// Bob was told that his answer was passed on, and how many were lost.
+	fn lossy(lose: &str, times: usize) -> (u64, usize) {
+		let begun = 1_000_000;
+		let (mut alice, mut bob) = (online(1, begun), online(2, begun));
+		let (relay_at, alice_at, bob_at) = (addr(9), addr(1), addr(2));
+		let mut relay = Relay::new(10);
+		let bob_id = bob.id();
+		let nodes = [(relay_at, bob_id)];
+		let (out, _) = bob.tick(&nodes, begun, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+		carry(
+			&mut relay,
+			relay_at,
+			&mut [(&mut alice, alice_at), (&mut bob, bob_at)],
+			out,
+			begun,
+		);
+		assert_eq!(
+			alice.pay((bob_id, false), slate(50), vec![relay_at], begun),
+			Ok(())
+		);
+		let answered = with_answer(slate(50), [7; 32]);
+		let (mut queue, mut lost, mut done) = (VecDeque::new(), 0, false);
+		for second in 0..60 {
+			let now = begun + second * 1000;
+			let mut events = Vec::new();
+			let (out, evs) = alice.tick(&[], now, &mut chance());
+			queue.extend(out.into_iter().map(|out| Gram::Up(alice_at, out)));
+			events.extend(evs.into_iter().map(|event| (alice_at, event)));
+			let (out, evs) = bob.tick(&nodes, now, &mut chance());
+			queue.extend(out.into_iter().map(|out| Gram::Up(bob_at, out)));
+			events.extend(evs.into_iter().map(|event| (bob_at, event)));
+			queue.extend(relay.tick(now).into_iter().map(Gram::Down));
+			// (A payment given up is given up by a tick.)
+			for (_, event) in &events {
+				if let Event::Failed(_, _, why) = event {
+					panic!("given up: {}", why);
+				}
+			}
+			while let Some(gram) = queue.pop_front() {
+				if kind(&gram) == Some(lose) && lost < times {
+					lost += 1;
+					continue;
+				}
+				let (out, evs, at) = match gram {
+					Gram::Up(from, Out::Session(_, id, seq, hash, _)) => {
+						let (held, _) = relay.said(from, (id, seq, hash), now);
+						let wallet = pick((&mut alice, alice_at), &mut bob, from);
+						(
+							Vec::new(),
+							wallet.state(relay_at, &id, held).into_iter().collect(),
+							from,
+						)
+					}
+					Gram::Up(from, Out::GetAnnounce(_, id)) => {
+						let hash = relay.announcement(&id).map_or([0; 32], |held| held.0);
+						queue.push_back(Gram::Announce(from, id, hash));
+						continue;
+					}
+					Gram::Announce(to, id, hash) => {
+						let wallet = pick((&mut alice, alice_at), &mut bob, to);
+						let (out, evs) = wallet.announced_is(relay_at, &id, &hash, now);
+						(out, evs, to)
+					}
+					Gram::Up(from, Out::Fetch(_, Object::Announce, hash)) => {
+						let bytes = relay.object(&hash).unwrap();
+						let wallet = pick((&mut alice, alice_at), &mut bob, from);
+						let got = (&hash, &bytes[..]);
+						let (out, evs) =
+							wallet.announcement(relay_at, got, &none, now, &mut chance());
+						(out, evs, from)
+					}
+					Gram::Up(from, Out::Fetch(_, _, id)) => {
+						let Some(bytes) = relay.object(&id) else {
+							continue;
+						};
+						let wallet = pick((&mut alice, alice_at), &mut bob, from);
+						let (out, evs) = wallet.sealed(relay_at, &id, &bytes, now);
+						(out, evs, from)
+					}
+					Gram::Up(from, Out::Offer(_, whom, id, len)) => {
+						queue.extend(relay.offered(from, (whom, id, len), now).map(Gram::Down));
+						continue;
+					}
+					Gram::Up(from, Out::Notice(_, id, notice)) => {
+						queue.extend(relay.noticed(from, &id, notice).map(Gram::Down));
+						continue;
+					}
+					Gram::Down(Act::Fetch(of, _, id)) => {
+						let wallet = pick((&mut alice, alice_at), &mut bob, of);
+						let Some(bytes) = wallet.object(&id) else {
+							continue;
+						};
+						let acts = relay.came(of, &id, bytes.to_vec(), now);
+						queue.extend(acts.into_iter().map(Gram::Down));
+						continue;
+					}
+					Gram::Down(Act::Offer(to, whom, id, len)) => {
+						let wallet = pick((&mut alice, alice_at), &mut bob, to);
+						let out = wallet.offered(relay_at, &whom, &id, len);
+						(out.into_iter().collect(), Vec::new(), to)
+					}
+					Gram::Down(Act::Notice(to, id, notice)) => {
+						let wallet = pick((&mut alice, alice_at), &mut bob, to);
+						let (out, evs) = wallet.noticed(relay_at, &id, notice, now);
+						(out, evs, to)
+					}
+					Gram::Down(Act::Say(..) | Act::Publish(..)) => unreachable!("no ways here"),
+				};
+				queue.extend(out.into_iter().map(|out| Gram::Up(at, out)));
+				events.extend(evs.into_iter().map(|event| (at, event)));
+				// Bob answers what he is asked, there and then.
+				for (at, event) in events.drain(..) {
+					match event {
+						Event::Asked(asked) if at == bob_at => {
+							let out = bob.answer(&asked, &answered, now, &mut chance());
+							queue.push_back(Gram::Up(bob_at, out.unwrap()));
+						}
+						Event::Answered(slate, from) if at == alice_at => {
+							assert_eq!((slate, from), (answered.clone(), bob_id));
+							done = true;
+						}
+						Event::Failed(_, _, why) => panic!("given up: {}", why),
+						_ => {}
+					}
+				}
+			}
+			if done && alice.paying() == 0 && bob.answering() == 0 {
+				return (now - begun, lost);
+			}
+		}
+		panic!("not paid in a minute, with {} lost", lost)
+	}
+
+	#[test]
+	fn online_lossy() {
+		// With nothing lost, the payment is made at once.
+		assert_eq!(lossy("none", 0), (0, 0));
+		// Each datagram of a payment that may be lost on the way, lost
+		// once and then again: it is asked for, or offered, again, and the
+		// payment is made well before any node would be passed over for
+		// it (WAIT). (Each kind is lost as often as it is sent, up to the
+		// number asked: of the offers and notices, there are those of the
+		// slate and of the answer.)
+		for (lose, times) in [
+			("get announce", 2),
+			("announce", 2),
+			("offer", 3),
+			("offer on", 3),
+			("taken", 2),
+			("notice", 3),
+		] {
+			let (took, lost) = lossy(lose, times);
+			assert_eq!(lost, times, "{}", lose);
+			assert!(took <= (times as u64 + 1) * RESEND, "{}: {} ms", lose, took);
+			assert!(took < WAIT, "{}: {} ms", lose, took);
+		}
 	}
 }
