@@ -1,0 +1,7 @@
+error: a test takes no arguments
+ --> tests/err_test_params.fam:3:8
+  |
+3 |     fn test_p(x: u32) {}
+  |        ^^^^^^
+
+error: aborting due to previous error

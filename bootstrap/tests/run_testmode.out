@@ -1,0 +1,11 @@
+test test_add ... ok
+test test_double ... ok
+test test_fails ... FAILED
+    assertion `left == right` failed
+      left: 4
+     right: 5
+test test_fails_assert ... FAILED
+    assertion failed
+test test_last ... ok
+
+test result: FAILED. 3 passed; 2 failed

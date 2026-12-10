@@ -18,6 +18,9 @@
 #   NAME.status  its exit status (0, if there is no NAME.status)
 #   NAME.islands if it is there, it is compiled with islands of small
 #                segments, and relays (FAM_ISLANDS: scripts/steps.sh)
+#   NAME.test    if it is there, it is compiled with the tests' library,
+#                lib/testlib.fam, after lib/core.fam: what is run is its
+#                tests (docs/stdlib.md 4.9)
 # What is written is held to what is wanted as the shell holds two strings
 # (`$(cat FILE)`): the newlines at their ends are not counted.
 #
@@ -49,9 +52,12 @@ for t in tests/*.fam; do
         name=${name%.fam}
         made=bin/test-$name
 
+        testlib=
+        [ -e "tests/$name.test" ] && testlib=lib/testlib.fam
+
         # refused, as it is to be?
         if [ -e "tests/$name.err" ]; then
-                if loaded bin/fam "$made" lib/stdlib.fam lib/core.fam "$t"; then
+                if loaded bin/fam "$made" lib/stdlib.fam lib/core.fam $testlib "$t"; then
                         failed "$name" "compiled; it was to be refused with: $(cat "tests/$name.err")"
                 elif [ "$(cat "$made")" != "$(cat "tests/$name.err")" ]; then
                         failed "$name" "refused with:
@@ -87,7 +93,7 @@ $(cat "tests/$name.$what")"
         # compiled, and run
         FAM_ISLANDS=
         [ -e "tests/$name.islands" ] && FAM_ISLANDS=1
-        if ! loaded bin/fam "$made" lib/stdlib.fam lib/core.fam "$t"; then
+        if ! loaded bin/fam "$made" lib/stdlib.fam lib/core.fam $testlib "$t"; then
                 FAM_ISLANDS=
                 failed "$name" "not compiled:
 $(cat "$made")"

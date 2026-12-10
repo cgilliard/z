@@ -1,0 +1,7 @@
+error: this file contains an unclosed delimiter
+ --> tests/err_test_unclosed.fam:2:1
+  |
+2 | test {
+  | ^^^^
+
+error: aborting due to previous error

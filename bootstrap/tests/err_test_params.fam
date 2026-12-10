@@ -1,0 +1,4 @@
+fn main() {}
+test {
+    fn test_p(x: u32) {}
+}

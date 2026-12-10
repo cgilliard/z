@@ -697,6 +697,75 @@ port is for text. It is slow under QEMU
 may want its input loaded, as fam's is, and given to it as a `&[u8]`.
 That is to be looked at again. **[open]**
 
+### 4.9 Tests
+
+A program's tests are in `test { }` blocks, among its items: each holds
+items (fns, structures, traits, `impl`s, `let`s; a macro is at the
+top). Each fn of one whose name begins with `test` is a test, of no
+arguments; the others are its helpers, and may be named anything else.
+**[decided]**, and built.
+
+```
+fn add(a: u32, b: u32) -> u32 { a + b }
+
+test {
+    fn double(x: u32) -> u32 { x * 2 }
+
+    fn test_add() {
+        assert_eq!(add(2, 2), 4);
+        assert!(add(0, 0) == 0);
+    }
+
+    fn test_double() {
+        assert_ne!(double(1), 3);
+    }
+}
+```
+
+`test` is no keyword: it is a test block only where an item may begin,
+and `{` is after it; a name `test` elsewhere is as any other. A program
+compiled as it is (`tools/famc`) has its test blocks gone
+past, to their `}`, unread: what is in them is not compiled.
+**[decided]**
+
+Its tests are run by `tools/famc --test FILE...`, which compiles it with the tests' library, `lib/testlib.fam`,
+after `lib/core.fam`, into a file of its own, runs it, and lets it go:
+nothing is left of it but what the tests wrote, and the exit status.
+That the library is there
+(its `run_tests_end`) is what has the compiler keep the test blocks, and
+make a `main` of its own, in place of the program's (which is not run):
+**[decided]**
+
+```
+fn main() -> i32 {
+    run_tests_start();
+    run_test_begin("test_add"); test_add(); run_test_end();
+    run_test_begin("test_double"); test_double(); run_test_end();
+    run_tests_end()
+}
+```
+
+`assert!(c)`, `assert_eq!(a, b)` and `assert_ne!(a, b)` are the
+library's macros. One that fails says what failed, and returns from its
+test (so they are for a test's own body); the run goes on with the next
+test. **[decided]** At the end, how many passed and how many failed; the
+exit status is 0 if each passed, else 1:
+
+```
+test test_add ... ok
+test test_fails ... FAILED
+    assertion `left == right` failed
+      left: 4
+     right: 5
+
+test result: FAILED. 1 passed; 1 failed
+```
+
+What a run keeps (how many passed and failed, and whether the test now
+has failed) is in memory at 0x87D00000, under the stacks' guard (5.8),
+which no program's code or stack is: nothing outside a fn may be
+changed, so it has no place of the program's own. **[decided]**
+
 ## 5. Building the stdlib
 
 The compiler in `lib/stdlib.fam` is machine code in hex, as the other
@@ -1352,6 +1421,12 @@ each with its tests (`tests/run_*`, which are compiled and run, and
   argument)`, `named argument never used`, `positional arguments cannot
   follow named arguments`;
 - byte literals, `b'a'`, with the escapes that strings have (and `\r`);
+- tests (4.9): `test { }` blocks, gone past unread but in test mode;
+  `lib/testlib.fam` (its `run_tests_end` the switch), its `assert!`,
+  `assert_eq!` and `assert_ne!`; the `main` of test mode, of each fn
+  `test*` of them, in order; `tools/famc --test`, and `NAME.test` in
+  `tests/` (scripts/test.sh); the errors, `a test takes no arguments`,
+  and of a block not ended;
 - inline assembly (the paragraphs after this list): `asm!` of assembly
   in strings (RV32I, Zicsr, and the GNU assembler's pseudo-instructions,
   labels of its own), assembled by the compiler; and `in`, `out` and

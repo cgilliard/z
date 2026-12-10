@@ -1,0 +1,102 @@
+// lib/testlib.fam -- the tests' library: compiled after lib/core.fam, and
+// before a program's files, by tools/famc --test (docs/stdlib.md 4.9).
+//
+// That its run_tests_end is here has the compiler keep each `test { }`
+// block of the program (which it otherwise reads, and lets go), and make
+// a main of its own: run_tests_start(); then, for each fn of a test block
+// whose name begins with `test`, in order, run_test_begin("its name"),
+// the fn, and run_test_end(); then run_tests_end(), whose value is the
+// exit status.  The program's own main is not run.
+//
+// What a run keeps (how many passed, how many failed, and whether the
+// test now has failed) is at a place of its own: nothing outside a fn may
+// be changed, so it is in memory that no program's code or stack is, under
+// the stacks' guard (docs/stdlib.md 5.8).
+
+struct TestRun {
+    passed: u32,
+    failed: u32,
+    failing: bool,
+}
+
+fn test_run() -> *mut TestRun {
+    0x87D00000 as *mut TestRun
+}
+
+fn run_tests_start() {
+    let r = test_run();
+    (*r).passed = 0;
+    (*r).failed = 0;
+    (*r).failing = false;
+}
+
+fn run_test_begin(name: &str) {
+    let r = test_run();
+    (*r).failing = false;
+    print!("test {} ... ", name);
+}
+
+fn run_test_end() {
+    let r = test_run();
+    (*r).failing ? {
+        (*r).failed += 1;
+    } : {
+        (*r).passed += 1;
+        println!("ok");
+    };
+}
+
+fn run_tests_end() -> i32 {
+    let r = test_run();
+    println!("");
+    println!("test result: {}. {} passed; {} failed",
+        (*r).failed == 0 ? "ok" : "FAILED", (*r).passed, (*r).failed);
+    (*r).failed == 0 ? 0 : 1
+}
+
+// A failed assertion, of the test now: FAILED, after its name (once), and
+// the test failed.
+fn test_failed() {
+    let r = test_run();
+    !(*r).failing ? println!("FAILED");
+    (*r).failing = true;
+}
+
+// The assertions: each, if it fails, says so, and returns from its test
+// (so they are for a test's own body, a fn of no value); the run goes on
+// with the next test.
+macro assert(c) {
+    !(c) ? {
+        test_failed();
+        println!("    assertion failed");
+        return;
+    };
+}
+
+macro assert_eq(a, b) {
+    {
+        let assert_left = a;
+        let assert_right = b;
+        !(assert_left == assert_right) ? {
+            test_failed();
+            println!("    assertion `left == right` failed");
+            println!("      left: {:?}", assert_left);
+            println!("     right: {:?}", assert_right);
+            return;
+        };
+    }
+}
+
+macro assert_ne(a, b) {
+    {
+        let assert_left = a;
+        let assert_right = b;
+        assert_left == assert_right ? {
+            test_failed();
+            println!("    assertion `left != right` failed");
+            println!("      left: {:?}", assert_left);
+            println!("     right: {:?}", assert_right);
+            return;
+        };
+    }
+}

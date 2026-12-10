@@ -118,6 +118,8 @@
 .equ    TURBO,      0x86B4C000          # x.f::<T>(..): each N_METHOD so
 .equ    TURBO_END,  0x86B50000          #   made, and the path of its types
                                         #   (8 bytes each: turbo_find)
+.equ    TESTS,      0x86B42000          # the tests (fns of test { }, each
+.equ    TESTS_END,  0x86B44000          #   test*): 4 bytes each, the fn
 .equ    ISLANDS,    0x86B50000          # the islands (3.2): 40 bytes each
 .equ    ISLANDS_END, 0x86B60000         #   (island_* below)
 .equ    RELAYS,     0x86B60000          # the islands' relays: 8 bytes each
@@ -251,6 +253,10 @@
 .equ    S_ALABL,    0x254
 .equ    S_AMNP,     0x258
 .equ    S_AMNL,     0x25C
+.equ    S_TESTMODE, 0x260               # 1 if lib/testlib.fam is compiled
+                                        #   (its run_tests_end): test { }
+                                        #   kept, and main made to run them
+.equ    S_NTESTS,   0x264               # how many tests (TESTS)
 .equ    S_ALAB,     0x400               #   its labels: 12 bytes each (the
 .equ    ALAB_MAX,   64                  #   name, its length, its word), to
                                         #   0x700
@@ -1240,44 +1246,315 @@ parse:
     mv      a2, s1
     CALL    node
     mv      s2, a0
+    li      t2, STATE
+    sw      zero, S_TESTMODE(t2)
+    sw      zero, S_NTESTS(t2)
 1:  lbu     t2, 0(s1)
     beqz    t2, 9f                      # the end
-    li      t3, T_KEYWORD
-    bne     t2, t3, 8f
-    lbu     t2, 1(s1)
-    li      t3, KW_FN
-    beq     t2, t3, 2f
-    li      t3, KW_STRUCT
-    beq     t2, t3, 3f
-    li      t3, KW_LET
-    beq     t2, t3, 4f
-    li      t3, KW_TRAIT
-    beq     t2, t3, 5f
-    li      t3, KW_IMPL
-    beq     t2, t3, 6f
-    li      t3, KW_MACRO
-    beq     t2, t3, 7f
-8:  lla     a0, msg_exp_item
-    j       fail_expected
-2:  CALL    parse_fn
-    j       10f
-3:  CALL    parse_struct
-    j       10f
-4:  CALL    parse_let
-    j       10f
-5:  CALL    parse_trait
-    j       10f
-6:  CALL    parse_impl
-    j       10f
-7:  CALL    parse_macro
-10: mv      a1, a0
+    CALL    at_test                     # test { .. }
+    beqz    a0, 2f
+    mv      a0, s2
+    CALL    parse_tests
+    j       1b
+2:  lla     a0, msg_exp_item
+    CALL    parse_item
+    PUSH    a0
+    mv      a1, a0
     mv      a0, s2
     CALL    adopt
+    POP     a0                          # (lib/testlib.fam's run_tests_end:
+    CALL    is_test_lib                 #   test mode)
     j       1b
 9:  sw      s1, 4(s2)                   # (its token: the end)
     li      t2, STATE
     sw      s2, S_ROOT(t2)
+    lw      t3, S_TESTMODE(t2)          # test mode: main, made to run them
+    beqz    t3, 91f
+    mv      a0, s2
+    CALL    test_main
+91: RET
+
+# parse_item -- a0 = an item, at s1: fn, struct, let, trait, impl, macro;
+# or the error a0 (to "found `").
+parse_item:
+    lbu     t2, 0(s1)
+    li      t3, T_KEYWORD
+    bne     t2, t3, fail_expected
+    lbu     t2, 1(s1)
+    li      t3, KW_FN
+    beq     t2, t3, parse_fn
+    li      t3, KW_STRUCT
+    beq     t2, t3, parse_struct
+    li      t3, KW_LET
+    beq     t2, t3, parse_let
+    li      t3, KW_TRAIT
+    beq     t2, t3, parse_trait
+    li      t3, KW_IMPL
+    beq     t2, t3, parse_impl
+    li      t3, KW_MACRO
+    beq     t2, t3, parse_macro
+    j       fail_expected
+
+# at_test -- a0 = 1 if a test block begins at s1: the name `test`, and
+# `{` (test is no keyword: a name test elsewhere is as any other).
+at_test:
+    li      a0, 0
+    lbu     t2, 0(s1)
+    li      t3, T_NAME
+    bne     t2, t3, 9f
+    lbu     t2, 12(s1)
+    li      t3, T_SYMBOL
+    bne     t2, t3, 9f
+    lbu     t2, 13(s1)
+    li      t3, SY_LBRACE
+    bne     t2, t3, 9f
+    PUSH    s1
+    mv      a0, s1
+    lla     a1, text_test
+    li      a2, 4
+    CALL    text_is
+    POP     s1
+9:  RET
+
+# parse_tests -- test { items }, at s1, of the program a0: its items, in
+# test mode (S_TESTMODE) the program's, and each fn whose name begins
+# with test kept as a test (TESTS); else gone past, to its `}`, unread
+# (what is in it may be of lib/testlib.fam, which is not there).
+#   s2 = the program   s3 = each item
+parse_tests:
+    PUSH    s2
+    PUSH    s3
+    mv      s2, a0
+    mv      s3, s1                      # (its `test`, for the error)
+    addi    s1, s1, 24                  # test {
+    li      t2, STATE
+    lw      t3, S_TESTMODE(t2)
+    bnez    t3, 1f
+    li      t4, 1                       # (how deep, in braces)
+5:  lbu     t2, 0(s1)
+    beqz    t2, 6f
+    li      t3, T_SYMBOL
+    bne     t2, t3, 7f
+    lbu     t2, 1(s1)
+    li      t3, SY_LBRACE
+    bne     t2, t3, 51f
+    addi    t4, t4, 1
+51: li      t3, SY_RBRACE
+    bne     t2, t3, 7f
+    addi    t4, t4, -1
+    beqz    t4, 9f
+7:  addi    s1, s1, 12
+    j       5b
+6:  lla     a0, msg_unclosed            # this file contains an unclosed
+    lw      a1, 4(s3)                   #   delimiter
+    lw      a2, 8(s3)
+    li      a4, 0
+    li      a5, 0
+    j       error_at
+1:  li      a0, SY_RBRACE
+    CALL    at_sym
+    bnez    a0, 9f
+    lla     a0, msg_exp_item_rbrace
+    CALL    parse_item
+    mv      s3, a0
+    li      t2, STATE
+    lw      t3, S_TESTMODE(t2)
+    beqz    t3, 1b
+    mv      a0, s2
+    mv      a1, s3
+    CALL    adopt
+    lbu     t2, 0(s3)                   # a fn named test*: a test
+    li      t3, N_FN
+    bne     t2, t3, 1b
+    lw      t2, 4(s3)
+    lw      t3, 8(t2)
+    li      t4, 4
+    bltu    t3, t4, 1b
+    lw      a0, 4(t2)
+    lla     a1, text_test
+    li      a2, 4
+    CALL    a_same
+    beqz    a0, 1b
+    mv      a0, s3                      # (of no parameters)
+    CALL    fn_params
+    lw      t2, 8(a0)
+    beqz    t2, 2f
+    lla     a0, msg_test_params
+    mv      a1, s3
+    j       error_node_msg
+2:  li      t2, STATE
+    lw      t3, S_NTESTS(t2)
+    slli    t4, t3, 2
+    li      t5, TESTS
+    add     t4, t4, t5
+    li      t5, TESTS_END
+    bgeu    t4, t5, tvars_full
+    sw      s3, 0(t4)
+    addi    t3, t3, 1
+    sw      t3, S_NTESTS(t2)
+    j       1b
+9:  addi    s1, s1, 12                  # }
+    POP     s3
+    POP     s2
     RET
+
+# is_test_lib -- test mode (S_TESTMODE), if the item a0 is the fn
+# run_tests_end (lib/testlib.fam's).
+is_test_lib:
+    lbu     t2, 0(a0)
+    li      t3, N_FN
+    bne     t2, t3, 9f
+    lw      a0, 4(a0)
+    lla     a1, text_run_tests_end
+    li      a2, 13
+    CALL    text_is
+    beqz    a0, 9f
+    li      t2, STATE
+    li      t3, 1
+    sw      t3, S_TESTMODE(t2)
+9:  RET
+
+# test_main -- of test mode: the program's main, if it has one, renamed
+# ({main}: no name of a program's), and a main of the program a0 made to
+# run each test, in order, by lib/testlib.fam's fns:
+#   fn main() -> i32 {
+#       run_tests_start();
+#       run_test_begin("test_a"); test_a(); run_test_end();
+#       ...
+#       run_tests_end()
+#   }
+#   s2 = the program   s3 = the main   s4 = its body   s5 = each test
+test_main:
+    PUSH    s2
+    PUSH    s3
+    PUSH    s4
+    PUSH    s5
+    mv      s2, a0
+    lw      s3, 8(s2)                   # main, renamed
+1:  beqz    s3, 2f
+    lbu     t2, 0(s3)
+    li      t3, N_FN
+    bne     t2, t3, 11f
+    lw      a0, 4(s3)
+    lla     a1, text_main
+    li      a2, 4
+    CALL    text_is
+    beqz    a0, 11f
+    lla     a0, text_main_old
+    li      a1, 6
+    CALL    fmt_tok
+    sw      a0, 4(s3)
+11: lw      s3, 12(s3)
+    j       1b
+2:  lla     a0, text_main               # fn main() -> i32 {
+    li      a1, 4
+    CALL    fmt_tok
+    mv      a2, a0
+    li      a0, N_FN
+    li      a1, 0
+    CALL    node
+    mv      s3, a0
+    li      t2, 3                       # (a type, a body)
+    sh      t2, 2(s3)
+    li      a0, N_PARAMS
+    li      a1, 0
+    lw      a2, 4(s3)
+    CALL    node
+    mv      a1, a0
+    mv      a0, s3
+    CALL    adopt
+    lla     a0, text_i32
+    li      a1, 3
+    CALL    fmt_tok
+    mv      a2, a0
+    li      a0, N_TNAME
+    li      a1, 0
+    CALL    node
+    mv      a1, a0
+    mv      a0, s3
+    CALL    adopt
+    li      a0, N_BLOCK
+    li      a1, 0
+    lw      a2, 4(s3)
+    CALL    node
+    mv      s4, a0
+    li      t2, 1                       # (its last: its value)
+    sh      t2, 2(s4)
+    lla     a0, text_run_tests_start
+    li      a1, 15
+    CALL    test_call0
+    li      s5, 0                       # each test
+3:  li      t2, STATE
+    lw      t3, S_NTESTS(t2)
+    bgeu    s5, t3, 4f
+    slli    t2, s5, 2
+    li      t3, TESTS
+    add     t2, t2, t3
+    lw      t2, 0(t2)
+    lw      t2, 4(t2)                   # its name's token
+    PUSH    t2
+    lla     a0, text_run_test_begin     # run_test_begin("test_a")
+    li      a1, 14
+    lw      a2, 4(s3)
+    CALL    fmt_call
+    PUSH    a0
+    li      a0, T_STRING                # (its name, a string: the bytes
+    li      a1, 0                       #   either side its quotes, as it
+    lw      t2, 4(sp)                   #   were)
+    lw      a2, 4(t2)
+    addi    a2, a2, -1
+    lw      a3, 8(t2)
+    addi    a3, a3, 2
+    CALL    token
+    li      t2, STATE
+    lw      a2, S_TOKENS(t2)
+    addi    a2, a2, -12
+    li      a0, N_STRING
+    li      a1, 0
+    CALL    node
+    mv      a1, a0
+    lw      a0, 0(sp)
+    CALL    adopt
+    POP     a1
+    mv      a0, s4
+    CALL    adopt
+    POP     t2                          # test_a()
+    lw      a0, 4(t2)
+    lw      a1, 8(t2)
+    mv      a2, t2
+    CALL    fmt_call
+    mv      a1, a0
+    mv      a0, s4
+    CALL    adopt
+    lla     a0, text_run_test_end       # run_test_end()
+    li      a1, 12
+    CALL    test_call0
+    addi    s5, s5, 1
+    j       3b
+4:  lla     a0, text_run_tests_end      # run_tests_end(): its value
+    li      a1, 13
+    CALL    test_call0
+    mv      a0, s3
+    mv      a1, s4
+    CALL    adopt
+    mv      a0, s2
+    mv      a1, s3
+    CALL    adopt
+    POP     s5
+    POP     s4
+    POP     s3
+    POP     s2
+    RET
+
+# test_call0 -- of test_main: a call of the fn named by the a1 bytes at
+# a0, of no arguments, made the last of the block s4 (its token main's,
+# s3's).
+test_call0:
+    lw      a2, 4(s3)
+    CALL    fmt_call
+    mv      a1, a0
+    mv      a0, s4
+    j       adopt
 
 # fn name<generics>(params) -> type { body }, or with `;` for its body
 # (in a trait).  Its children: its generics (if any), N_PARAMS, its type
@@ -16923,6 +17200,20 @@ asm_csrs:
     .ascii  "pmpaddr15\0\0\0"
     .half   0x3BF, 0
     .byte   0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+text_test:
+    .ascii  "test"
+text_main_old:
+    .ascii  "{main}"
+text_i32:
+    .ascii  "i32"
+text_run_tests_start:
+    .ascii  "run_tests_start"
+text_run_test_begin:
+    .ascii  "run_test_begin"
+text_run_test_end:
+    .ascii  "run_test_end"
+text_run_tests_end:
+    .ascii  "run_tests_end"
 text_format_args:
     .ascii  "format_args"
 
@@ -16956,6 +17247,8 @@ msg_bad_suffix:     .asciz "invalid suffix `"
 msg_bad_suffix_end: .asciz "` for number literal"
 
 msg_exp_item:       .asciz "expected item, found `"
+msg_exp_item_rbrace: .asciz "expected item or `}`, found `"
+msg_test_params:    .asciz "a test takes no arguments"
 msg_exp_ident:      .asciz "expected identifier, found `"
 msg_exp_expr:       .asciz "expected expression, found `"
 msg_exp_type:       .asciz "expected type, found `"
