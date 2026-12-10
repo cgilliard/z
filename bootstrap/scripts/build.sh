@@ -72,35 +72,40 @@ loaded() {
         return $l_status
 }
 
-# build OUT PROGRAM IN... -- make OUT by running PROGRAM over the INs,
-# through the serial port (see serial).  Skipped if OUT is fresh.  A
+# step WAY OUT PROGRAM IN... -- make OUT by running PROGRAM over the INs,
+# the way WAY: serial or loaded (see each).  Skipped if OUT is fresh.  A
 # program that fails exits with 1, its message where its output goes:
 # show it, empty OUT so it is not taken for fresh, and stop.
-build() {
-        b_out=$1; b_program=$2; shift 2
-        if fresh "$b_out" "$b_program" "$@"; then return 0; fi
-        echo "Building $* → $b_out" >&2
-        if ! serial "$b_program" "$b_out" "$@"; then
-                echo "build.sh: $b_out: error:" >&2
-                cat "$b_out" >&2
-                : > "$b_out"
+step() {
+        st_way=$1; st_out=$2; st_program=$3; shift 3
+        if fresh "$st_out" "$st_program" "$@"; then return 0; fi
+        echo "Building $* → $st_out" >&2
+        if ! "$st_way" "$st_program" "$st_out" "$@"; then
+                echo "build.sh: $st_out: error:" >&2
+                cat "$st_out" >&2
+                : > "$st_out"
                 exit 1
         fi
 }
 
+# build OUT PROGRAM IN... -- make OUT by running PROGRAM over the INs,
+# through the serial port: for the programs that fam0.seed and fam0 make,
+# which know no other way.
+build() {
+        step serial "$@"
+}
+
 # famc OUT IN... -- make OUT by compiling the INs, one after another, with
-# bin/fam, the INs loaded (see loaded).  Skipped if OUT is fresh; a
-# failure as for build.
+# bin/fam, the INs loaded.
 famc() {
         c_out=$1; shift
-        if fresh "$c_out" bin/fam "$@"; then return 0; fi
-        echo "Building $* → $c_out" >&2
-        if ! loaded bin/fam "$c_out" "$@"; then
-                echo "build.sh: $c_out: error:" >&2
-                cat "$c_out" >&2
-                : > "$c_out"
-                exit 1
-        fi
+        step loaded "$c_out" bin/fam "$@"
+}
+
+# pack OUT IN -- make OUT, the binary IN packed by bin/fampack, IN loaded:
+# a binary that unpacks itself to 0x80001000, and runs there.
+pack() {
+        step loaded "$1" bin/fampack "$2"
 }
 
 # same A B -- stop unless files A and B are the same.  bin/cmp says: it
@@ -118,6 +123,10 @@ build   bin/fam0        fam0.seed       src/fam0.fam0
 build   bin/cmp         fam0.seed       src/cmp.fam0
 same    bin/fam0        fam0.seed
 build   bin/fam         bin/fam0        src/fam.fam0
+build   bin/fampack     bin/fam0        src/fampack.fam0
 
-# a program compiled by fam, as a test of it
+# a program compiled by fam, as a test of it; and packed, as a sample of
+# pack (it is no smaller: the unpacker is more than packing saves, at
+# this size)
 famc    bin/fibc        lib/stdlibc.fam src/fib.c
+pack    bin/fibc.packed bin/fibc
