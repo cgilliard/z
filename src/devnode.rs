@@ -152,7 +152,7 @@ pub(super) fn lengthen(
 		// before the state is kept.)
 		let mut txn = store.begin();
 		for change in &changes {
-			chain::save_settled(&mut txn, &change.settled)?;
+			chain::save_settled(&mut txn, (&change.settled, change.unsettled))?;
 		}
 		txn.commit()?;
 		let seq = changes.last().map_or(0, |change| change.seq);

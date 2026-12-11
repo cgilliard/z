@@ -193,7 +193,7 @@
 use crate::auxiliary::Leaves;
 use crate::backend::Backend;
 use crate::body;
-use crate::chain::{Chain, Change, Invalid};
+use crate::chain::{Chain, Change, Entry, Invalid};
 use crate::consensus;
 use crate::error::Error;
 use crate::hash::{Digest, Domain, hash_in};
@@ -268,6 +268,9 @@ pub const SPURN_FOR: u64 = 600_000;
 /// being asked for, in milliseconds: they are long to find.
 pub const CHAINS: usize = 4;
 pub const SEEK_EVERY: u64 = 1_000;
+/// How many headers it is kept of who told of each, before those of
+/// headers that are in mind no longer are let go.
+const SOURCES: usize = 1 << 13;
 /// How many transactions are asked for at once, how many wait to be,
 /// and of how many it is remembered that they were.
 pub const LOOSE_FETCHES: usize = 8;
@@ -700,6 +703,12 @@ pub enum Keep {
 	/// The node's own leaves, which were set: those of each block that
 	/// its miner makes.
 	OwnLeaves(Leaves),
+	/// The headers of the chain that a node which has applied nothing
+	/// is taking the headers of that are settled by now, and what was
+	/// settled over them that is to be so no longer
+	/// ([`Chain::sinks`]): kept by their heights, and then in mind no
+	/// longer.
+	Settled(Vec<Entry>, (u32, u32)),
 	/// A consensus file, which came or was given, by its hash
 	/// ([`crate::consensus`]); and one that is to be kept no longer.
 	File(Digest, Vec<u8>),
@@ -1738,6 +1747,10 @@ pub struct Sync {
 	/// How many chains had blocks that were wanted, when they were last
 	/// looked for, and when that was ([`CHAINS`]).
 	sought: (usize, u64),
+	/// When the headers of the chain that a node is to begin from were
+	/// last looked at, to settle those far under the last
+	/// ([`Sync::lead`]).
+	led: u64,
 	/// When they were last looked for at all, whatever has come since:
 	/// a node that is to begin from a proof looks no more often than
 	/// each [`SEEK_EVERY`], while the headers ahead of it are many.
@@ -3107,6 +3120,7 @@ impl Sync {
 	/// If they are not the chain's, by the block's proof, the block has
 	/// failed, and the node looks for another to begin from.
 	fn begin(&mut self, chain: &mut Chain, now: u64, outcome: &mut Outcome) {
+		self.lead(chain, now, outcome);
 		let Some(quick) = &self.quick_to else {
 			return;
 		};
@@ -3148,6 +3162,37 @@ impl Sync {
 				self.quick_failed(now);
 			}
 			Err(_) => self.quick_failed(now),
+		}
+	}
+
+	/// Has a node that has applied nothing, and is taking the headers
+	/// of a long chain to begin from a block of it, settle those far
+	/// under the last of them: they are kept by their heights, and are
+	/// then in mind no longer ([`Chain::sinks`]). So it has not every
+	/// header of the chain in mind at once. Looked at no more often
+	/// than each [`SEEK_EVERY`].
+	///
+	/// One that is not to begin from a block, but to apply every block
+	/// from the first, goes by the header of each: it takes those that
+	/// were settled into mind again ([`Chain::raise`]).
+	fn lead(&mut self, chain: &mut Chain, now: u64, outcome: &mut Outcome) {
+		if !chain.fresh() || now.saturating_sub(self.led) < SEEK_EVERY {
+			return;
+		}
+		self.led = now;
+		let proven = self.point > 0 && chain.proofs().is_some();
+		if !proven || self.behind == 0 || now < self.quick_off {
+			chain.raise();
+			return;
+		}
+		let (settled, unsettled) = chain.sinks();
+		if !settled.is_empty() || unsettled != (0, 0) {
+			outcome.keep.push(Keep::Settled(settled, unsettled));
+		}
+		// Who told of each header that is in mind no longer is wanted
+		// no longer either.
+		if self.source.len() > SOURCES {
+			self.source.retain(|id, _| chain.header(id).is_some());
 		}
 	}
 

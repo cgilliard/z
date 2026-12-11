@@ -602,6 +602,16 @@ impl Tip {
 	}
 }
 
+/// The headers of a chain that are settled by now, each with its
+/// height, its id and the work of the chain up to it; and the heights
+/// from which, and up to which, what the store has as settled is to
+/// be there no longer ([`Change::settled`], [`Change::unsettled`]).
+pub type Settled = (Vec<Entry>, (u32, u32));
+
+/// A settled header: its height, its id, and the work of the chain up
+/// to it.
+pub type Entry = (u32, Digest, Work);
+
 /// A block that waits for its proof to be checked: its header's id,
 /// its header, its transactions, and its proof.
 pub type Unverified = (Digest, Header, Body, Vec<u8>);
@@ -785,6 +795,11 @@ pub struct Change {
 	/// by their heights before the state is, and are then read from
 	/// where they are kept, and are in mind no longer.
 	pub settled: Vec<(u32, Digest, Work)>,
+	/// The heights from which, and up to which, what was kept as
+	/// settled is to be kept no longer: of another chain than the
+	/// node's, which it left under them. None, where the two are the
+	/// same.
+	pub unsettled: (u32, u32),
 	/// What takes the block `to` back, if it was applied: the outputs
 	/// that it spent, the next position before it, and what the names
 	/// had before it. With none, the block after `to` was taken back,
@@ -821,8 +836,21 @@ pub struct Chain {
 	/// there.
 	roots: HashMap<Digest, u32>,
 	/// The height from which the headers of the chain are yet to be
-	/// told of as settled.
+	/// told of as settled: and the height up to which the store has
+	/// any by their heights, as far as is known, which is more where
+	/// the chain left another under what was settled of that.
 	told: u32,
+	top: u32,
+	/// Of a chain that has applied nothing: the height under which the
+	/// headers of the chain of the most work are settled, as those of
+	/// the chain that is kept to are once there is one
+	/// ([`Chain::sinks`]). A node that is taking the headers of a long
+	/// chain, to begin from a block of it, then has not all of them in
+	/// mind. And the headers of that chain from there up to those that
+	/// are yet to be told of, which are in mind until the store has
+	/// them.
+	sunk: u32,
+	lead: Vec<Digest>,
 	/// The id of the first header.
 	began: Digest,
 	/// How many headers under the last are in mind at the least
@@ -958,6 +986,9 @@ impl Chain {
 			floor: 0,
 			roots: HashMap::new(),
 			told: 0,
+			top: 0,
+			sunk: 0,
+			lead: Vec::new(),
 			began,
 			live: LIVE,
 			applied: Vec::new(),
@@ -1262,6 +1293,7 @@ impl Chain {
 	/// already.
 	fn noted(&mut self, from: Digest, pieces: Pieces, undo: Option<Undo>) {
 		self.seq += 1;
+		let (settled, unsettled) = self.settles();
 		let change = Change {
 			seq: self.seq,
 			from,
@@ -1272,7 +1304,8 @@ impl Chain {
 			staged: false,
 			records: pieces.records,
 			named: pieces.named,
-			settled: self.settles(),
+			settled,
+			unsettled,
 			undo,
 		};
 		self.changes.push(change);
@@ -1302,8 +1335,15 @@ impl Chain {
 	/// the floor, as it was settled: its id, and the work of the chain
 	/// up to it.
 	fn settled(&self, height: u32) -> Option<(Digest, Work)> {
-		let under = height < self.floor;
+		let under = height < self.under();
 		self.blocks.as_ref().filter(|_| under)?.settled(height)
+	}
+
+	/// The height under which headers are settled, and not in mind:
+	/// those of the chain that is kept to, or, of a chain that has
+	/// applied nothing, those of the chain of the most work.
+	fn under(&self) -> u32 {
+		self.floor.max(self.sunk)
 	}
 
 	/// The header of the id `id` at the height `height`: one in mind,
@@ -1375,11 +1415,11 @@ impl Chain {
 	/// blocks leaves, and under the last [`LIVE`] of the chain. Each with its height, its id, and the work of
 	/// the chain up to it: to be kept by their heights, where there is
 	/// a store ([`Change::settled`]).
-	fn settles(&mut self) -> Vec<(u32, Digest, Work)> {
+	fn settles(&mut self) -> Settled {
 		let upto = self.base().min(self.height().saturating_sub(self.live));
 		let upto = upto.saturating_sub(SETTLED_UNDER);
-		if self.blocks.is_none() || upto <= self.told {
-			return Vec::new();
+		if self.blocks.is_none() {
+			return Settled::default();
 		}
 		let settled = |height: u32| {
 			let id = self.at(height)?;
@@ -1387,7 +1427,187 @@ impl Chain {
 		};
 		let settled: Vec<(u32, Digest, Work)> = (self.told..upto).map_while(settled).collect();
 		self.told += settled.len() as u32;
-		settled
+		(settled, self.unsettles())
+	}
+
+	/// What the store has as settled over where the chain has been
+	/// told of as that, which is of another chain: from where, and up
+	/// to where, it is to be kept no longer. So that what is settled
+	/// is ever of one chain, from the beginning on.
+	fn unsettles(&mut self) -> (u32, u32) {
+		let over = (self.told, self.top.max(self.told));
+		self.top = self.told;
+		match over.0 == over.1 {
+			true => (0, 0),
+			false => over,
+		}
+	}
+
+	/// Of a chain that has applied nothing, and takes the headers of a
+	/// chain to begin from a block of it: the headers of the chain of
+	/// the most work that are settled by now, and were not told of as
+	/// that before. Those under the last [`LIVE`] of it, and
+	/// [`SETTLED_UNDER`] more: as of a chain that is kept to
+	/// ([`Chain::settles`]). They are to be kept by their heights, and
+	/// are then in mind no longer ([`Chain::sink`]). Nothing, of a
+	/// chain with no store, or with blocks.
+	///
+	/// If the chain of the most work is another than the one that was
+	/// told of, they are told of again from where it leaves that one.
+	/// If it leaves it under what is in mind no longer, what is in
+	/// mind of that one is forgotten: it comes after settled headers
+	/// that are of this chain no more.
+	pub fn sinks(&mut self) -> Settled {
+		if !self.fresh() || self.floor > 0 || self.blocks.is_none() {
+			return Settled::default();
+		}
+		let Some((_, Reverse(tip))) = self.sums.last().copied() else {
+			return Settled::default();
+		};
+		// Back from the header of the most work, as far as is in mind:
+		// to the first header, or to one that comes after a settled
+		// one.
+		let mut path = vec![tip];
+		loop {
+			let header = &self.known[path.last().expect("the last")].header;
+			if header.height == 0 || !self.known.contains_key(&header.before) {
+				break;
+			}
+			path.push(header.before);
+		}
+		path.reverse();
+		let low = self.known[&path[0]].header.height;
+		let last = low + path.len() as u32 - 1;
+		if low < self.sunk {
+			let over = |(_, height): &(&Digest, &u32)| **height >= low;
+			let roots: Vec<Digest> = (self.roots.iter().filter(over))
+				.map(|(id, _)| *id)
+				.collect();
+			for id in &roots {
+				self.drop_after(id);
+			}
+			(self.sunk, self.told) = (low, low);
+			self.lead.clear();
+		}
+		// What was told of and is in mind still is told of again from
+		// where this chain is another.
+		let of_path = |height: u32| height.checked_sub(low).and_then(|at| path.get(at as usize));
+		let same = |(at, id): &(usize, &Digest)| of_path(self.sunk + *at as u32) == Some(*id);
+		let same = self.lead.iter().enumerate().take_while(same).count();
+		self.lead.truncate(same);
+		self.told = self.sunk + same as u32;
+		let upto = last.saturating_sub(self.live + SETTLED_UNDER);
+		let mut settled = Vec::new();
+		for height in self.told..upto {
+			let id = path[(height - low) as usize];
+			settled.push((height, id, self.known[&id].sum));
+			self.lead.push(id);
+		}
+		self.told += settled.len() as u32;
+		(settled, self.unsettles())
+	}
+
+	/// Lets go of the headers that were told of as settled so
+	/// ([`Chain::sinks`]) and that `blocks` has by their heights: but
+	/// the first header, which a chain that has applied nothing is at.
+	/// One whose block is in mind is not let go, nor any after it.
+	fn sink(&mut self, blocks: &Arc<dyn Blocks>) {
+		let began = self.began;
+		let minded = |id: &&Digest| {
+			let body = |known: &Known| known.body.is_some();
+			**id != began && self.known.get(*id).is_some_and(body)
+		};
+		let free = self.lead.iter().take_while(|id| !minded(id)).count();
+		// As many of them as the store has by now: they are kept in
+		// the order that they were told in, so that it has all up to
+		// the last of them that it has.
+		let there = |count: usize| {
+			let settled = blocks.settled(self.sunk + count as u32 - 1);
+			settled.map(|(id, _)| id) == Some(self.lead[count - 1])
+		};
+		let (mut has, mut lacks) = (0, free + 1);
+		while has + 1 < lacks {
+			let middle = has + (lacks - has) / 2;
+			match there(middle) {
+				true => has = middle,
+				false => lacks = middle,
+			}
+		}
+		let free = has;
+		// The highest first: so that each is seen to have, after it,
+		// only what stays in mind.
+		for (at, id) in self.lead.drain(..free).enumerate().rev() {
+			let height = self.sunk + at as u32;
+			let mut after = self.after.remove(&id).unwrap_or_default();
+			after.retain(|after| self.known.contains_key(after));
+			if height > 0 {
+				let Some(known) = self.known.remove(&id) else {
+					continue;
+				};
+				self.sums.remove(&(known.sum, Reverse(id)));
+			}
+			if !after.is_empty() {
+				if height > 0 {
+					self.roots.insert(id, height);
+				}
+				self.after.insert(id, after);
+			}
+		}
+		self.sunk += free as u32;
+		// (A settled header that nothing in mind comes after any more,
+		// as the one under those that were just let go, is not one
+		// that whoever goes back comes to.)
+		let (known, after) = (&self.known, &mut self.after);
+		let live = |id: &Digest| {
+			after
+				.get(id)
+				.is_some_and(|after| after.iter().any(|id| known.contains_key(id)))
+		};
+		let dead: Vec<Digest> = (self.roots.keys().filter(|id| !live(id)))
+			.copied()
+			.collect();
+		for id in &dead {
+			self.roots.remove(id);
+			after.remove(id);
+		}
+		if self.known.capacity() > 4 * self.known.len().max(1024) {
+			self.known.shrink_to_fit();
+			self.after.shrink_to_fit();
+		}
+	}
+
+	/// Takes into mind again the headers that are settled, of a chain
+	/// that has applied nothing ([`Chain::sinks`]): for a node that is
+	/// to apply the blocks of the chain from the first on, and not to
+	/// begin from a block of it, which goes by the header of each.
+	/// Whether they are all in mind then: they are not, if the store
+	/// has not all of them.
+	pub fn raise(&mut self) -> bool {
+		if self.sunk == 0 {
+			return true;
+		}
+		let Some(blocks) = self.blocks.clone() else {
+			return false;
+		};
+		let most = self.sunk as usize - 1;
+		let headers = blocks.headers(1, most);
+		if headers.len() < most {
+			return false;
+		}
+		// All of them are of this chain, one after another from the
+		// first: each is taken after the one before it.
+		let mut before = (self.began, 0);
+		for header in &headers {
+			if header.before != before.0 || header.height != before.1 + 1 {
+				return false;
+			}
+			before = (header.id(), header.height);
+		}
+		(self.sunk, self.told) = (0, 0);
+		self.lead.clear();
+		self.roots.clear();
+		let taken = |header: &Header| self.admit(header, None).is_ok();
+		headers.iter().all(taken)
 	}
 
 	/// Lets go of the headers of that chain that `blocks` has by their
@@ -1458,10 +1678,10 @@ impl Chain {
 	pub fn heaviest(&self, spurned: &HashSet<Digest>) -> Option<(Digest, u32)> {
 		let led = |id: &Digest| {
 			let mut at = *id;
-			while !self.kept(&at) && !spurned.contains(&at) {
+			while !self.rooted(&at) && !spurned.contains(&at) {
 				at = self.known[&at].header.before;
 			}
-			self.kept(&at)
+			self.rooted(&at)
 		};
 		let found = self.heavier().find(|(id, _)| led(id));
 		found.map(|(id, known)| (*id, known.header.height))
@@ -1482,10 +1702,15 @@ impl Chain {
 	/// is of that chain. Nothing, for one that is not known.
 	pub fn parted(&self, id: &Digest) -> Option<u32> {
 		let mut at = *id;
-		while !self.kept(&at) {
+		while !self.rooted(&at) {
 			at = self.known.get(&at)?.header.before;
 		}
-		self.height_of(&at)
+		// (A chain that has applied nothing is at the first header,
+		// whatever is settled of the chain that it is to begin from.)
+		self.height_of(&at).map(|height| match self.sunk {
+			0 => height,
+			_ => 0,
+		})
 	}
 
 	/// The header at the height `height` of the chain of the header
@@ -1497,9 +1722,13 @@ impl Chain {
 			// From where it comes to the chain that is kept to, the
 			// header at that height is the chain's: which may be one
 			// that is settled, and not in mind.
-			if self.kept(&at) {
+			if self.rooted(&at) {
 				let over = self.height_of(&at)? >= height;
-				return self.at(height).filter(|_| over);
+				let found = match height < self.under() {
+					true => self.settled(height).map(|(id, _)| id),
+					false => self.at(height),
+				};
+				return found.filter(|_| over);
 			}
 			let header = &self.known.get(&at)?.header;
 			if header.height <= height {
@@ -1621,7 +1850,10 @@ impl Chain {
 			}
 		}
 		// And the headers that it has by their heights by now.
-		self.settle(&blocks);
+		match self.sunk > 0 || !self.lead.is_empty() {
+			true => self.sink(&blocks),
+			false => self.settle(&blocks),
+		}
 		self.blocks = Some(blocks);
 	}
 
@@ -1779,17 +2011,31 @@ impl Chain {
 		// headers of that chain that are in mind come after settled
 		// headers that are of no chain any more: they are forgotten,
 		// with all after them.
-		if floor < self.floor {
-			let was = self.below[0];
+		if floor < self.under() {
+			let was = Some(self.below[0]).filter(|_| self.floor > 0);
 			let over = |(_, height): &(&Digest, &u32)| **height >= floor;
 			let roots: Vec<Digest> = (self.roots.iter().filter(over))
 				.map(|(id, _)| *id)
 				.collect();
-			for id in roots.iter().chain([&was]) {
+			for id in roots.iter().chain(&was) {
 				self.drop_after(id);
 			}
 		}
-		(self.floor, self.told) = (floor, floor);
+		// (The first header, which a chain that had applied nothing was
+		// at, is under the floor now, as the settled headers are.)
+		let began = self.began;
+		let gone = Some(()).filter(|()| floor > 0);
+		if let Some(known) = gone.and_then(|()| self.known.remove(&began)) {
+			self.sums.remove(&(known.sum, Reverse(began)));
+			let mut after = self.after.remove(&began).unwrap_or_default();
+			after.retain(|after| self.known.contains_key(after));
+			if !after.is_empty() {
+				self.roots.insert(began, 0);
+				self.after.insert(began, after);
+			}
+		}
+		(self.floor, self.told, self.sunk) = (floor, floor, 0);
+		self.lead.clear();
 		self.known
 			.get_mut(id)
 			.expect("a header that is known")
@@ -1815,6 +2061,7 @@ impl Chain {
 			false => (state.records(), self.names.minded().0),
 		};
 		let (next, records) = (state.next(), records.into_iter().map(record).collect());
+		let (settled, unsettled) = self.settles();
 		let change = Change {
 			seq: self.seq,
 			from,
@@ -1825,7 +2072,8 @@ impl Chain {
 			staged,
 			records,
 			named,
-			settled: self.settles(),
+			settled,
+			unsettled,
 			undo: None,
 		};
 		self.changes.push(change);
@@ -1964,9 +2212,20 @@ impl Chain {
 				let height = known.header.height;
 				height >= self.floor && self.at(height) == Some(*id)
 			}
-			// One that is settled, which a header in mind comes after.
-			None => self.roots.contains_key(id),
+			// One that is settled, which a header in mind comes after:
+			// but of a chain that has applied nothing, which is at the
+			// first header, and has none of the chain that those are
+			// settled of.
+			None => self.sunk == 0 && self.roots.contains_key(id),
 		}
+	}
+
+	/// Whether the header `id` is of the chain that is kept to, or is
+	/// a settled one that a header in mind comes after: where whoever
+	/// goes back from a header, by the headers, comes to what is not
+	/// in mind.
+	fn rooted(&self, id: &Digest) -> bool {
+		self.kept(id) || self.roots.contains_key(id)
 	}
 
 	/// The blocks from the chain that is kept to, through the header
@@ -1990,7 +2249,9 @@ impl Chain {
 		let mut way = Vec::new();
 		let mut at = most;
 		while !self.kept(&at) {
-			let known = &self.known[&at];
+			// (To a settled header that is not of the chain: the
+			// blocks up to it are not to be had by their headers.)
+			let known = self.known.get(&at)?;
 			ready(&at).then_some(())?;
 			way.push(at);
 			at = known.header.before;
@@ -2196,7 +2457,7 @@ impl Chain {
 			// Back from it to the chain: and if nothing on the way is
 			// spurned, what is not had of it is what is wanted.
 			let (mut way, mut at) = (Vec::new(), *id);
-			while !self.kept(&at) && !spurned.contains(&at) {
+			while !self.rooted(&at) && !spurned.contains(&at) {
 				let known = &self.known[&at];
 				if !known.had() {
 					way.push(at);
@@ -2236,7 +2497,10 @@ impl Chain {
 				if self.kept(&at) {
 					break Some(true);
 				}
-				if spurned.contains(&at) {
+				// (Or back to a settled header that is not of the chain
+				// that is kept to: the blocks under it are not asked
+				// for by their headers, which are not in mind.)
+				if spurned.contains(&at) || self.roots.contains_key(&at) {
 					break None;
 				}
 				if let Some(joins) = gone.get(&at) {
@@ -2462,10 +2726,18 @@ pub fn save_header(txn: &mut Txn, header: &Header) -> Result<(), Error> {
 /// Puts `settled` in the store, the headers of the chain that are
 /// settled by now ([`Change::settled`]): before the state is kept as
 /// it is after the change that told of them.
-pub fn save_settled(txn: &mut Txn, settled: &[(u32, Digest, Work)]) -> Result<(), Error> {
+pub fn save_settled(
+	txn: &mut Txn,
+	(settled, unsettled): (&[Entry], (u32, u32)),
+) -> Result<(), Error> {
 	for (height, id, sum) in settled {
 		let value = [&id[..], &sum.to_bytes()].concat();
 		txn.put(SETTLED_TABLE, &height.to_be_bytes(), &value)?;
+	}
+	// And what was there over them, of another chain, is there no
+	// longer ([`Change::unsettled`]).
+	for height in unsettled.0..unsettled.1 {
+		txn.delete(SETTLED_TABLE, &height.to_be_bytes())?;
 	}
 	Ok(())
 }
@@ -2707,22 +2979,45 @@ fn load_with<B: Backend + 'static>(
 	let under = (state.keep() as u32)
 		.max(live)
 		.saturating_add(SETTLED_UNDER);
-	let floor = height
-		.saturating_sub(under)
-		.min(settled_to(&stored, height));
-	if floor > 0
-		&& let Some(loaded) = load_from(store, state, network, proofs.clone(), (floor, live))?
-	{
-		return Ok(loaded);
-	}
-	let loaded = load_from(store, state, network, proofs, (0, live))?;
-	loaded.ok_or_else(|| Code::StoreCorrupt.into())
+	let top = settled_to(&stored);
+	// (Of a chain that has applied nothing, what is settled is of the
+	// chain that it was taking the headers of: all of it.)
+	let read = match height {
+		0 => Read::Sunk(top),
+		_ => Read::Floor(height.saturating_sub(under).min(top)),
+	};
+	let some = !matches!(read, Read::Sunk(0..=1) | Read::Floor(0));
+	let fast = match some {
+		true => load_from(store, state, network, proofs.clone(), (read, live))?,
+		false => None,
+	};
+	let loaded = match fast {
+		Some(loaded) => Some(loaded),
+		None => load_from(store, state, network, proofs, (Read::All, live))?,
+	};
+	let mut loaded = loaded.ok_or(Code::StoreCorrupt)?;
+	loaded.chain.top = top;
+	Ok(loaded)
+}
+
+/// Which headers are read: all, or those from a height on, the headers
+/// under which are settled, of the chain that is kept to or, of one
+/// that has applied nothing, of the chain that it took the headers of.
+#[derive(Clone, Copy)]
+enum Read {
+	All,
+	Floor(u32),
+	Sunk(u32),
 }
 
 /// How many headers `stored` has settled, one after another from the
-/// beginning, of those under the height `most`.
-fn settled_to(stored: &Stored, most: u32) -> u32 {
-	let (mut has, mut lacks) = (0, most);
+/// beginning.
+fn settled_to(stored: &Stored) -> u32 {
+	let mut lacks: u32 = 1 << 10;
+	while lacks < HIGHEST && stored.settled(lacks - 1).is_some() {
+		lacks *= 2;
+	}
+	let mut has = 0;
 	while has < lacks {
 		let middle = has + (lacks - has) / 2;
 		match stored.settled(middle) {
@@ -2741,8 +3036,13 @@ fn load_from<B: Backend + 'static>(
 	state: &State<B>,
 	network: Network,
 	proofs: Option<Arc<dyn Proofs>>,
-	(floor, live): (u32, u32),
+	(read, live): (Read, u32),
 ) -> Result<Option<Loaded>, Error> {
+	let (floor, sunk) = match read {
+		Read::All => (0, 0),
+		Read::Floor(floor) => (floor, 0),
+		Read::Sunk(sunk) => (0, sunk),
+	};
 	let mut chain = Chain::new(network);
 	(chain.proofs, chain.trusting, chain.undo) = (proofs, true, state.keep());
 	chain.live = live;
@@ -2759,8 +3059,11 @@ fn load_from<B: Backend + 'static>(
 		chain.drop_after(&began);
 		(chain.floor, chain.below) = (floor, Vec::new());
 	}
+	// (And of a chain that has applied nothing, with headers settled,
+	// those are not: the first header is, which it is at.)
+	(chain.sunk, chain.told) = (sunk, sunk);
 	let (mut taken, mut strays) = (Vec::new(), 0);
-	let from = floor.to_be_bytes();
+	let from = floor.max(sunk).to_be_bytes();
 	store.table(HEADERS_TABLE)?.scan(&from, &mut |key, value| {
 		let header = <&[u8; header::BYTES]>::try_from(value).map(Header::from_bytes);
 		let header = header.ok().filter(|header| header_key(header) == key);
@@ -2831,7 +3134,7 @@ fn load_from<B: Backend + 'static>(
 		headers: taken.len(),
 		bodies: taken.iter().filter(held).count(),
 		strays,
-		under: floor,
+		under: floor.max(sunk),
 		bad,
 		state,
 		chain,
@@ -4962,7 +5265,7 @@ pub(crate) mod test {
 		}
 		let changes = chain.changes();
 		for change in &changes {
-			super::save_settled(&mut txn, &change.settled).unwrap();
+			super::save_settled(&mut txn, (&change.settled, change.unsettled)).unwrap();
 		}
 		txn.commit().unwrap();
 		*seq = changes.last().map_or(*seq, |change| change.seq);
@@ -5686,7 +5989,7 @@ pub(crate) mod test {
 		// that is read under is: every header is then read, and all
 		// are told of as settled again.
 		let mut txn = store.begin();
-		super::save_settled(&mut txn, &[(42, [7; 32], Work::default())]).unwrap();
+		super::save_settled(&mut txn, (&[(42, [7; 32], Work::default())], (0, 0))).unwrap();
 		txn.commit().unwrap();
 		let loaded = read(&store, &kept);
 		assert_eq!((loaded.under, loaded.headers, loaded.strays), (0, 80, 0));
@@ -5805,6 +6108,276 @@ pub(crate) mod test {
 			assert_eq!(ours.take_header(&block.header, due(200)), Ok(id));
 			assert_eq!(ours.parted(&id), Some(10));
 		}
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// What a chain that has applied nothing told of as settled
+	/// ([`Chain::sinks`]) is kept in `store`, with the headers of
+	/// `blocks`: and `chain` is set over that.
+	fn sunk(
+		store: &mut Store,
+		kept: &mut Kept<FileBackend>,
+		chain: &mut Chain,
+		blocks: &[&Block],
+		settled: &super::Settled,
+	) {
+		let mut txn = store.begin();
+		super::save_settled(&mut txn, (&settled.0, settled.1)).unwrap();
+		txn.commit().unwrap();
+		let mut seq = 0;
+		let over = written(store, kept, chain, blocks, &mut seq);
+		set_over(chain, &over, seq);
+	}
+
+	/// A chain of `count` blocks with proofs, over nothing: with its
+	/// blocks, each as it is sent, and the outputs as they were after
+	/// each.
+	#[allow(clippy::type_complexity)]
+	fn proven_chain(
+		stamped: &Arc<Stamped>,
+		from: &[(Block, Vec<u8>)],
+		memos: impl IntoIterator<Item = u8>,
+	) -> (Chain, Vec<(Block, Vec<u8>)>, Vec<Vec<u8>>) {
+		let mut chain = Chain::new(network()).proven_by(stamped.clone());
+		chain.keep_undo(4);
+		let (mut blocks, mut snapshots) = (Vec::new(), Vec::new());
+		for (block, proof) in from {
+			let id = chain.take_header(&block.header, due(250)).unwrap();
+			let taken = chain.take_block(&id, block.body.clone(), proof.clone());
+			assert_eq!(taken, Ok(true));
+		}
+		for memo in memos {
+			let block = mined(&chain, vec![reward(1500 * COIN, memo)]);
+			let id = chain.take_header(&block.header, due(250)).unwrap();
+			let before = chain.header_at(block.header.height - 1).unwrap();
+			let proof = stamped
+				.make(chain.outputs(), chain.names(), &before, &block.body, None)
+				.unwrap();
+			let taken = chain.take_block(&id, block.body.clone(), proof.clone());
+			assert_eq!(taken, Ok(true));
+			blocks.push((block, proof));
+			snapshots.push(chain.snapshot());
+		}
+		(chain, blocks, snapshots)
+	}
+
+	#[test]
+	fn chain_sinks() {
+		// A node that has applied nothing, and takes the headers of a
+		// long chain to begin from a block of it, has not all of them
+		// in mind: those far under the last are settled as they come,
+		// and it begins from a block as one that had them all.
+		let (mut store, kept, dir) = store("chain_sinks");
+		drop(kept);
+		let mut kept = reopened(&dir, 4);
+		let stamped = Stamped::new(true);
+		let (theirs, blocks, snapshots) = proven_chain(&stamped, &[], 1..=80);
+		let all: Vec<&Block> = blocks.iter().map(|(block, _)| block).collect();
+		let (tip, none) = (theirs.best(), HashSet::new());
+		let fresh = || {
+			let mut chain = Chain::new(network()).proven_by(stamped.clone());
+			chain.keep_undo(4);
+			chain.live = 4;
+			chain
+		};
+		let mut ours = fresh();
+		// (Over the store, as a node's chain is from when it starts:
+		// one with no store settles nothing.)
+		for block in &all[..40] {
+			ours.take_header(&block.header, due(250)).unwrap();
+		}
+		assert_eq!(ours.sinks(), (Vec::new(), (0, 0)));
+		sunk(
+			&mut store,
+			&mut kept,
+			&mut ours,
+			&all[..40],
+			&Default::default(),
+		);
+		// Those more than 36 under the last: told of once, and in mind
+		// until the store has them.
+		let settled = ours.sinks();
+		assert_eq!((settled.0.len(), settled.1), (4, (0, 0)));
+		assert_eq!(ours.sinks(), (Vec::new(), (0, 0)));
+		assert_eq!((ours.sunk, ours.told, ours.known.len()), (0, 4, 41));
+		for block in &all[40..] {
+			ours.take_header(&block.header, due(250)).unwrap();
+		}
+		let more = ours.sinks();
+		let heights: Vec<u32> = (settled.0.iter().chain(&more.0))
+			.map(|settled| settled.0)
+			.collect();
+		assert_eq!(heights, (0..44).collect::<Vec<u32>>());
+		sunk(&mut store, &mut kept, &mut ours, &all[40..], &settled);
+		assert_eq!((ours.sunk, ours.told, ours.known.len()), (4, 44, 78));
+		sunk(&mut store, &mut kept, &mut ours, &[], &more);
+		// The first header, which the chain is at, and those from 44
+		// on: with the settled one that they come after.
+		assert_eq!((ours.sunk, ours.told, ours.known.len()), (44, 44, 38));
+		assert_eq!(ours.roots.len(), 1);
+		assert!(ours.fresh() && ours.header(&ours.began).is_some());
+		assert_eq!(super::settled_to(&Stored::of(&store)), 44);
+		// It is the same chain to whoever asks of its headers: of the
+		// most work, from the first header on.
+		assert_eq!(ours.heaviest(&none), Some((tip, 80)));
+		assert_eq!((ours.parted(&tip), ours.begins_at(&tip)), (Some(0), true));
+		for height in [0, 1, 10, 43, 44, 60, 80] {
+			assert_eq!(ours.ancestor(&tip, height), theirs.at(height), "{}", height);
+		}
+		assert_eq!(ours.ancestor(&tip, 81), None);
+		let old = &all[4].header;
+		assert!(ours.knows(old) && ours.header(&old.id()).is_none());
+		assert_eq!(ours.take_header(old, due(250)), Ok(old.id()));
+		assert!(ours.unworked(&[*old], false).is_empty());
+		// But it is at the first header, and has no block of that
+		// chain: none is wanted by its header, of those that are not
+		// in mind.
+		assert_eq!(
+			(ours.at(5), ours.header_at(5), ours.at(0)),
+			(None, None, theirs.at(0))
+		);
+		assert!(ours.wanted(8, &none).is_empty() && ours.ways(8, &none).is_empty());
+		// A header that leaves it after a settled one is taken, of
+		// the work that its chain is.
+		let (mut short, _, _) = proven_chain(&stamped, &blocks[..10], []);
+		let side = mined(&short, vec![reward(1500 * COIN, 200)]);
+		let side_id = side.header.id();
+		assert_eq!(ours.take_header(&side.header, due(250)), Ok(side_id));
+		assert_eq!(short.take_header(&side.header, due(250)), Ok(side_id));
+		assert_eq!(ours.work(&side_id), short.work(&side_id));
+		assert_eq!(
+			(ours.parted(&side_id), ours.heaviest(&none)),
+			(Some(0), Some((tip, 80)))
+		);
+		assert_eq!(ours.sinks(), (Vec::new(), (0, 0)));
+
+		// A node that starts again has what is settled as that: and
+		// reads the headers from there on.
+		let proofs = || -> Option<Arc<dyn Proofs>> { Some(stamped.clone()) };
+		let read = |store: &Store, kept: &Kept<FileBackend>| {
+			super::load_with(store, kept.state(), network(), proofs(), 4).unwrap()
+		};
+		let loaded = read(&store, &kept);
+		assert_eq!((loaded.under, loaded.headers, loaded.state), (44, 37, None));
+		let mut again = loaded.chain;
+		assert_eq!((again.sunk, again.told, again.top), (44, 44, 44));
+		assert_eq!(
+			(again.heaviest(&none), again.known.len()),
+			(Some((tip, 80)), 38)
+		);
+		assert_eq!(again.ancestor(&tip, 10), theirs.at(10));
+		// One that is to apply every block takes them into mind again:
+		// and the blocks are wanted from the first on, and applied.
+		assert!(again.raise() && again.raise());
+		assert_eq!((again.sunk, again.told, again.known.len()), (0, 0, 81));
+		assert!(again.roots.is_empty() && again.parted(&tip) == Some(0));
+		let first: Vec<Digest> = all[..4].iter().map(|block| block.header.id()).collect();
+		assert_eq!(again.wanted(4, &none), first);
+		assert_eq!(again.ways(4, &none), std::slice::from_ref(&first));
+		for (block, proof) in &blocks[..3] {
+			let taken = again.take_block(&block.header.id(), block.body.clone(), proof.clone());
+			assert_eq!(taken, Ok(true));
+		}
+		assert_eq!((again.height(), again.at(3)), (3, theirs.at(3)));
+		assert_eq!(again.sinks(), (Vec::new(), (0, 0)));
+
+		// And the node begins from a block of the chain: which is then
+		// the chain that it keeps to, settled as far as it was.
+		let target = all[75].header.id();
+		let packed = body::pack(&blocks[75].0.body.clone().into(), &blocks[75].1);
+		assert_eq!(ours.take_packed(&target, &packed), Ok(false));
+		let after = Outputs::from_bytes(&snapshots[75]).unwrap();
+		assert_eq!(ours.begin_at(&target, after), Ok(()));
+		assert_eq!((ours.floor, ours.sunk, ours.base()), (44, 0, 76));
+		assert_eq!((ours.best(), ours.begun()), (target, 76));
+		assert!(ours.header(&ours.began).is_none() && ours.header(&side_id).is_some());
+		for height in 0..=77 {
+			let at = theirs.at(height).filter(|_| height <= 76);
+			assert_eq!(ours.at(height), at, "{}", height);
+		}
+		assert_eq!(ours.parted(&side_id), Some(10));
+		let mut seq = 0;
+		let over = written(&mut store, &mut kept, &mut ours, &[], &mut seq);
+		set_over(&mut ours, &over, seq);
+		for (block, proof) in &blocks[76..] {
+			let taken = ours.take_block(&block.header.id(), block.body.clone(), proof.clone());
+			assert_eq!(taken, Ok(true));
+		}
+		assert_eq!((ours.best(), ours.height()), (tip, 80));
+		let over = written(&mut store, &mut kept, &mut ours, &all[76..], &mut seq);
+		set_over(&mut ours, &over, seq);
+		let loaded = read(&store, &kept);
+		assert_eq!((loaded.under, loaded.state), (44, Some(80)));
+		assert_eq!((loaded.chain.best(), loaded.chain.floor), (tip, 44));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn chain_sinks_another() {
+		// The chain of the most work is another, which leaves the one
+		// that was settled under what is in mind: what was settled
+		// after where they part is settled again, as of that chain, and
+		// what is in mind of the first is let go.
+		let (mut store, kept, dir) = store("chain_sinks_another");
+		drop(kept);
+		let mut kept = reopened(&dir, 4);
+		let stamped = Stamped::new(true);
+		let (theirs, blocks, _) = proven_chain(&stamped, &[], 1..=80);
+		let (rivals, rival, _) = proven_chain(&stamped, &blocks[..10], 101..=200);
+		let all: Vec<&Block> = blocks.iter().map(|(block, _)| block).collect();
+		let other: Vec<&Block> = rival.iter().map(|(block, _)| block).collect();
+		let none = HashSet::new();
+		let mut ours = Chain::new(network()).proven_by(stamped.clone());
+		ours.keep_undo(4);
+		ours.live = 4;
+		sunk(&mut store, &mut kept, &mut ours, &[], &Default::default());
+		for block in &all {
+			ours.take_header(&block.header, due(250)).unwrap();
+		}
+		let settled = ours.sinks();
+		sunk(&mut store, &mut kept, &mut ours, &all, &settled);
+		assert_eq!(
+			(ours.sunk, ours.heaviest(&none)),
+			(44, Some((theirs.best(), 80)))
+		);
+		// The headers of the other come after the tenth, which is
+		// settled: and are of more work.
+		for block in &other {
+			ours.take_header(&block.header, due(250)).unwrap();
+		}
+		assert_eq!(ours.heaviest(&none), Some((rivals.best(), 110)));
+		assert_eq!(ours.known.len(), 138);
+		let settled = ours.sinks();
+		let heights: Vec<u32> = settled.0.iter().map(|settled| settled.0).collect();
+		assert_eq!((heights, settled.1), ((11..74).collect(), (0, 0)));
+		assert_eq!((ours.sunk, ours.told, ours.known.len()), (11, 74, 101));
+		assert!(ours.knows(&all[5].header) && !ours.knows(&all[60].header));
+		sunk(&mut store, &mut kept, &mut ours, &other, &settled);
+		assert_eq!((ours.sunk, ours.known.len()), (74, 38));
+		let stored = Stored::of(&store);
+		assert_eq!(super::settled_to(&stored), 74);
+		for height in [0, 5, 10, 11, 43, 44, 73] {
+			let settled = super::Blocks::settled(&*stored, height).map(|(id, _)| id);
+			assert_eq!(settled, rivals.at(height), "{}", height);
+			assert_eq!(ours.ancestor(&rivals.best(), height), rivals.at(height));
+		}
+		// One of the first is taken again as a header of another
+		// chain, after where they part: and that chain is the lesser.
+		for block in &all[10..14] {
+			let id = block.header.id();
+			assert_eq!(ours.take_header(&block.header, due(250)), Ok(id));
+		}
+		assert_eq!(ours.heaviest(&none), Some((rivals.best(), 110)));
+		assert_eq!(ours.sinks(), (Vec::new(), (0, 0)));
+		// What is settled over where a chain has been told of is kept
+		// no longer, when it is told so.
+		(ours.told, ours.top) = (20, 74);
+		let unsettled = ours.unsettles();
+		assert_eq!((unsettled, ours.top), ((20, 74), 20));
+		let mut txn = store.begin();
+		super::save_settled(&mut txn, (&[], unsettled)).unwrap();
+		txn.commit().unwrap();
+		assert_eq!(super::settled_to(&Stored::of(&store)), 20);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

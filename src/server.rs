@@ -2847,11 +2847,14 @@ fn write(
 				Keep::OwnLeaves(leaves) => auxiliary::save_own(&mut txn, &leaves)?,
 				Keep::File(hash, bytes) => consensus::save(&mut txn, &hash, &bytes)?,
 				Keep::Unfile(hash) => consensus::forget(&mut txn, &hash)?,
+				Keep::Settled(settled, unsettled) => {
+					chain::save_settled(&mut txn, (&settled, unsettled))?
+				}
 				Keep::State(change) => {
 					seq = change.seq;
 					// (The headers that it tells of as settled are the
 					// store's: there before the state is kept.)
-					chain::save_settled(&mut txn, &change.settled)?;
+					chain::save_settled(&mut txn, (&change.settled, change.unsettled))?;
 					state.push(Keep::State(change));
 				}
 				keep @ (Keep::Want(..) | Keep::Piece(..) | Keep::Names(..) | Keep::Unstage) => {
