@@ -1135,9 +1135,60 @@ fn spawned(
 	Ok(())
 }
 
-/// How long a thread that listens waits for a datagram at a time, before
-/// it looks whether the node is to stop.
-const LISTEN_AT_ONCE: Duration = Duration::from_millis(250);
+/// What wakes the thread that keeps the time before the time that it
+/// sleeps until ([`Listener::keep_time`]): told by a thread that took a
+/// datagram, as what is asked of the peers may be to be looked at
+/// sooner for it, and by one that has a part for a peer wait its turn
+/// to be sent. So that thread sleeps until there is something for it
+/// to do, however long that is, and does not wake every so often to
+/// look.
+#[derive(Default)]
+pub(crate) struct Timer {
+	/// Whether what is asked of the peers may have changed, and whether
+	/// a part waits that did not, since the thread last looked.
+	told: Mutex<(bool, bool)>,
+	wake: Condvar,
+	/// Whether the thread is to be told when what is asked of the peers
+	/// may have changed: it is told once, and no more until it has
+	/// looked again.
+	listening: AtomicBool,
+}
+
+impl Timer {
+	fn told(&self) -> MutexGuard<'_, (bool, bool)> {
+		self.told.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// What is asked of the peers may have changed.
+	fn asked(&self) {
+		if self.listening.swap(false, Ordering::Relaxed) {
+			self.told().0 = true;
+			self.wake.notify_one();
+		}
+	}
+
+	/// A part waits its turn to be sent.
+	fn waits(&self) {
+		self.told().1 = true;
+		self.wake.notify_one();
+	}
+
+	/// Sleeps until `until`, or until it is told of something: what it
+	/// was told of since it last slept, whether what is asked of the
+	/// peers may have changed, and whether a part waits.
+	fn sleep(&self, until: Instant) -> (bool, bool) {
+		let mut told = self.told();
+		while *told == (false, false) {
+			let left = until.saturating_duration_since(Instant::now());
+			if left.is_zero() {
+				break;
+			}
+			let woken = self.wake.wait_timeout(told, left);
+			told = woken.unwrap_or_else(PoisonError::into_inner).0;
+		}
+		std::mem::take(&mut *told)
+	}
+}
 
 /// How long a seed that cannot be looked up is waited for before it is
 /// looked up again; and how long one that was is waited for before it
@@ -1164,13 +1215,19 @@ fn resolved(name: &str) -> Result<Vec<SocketAddr>, String> {
 /// and told of the first time only; and each is looked up again every
 /// five minutes, however it went, and what it is now tried as well: so
 /// a node that finds no seed at first, or finds them all gone, goes on
-/// looking for as long as it runs. It ends when the node does, none
-/// but this holding the peers any longer.
-fn look_up(names: Vec<String>, (peers, shared): (&Arc<Peers>, &Shared), log: &mut MainLog) {
+/// looking for as long as it runs. It sleeps until the next is to be
+/// looked up, and ends when the node does: which `ended` tells it, there
+/// being none to send on it any longer.
+fn look_up(
+	names: Vec<String>,
+	(peers, shared): (&Arc<Peers>, &Shared),
+	log: &mut MainLog,
+	ended: Receiver<()>,
+) {
 	let mut failed = HashSet::new();
 	let mut found: HashMap<usize, Vec<SocketAddr>> = HashMap::new();
 	let (mut again, mut refresh) = (Instant::now(), Instant::now());
-	while Arc::strong_count(peers) > 1 {
+	loop {
 		let now = Instant::now();
 		let all = now >= refresh;
 		if all {
@@ -1207,9 +1264,58 @@ fn look_up(names: Vec<String>, (peers, shared): (&Arc<Peers>, &Shared), log: &mu
 				}
 			}
 		}
-		thread::sleep(Duration::from_secs(1));
+		// (Until one that could not be looked up is to be again: or,
+		// when all were, until all are.)
+		let next = match found.len() == names.len() {
+			true => refresh,
+			false => again.min(refresh),
+		};
+		let left = next.saturating_duration_since(Instant::now());
+		if ended.recv_timeout(left) != Err(mpsc::RecvTimeoutError::Timeout) {
+			return;
+		}
 	}
 }
+
+/// What is told of how far a node that is behind has come
+/// ([`sync::Progress`]): a line for each of what it is waiting on.
+fn progress_lines(progress: &sync::Progress) -> Vec<String> {
+	let commas = |count: u32| display::commas(u64::from(count));
+	let mut lines = Vec::new();
+	if let Some((taken, told)) = progress.headers {
+		lines.push(format!(
+			"Syncing headers: {} of {}",
+			commas(taken),
+			commas(told)
+		));
+	}
+	match progress.state {
+		Some((_, 0, height)) => lines.push(format!(
+			"Syncing state: as of block {}, asked for",
+			commas(height)
+		)),
+		Some((come, pieces, height)) => lines.push(format!(
+			"Syncing state: as of block {}, {} of {} pieces",
+			commas(height),
+			display::commas(come as u64),
+			display::commas(pieces as u64)
+		)),
+		None => {}
+	}
+	if let Some((height, best)) = progress.blocks {
+		lines.push(format!(
+			"Syncing blocks: at {} of {}",
+			commas(height),
+			commas(best)
+		));
+	}
+	lines
+}
+
+/// How many of the parts that peers asked for are sent at once, their
+/// turn having come, before the thread that sends them looks to what
+/// else it does.
+const SERVED_AT_ONCE: usize = 64;
 
 /// What a thread that listens asks the thread that writes to put in the
 /// store.
@@ -2180,9 +2286,9 @@ impl Server {
 			None => None,
 		};
 		let _ = self.wallet.set(wallet.clone());
-		// The threads that listen wait a while at a time, and no longer,
-		// so that each looks whether the node is to stop.
-		listener.set_read_timeout(Some(LISTEN_AT_ONCE))?;
+		// The threads that listen wait for a datagram for as long as
+		// none comes: when the node is to stop, each is sent one, by the
+		// thread that keeps the time ([`Listener::keep_time`]).
 		let (listener, peers) = (Arc::new(listener), Arc::new(peers));
 		// The leaves that the node's miner gives its blocks, and the
 		// consensus files that it holds.
@@ -2372,10 +2478,11 @@ impl Server {
 				self.config.serve_queue,
 				self.config.serve_queue_per_peer,
 			)),
-			ready: Condvar::new(),
 		});
+		let timer = Arc::new(Timer::default());
 		let link = |name: String, thread: usize| -> Result<Listener, Error> {
 			Ok(Listener {
+				timer: Arc::clone(&timer),
 				name,
 				thread,
 				stats: Arc::clone(&counted),
@@ -2403,9 +2510,16 @@ impl Server {
 		// One more keeps the time: every second it does what is to be
 		// done every so often, and first of all, now, makes the node
 		// known to the peers it was told of and to those of the store.
+		// Between, it looks at what is asked of the peers when that is
+		// due, and sends the parts that peers ask for, each in its turn.
+		// (What it holds tells the thread that looks up the seeds, by
+		// being let go, that the node has stopped.)
 		let keeper = link(String::from("tick"), self.config.threads)?;
+		let (running, ended) = mpsc::channel::<()>();
+		let listeners = self.config.threads;
 		start_until_quit("tick", &stopped, log()?, move || {
-			keeper.keep_time();
+			let _running = running;
+			keeper.keep_time(listeners);
 			Ok(())
 		})?;
 		// And one mines, unless the node is not to: what it mines pays
@@ -2413,11 +2527,6 @@ impl Server {
 		// nobody has the key of, which is the node's own id.
 		// What the prompt gives a transaction to the node by: which
 		// is how one that the wallet made comes to the node.
-		let pacer = link(String::from("serve"), self.config.threads + 3)?;
-		start_until_quit("serve", &stopped, log()?, move || {
-			pacer.serve_parts();
-			Ok(())
-		})?;
 		let taker = Mutex::new(link(String::from("prompt"), self.config.threads + 2)?);
 		let submit: Submit = Arc::new(move |transaction| {
 			let mut taker = taker.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2456,7 +2565,7 @@ impl Server {
 			let (seeded, mut told) = (Arc::clone(&peers), log()?);
 			let shared = Arc::clone(&chain);
 			let thread = thread::Builder::new().name(String::from("seeds"));
-			thread.spawn(move || look_up(names, (&seeded, &shared), &mut told))?;
+			thread.spawn(move || look_up(names, (&seeded, &shared), &mut told, ended))?;
 		}
 		log()?.log_all("Server is ready!");
 		Ok((results, peers))
@@ -2807,13 +2916,14 @@ struct Listener {
 	/// Whether the node is to stop: each thread that runs for ever looks,
 	/// and ends, letting go of all it holds ([`Server::quit`]).
 	quit: Arc<AtomicBool>,
+	/// What wakes the thread that keeps the time.
+	timer: Arc<Timer>,
 }
 
-/// The parts that wait to be sent ([`Serve`]), and what wakes the thread
-/// that sends them when more come.
+/// The parts that wait to be sent ([`Serve`]): the thread that keeps
+/// the time sends them, and is woken when more come ([`Timer`]).
 pub(crate) struct Serving {
 	serve: Mutex<Serve>,
-	ready: Condvar,
 }
 
 impl Listener {
@@ -2840,11 +2950,17 @@ impl Listener {
 		let Some((len, from)) = came(self.socket.recv_from(datagram))? else {
 			return Ok(());
 		};
+		// (What woke it may be what a node that is to stop sends each
+		// of its threads, to have it look: which is nothing to take.)
+		if self.quit.load(Ordering::Relaxed) {
+			return Ok(());
+		}
 		self.stats.packet();
 		let from = message::canonical(from);
 		let mut request = Request::new(self.thread, from, len);
 		self.take(&mut request, &datagram[..len]);
 		request.done();
+		self.timer.asked();
 		// A part of what the node is fetching is a datagram and no
 		// more: the request is the thing that it is a part of, which is
 		// counted and logged when its last part comes.
@@ -4677,9 +4793,11 @@ impl Listener {
 			let behind = {
 				let mut guard = chained(&shared);
 				guard.idle = !guard.mining;
+				// (As seldom as a second: it is told to mine by whoever
+				// is at the prompt, who does not wait on it.)
 				if !guard.mining {
 					drop(guard);
-					thread::sleep(Duration::from_millis(100));
+					thread::sleep(Duration::from_secs(1));
 					continue;
 				}
 				// Nor above the height that it is to mine to.
@@ -5042,7 +5160,7 @@ impl Listener {
 				self.log_debug(|| format!("{} to {} not sent: too much waits", message.name(), to));
 				return None;
 			}
-			serving.ready.notify_one();
+			self.timer.waits();
 			self.log_debug(|| format!("{} to {}, in its turn", message.name(), to));
 			return Some(length);
 		}
@@ -5059,79 +5177,113 @@ impl Listener {
 		}
 	}
 
-	/// What the thread that sends the parts that peers asked for does, for
-	/// ever: sends each when its turn comes ([`Serve::next`]), and waits
-	/// for the next, or for more to come.
-	fn serve_parts(self) {
-		let Some(serving) = self.serving.clone() else {
-			return;
-		};
-		let started = Instant::now();
-		while !self.quit.load(Ordering::Relaxed) {
+	/// Sends the parts that peers asked for whose turn has come
+	/// ([`Serve::next`]), by the time since `started`: so many at the
+	/// most, so that whoever sends them looks to what else it does
+	/// between. How long it is until the next is due, in microseconds:
+	/// nothing, if none waits.
+	fn serve_parts(&self, started: Instant) -> Option<u64> {
+		let serving = self.serving.as_ref()?;
+		for _ in 0..SERVED_AT_ONCE {
 			let mut serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
 			let now = started.elapsed().as_micros() as u64;
-			match serve.next(now) {
-				Some((to, bytes)) => {
-					drop(serve);
-					if self.socket.send_to(&bytes, to).is_err() {
-						self.stats.send_error();
-					}
-				}
-				None => {
-					let wait = serve.wait(now).unwrap_or(100_000).clamp(50, 100_000);
-					let _ = serving
-						.ready
-						.wait_timeout(serve, Duration::from_micros(wait));
-				}
+			let Some((to, bytes)) = serve.next(now) else {
+				return serve.wait(now);
+			};
+			drop(serve);
+			if self.socket.send_to(&bytes, to).is_err() {
+				self.stats.send_error();
 			}
 		}
+		Some(0)
 	}
 
-	/// What the thread that keeps the time does: every second, for ever,
-	/// what is to be done every so often.
-	fn keep_time(mut self) {
+	/// What the thread that keeps the time does, for ever. Every second,
+	/// what is to be done every so often ([`Listener::tick`]). Between
+	/// one second and the next, what is asked of the peers is looked at
+	/// when it is due ([`sync::Sync::due`]), so that parts which did not
+	/// come are asked for again in a fraction of a second: and the
+	/// parts that peers asked for are sent, each in its turn. It sleeps
+	/// until the first of those is due, and is woken before by a thread
+	/// that took a datagram, or has a part wait ([`Timer`]): so a node
+	/// that nothing is asked of, and that asks for nothing, wakes once a
+	/// second.
+	///
+	/// When the node is to stop, it has each of the `listeners` threads
+	/// that wait on the socket look, by a datagram of nothing sent to
+	/// the node itself: they wait for as long as none comes.
+	fn keep_time(mut self, listeners: usize) {
 		let started = Instant::now();
 		// The second that is next to be ticked for, counted from when
 		// the node began: one that was missed, the work having taken
 		// too long, is passed over.
 		let mut second = 0;
+		// When what is asked of the peers is next to be looked at, and
+		// when it last was: not more often than every so often
+		// ([`sync::PACE`]), however often a datagram comes.
+		let pace = Duration::from_millis(sync::PACE);
+		let (mut due, mut paced): (_, Option<Instant>) = (Some(started), None);
 		while !self.quit.load(Ordering::Relaxed) {
-			let elapsed = started.elapsed();
-			match elapsed.as_secs() >= second {
-				true => {
-					self.tick(time::now());
-					second = started.elapsed().as_secs() + 1;
-				}
-				// Between one second and the next, only what is being
-				// asked for is looked at: so that parts which did not
-				// come are asked for again in a fraction of a second.
-				false => self.pace(time::now()),
+			if started.elapsed().as_secs() >= second {
+				self.tick(time::now());
+				second = started.elapsed().as_secs() + 1;
+				(due, paced) = (Some(Instant::now()), None);
 			}
-			let paces = started.elapsed().as_millis() as u64 / sync::PACE + 1;
-			let next = started + Duration::from_millis(paces * sync::PACE);
-			thread::sleep(next.saturating_duration_since(Instant::now()));
+			let looks = |due: Option<Instant>, paced: Option<Instant>| {
+				due.map(|due| paced.map_or(due, |paced| due.max(paced + pace)))
+			};
+			if looks(due, paced).is_some_and(|looks| looks <= Instant::now()) {
+				// (Told from now on of what changes it: which is looked
+				// at when it is next time to look.)
+				self.timer.listening.store(true, Ordering::Relaxed);
+				let now = time::now();
+				let next = self.pace(now);
+				let looked = Instant::now();
+				due = next.map(|next| looked + Duration::from_millis(next.saturating_sub(now)));
+				paced = Some(looked);
+			}
+			let parts = self.serve_parts(started);
+			let ticks = started + Duration::from_secs(second);
+			let serves = parts.map(|wait| Instant::now() + Duration::from_micros(wait.max(50)));
+			let until = [looks(due, paced), serves].into_iter().flatten().min();
+			let (asked, _) = self
+				.timer
+				.sleep(until.map_or(ticks, |until| until.min(ticks)));
+			if asked {
+				due = Some(Instant::now());
+			}
+		}
+		// (To this machine, at the port that the node listens on: or to
+		// the address itself, where it listens on one.)
+		if let Ok(mut at) = self.socket.local_addr() {
+			if at.ip().is_unspecified() {
+				at.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+			}
+			for _ in 0..listeners {
+				let _ = self.socket.send_to(&[], at);
+			}
 		}
 	}
 
 	/// Looks at what is being asked of the peers, at the time `now`:
 	/// what is waited for no longer is asked for again
-	/// ([`sync::Sync::pace`]).
-	fn pace(&mut self, now: u64) {
-		let Some(shared) = self.chain.clone() else {
-			return;
-		};
+	/// ([`sync::Sync::pace`]). When it is next to be looked at
+	/// ([`sync::Sync::due`]): nothing, if not until something comes.
+	fn pace(&mut self, now: u64) -> Option<u64> {
+		let shared = self.chain.clone()?;
 		let reachable = self.peers.reachable();
-		let (outcome, begun) = {
+		let (outcome, begun, due) = {
 			let mut guard = chained(&shared);
 			let Chained { chain, sync, .. } = &mut *guard;
 			self.rebase(chain);
 			self.staged(sync);
 			let mut outcome = sync.pace(chain, &reachable, now);
 			let begun = self.keep(&mut outcome);
-			(outcome, begun)
+			(outcome, begun, sync.due(now))
 		};
 		self.tell_begun(begun);
 		self.follow(None, outcome, &reachable, now);
+		due
 	}
 
 	/// Does what is to be done every so often, at the time `now`. All of
@@ -5190,6 +5342,15 @@ impl Listener {
 				self.rebase(chain);
 				self.staged(sync);
 				let mut outcome = sync.tick(chain, pool, &reachable, now);
+				// A node that is behind tells how far it has come, every
+				// so often: the headers, and the outputs that it is to
+				// begin from, may be long in coming, with no block
+				// taken meanwhile to tell of.
+				if let Some(progress) = sync.progress(chain, now) {
+					for told in progress_lines(&progress) {
+						self.main_log.log(&told);
+					}
+				}
 				// What has waited in the pool too long is let go.
 				let expired = pool.expire(now / 1000);
 				if !expired.is_empty() {
@@ -5802,6 +5963,7 @@ mod test {
 			aloud: Arc::default(),
 			serving: None,
 			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
 		};
 		let hello = Message::Hello {
 			id: [9; 32],
@@ -5984,6 +6146,7 @@ mod test {
 			aloud: Arc::default(),
 			serving: None,
 			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
 		};
 		(listener, queue)
 	}
@@ -6593,6 +6756,7 @@ mod test {
 			aloud: Arc::default(),
 			serving: None,
 			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
 		};
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		let mut datagram = [0u8; 100];
@@ -6642,6 +6806,7 @@ mod test {
 			aloud: Arc::default(),
 			serving: None,
 			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
 		};
 		let mut datagram = [0u8; 100];
 		let mut received = |peer: &UdpSocket| {
@@ -7523,6 +7688,35 @@ mod test {
 		let addr = opened.listener.local_addr().unwrap();
 		let (stopped, peers) = server.run(opened).unwrap();
 		(server, Running { stopped, peers }, addr)
+	}
+
+	#[test]
+	fn server_progress_lines() {
+		// What a node that is behind tells of: a line for each of what
+		// it waits on.
+		let none = crate::sync::Progress::default();
+		assert!(super::progress_lines(&none).is_empty());
+		let all = crate::sync::Progress {
+			headers: Some((12_000, 50_123)),
+			state: Some((120, 480, 49_979)),
+			blocks: Some((0, 50_123)),
+		};
+		assert_eq!(
+			super::progress_lines(&all),
+			[
+				"Syncing headers: 12,000 of 50,123",
+				"Syncing state: as of block 49,979, 120 of 480 pieces",
+				"Syncing blocks: at 0 of 50,123",
+			]
+		);
+		let asked = crate::sync::Progress {
+			state: Some((0, 0, 177)),
+			..none
+		};
+		assert_eq!(
+			super::progress_lines(&asked),
+			["Syncing state: as of block 177, asked for"]
+		);
 	}
 
 	#[test]
@@ -9491,6 +9685,7 @@ mod test {
 			aloud: Arc::default(),
 			serving: None,
 			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
 		};
 		// What stands for a node: a socket of this machine.
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();

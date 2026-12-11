@@ -1503,6 +1503,27 @@ impl Fetch {
 	}
 }
 
+/// How often a node that is behind tells how far it has come, in
+/// milliseconds ([`Sync::progress`]).
+pub const TOLD_EVERY: u64 = 10_000;
+
+/// How far a node that is behind has come ([`Sync::progress`]): for
+/// whoever runs it to see that it goes on, as the headers of a long
+/// chain, and the outputs that a node begins from, are long in coming.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Progress {
+	/// The headers of a chain ahead: how high those that were taken
+	/// go, and how high a chain the peers tell of.
+	pub headers: Option<(u32, u32)>,
+	/// The outputs that the node is to begin from: how many pieces of
+	/// them have come, and of how many, which is none until their
+	/// roots have; and the height of the block that they are as of.
+	pub state: Option<(usize, usize, u32)>,
+	/// The blocks: the height of the node's chain, and of the best
+	/// header that is known.
+	pub blocks: Option<(u32, u32)>,
+}
+
 /// Whether a node is behind ([`Sync::behind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behind {
@@ -1673,6 +1694,9 @@ pub struct Sync {
 	/// How many chains had blocks that were wanted, when they were last
 	/// looked for, and when that was ([`CHAINS`]).
 	sought: (usize, u64),
+	/// How far the node had come when that was last told of, and when
+	/// ([`Sync::progress`]).
+	progressed: Option<(Progress, u64)>,
 	/// The bytes of the block that was last asked for, with their
 	/// hash: so that they are not made again for each run of parts.
 	served: Option<(Digest, Check, Vec<u8>)>,
@@ -3934,6 +3958,91 @@ impl Sync {
 		outcome
 	}
 
+	/// How far a node that is behind has come, at the time `now`, if it
+	/// is to be told of: it is behind, and has come further than when
+	/// that was last told, which is not less than a while ago
+	/// ([`TOLD_EVERY`]). The first time, at once.
+	pub fn progress(&mut self, chain: &Chain, now: u64) -> Option<Progress> {
+		let told = self.tips.values().max().copied().unwrap_or(0);
+		let climbed = |climb: &Climb| (climb.next.saturating_sub(1), told);
+		let headers = self.climb.as_ref().map(climbed);
+		let state = self.quick_to.as_ref().map(|quick| {
+			let height = chain
+				.header(&quick.target)
+				.map_or(0, |header| header.height);
+			let pieces = quick.state.as_ref().map_or(0, |_| quick.done.len());
+			(pieces.saturating_sub(quick.left), pieces, height)
+		});
+		// Not while a chain yet to begin waits for the outputs it is
+		// to begin from: the blocks below those are never asked for,
+		// and to tell of block 0 of them would mislead.
+		let begins = state.is_some() && chain.fresh();
+		let blocks = match self.behind(chain, now) {
+			Behind::Blocks { height, .. } if !begins => Some((chain.height(), height)),
+			Behind::Blocks { .. } | Behind::State | Behind::No => None,
+		};
+		let progress = Progress {
+			headers: headers.filter(|(taken, told)| taken < told),
+			state,
+			blocks,
+		};
+		if progress == Progress::default() {
+			self.progressed = None;
+			return None;
+		}
+		let due = self
+			.progressed
+			.is_none_or(|(was, at)| was != progress && now.saturating_sub(at) >= TOLD_EVERY);
+		due.then(|| {
+			self.progressed = Some((progress, now));
+			progress
+		})
+	}
+
+	/// When what is being asked for is next to be looked at
+	/// ([`Sync::pace`]), by the time `now`: none, while nothing is
+	/// asked for, when there is nothing to look at until something
+	/// comes or the next tick. So that whoever looks sleeps until
+	/// then, and does not wake every so often to find nothing.
+	///
+	/// It is never later than when an asking is over, and may be
+	/// earlier: while parts of a thing are coming, and while outputs
+	/// that the node is to begin from are being kept, it is [`PACE`]
+	/// from now, as what ends those is told of by no time.
+	pub fn due(&self, now: u64) -> Option<u64> {
+		let mut due: Option<u64> = None;
+		let mut at = |when: u64| due = Some(due.map_or(when, |due| due.min(when)));
+		if self.quick_to.is_some() {
+			at(now + PACE);
+		}
+		let over = |fetch: &Fetch| {
+			if fetch.awaited.is_empty() {
+				return None;
+			}
+			let link = self.links.get(&fetch.peer).copied().unwrap_or_default();
+			let sent = link.served > fetch.asked || !fetch.awaited.contains(&fetch.top);
+			Some(match (fetch.came, sent) {
+				(0, true) => now,
+				(0, false) => fetch.asked.max(link.heard).saturating_add(link.silent()),
+				_ => now + PACE,
+			})
+		};
+		for pull in self.fetches.out.values().chain(self.states.out.values()) {
+			over(&pull.fetch).into_iter().for_each(&mut at);
+			if !pull.late {
+				at(pull.due);
+			}
+		}
+		for fetch in self.loose.values().chain(self.objects.values()) {
+			over(fetch).into_iter().for_each(&mut at);
+		}
+		for climb in self.climb.iter().chain(self.apart.values()) {
+			let asks = climb.ranges.values().flat_map(|range| &range.asks);
+			asks.filter(|ask| !ask.late).for_each(|ask| at(ask.due));
+		}
+		due
+	}
+
 	/// The askings that are over though not all of them has come
 	/// ([`Fetch::over`]), among `fetches`: each with its peer, how
 	/// many parts of it came, and how many it was for.
@@ -5557,6 +5666,74 @@ mod test {
 		let (whole, bytes, hash) = fetched(named);
 		assert_eq!(whole, [(super::Object::Announce, hash, bytes, addr(0))]);
 		assert!(fetched(named + 1).0.is_empty());
+	}
+
+	#[test]
+	fn sync_due() {
+		// A node that asks for nothing has nothing to look at until
+		// something comes: one that asks for a block is to look when
+		// the asking is over, and no later than it runs out of time;
+		// and when the block has come, has nothing to look at again.
+		let mut net = Net::new(2);
+		assert_eq!(net.nodes[1].sync.due(NOW), None);
+		let id = net.grow(0, vec![reward(1)]);
+		let header = *net.nodes[0].chain.header(&id).unwrap();
+		let tip = Message::Tip {
+			echo: [0; 16],
+			header,
+		};
+		let asked = answered(&mut net, 1, 0, tip);
+		assert!(matches!(asked[..], [Message::GetParts { .. }]));
+		let node = &net.nodes[1];
+		let late = node.sync.fetches.out.values().map(|pull| pull.due).min();
+		let due = node.sync.due(NOW);
+		assert!(
+			due.is_some_and(|due| due > NOW) && due <= late,
+			"{:?} {:?}",
+			due,
+			late
+		);
+		// (While nothing of it has come, it is not looked at every so
+		// often: which is how a node that waits wakes seldom.)
+		assert!(due.unwrap() >= NOW + 10 * PACE);
+		net.announce(0);
+		assert!(net.settle(3));
+		assert_eq!(net.nodes[1].sync.due(net.now), None);
+	}
+
+	#[test]
+	fn sync_progress() {
+		// A node that is behind tells how far it has come: at once,
+		// and then when it has come further, no oftener than every so
+		// often; and nothing when it is behind no longer.
+		let mut net = Net::new(2);
+		for memo in 1..=9 {
+			net.grow(0, vec![reward(memo)]);
+		}
+		let progress = |net: &mut Net| {
+			let (now, node) = (net.now, &mut net.nodes[1]);
+			node.sync.progress(&node.chain, now)
+		};
+		assert_eq!(progress(&mut net), None);
+		// The headers come, and none of the blocks.
+		net.meddle = Some(Box::new(|_, _, message, _| {
+			(!matches!(message, Message::Part { .. })).then_some(0)
+		}));
+		net.announce(0);
+		net.deliver();
+		let behind = super::Progress {
+			blocks: Some((0, 9)),
+			..super::Progress::default()
+		};
+		assert_eq!(progress(&mut net), Some(behind));
+		assert_eq!(progress(&mut net), None);
+		net.now += super::TOLD_EVERY;
+		assert_eq!(progress(&mut net), None);
+		// The blocks come: all of them, and it is behind no longer.
+		net.meddle = None;
+		assert!(net.settle(30));
+		assert_eq!(net.nodes[1].chain.height(), 9);
+		assert_eq!(progress(&mut net), None);
 	}
 
 	/// A net of `nodes` nodes that all keep to one chain, of three
@@ -8518,6 +8695,10 @@ mod test {
 		assert!(net.run(10_000, |net| kept_piece(net, 0) == 1).is_some());
 		let first = bases(&net.nodes[1]);
 		assert!(first.is_empty());
+		// It tells of the state that it waits for, and not of blocks.
+		let (now, ours) = (net.now, &mut net.nodes[1]);
+		let progress = ours.sync.progress(&ours.chain, now).unwrap();
+		assert!(progress.state.is_some() && progress.blocks.is_none());
 		// Away for ten minutes, while the chain goes on.
 		net.away[0] = true;
 		assert_eq!(net.run(600_000, |_| false), None);
