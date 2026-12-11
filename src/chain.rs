@@ -1790,6 +1790,13 @@ impl Chain {
 		if known.had() {
 			return Ok(false);
 		}
+		// That it spends and makes what its header says is seen now,
+		// and not when its turn to be applied comes: one that does not
+		// is not kept in the place of the block until then.
+		let (spends, makes) = body.hashes();
+		if body_of(&spends, &makes) != known.header.body {
+			return Err(Invalid::Body);
+		}
 		(known.body, known.proof) = (Some(body), proof);
 		self.held.insert(*id);
 		// Where proofs are checked by whoever gives the block, the
@@ -4709,19 +4716,32 @@ pub(crate) mod test {
 		grown(&mut ours, vec![reward(given, 1)]);
 		let first = mined(&theirs, vec![reward(given, 2)]);
 		taken(&mut theirs, &first).unwrap();
-		let second = mined(&theirs, vec![reward(given, 3)]);
+		// (Whose header says of the state after it what is not so:
+		// which is not seen until its turn comes.)
+		let mut second = theirs
+			.build(vec![reward(given, 3)], due(2), [0; 32])
+			.unwrap();
+		second.header.state = [9; 32];
+		assert!(theirs.mine(&mut second.header, 0, 10_000));
 		for block in [&first, &second] {
 			ours.take_header(&block.header, due(2)).unwrap();
 		}
 		assert!(ours.forgotten().is_empty());
-		// The second waits, with transactions that are not its own.
+		// Transactions that are not a block's own are not taken for
+		// it at all, though it waits.
 		assert_eq!(
 			ours.take_body(&second.header.id(), vec![reward(given, 4)]),
+			Err(Invalid::Body)
+		);
+		assert!(ours.forgotten().is_empty());
+		// The second waits, and does not hold.
+		assert_eq!(
+			ours.take_body(&second.header.id(), second.body.clone()),
 			Ok(false)
 		);
 		assert_eq!(
 			ours.take_body(&first.header.id(), first.body.clone()),
-			Err(Invalid::Body)
+			Err(Invalid::State)
 		);
 		assert_eq!(ours.forgotten(), [second.header.id()]);
 		assert!(ours.forgotten().is_empty());
