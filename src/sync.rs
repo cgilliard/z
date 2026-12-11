@@ -193,7 +193,7 @@
 use crate::auxiliary::Leaves;
 use crate::backend::Backend;
 use crate::body;
-use crate::chain::{Chain, Change, Entry, Invalid};
+use crate::chain::{Chain, Change, Entry, Invalid, Weighed};
 use crate::consensus;
 use crate::error::Error;
 use crate::hash::{Digest, Domain, hash_in};
@@ -747,6 +747,74 @@ pub struct Outcome {
 /// Whether a header refused for `invalid` is no header that an honest
 /// peer sends: not one that goes on from none that is known, or is from
 /// later than now, which may be so of an honest one.
+/// How many headers of a chain that is weighed are gone through
+/// together, in what follows the first going through of it: the id of
+/// each so many is kept from the first, and the others are held to
+/// that ([`Weigh`]).
+pub const WEIGHED_RUN: u32 = 64;
+
+/// How long it is, in milliseconds, before another chain of a peer is
+/// weighed, after one of its chains was begun to be.
+pub const WEIGH_EVERY: u64 = 600_000;
+
+/// A chain of headers that a peer has, whose headers are light
+/// ([`Chain::light`]): none of it is kept until it is seen to be of
+/// more work than any chain that is known, and that its work was done.
+/// It is gone through three times, each from its first header on, as
+/// the peer sends it, with only this in mind:
+///
+/// - By what its headers claim, which is two hashes each: the work that
+///   it would be is added up, and the id of each [`WEIGHED_RUN`]th
+///   header noted, and of the last. A chain that never comes to more
+///   work than is known ends there, at next to no cost: as one made of
+///   headers that cost as little as the chain's first blocks did does,
+///   however long it is.
+/// - Again, with the work of each header done: the same headers, by the
+///   ids that were noted, a run at a time. A header whose work was not
+///   done is no header, and whoever sent it is struck.
+/// - And again, kept: the same headers, by those ids, with no work done
+///   again.
+///
+/// So what is kept is a chain of more work than the node knew of, whose
+/// work was done: and what a peer can have a node do for a chain that is
+/// not one, is hash.
+struct Weigh {
+	/// The header before its first, as the chain begins to be gone
+	/// through: and how far it has been, this time.
+	start: Weighed,
+	at: Weighed,
+	stage: Stage,
+	count: u32,
+	/// The ids that were noted the first time: and how many headers
+	/// it then was, when it came to more work than was known.
+	ids: Vec<Digest>,
+	total: u32,
+	/// The headers of the run that is being gone through.
+	run: Vec<Header>,
+	/// Whether the peer is to be asked for it again, from its first
+	/// header on: having been gone through, one way, to where it was of
+	/// more work.
+	again: bool,
+}
+
+impl Weigh {
+	/// It has been gone through one way: and is to be again, from its
+	/// first header on.
+	fn begin_again(&mut self) {
+		(self.at, self.count, self.again) = (self.start.clone(), 0, true);
+		self.run.clear();
+	}
+}
+
+/// Which time a chain that is weighed is being gone through
+/// ([`Weigh`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Stage {
+	Claimed,
+	Worked,
+	Kept,
+}
+
 fn condemns_header(invalid: &Invalid) -> bool {
 	matches!(
 		invalid,
@@ -1695,6 +1763,10 @@ pub struct Sync {
 	/// turn behind theirs, which may never be done with, the peers
 	/// that told of them sending some and then no more.
 	apart: HashMap<SocketAddr, Climb>,
+	/// The chains of peers that are being weighed, a peer's one at a
+	/// time ([`Weigh`]): and when each peer's was last begun.
+	weighs: HashMap<SocketAddr, Weigh>,
+	weighed: HashMap<SocketAddr, u64>,
 	tips: HashMap<SocketAddr, u32>,
 	/// The headers whose work a thread is doing, apart from the chain,
 	/// having claimed them ([`Sync::claim`]); and those whose work was
@@ -1969,8 +2041,56 @@ impl Sync {
 	}
 
 	/// Takes `header`, which `from` told of, at the time `now`: and
-	/// notes that it is to be kept, if it is new.
+	/// notes that it is to be kept, if it is new. One that is light is
+	/// not taken ([`Chain::light`]): if it is of the peer's own chain
+	/// (`own`), as one that it told of or was asked for alone, that
+	/// chain is weighed by it ([`Weigh`]), and it is as if taken; if it
+	/// came of what all are asked, it is refused, and the peer is asked
+	/// for its chain alone.
 	fn take(
+		&mut self,
+		chain: &mut Chain,
+		header: &Header,
+		(from, own): (SocketAddr, bool),
+		now: u64,
+		outcome: &mut Outcome,
+	) -> Result<Digest, Invalid> {
+		if let Some(weighed) = self.weigh(chain, header, (from, own), now, outcome) {
+			return weighed;
+		}
+		let new = !chain.knows(header);
+		let id = match chain.take_header(header, now / 1000) {
+			Err(Invalid::Light) if own => {
+				return self.weigh_from(chain, header, from, now, outcome);
+			}
+			taken => taken?,
+		};
+		if new {
+			self.kept_header(header, id, from, outcome);
+		}
+		Ok(id)
+	}
+
+	/// Notes that `header`, which was taken, and is new, is to be kept:
+	/// and who told of it.
+	fn kept_header(
+		&mut self,
+		header: &Header,
+		id: Digest,
+		from: SocketAddr,
+		outcome: &mut Outcome,
+	) {
+		outcome.keep.push(Keep::Header(*header));
+		self.source.insert(id, from);
+		// (And what is wanted is looked for anew: there may be
+		// another chain to ask for the blocks of.)
+		self.sought.1 = 0;
+	}
+
+	/// Begins to weigh the chain of `from` at `header`, which is light,
+	/// and comes after a header that is known: if none of that peer's
+	/// was begun to be weighed of late.
+	fn weigh_from(
 		&mut self,
 		chain: &mut Chain,
 		header: &Header,
@@ -1978,16 +2098,146 @@ impl Sync {
 		now: u64,
 		outcome: &mut Outcome,
 	) -> Result<Digest, Invalid> {
-		let new = !chain.knows(header);
-		let id = chain.take_header(header, now / 1000)?;
-		if new {
-			outcome.keep.push(Keep::Header(*header));
-			self.source.insert(id, from);
-			// (And what is wanted is looked for anew: there may be
-			// another chain to ask for the blocks of.)
-			self.sought.1 = 0;
+		let of_late = |at: &u64| now.saturating_sub(*at) < WEIGH_EVERY;
+		if self.weighed.get(&from).is_some_and(of_late) {
+			return Err(Invalid::Light);
 		}
-		Ok(id)
+		let start = chain.weighs(header).ok_or(Invalid::Orphan)?;
+		self.weighed.insert(from, now);
+		let weigh = Weigh {
+			at: start.clone(),
+			start,
+			stage: Stage::Claimed,
+			count: 0,
+			ids: Vec::new(),
+			total: 0,
+			run: Vec::new(),
+			again: false,
+		};
+		self.weighs.insert(from, weigh);
+		let weighed = self.weigh(chain, header, (from, true), now, outcome);
+		weighed.unwrap_or(Err(Invalid::Light))
+	}
+
+	/// Goes on through the chain of `from` that is being weighed, by
+	/// `header`, if it is the next of it ([`Weigh`]): nothing, if it is
+	/// not, or no chain of that peer is being weighed. A header that
+	/// came of what all are asked is refused, for the peer to be asked
+	/// alone. When the chain has been gone through one way, the peer is
+	/// to be asked for it again ([`Sync::weigh_again`]), and what comes
+	/// of the old asking meanwhile is passed over.
+	fn weigh(
+		&mut self,
+		chain: &mut Chain,
+		header: &Header,
+		(from, own): (SocketAddr, bool),
+		now: u64,
+		outcome: &mut Outcome,
+	) -> Option<Result<Digest, Invalid>> {
+		let weigh = self.weighs.get(&from)?;
+		if weigh.again {
+			return Some(Ok(header.id()));
+		}
+		if header.before != weigh.at.id() {
+			return None;
+		}
+		if !own {
+			return Some(Err(Invalid::Light));
+		}
+		let mut weigh = self.weighs.remove(&from)?;
+		let id = match chain.weigh(&mut weigh.at, header, now / 1000) {
+			Ok(id) => id,
+			Err(invalid) => return Some(Err(invalid)),
+		};
+		weigh.count += 1;
+		let run = weigh.count.is_multiple_of(WEIGHED_RUN);
+		if weigh.stage == Stage::Claimed {
+			// The first time: by what it claims, until it is of more
+			// work than any chain that is known.
+			let more = chain.outweighed(&weigh.at);
+			if run || more {
+				weigh.ids.push(id);
+			}
+			if more {
+				(weigh.total, weigh.stage) = (weigh.count, Stage::Worked);
+				weigh.begin_again();
+			}
+			self.weighs.insert(from, weigh);
+			return Some(Ok(id));
+		}
+		// And after: the same headers, a run at a time, by the ids that
+		// were noted.
+		weigh.run.push(*header);
+		let last = weigh.count == weigh.total;
+		if run || last {
+			let noted = weigh
+				.ids
+				.get((weigh.count as usize - 1) / WEIGHED_RUN as usize);
+			if noted != Some(&id) {
+				return Some(Err(Invalid::Work));
+			}
+			for header in std::mem::take(&mut weigh.run) {
+				let taken = match weigh.stage {
+					Stage::Kept => chain.restore(&header).map(|id| {
+						self.kept_header(&header, id, from, outcome);
+					}),
+					_ => chain.work_done(&header).then_some(()).ok_or(Invalid::Work),
+				};
+				if let Err(invalid) = taken {
+					return Some(Err(invalid));
+				}
+			}
+		}
+		match (last, weigh.stage) {
+			// Its work was done: it is asked for once more, to be kept.
+			(true, Stage::Worked) => {
+				weigh.stage = Stage::Kept;
+				weigh.begin_again();
+				self.weighs.insert(from, weigh);
+			}
+			// All of it is kept: the headers after are taken as any are.
+			(true, _) => {}
+			(false, _) => {
+				self.weighs.insert(from, weigh);
+			}
+		}
+		Some(Ok(id))
+	}
+
+	/// Asks `peer` for its chain that is being weighed again, from its
+	/// first header on, if it has been gone through one way
+	/// ([`Weigh`]): of that peer alone.
+	fn weigh_again(
+		&mut self,
+		peer: SocketAddr,
+		peers: &[(SocketAddr, Cookie)],
+		now: u64,
+		outcome: &mut Outcome,
+	) {
+		let Some(weigh) = self.weighs.get_mut(&peer).filter(|weigh| weigh.again) else {
+			return;
+		};
+		weigh.again = false;
+		let own = Climb {
+			only: Some(peer),
+			..Climb::new(weigh.start.height() + 1)
+		};
+		self.apart.insert(peer, own);
+		self.alone(&peer, |sync| sync.climb_on(peers, now, outcome));
+	}
+
+	/// Whether the work of the headers that `peer` was asked for is to
+	/// be done as they come: not while its chain is being weighed by
+	/// what the headers claim, or kept after their work was done
+	/// ([`Weigh`]).
+	pub fn works(&self, peer: &SocketAddr) -> bool {
+		// (Of its chain alone: what it is asked for with the others is
+		// of the chain that all are asked for.)
+		let weigh = self
+			.weighs
+			.get(peer)
+			.filter(|_| self.apart.contains_key(peer));
+		weigh.is_none_or(|weigh| weigh.stage == Stage::Worked)
 	}
 
 	/// Notes that `from` told of a chain that goes up to `height`.
@@ -2134,8 +2384,12 @@ impl Sync {
 			let mut fault = None;
 			for (at, header) in headers.iter().enumerate() {
 				let placed = next.checked_add(at as u32) == Some(header.height);
+				let own = self
+					.climb
+					.as_ref()
+					.is_some_and(|climb| climb.only.is_some());
 				let taken = match placed {
-					true => self.take(chain, header, peer, now, outcome),
+					true => self.take(chain, header, (peer, own), now, outcome),
 					false => Err(Invalid::Height),
 				};
 				if let Err(invalid) = taken {
@@ -2174,7 +2428,11 @@ impl Sync {
 					climb.crew.members.retain(|(member, _)| *member != peer);
 					// And not when this climb is done with, which it
 					// may never be: now, of that peer alone.
-					let own = climb.only.is_none() && invalid == Invalid::Orphan && at == 0;
+					// (Or one that is light: its chain is weighed, of that
+					// peer alone.)
+					let another =
+						(invalid == Invalid::Orphan && at == 0) || invalid == Invalid::Light;
+					let own = climb.only.is_none() && another;
 					if own && !self.apart.contains_key(&peer) {
 						let own = Climb {
 							only: Some(peer),
@@ -3541,7 +3799,8 @@ impl Sync {
 				// A header that goes on from none that is known, and is
 				// higher than this node's chain: the headers between
 				// are asked for.
-				let taken = self.take(chain, &header, from, now, &mut outcome);
+				let taken = self.take(chain, &header, (from, true), now, &mut outcome);
+				self.weigh_again(from, peers, now, &mut outcome);
 				if taken.as_ref().is_err_and(condemns_header) {
 					outcome.strikes.push(from);
 				}
@@ -3716,6 +3975,9 @@ impl Sync {
 		if own.is_none() {
 			self.headers_of(chain, peers, from, first, headers, now, outcome);
 		}
+		// (And its chain that is being weighed is asked for again, if it
+		// has been gone through one way.)
+		self.weigh_again(from, peers, now, outcome);
 	}
 
 	/// The same, of the climb that is in the place of the one that all
@@ -4140,6 +4402,9 @@ impl Sync {
 		// Parts, and headers that have not come.
 		self.links.retain(|peer, _| echo(peers, peer).is_some());
 		self.tips.retain(|peer, _| echo(peers, peer).is_some());
+		self.weighs.retain(|peer, _| echo(peers, peer).is_some());
+		self.weighed
+			.retain(|_, at| now.saturating_sub(*at) < WEIGH_EVERY);
 		self.aged(chain, now);
 		self.paced(peers, now, outcome);
 		self.pursue_loose(peers, now, outcome);
@@ -9508,5 +9773,208 @@ mod test {
 		net.announce(4);
 		assert!(net.run(60_000, caught).is_some());
 		assert_eq!(bases(&net.nodes[1]), [target]);
+	}
+
+	/// The node `at` of `net` makes `count` blocks, each a second after
+	/// the last, the first that long after `from`, and takes them:
+	/// their headers. With `from` the beginning they are far ahead of a
+	/// block each ten minutes, and so each of more work than the last;
+	/// with it now, they are as late as blocks may be, and of little.
+	fn grow_at(net: &mut Net, at: usize, count: u32, from: u64) -> Vec<Header> {
+		let mut headers = Vec::new();
+		for _ in 0..count {
+			let node = &mut net.nodes[at];
+			let height = node.chain.height() + 1;
+			let paid = vec![reward((height % 251) as u8)];
+			let time = from + u64::from(height);
+			let mut block = node.chain.build(paid, time, [0; 32]).unwrap();
+			assert!(node.chain.mine(&mut block.header, 0, 1_000_000));
+			let id = node.chain.take_header(&block.header, NOW / 1000).unwrap();
+			assert_eq!(node.chain.take_body(&id, block.body), Ok(true));
+			let changes: Vec<Keep> = node.chain.changes().into_iter().map(Keep::State).collect();
+			node.keep(&changes);
+			headers.push(block.header);
+		}
+		headers
+	}
+
+	#[test]
+	fn sync_weighs() {
+		// A peer tells of a long chain of headers that cost little: as
+		// one that leaves the chain at its first block, with times as
+		// late as may be, does. None of it is kept, and no work is done
+		// for it: it is weighed, by what its headers claim, and is the
+		// lesser. The node goes on as it was.
+		let mut net = Net::new(3);
+		net.away[2] = true;
+		let ours = grow_at(&mut net, 0, 700, BEGAN);
+		assert_eq!(grow_at(&mut net, 1, 700, BEGAN), ours);
+		// (Longer than the nodes' own, which is what has them ask for
+		// it: and of less work.)
+		let light = grow_at(&mut net, 2, 720, NOW / 1000);
+		let best = net.nodes[1].chain.best();
+		net.away[2] = false;
+		net.announce(2);
+		for _ in 0..40 {
+			net.deliver();
+			net.tick();
+		}
+		for at in [0, 1] {
+			let node = &net.nodes[at];
+			assert_eq!((node.chain.best(), node.chain.height()), (best, 700));
+			assert!(
+				light
+					.iter()
+					.all(|header| node.chain.header(&header.id()).is_none())
+			);
+			let kept = |keep: &Keep| matches!(keep, Keep::Header(header) if light.contains(header));
+			assert!(!node.kept.iter().any(kept));
+			// All of it was gone through, the one time.
+			let weigh = &node.sync.weighs[&addr(2)];
+			assert_eq!(
+				(weigh.stage, weigh.count, weigh.total),
+				(super::Stage::Claimed, 720, 0)
+			);
+			assert_eq!((weigh.at.height(), weigh.ids.len()), (720, 11));
+			assert_eq!(node.chain.heaviest(&std::collections::HashSet::new()), None);
+		}
+		assert!(net.struck.is_empty(), "{:?}", net.struck);
+		// And it is not asked for again, though the peer tells of it
+		// again: not for a while.
+		let asked = net.asked.len();
+		net.announce(2);
+		for _ in 0..5 {
+			net.deliver();
+			net.tick();
+		}
+		let more = |(from, to, message): &(usize, usize, Message)| {
+			*from != 2 && *to == 2 && matches!(message, Message::GetHeaders { .. })
+		};
+		assert_eq!(
+			net.asked[asked..]
+				.iter()
+				.filter(|asked| more(asked))
+				.count(),
+			0
+		);
+		// The chain goes on, and the nodes with it.
+		let next = grow_at(&mut net, 0, 1, BEGAN);
+		net.announce(0);
+		for _ in 0..5 {
+			net.deliver();
+			net.tick();
+		}
+		assert_eq!(net.nodes[1].chain.best(), next[0].id());
+	}
+
+	#[test]
+	fn sync_weighs_heavier() {
+		// A chain whose headers are light, and which is of more work
+		// than the node's own for all that, being longer: it is weighed,
+		// then gone through again with the work of each header done,
+		// and then kept. And the node goes over to it.
+		let mut net = Net::new(3);
+		net.away[2] = true;
+		let ours = grow_at(&mut net, 0, 700, BEGAN);
+		assert_eq!(grow_at(&mut net, 1, 700, BEGAN), ours);
+		let other = grow_at(&mut net, 2, 800, NOW / 1000);
+		let last = other[799].id();
+		net.away[2] = false;
+		net.announce(2);
+		let known = |net: &Net| net.nodes[1].chain.header(&last).is_some();
+		assert!((0..200).any(|_| {
+			net.deliver();
+			net.tick();
+			known(&net)
+		}));
+		let node = &net.nodes[1];
+		assert!(!node.sync.weighs.contains_key(&addr(2)));
+		assert!(
+			other
+				.iter()
+				.all(|header| node.chain.header(&header.id()).is_some())
+		);
+		let kept = |keep: &Keep| matches!(keep, Keep::Header(header) if other.contains(header));
+		assert_eq!(node.kept.iter().filter(|keep| kept(keep)).count(), 800);
+		assert!(net.struck.is_empty(), "{:?}", net.struck);
+		// (Its headers were asked for three times over, and no more.)
+		let asked = |(from, to, message): &(usize, usize, Message)| match message {
+			Message::GetHeaders { count, .. } if *from == 1 && *to == 2 => u32::from(*count),
+			_ => 0,
+		};
+		let asked: u32 = net.asked.iter().map(asked).sum();
+		assert!((2400..5000).contains(&asked), "{}", asked);
+		assert!(net.settle(600));
+		assert_eq!(net.nodes[1].chain.best(), last);
+	}
+
+	#[test]
+	fn sync_weighs_unworked() {
+		// A chain that claims more work than the node's own, of headers
+		// whose work was not done: which costs whoever makes it two
+		// hashes a try. It is weighed, and is the greater by what it
+		// claims: and is then found out by the first run of it, none of
+		// it kept, and whoever sent it is one that sent no header.
+		let mut net = Net::new(2);
+		grow_at(&mut net, 1, 700, BEGAN);
+		let (network, late) = (network(), NOW / 1000);
+		let first = network.beginning();
+		let mut before = (first.id(), 0, first.time);
+		let mut made = Vec::new();
+		let node = &mut net.nodes[1];
+		let (peer, now) = (addr(0), NOW);
+		let mut outcome = Outcome::default();
+		while !node.sync.weighs.get(&peer).is_some_and(|weigh| weigh.again) {
+			let target = network.schedule.after(BEGAN, before.1, before.2);
+			let mut header = Header {
+				before: before.0,
+				height: before.1 + 1,
+				time: late + u64::from(before.1) + 1,
+				body: [0; 32],
+				state: [0; 32],
+				statement: [0; 32],
+				aux: [0; 32],
+				mix: [7; 32],
+				nonce: [0; 32],
+			};
+			let claims = |header: &Header| {
+				let claimed = crate::work::claimed(&header.work(), &header.nonce, &header.mix);
+				target.met(&claimed)
+			};
+			while !claims(&header) {
+				let tried = u64::from_le_bytes(header.nonce[..8].try_into().unwrap());
+				header.nonce[..8].copy_from_slice(&(tried + 1).to_le_bytes());
+			}
+			let taken = node
+				.sync
+				.take(&mut node.chain, &header, (peer, true), now, &mut outcome);
+			assert_eq!(taken, Ok(header.id()));
+			before = (header.id(), header.height, header.time);
+			made.push(header);
+			assert!(made.len() < 2000);
+		}
+		let weigh = &node.sync.weighs[&peer];
+		assert_eq!((weigh.stage, weigh.count), (super::Stage::Worked, 0));
+		assert_eq!(weigh.total as usize, made.len());
+		assert!(outcome.keep.is_empty() && node.chain.header(&made[0].id()).is_none());
+		// It is asked for again, to have its work done: and the first
+		// run of it is not what it claimed.
+		node.sync.weigh_again(peer, &[], now, &mut outcome);
+		let mut take = |header: &Header| {
+			node.sync
+				.take(&mut node.chain, header, (peer, true), now, &mut outcome)
+		};
+		for header in &made[..super::WEIGHED_RUN as usize - 1] {
+			assert_eq!(take(header), Ok(header.id()));
+		}
+		let found = take(&made[super::WEIGHED_RUN as usize - 1]);
+		assert_eq!(found, Err(super::Invalid::Work));
+		assert!(super::condemns_header(&super::Invalid::Work));
+		assert!(!node.sync.weighs.contains_key(&peer));
+		assert!(outcome.keep.is_empty());
+		assert!(
+			made.iter()
+				.all(|header| node.chain.header(&header.id()).is_none())
+		);
 	}
 }

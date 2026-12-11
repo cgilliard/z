@@ -1807,6 +1807,28 @@ fn chain_line(loaded: &chain::Loaded) -> Option<String> {
 	Some(told)
 }
 
+/// How many times blocks are taken out of the store each time that it
+/// is written to, at the most ([`chain::PRUNED_AT_ONCE`] each time).
+const PRUNES: usize = 4;
+
+/// What is told when the blocks of `count` heights, those under the
+/// height `upto`, are to be taken out of the store: and when they have
+/// been.
+fn pruning_line(upto: u32, count: u32) -> String {
+	format!(
+		"Blocks under height {} are kept no longer: those of {} heights are being taken out of the store",
+		display::commas(u64::from(upto)),
+		display::commas(u64::from(count))
+	)
+}
+
+fn pruned_line(upto: u32) -> String {
+	format!(
+		"Blocks under height {} are taken out of the store",
+		display::commas(u64::from(upto))
+	)
+}
+
 /// What is told when there was no room for `count` of what was to be
 /// put in the store.
 fn store_full_line(count: u64) -> String {
@@ -2436,10 +2458,14 @@ impl Server {
 		let (mut main_log, mut full_log) = (log()?, log()?);
 		let store_path = self.data_path.join(STORE_FILE);
 		let every = Duration::from_millis(self.config.peer_store_interval);
+		let keep = u32::try_from(self.config.keep_blocks).unwrap_or(u32::MAX);
 		start("writer", &stopped, log()?, move || {
 			// What stops it is told of here, where it is known what it
 			// was that could not be written to.
-			write((store, kept), queue, every, |told| full_log.log(&told)).map_err(|err| {
+			let wrote = write((store, kept), queue, (every, keep), |told| {
+				full_log.log(&told)
+			});
+			wrote.map_err(|err| {
 				let what = format!("Cannot write to the store '{}'", store_path.display());
 				main_log.failed(&what, err)
 			})
@@ -2675,6 +2701,7 @@ impl Server {
 			("sync_point", display::commas(c.sync_point as u64)),
 			("sync_behind", display::commas(c.sync_behind as u64)),
 			("max_undo_blocks", display::commas(c.max_undo_blocks as u64)),
+			("keep_blocks", display::commas(c.keep_blocks as u64)),
 			(
 				"max_block_leaves",
 				display::commas(c.max_block_leaves as u64),
@@ -2811,13 +2838,23 @@ fn painted(warning: &str, colour: bool) -> String {
 /// together. It returns before there are no more threads to send only on
 /// an error. `tell` is told when there was no room for something to wait,
 /// and for how many.
+///
+/// And it takes out of the store the blocks that are more than `keep`
+/// under the last, if that is not none, once their headers are settled
+/// ([`chain::prune`]): some each time that it writes, until it has come
+/// to where the chain is, and then as the chain goes on. `tell` is told
+/// when it begins on many, and when it is done with them.
 fn write(
 	(mut store, mut kept): (Store, Kept<FileBackend>),
 	updates: Queue,
-	every: Duration,
+	(every, keep): (Duration, u32),
 	mut tell: impl FnMut(String),
 ) -> Result<(), Error> {
 	let mut from = Instant::now();
+	// How far the chain has come, and how many of its headers are
+	// settled: which says what blocks are kept no longer.
+	let (mut height, mut settled) = (kept.state().tip().0, chain::settled_count(&store));
+	let mut many = false;
 	// The number of the last change to the state that the state has,
 	// of those that this chain has made since it was read.
 	let mut seq = 0;
@@ -2847,14 +2884,17 @@ fn write(
 				Keep::OwnLeaves(leaves) => auxiliary::save_own(&mut txn, &leaves)?,
 				Keep::File(hash, bytes) => consensus::save(&mut txn, &hash, &bytes)?,
 				Keep::Unfile(hash) => consensus::forget(&mut txn, &hash)?,
-				Keep::Settled(settled, unsettled) => {
-					chain::save_settled(&mut txn, (&settled, unsettled))?
+				Keep::Settled(told, untold) => {
+					chain::save_settled(&mut txn, (&told, untold))?;
+					settled = chain::settled_after(settled, (&told, untold));
 				}
 				Keep::State(change) => {
-					seq = change.seq;
+					(seq, height) = (change.seq, change.height);
 					// (The headers that it tells of as settled are the
 					// store's: there before the state is kept.)
-					chain::save_settled(&mut txn, (&change.settled, change.unsettled))?;
+					let told = (&change.settled[..], change.unsettled);
+					chain::save_settled(&mut txn, told)?;
+					settled = chain::settled_after(settled, told);
 					state.push(Keep::State(change));
 				}
 				keep @ (Keep::Want(..) | Keep::Piece(..) | Keep::Names(..) | Keep::Unstage) => {
@@ -2864,6 +2904,31 @@ fn write(
 		}
 		txn.commit()?;
 		kept.keep(state)?;
+		// The blocks that are kept no longer, after what was to be
+		// written: a few times as many as are taken out at once, and
+		// the rest the next time, so that what is to be written does
+		// not wait long on them.
+		let upto = match keep {
+			0 => 0,
+			_ => settled.min(height.saturating_sub(keep)),
+		};
+		for _ in 0..PRUNES {
+			let mut txn = store.begin();
+			let (was, now) = chain::prune(&mut txn, upto, chain::PRUNED_AT_ONCE)?;
+			if now == was {
+				break;
+			}
+			txn.commit()?;
+			let left = upto.saturating_sub(now);
+			if left > 0 && !many {
+				many = true;
+				tell(pruning_line(upto, upto - was));
+			}
+			if left == 0 && many {
+				many = false;
+				tell(pruned_line(upto));
+			}
+		}
 		// Whoever has the chain is told that the store and the state have
 		// it: what it had in mind of that, it reads from there now.
 		if any {
@@ -3286,6 +3351,11 @@ impl Listener {
 		};
 		let (worth, work) = {
 			let mut guard = chained(shared);
+			// (None of a chain that is being weighed by what its headers
+			// claim, or is being kept after its work was done.)
+			if asked.is_some() && !guard.sync.works(peer) {
+				return Vec::new();
+			}
 			let expected = asked.is_some_and(|first| guard.sync.expects(peer, first));
 			// Each header's work is done once, by whichever thread has
 			// it first, however many peers send it.
@@ -5703,7 +5773,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 65);
+		assert_eq!(lines.len(), 66);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -5728,7 +5798,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[64], "-".repeat(100));
+		assert_eq!(lines[65], "-".repeat(100));
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -6180,7 +6250,7 @@ mod test {
 		let (updates, queue) = updates(1000);
 		let kept = state_in(&dir, [0; 32]);
 		let writer = thread::spawn(move || {
-			write((store, kept), queue, Duration::ZERO, |told| {
+			write((store, kept), queue, (Duration::ZERO, 0), |told| {
 				panic!("{}", told)
 			})
 		});
@@ -6299,8 +6369,9 @@ mod test {
 		let (updates, queue) = updates(100);
 		let every = Duration::from_secs(600);
 		let kept = state_in(&dir, [0; 32]);
-		let writer =
-			thread::spawn(move || write((store, kept), queue, every, |told| panic!("{}", told)));
+		let writer = thread::spawn(move || {
+			write((store, kept), queue, (every, 0), |told| panic!("{}", told))
+		});
 		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
 		let peer = |n: u16| Peer {
 			id: [n as u8; 32],
@@ -6346,7 +6417,10 @@ mod test {
 		drop(updates);
 		let mut told = Vec::new();
 		let kept = state_in(&dir, [0; 32]);
-		write((store, kept), queue, Duration::ZERO, |line| told.push(line)).unwrap();
+		write((store, kept), queue, (Duration::ZERO, 0), |line| {
+			told.push(line)
+		})
+		.unwrap();
 		assert_eq!(told, ["Store queue was full: 8 peer updates not stored"]);
 		let store = Store::open(&dir.join("store")).unwrap();
 		let stored = peers::load(&store).unwrap();
@@ -6460,24 +6534,29 @@ mod test {
 			"{}",
 			s
 		);
-		assert!(lines[43].ends_with("] max_block_leaves:        4"), "{}", s);
 		assert!(
-			lines[44].ends_with("] max_tx_size:             256 KiB"),
+			lines[43].ends_with("] keep_blocks:             1,040"),
+			"{}",
+			s
+		);
+		assert!(lines[44].ends_with("] max_block_leaves:        4"), "{}", s);
+		assert!(
+			lines[45].ends_with("] max_tx_size:             256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[60].ends_with("] no_prompt:               false"),
+			lines[61].ends_with("] no_prompt:               false"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[61].ends_with("] no_wallet:               true"),
+			lines[62].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[64..67], all);
+		assert_eq!(lines[65..68], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -6497,7 +6576,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[67], "-".repeat(100));
+		assert_eq!(lines[68], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -9587,9 +9666,12 @@ mod test {
 		// It does not wait for the time that the peers are written at.
 		let kept = state_in(&dir, network.beginning().id());
 		let writer = thread::spawn(move || {
-			write((store, kept), queue, Duration::from_secs(3600), |told| {
-				panic!("{}", told)
-			})
+			write(
+				(store, kept),
+				queue,
+				(Duration::from_secs(3600), 0),
+				|told| panic!("{}", told),
+			)
 		});
 		for block in &blocks {
 			updates.keep(Keep::Header(block.header));

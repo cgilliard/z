@@ -80,6 +80,11 @@ pub const SETTLED_UNDER: u32 = 32;
 /// ([`crate::consensus`]).
 pub const LIVE: u32 = UNDO as u32;
 
+/// How many times less work than a header after the best one a header
+/// is to be, of a chain of no more work than is known, not to be taken
+/// as it comes ([`Chain::light`]).
+pub const LIGHT: u32 = 4;
+
 /// A coin, in the units that amounts are in.
 pub const COIN: u64 = 10_000_000_000;
 
@@ -254,6 +259,12 @@ pub enum Invalid {
 	/// A chain that is asked to begin from a block that it may not
 	/// begin from, having blocks ([`Chain::begins_at`]).
 	Begun,
+	/// A header that holds, and is not taken: of a chain of no more
+	/// work than is known, and itself of far less work than a header
+	/// after the best one is ([`Chain::light`]). It is for whoever
+	/// gives it to show that its chain is the greater, before any of
+	/// that chain is kept ([`Weighed`]).
+	Light,
 }
 
 /// A header that was taken.
@@ -611,6 +622,36 @@ pub type Settled = (Vec<Entry>, (u32, u32));
 /// A settled header: its height, its id, and the work of the chain up
 /// to it.
 pub type Entry = (u32, Digest, Work);
+
+/// How far a chain of headers that are not taken has been gone
+/// through, by whoever is given them one after another: the last of
+/// them, with its id, the times of the last eleven, and the work of
+/// the chain up to it ([`Chain::weighs`], [`Chain::weigh`]). It is all
+/// that is in mind of such a chain, however long it is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Weighed {
+	last: Header,
+	id: Digest,
+	times: Vec<u64>,
+	sum: Work,
+}
+
+impl Weighed {
+	/// The id of the last header, which the next is to come after.
+	pub fn id(&self) -> Digest {
+		self.id
+	}
+
+	/// Its height.
+	pub fn height(&self) -> u32 {
+		self.last.height
+	}
+
+	/// The work of the chain up to it.
+	pub fn work(&self) -> Work {
+		self.sum
+	}
+}
 
 /// A block that waits for its proof to be checked: its header's id,
 /// its header, its transactions, and its proof.
@@ -1190,12 +1231,18 @@ impl Chain {
 			let among = among.map(|before| (before.id(), before.height, before.time));
 			let among = among.clone().find(|(id, ..)| *id == header.before);
 			let known = self.known.get(&header.before);
+			let sum = known.map(|known| known.sum);
 			let known = known.map(|known| (header.before, known.header.height, known.header.time));
 			let Some((_, height, time)) = known.or(among) else {
 				continue;
 			};
 			let network = &self.network;
 			let target = network.schedule.after(network.began, height, time);
+			// (Nor is the work of one that is light, which is not
+			// taken: [`Chain::light`].)
+			if sum.is_some_and(|sum| self.light(&sum, &target)) {
+				continue;
+			}
 			let claimed = work::claimed(&header.work(), &header.nonce, &header.mix);
 			if target.met(&claimed) {
 				worth.push(*header);
@@ -2136,6 +2183,120 @@ impl Chain {
 		self.admit(header, Some(now))
 	}
 
+	/// Whether a header after one of the work `sum`, which is to meet
+	/// `target`, is light: its chain is then of no more work than the
+	/// most that is known, and it is itself of less than a [`LIGHT`]th
+	/// of the work of a header after the best one.
+	///
+	/// A header's target follows from the height and the time of the
+	/// header before it, and is never harder than the first: so a chain
+	/// that leaves the node's own far back, with times as they would
+	/// be had the work never grown, is made at the cost of the first
+	/// blocks, however much the work has grown since. Such headers are
+	/// not kept as they come, or anyone could fill a node with them:
+	/// their chain is weighed first, with none of it kept
+	/// ([`Weighed`]). A header of about the work of the best costs what
+	/// a block does, and is taken.
+	fn light(&self, sum: &Work, target: &Target) -> bool {
+		let Some((most, Reverse(best))) = self.sums.last() else {
+			return false;
+		};
+		let work = target.work();
+		if sum.with(&work) > *most {
+			return false;
+		}
+		let Some(best) = self.known.get(best).map(|known| &known.header) else {
+			return false;
+		};
+		let network = &self.network;
+		let after = network
+			.schedule
+			.after(network.began, best.height, best.time);
+		let times = (1..LIGHT).fold(work, |times, _| times.with(&work));
+		times < after.work()
+	}
+
+	/// Where a chain of headers that are not taken begins to be gone
+	/// through: at the header before `header`, which is known. None,
+	/// if it is not.
+	pub fn weighs(&self, header: &Header) -> Option<Weighed> {
+		let height = header.height.checked_sub(1)?;
+		let last = self.lineage(&header.before, height)?;
+		let sum = match self.known.get(&header.before) {
+			Some(known) => known.sum,
+			None => self.settled(height)?.1,
+		};
+		// The times of the eleven up to it, the oldest first.
+		let (mut times, mut at) = (Vec::with_capacity(MEDIAN), Some(last));
+		while let Some(header) = at.filter(|_| times.len() < MEDIAN) {
+			times.push(header.time);
+			let before = header.height.checked_sub(1);
+			at = before.and_then(|height| self.lineage(&header.before, height));
+		}
+		times.reverse();
+		Some(Weighed {
+			last,
+			id: header.before,
+			times,
+			sum,
+		})
+	}
+
+	/// Goes on through such a chain by `header`, at the time `now`: it
+	/// is held to all that a header is but its work, which is not
+	/// done. That it claims a result that meets its target is seen,
+	/// which is two hashes. Its id is given.
+	pub fn weigh(
+		&self,
+		weighed: &mut Weighed,
+		header: &Header,
+		now: u64,
+	) -> Result<Digest, Invalid> {
+		if header.before != weighed.id {
+			return Err(Invalid::Orphan);
+		}
+		if weighed.last.height.checked_add(1) != Some(header.height) {
+			return Err(Invalid::Height);
+		}
+		let mut times = weighed.times.clone();
+		times.sort();
+		if header.time <= times[times.len() / 2] {
+			return Err(Invalid::Early);
+		}
+		if header.time > now.saturating_add(AHEAD) {
+			return Err(Invalid::Late);
+		}
+		let (network, earlier) = (&self.network, &weighed.last);
+		let target = network
+			.schedule
+			.after(network.began, earlier.height, earlier.time);
+		let claimed = work::claimed(&header.work(), &header.nonce, &header.mix);
+		if !target.met(&claimed) {
+			return Err(Invalid::Target);
+		}
+		if weighed.times.len() == MEDIAN {
+			weighed.times.remove(0);
+		}
+		weighed.times.push(header.time);
+		weighed.sum = weighed.sum.with(&target.work());
+		(weighed.last, weighed.id) = (*header, header.id());
+		Ok(weighed.id)
+	}
+
+	/// Whether such a chain is of more work than any that is known.
+	pub fn outweighed(&self, weighed: &Weighed) -> bool {
+		self.sums.last().is_none_or(|(most, _)| weighed.sum > *most)
+	}
+
+	/// Whether the work of `header` was done: by what was done of it
+	/// before ([`Chain::worked`]), or done now.
+	pub fn work_done(&mut self, header: &Header) -> bool {
+		let claimed = work::claimed(&header.work(), &header.nonce, &header.mix);
+		let done = self.worked.remove(&header.id());
+		let worked = done.unwrap_or_else(|| header.worked(&self.network.work));
+		worked == Some(claimed)
+	}
+
 	/// Takes a header that was taken once before, and kept: it is held
 	/// to what is cheap to see, and its work is not done again.
 	pub fn restore(&mut self, header: &Header) -> Result<Digest, Invalid> {
@@ -2180,6 +2341,12 @@ impl Chain {
 			let claimed = work::claimed(&header.work(), &header.nonce, &header.mix);
 			if !target.met(&claimed) {
 				return Err(Invalid::Target);
+			}
+			// (One that is light is not taken, and its work not done:
+			// its chain is to be weighed first.)
+			if self.light(&sum, &target) {
+				self.worked.extend(done.map(|done| (id, done)));
+				return Err(Invalid::Light);
 			}
 			let worked = done.unwrap_or_else(|| header.worked(&network.work));
 			if worked != Some(claimed) {
@@ -2712,6 +2879,13 @@ const BODIES_TABLE: &str = "bodies";
 /// beginning, and one of them is of that chain if the header after it
 /// that is in mind comes after it: those under it are then too.
 const SETTLED_TABLE: &str = "settled";
+/// And how far the blocks have been taken out of the store, of those
+/// that are kept no longer ([`prune`]): the height up to which.
+const PRUNED_TABLE: &str = "pruned";
+const PRUNED_KEY: &[u8] = b"to";
+
+/// The blocks of how many heights are taken out of the store at once.
+pub const PRUNED_AT_ONCE: u32 = 1 << 10;
 
 /// What a header is under, in the store.
 fn header_key(header: &Header) -> Vec<u8> {
@@ -2740,6 +2914,88 @@ pub fn save_settled(
 		txn.delete(SETTLED_TABLE, &height.to_be_bytes())?;
 	}
 	Ok(())
+}
+
+/// How many headers `store` has settled, one after another from the
+/// beginning.
+pub fn settled_count(store: &Store) -> u32 {
+	settled_to(&Stored::of(store))
+}
+
+/// How many it has, having had `count`, once `told` is put in it
+/// ([`save_settled`]).
+pub fn settled_after(count: u32, (settled, unsettled): (&[Entry], (u32, u32))) -> u32 {
+	let told = settled.last().map_or(0, |settled| settled.0 + 1);
+	match unsettled {
+		(0, 0) => count.max(told),
+		(from, _) => from,
+	}
+}
+
+/// Takes out of the store the blocks of the settled headers under the
+/// height `upto`, with what else is kept by them: from where this last
+/// left off, and of `most` heights at the most. And every header of
+/// another chain at those heights, with its block: none of them is of
+/// a chain that the node can go over to by its blocks, and one that it
+/// goes over to by a proof it takes the headers of again. From which
+/// height, and up to which, they were taken out: the same, with
+/// nothing to take out.
+///
+/// The headers of the chain stay: a node gives them to one that takes
+/// the chain, which begins from the proof of a block near the last, and
+/// asks for none of the blocks before it. What the cells that held the
+/// blocks are used for after is whatever is next put in the store,
+/// which is no longer for them.
+pub fn prune(txn: &mut Txn, upto: u32, most: u32) -> Result<(u32, u32), Error> {
+	let was = txn.table(PRUNED_TABLE)?.get(PRUNED_KEY)?;
+	let was = was.and_then(|was| <[u8; 4]>::try_from(&was[..]).ok());
+	let from = was.map_or(0, u32::from_be_bytes);
+	let to = upto.min(from.saturating_add(most));
+	if to <= from {
+		return Ok((from, from));
+	}
+	let height = |key: &[u8]| {
+		key.get(..4)
+			.and_then(|height| <[u8; 4]>::try_from(height).ok())
+	};
+	let height = |key: &[u8]| height(key).map(u32::from_be_bytes);
+	// The settled headers of those heights, one after another: no
+	// further than there are any, as nothing is taken out by a height
+	// whose header of the chain is not known.
+	let mut settled: Vec<Digest> = Vec::new();
+	let start = from.to_be_bytes();
+	txn.table(SETTLED_TABLE)?.scan(&start, &mut |key, value| {
+		let next = height(key) == Some(from + settled.len() as u32);
+		let id = value.get(..32).and_then(|id| Digest::try_from(id).ok());
+		match id.filter(|_| next && from + (settled.len() as u32) < to) {
+			Some(id) => settled.push(id),
+			None => return false,
+		}
+		true
+	})?;
+	let to = from + settled.len() as u32;
+	// And the headers of other chains there.
+	let mut others: Vec<Vec<u8>> = Vec::new();
+	txn.table(HEADERS_TABLE)?.scan(&start, &mut |key, _| {
+		let Some(at) = height(key).filter(|at| *at < to) else {
+			return false;
+		};
+		if key.get(4..) != Some(&settled[(at - from) as usize][..]) {
+			others.push(key.to_vec());
+		}
+		true
+	})?;
+	for id in &settled {
+		forget_body(txn, id)?;
+	}
+	for key in &others {
+		txn.delete(HEADERS_TABLE, key)?;
+		if let Some(id) = key.get(4..).and_then(|id| Digest::try_from(id).ok()) {
+			forget_body(txn, &id)?;
+		}
+	}
+	txn.put(PRUNED_TABLE, PRUNED_KEY, &to.to_be_bytes())?;
+	Ok((from, to))
 }
 
 /// Puts `body` in the store, as the body of the block of the header
@@ -6379,5 +6635,196 @@ pub(crate) mod test {
 		txn.commit().unwrap();
 		assert_eq!(super::settled_to(&Stored::of(&store)), 20);
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn chain_pruned() {
+		// The blocks of settled headers are taken out of the store,
+		// some at a time, with the headers of other chains at their
+		// heights: the headers of the chain stay, and the chain is as
+		// it was but for the blocks.
+		let ((mut store, kept, dir), (mut ours, whole), blocks, seq) = settling("chain_pruned", 80);
+		let id = |at: usize| blocks[at].header.id();
+		// (A block of another chain, far down: and one that is not.)
+		let mut short = Chain::new(network());
+		for block in &blocks[..5] {
+			assert_eq!(taken(&mut short, block), Ok(true));
+		}
+		let side = mined(&short, vec![reward(1500 * COIN, 200)]);
+		let mut long = Chain::new(network());
+		for block in &blocks[..60] {
+			assert_eq!(taken(&mut long, block), Ok(true));
+		}
+		let high = mined(&long, vec![reward(1500 * COIN, 201)]);
+		let mut txn = store.begin();
+		for block in [&side, &high] {
+			save_header(&mut txn, &block.header).unwrap();
+			save_body(&mut txn, &block.header.id(), &block.body.clone().into()).unwrap();
+		}
+		txn.commit().unwrap();
+		assert_eq!(super::settled_count(&store), 43);
+		let has = |store: &Store, id: &Digest| super::Blocks::has(&*Stored::of(store), id);
+		let header = |store: &Store, block: &Block| {
+			let (height, id) = (block.header.height, block.header.id());
+			super::Blocks::header(&*Stored::of(store), height, &id)
+		};
+		assert!(has(&store, &side.header.id()) && header(&store, &side).is_some());
+		// Sixteen heights at a time: and no further than is asked, or
+		// than there are settled headers.
+		let pruned = |store: &mut Store, upto: u32, most: u32| {
+			let mut txn = store.begin();
+			let pruned = super::prune(&mut txn, upto, most).unwrap();
+			txn.commit().unwrap();
+			pruned
+		};
+		let free = store.usage().free;
+		assert_eq!(pruned(&mut store, 43, 16), (0, 16));
+		assert!(!has(&store, &id(0)) && !has(&store, &id(14)) && has(&store, &id(15)));
+		assert!(!has(&store, &side.header.id()) && header(&store, &side).is_none());
+		assert!(header(&store, &blocks[3]).is_some());
+		assert_eq!(pruned(&mut store, 30, 1000), (16, 30));
+		assert_eq!(pruned(&mut store, 30, 1000), (30, 30));
+		assert_eq!(pruned(&mut store, 1000, 1000), (30, 43));
+		assert_eq!(pruned(&mut store, 1000, 1000), (43, 43));
+		// (What held them is free, to be used for what is kept next:
+		// the file is no shorter.)
+		assert!(store.usage().free > free, "{:?}", store.usage());
+		assert!(!has(&store, &id(41)) && has(&store, &id(42)) && has(&store, &id(79)));
+		assert!(has(&store, &high.header.id()) && header(&store, &high).is_some());
+		// The chain over the store has the headers, and not the blocks.
+		set_over(&mut ours, &(Stored::of(&store), kept.snapshot()), seq);
+		assert_eq!((ours.has(&id(10)), ours.body(&id(10))), (false, None));
+		assert_eq!(
+			(ours.has(&id(60)), ours.body(&id(60))),
+			(true, whole.body(&id(60)))
+		);
+		assert_eq!(ours.headers_from(1, 64), whole.headers_from(1, 64));
+		assert_eq!(ours.header_at(10), whole.header_at(10));
+		// And is read as it was.
+		let loaded = super::load_with(&store, kept.state(), network(), None, 4).unwrap();
+		// (With the block of the other chain that was not far down.)
+		assert_eq!((loaded.under, loaded.bodies, loaded.strays), (43, 39, 0));
+		assert_eq!(
+			(loaded.chain.best(), loaded.chain.at(7)),
+			(ours.best(), whole.at(7))
+		);
+		// How many are settled, as they are told of: more, or fewer
+		// where the chain left another under them.
+		let entry = |height: u32| (height, [0; 32], Work::default());
+		assert_eq!(super::settled_after(43, (&[], (0, 0))), 43);
+		assert_eq!(
+			super::settled_after(43, (&[entry(43), entry(44)], (0, 0))),
+			45
+		);
+		assert_eq!(super::settled_after(43, (&[entry(20)], (0, 0))), 43);
+		assert_eq!(super::settled_after(43, (&[entry(20)], (21, 43))), 21);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A block after the last of `chain` that pays what a block is
+	/// given, at the time `time`, with its work done: taken by the
+	/// chain.
+	fn grown_at(chain: &mut Chain, time: u64) -> Block {
+		let memo = (chain.height() % 251) as u8;
+		let paid = vec![reward(1500 * COIN, memo)];
+		let mut block = chain.build(paid, time, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1_000_000));
+		let id = chain.take_header(&block.header, time).unwrap();
+		assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
+		block
+	}
+
+	#[test]
+	fn chain_light() {
+		// A header of a chain of no more work than is known, and of far
+		// less work than a header after the best one, is not taken:
+		// and its chain is weighed, with none of it kept.
+		let now = BEGAN + 60_000;
+		// A chain whose blocks came a second apart: far ahead of one
+		// each ten minutes, and so each of more work than the last.
+		let (mut theirs, mut ours) = (Chain::new(network()), Chain::new(network()));
+		let mut take = |ours: &mut Chain, count: u32| {
+			for _ in 0..count {
+				let time = BEGAN + u64::from(theirs.height()) + 1;
+				let block = grown_at(&mut theirs, time);
+				ours.take_header(&block.header, now).unwrap();
+			}
+		};
+		// And one from the first header on, whose blocks are as late as
+		// a block may be: each of little work.
+		let mut lates = Chain::new(network());
+		let late: Vec<Header> = (1..=50)
+			.map(|height| grown_at(&mut lates, now + height).header)
+			.collect();
+		let other = grown_at(&mut Chain::new(network()), now + 99).header;
+		// While the best header is of less than four times its work,
+		// such a header is taken as any: and no longer after.
+		take(&mut ours, 400);
+		assert_eq!(ours.take_header(&other, now), Ok(other.id()));
+		take(&mut ours, 300);
+		assert_eq!(ours.take_header(&late[0], now), Err(Invalid::Light));
+		assert!(ours.header(&late[0].id()).is_none());
+		assert!(ours.unworked(&[late[0]], false).is_empty());
+		// (It is still one that holds, where it is of the most work.)
+		assert!(!lates.unworked(&[late[0]], false).is_empty() || lates.knows(&late[0]));
+		// Its chain is gone through, with the work of each header
+		// added up: as it is where the headers are taken.
+		let mut weighed = ours.weighs(&late[0]).unwrap();
+		assert_eq!(
+			(weighed.id(), weighed.height()),
+			(network().beginning().id(), 0)
+		);
+		for header in &late {
+			assert_eq!(ours.weigh(&mut weighed, header, now), Ok(header.id()));
+			assert_eq!(Some(weighed.work()), lates.work(&header.id()));
+		}
+		assert_eq!((weighed.id(), weighed.height()), (late[49].id(), 50));
+		assert!(!ours.outweighed(&weighed) && !lates.outweighed(&weighed));
+		assert_eq!(ours.header(&late[49].id()), None);
+		// Each is held to its place, its time and its target, by what
+		// it claims: and to no more, until its work is done.
+		let mut again = ours.weighs(&late[0]).unwrap();
+		assert_eq!(ours.weigh(&mut again, &late[1], now), Err(Invalid::Orphan));
+		let early = Header {
+			time: BEGAN,
+			..late[0]
+		};
+		assert_eq!(
+			ours.weigh(&mut again.clone(), &early, now),
+			Err(Invalid::Early)
+		);
+		assert_eq!(
+			ours.weigh(&mut again.clone(), &late[0], BEGAN),
+			Err(Invalid::Late)
+		);
+		let target = ours.target_after(&late[0].before).unwrap();
+		let claims = |header: &Header| {
+			let claimed = claimed(&header.work(), &header.nonce, &header.mix);
+			target.met(&claimed)
+		};
+		// (One that claims what it did not do: found by hashing.)
+		let unworked = (0..=255u8)
+			.map(|mix| Header {
+				mix: [mix; 32],
+				..late[0]
+			})
+			.find(|header| header.mix != late[0].mix && claims(header))
+			.unwrap();
+		assert_eq!(
+			ours.weigh(&mut again.clone(), &unworked, now),
+			Ok(unworked.id())
+		);
+		assert!(ours.work_done(&late[0]) && !ours.work_done(&unworked));
+		let unmet = (0..=255u8)
+			.map(|mix| Header {
+				mix: [mix; 32],
+				..late[0]
+			})
+			.find(|header| !claims(header))
+			.unwrap();
+		assert_eq!(ours.weigh(&mut again, &unmet, now), Err(Invalid::Target));
+		// A header that is not after one that is known is weighed from
+		// nowhere.
+		assert_eq!(ours.weighs(&late[5]), None);
 	}
 }

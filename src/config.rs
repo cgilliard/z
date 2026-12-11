@@ -63,6 +63,13 @@ pub const DEFAULT_SYNC_BEHIND: usize = 2 * DEFAULT_SYNC_POINT;
 pub const DEFAULT_SYNC_PEERS: usize = 8;
 /// How many blocks can be taken back: a week of them.
 pub const DEFAULT_MAX_UNDO_BLOCKS: usize = 1008;
+/// How many blocks under the last one a node keeps, unless told
+/// otherwise: those that it can take back, and somewhat more, which are
+/// the blocks whose headers it has in mind ([`crate::chain::LIVE`]).
+/// The blocks under them are taken out of its store: a node begins
+/// from the proof of a block, and asks no other for the blocks before
+/// it.
+pub const DEFAULT_KEEP_BLOCKS: usize = 1040;
 /// How many leaves the proof of a block that is mined here is made of,
 /// at the most, unless the node is told otherwise.
 pub const DEFAULT_MAX_BLOCK_LEAVES: usize = 4;
@@ -220,6 +227,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-peers-per-host"
 		| "--max-peers-per-network"
 		| "--max-undo-blocks"
+		| "--keep-blocks"
 		| "--max-block-leaves"
 		| "--max-sessions"
 		| "--max-names"
@@ -378,6 +386,11 @@ pub struct NodeConfig {
 	/// so many, and the outputs as they were after each of those are
 	/// given to a node that begins from one.
 	pub max_undo_blocks: usize,
+	/// How many blocks under the last one are kept at the least: those
+	/// further under it are taken out of the store, with the headers of
+	/// other chains at their heights ([`crate::chain::prune`]). With
+	/// none, every block is kept.
+	pub keep_blocks: usize,
 	/// How many leaves the proof of a block that this node mines is
 	/// made of, at the most: so many runs of the block's items, each
 	/// proven and taken into the chain's proof one after another
@@ -496,6 +509,7 @@ impl Default for NodeConfig {
 			sync_point: DEFAULT_SYNC_POINT,
 			sync_behind: DEFAULT_SYNC_BEHIND,
 			max_undo_blocks: DEFAULT_MAX_UNDO_BLOCKS,
+			keep_blocks: DEFAULT_KEEP_BLOCKS,
 			max_block_leaves: DEFAULT_MAX_BLOCK_LEAVES,
 			max_tx_size: DEFAULT_MAX_TX_SIZE,
 			pool_size: DEFAULT_POOL_SIZE,
@@ -917,6 +931,9 @@ impl NodeConfig {
 					let most = crate::pagewindow::MOST;
 					config.max_undo_blocks = count(a, "--max-undo-blocks", 1, most)?
 				}
+				Some("--keep-blocks") => {
+					config.keep_blocks = count(a, "--keep-blocks", 0, MAX_COUNT)?
+				}
 				Some("--max-block-leaves") => {
 					config.max_block_leaves = count(a, "--max-block-leaves", 1, MAX_COUNT)?
 				}
@@ -1183,6 +1200,7 @@ pub fn help() -> String {
 	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
 	let sync_peers = DEFAULT_SYNC_PEERS;
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
+	let keep = display::commas(DEFAULT_KEEP_BLOCKS as u64);
 	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
 	let tx_size = display::size(DEFAULT_MAX_TX_SIZE as u64);
 	let pool_size = display::size((DEFAULT_POOL_SIZE as u64) << 20);
@@ -1288,6 +1306,7 @@ General node configuration options:
   --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
   --sync-peers <n>                Peers that a sync takes from at once, up to n [default: {sync_peers}]
   --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
+  --keep-blocks <n>               Blocks under the last that are kept; 0: all [default: {keep}]
   --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
   --block-fetches <n>             Blocks asked for at once [default: {fetches}]
   --pass-over <time>              Pass over a block that failed this long [default: {pass}]
@@ -2125,6 +2144,13 @@ mod test {
 		);
 		assert!(
 			has(
+				"  --keep-blocks <n>               Blocks under the last that are kept; 0: all [default: 1,040]"
+			),
+			"{}",
+			"  --keep-blocks <n>               Blocks under the last that are kept; 0: all [default: 1,040]"
+		);
+		assert!(
+			has(
 				"  --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: 4]"
 			),
 			"{}",
@@ -2208,7 +2234,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 83 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 84 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2353,7 +2379,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 65 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 66 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
