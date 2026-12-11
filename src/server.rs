@@ -1767,10 +1767,21 @@ fn chain_line(loaded: &chain::Loaded) -> Option<String> {
 	let count = |count: usize| display::commas(count as u64);
 	let height = display::commas(u64::from(loaded.chain.height()));
 	let (headers, bodies) = (count(loaded.headers), count(loaded.bodies));
-	let mut told = format!(
-		"Chain is at height {}: {} headers and {} blocks kept",
-		height, headers, bodies
-	);
+	// (Of a long chain, the headers that are settled are not read: only
+	// the last of it is, and is counted.)
+	let mut told = match loaded.under {
+		0 => format!(
+			"Chain is at height {}: {} headers and {} blocks kept",
+			height, headers, bodies
+		),
+		under => format!(
+			"Chain is at height {}: the headers from height {} read, {} of them, and {} blocks",
+			height,
+			display::commas(u64::from(under)),
+			headers,
+			bodies
+		),
+	};
 	if loaded.chain.begun() > 0 {
 		let base = display::commas(u64::from(loaded.chain.begun()));
 		told += &format!(", begun from the proof of block {}", base);
@@ -2838,6 +2849,9 @@ fn write(
 				Keep::Unfile(hash) => consensus::forget(&mut txn, &hash)?,
 				Keep::State(change) => {
 					seq = change.seq;
+					// (The headers that it tells of as settled are the
+					// store's: there before the state is kept.)
+					chain::save_settled(&mut txn, &change.settled)?;
 					state.push(Keep::State(change));
 				}
 				keep @ (Keep::Want(..) | Keep::Piece(..) | Keep::Names(..) | Keep::Unstage) => {

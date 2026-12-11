@@ -164,7 +164,7 @@ pub fn votes(chain: &Chain, aux: &Aux, end: u32, window: u32) -> Votes {
 	let first = (end + 1).saturating_sub(window).max(1);
 	let blocks = (first..=end).filter_map(|height| {
 		let id = chain.at(height)?;
-		let header = chain.header(&id)?;
+		let header = chain.header_at(height)?;
 		let vote = match header.aux == [0; 32] {
 			true => Some([0; 32]),
 			false => aux.of(chain, &id).map(|leaves| leaves[VOTE]),

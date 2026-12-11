@@ -1573,7 +1573,7 @@ impl Console {
 		let now = (self.now)() / 1000;
 		let guard = chained(&self.chain);
 		let chain = &guard.chain;
-		let header = chain.at(proof.at).and_then(|id| chain.header(&id));
+		let header = chain.header_at(proof.at);
 		let header = header.ok_or_else(|| {
 			format!(
 				"this node's chain has no block {} yet",
@@ -1625,7 +1625,12 @@ impl Console {
 	/// of the chain, with it let go.
 	fn supply(&self) -> Result<String, String> {
 		const AT_ONCE: u64 = 1 << 12;
-		let seen = chained(&self.chain).chain.seen(0, &[]);
+		// (As of the last block alone: the blocks before it are not
+		// gone through, and those far down a long chain are not in mind.)
+		let seen = {
+			let guard = chained(&self.chain);
+			guard.chain.seen(guard.chain.height(), &[])
+		};
 		let (outputs, height) = (seen.outputs(), seen.height());
 		let expected = crate::chain::issued(height);
 		let (mut unspent, mut burned, mut count) = (0u128, 0u128, 0u64);
@@ -1681,7 +1686,12 @@ impl Console {
 		let mut wallet = purse(self.wallet()?);
 		// All that the chain has is read with the chain let go: by
 		// what was copied out of it.
-		let seen = chained(&self.chain).chain.seen(0, &[]);
+		// (As of the last block alone: the blocks before it are not
+		// gone through, and those far down a long chain are not in mind.)
+		let seen = {
+			let guard = chained(&self.chain);
+			guard.chain.seen(guard.chain.height(), &[])
+		};
 		let found = wallet.scan(&seen);
 		wallet
 			.save()

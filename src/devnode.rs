@@ -148,6 +148,13 @@ pub(super) fn lengthen(
 		}
 		txn.commit()?;
 		let changes = chain.changes();
+		// (With the headers that they tell of as settled, in the store
+		// before the state is kept.)
+		let mut txn = store.begin();
+		for change in &changes {
+			chain::save_settled(&mut txn, &change.settled)?;
+		}
+		txn.commit()?;
 		let seq = changes.last().map_or(0, |change| change.seq);
 		kept.keep(changes.into_iter().map(Keep::State).collect())?;
 		let state = kept.snapshot();

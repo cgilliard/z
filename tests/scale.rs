@@ -210,6 +210,27 @@ impl Node {
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let listen = format!("127.0.0.1:{}", free_port());
+		Node::run(network, name, dir, listen, args)
+	}
+
+	/// The node ended, and begun again over what it kept, told `args`
+	/// in the place of what it was told: its log goes on from where it
+	/// was.
+	fn again(mut self, network: &str, args: &[&str]) -> Node {
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+		let (dir, listen) = (self.dir.clone(), self.listen.clone());
+		let (name, shown) = (self.name, self.shown);
+		// (Its directory is not taken away with it.)
+		std::mem::forget(self);
+		let mut node = Node::run(network, name, dir, listen, args);
+		node.shown = shown;
+		node
+	}
+
+	/// A node called `name` over the directory `dir`, listening at
+	/// `listen`.
+	fn run(network: &str, name: &'static str, dir: PathBuf, listen: String, args: &[&str]) -> Node {
 		let child = Command::new(TABMINER)
 			.args([
 				"--network",
@@ -346,6 +367,13 @@ impl Node {
 			}
 			thread::sleep(Duration::from_millis(200));
 		}
+	}
+
+	/// The memory that is its own now, in megabytes. Linux only.
+	fn own_now(&self) -> Option<u64> {
+		let status = fs::read_to_string(format!("/proc/{}/status", self.child.id())).ok()?;
+		let line = status.lines().find(|line| line.starts_with("RssAnon:"))?;
+		Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1000)
 	}
 
 	/// Says what the node used: memory, and disk.
@@ -623,5 +651,31 @@ fn a_fresh_node_takes_a_years_headers() {
 	new.show();
 	server.report(T, "server");
 	new.report(T, "new");
+	// What the new node has in mind once it has begun: not every header
+	// that it took, which are settled, and read when they are wanted.
+	thread::sleep(Duration::from_secs(5));
+	if let Some(own) = new.own_now() {
+		report(T, "new_own_memory_after_mb", own);
+	}
+	// And the node that has the whole chain, every block of it, begins
+	// again over what it kept: which is not to take longer for every
+	// block than reading its header does.
+	drop(new);
+	let began = Instant::now();
+	let mut server = server.again(NETWORK, &["--no-mine"]);
+	server.wait("Server is ready!", 2, within);
+	let again = began.elapsed();
+	report(T, "restart_secs", format!("{:.1}", again.as_secs_f64()));
+	if let Some(own) = server.own_now() {
+		report(T, "restart_own_memory_mb", own);
+	}
+	server.show();
 	report_left(T);
+	let most = 30.0 + blocks as f64 / 1000.0;
+	assert!(
+		again.as_secs_f64() < most,
+		"the node took {:.1} s to begin again, more than {:.1} s",
+		again.as_secs_f64(),
+		most
+	);
 }

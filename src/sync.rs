@@ -1738,6 +1738,15 @@ pub struct Sync {
 	/// How many chains had blocks that were wanted, when they were last
 	/// looked for, and when that was ([`CHAINS`]).
 	sought: (usize, u64),
+	/// When they were last looked for at all, whatever has come since:
+	/// a node that is to begin from a proof looks no more often than
+	/// each [`SEEK_EVERY`], while the headers ahead of it are many.
+	sought_at: u64,
+	/// Whether a node that waits for headers to come was to begin from
+	/// a proof, when that was last looked at, and when: the header of
+	/// the most work is long to find among many, and is looked for no
+	/// more often than each [`SEEK_EVERY`] while they come.
+	waited: Option<(u64, Quickly)>,
 	/// How far the node had come when that was last told of, and when
 	/// ([`Sync::progress`]).
 	progressed: Option<(Progress, u64)>,
@@ -1956,7 +1965,7 @@ impl Sync {
 		now: u64,
 		outcome: &mut Outcome,
 	) -> Result<Digest, Invalid> {
-		let new = chain.header(&header.id()).is_none();
+		let new = !chain.knows(header);
 		let id = chain.take_header(header, now / 1000)?;
 		if new {
 			outcome.keep.push(Keep::Header(*header));
@@ -2580,8 +2589,19 @@ impl Sync {
 			Some((best, _)) => Quickly::To(best),
 			None => Quickly::Wait,
 		};
+		// (Which is as it was found to be a moment ago, while they
+		// come: each message of headers is not to cost a search of all
+		// that are known.)
+		if self.quick_to.is_none() && coming {
+			let of_late = |(at, _): &(u64, Quickly)| now.saturating_sub(*at) < SEEK_EVERY;
+			if let Some((_, waited)) = self.waited.filter(of_late) {
+				return waited;
+			}
+		}
 		if self.quick_to.is_none() && chain.fresh() && self.behind > 0 && coming {
-			return waits(chain.heaviest(&spurned));
+			let waited = waits(chain.heaviest(&spurned));
+			self.waited = Some((now, waited));
+			return waited;
 		}
 		if self.quick_to.is_none() {
 			let Some((best, height)) = chain.heaviest(&spurned) else {
@@ -2599,7 +2619,9 @@ impl Sync {
 			}
 			// While headers are still coming, the best is not known.
 			if coming {
-				return waits(Some((best, height)));
+				let waited = waits(Some((best, height)));
+				self.waited = Some((now, waited));
+				return waited;
 			}
 			// So far under the best header: and of the chain that
 			// this one is cut off from, above where it parted.
@@ -3106,6 +3128,14 @@ impl Sync {
 			Ok(()) => {
 				outcome.moved = true;
 				self.quick_tries = 0;
+				// Who told of each header up to it is wanted no longer:
+				// the blocks before it are not asked for. (As many as
+				// the headers that the node took to come here.)
+				let base = chain.base();
+				let after =
+					|id: &Digest| chain.header(id).is_some_and(|header| header.height > base);
+				self.source.retain(|id, _| after(id));
+				self.source.shrink_to_fit();
 			}
 			// A block whose proof is none has failed, as any block
 			// does.
@@ -3164,7 +3194,16 @@ impl Sync {
 		let most = self.most_fetches();
 		let (chains, since) = self.sought;
 		let room = self.fetches.len() < most * chains.max(1);
-		if !room && now.saturating_sub(since) < SEEK_EVERY {
+		// (And a node that is to begin from a proof looks no more often
+		// than so, room or none: the headers ahead of it are many, and
+		// the blocks of the chain that it is to begin from are not
+		// asked for. But at once when a header has come that was not
+		// known, unless it waits for the headers still: they come all
+		// the time then.)
+		let anew = since == 0 && self.quick_to.is_some();
+		let of_late = now.saturating_sub(self.sought_at) < SEEK_EVERY;
+		let held = begun.is_some() && of_late && !anew;
+		if held || (!room && now.saturating_sub(since) < SEEK_EVERY) {
 			self.pull_blocks(chain, peers, &[], false, now, outcome);
 			return;
 		}
@@ -3191,7 +3230,7 @@ impl Sync {
 					.is_some_and(|parted| parted >= chain.base())
 		};
 		let ways: Vec<Vec<Digest>> = ways.into_iter().filter(apart).take(CHAINS).collect();
-		self.sought = (ways.len(), now);
+		(self.sought, self.sought_at) = ((ways.len(), now), now);
 		if ways.is_empty() {
 			self.pull_blocks(chain, peers, &[], false, now, outcome);
 		}
@@ -3503,12 +3542,13 @@ impl Sync {
 					return outcome;
 				};
 				let until = first.saturating_add(u32::from(count));
-				let header =
-					|height: u32| chain.at(height).and_then(|id| chain.header(&id)).copied();
+				// (All that are asked for, read together: those far
+				// down a long chain are in the store.)
+				let all = chain.headers_from(first, (until - first) as usize);
+				let mut runs = all.chunks(MAX_HEADERS);
 				let mut height = first;
 				loop {
-					let run = height..until.min(height.saturating_add(MAX_HEADERS as u32));
-					let headers: Vec<Header> = run.map_while(header).collect();
+					let headers: Vec<Header> = runs.next().unwrap_or_default().to_vec();
 					// One with none says that there are none from
 					// there: which is said once, of the first.
 					let (some, full) = (!headers.is_empty(), headers.len() == MAX_HEADERS);
