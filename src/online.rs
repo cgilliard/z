@@ -45,11 +45,11 @@
 //! ([`Event`]). So the whole of it runs in a test with no network.
 
 use crate::hash::Digest;
-use crate::mldsa;
 use crate::mlkem;
 use crate::relay::{Notice, Values};
 use crate::sealed::{self, KIND_NAME, KIND_SLATE};
 use crate::slate::Slate;
+use crate::slhdsa;
 use crate::subname;
 use crate::sync::Object;
 use std::collections::HashMap;
@@ -82,6 +82,31 @@ pub const RESEND: u64 = 2_000;
 /// How long what this wallet gives is kept to be asked for: a sealed
 /// message, or an answer.
 pub const KEPT: u64 = 300_000;
+
+/// Something for a wallet to sign, beside ([`Online::jobs`]): an
+/// announcement of a new key to seal to, which comes with it; or the
+/// announcement of the key that it has, as it is said along the way of
+/// the number `bind`.
+pub struct Job {
+	key: Option<Box<mlkem::SecretKey>>,
+	kyber: Vec<u8>,
+	numbers: (u64, u64),
+	bind: u64,
+	made: u64,
+}
+
+impl Job {
+	/// The announcement, signed by `identity`: which is the work of a
+	/// third of a second, and more on a slow machine.
+	pub fn signed(&self, identity: &slhdsa::SecretKey) -> Vec<u8> {
+		let kyber = match &self.key {
+			Some(key) => key.public_key(),
+			None => &self.kyber[..],
+		};
+		let kyber = kyber.try_into().expect("a key to seal to");
+		sealed::announce(identity, kyber, self.numbers, self.bind)
+	}
+}
 
 /// What is to be sent, to whom.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -226,7 +251,7 @@ pub struct Point {
 
 /// A wallet online.
 pub struct Online {
-	identity: mldsa::SecretKey,
+	identity: slhdsa::SecretKey,
 	id: Digest,
 	/// The keys to seal to, the newest first, each with when it was
 	/// made.
@@ -239,6 +264,16 @@ pub struct Online {
 	seq: u64,
 	expires: u64,
 	bound: HashMap<u64, Arc<Vec<u8>>>,
+	/// Whether what the wallet signs is signed beside, by whoever takes
+	/// what is to be signed ([`Online::jobs`]) and gives it back signed
+	/// ([`Online::done`]): a signature is a third of a second and more,
+	/// which the node does not wait for with its chain held. With it:
+	/// whether a new key is being announced so, and the ways that an
+	/// announcement is wanted for, and is being made for.
+	beside: bool,
+	renewing: bool,
+	wanted: Vec<u64>,
+	making: Vec<u64>,
 	/// The nodes it is reached at, each for what it is reached by there:
 	/// its id, or the point of a name.
 	points: HashMap<(SocketAddr, Digest), Point>,
@@ -271,7 +306,7 @@ impl Online {
 	/// A wallet online whose key that signs is `identity`, at the time
 	/// `now` (in milliseconds): `chance` gives random bytes.
 	pub fn new(
-		identity: mldsa::SecretKey,
+		identity: slhdsa::SecretKey,
 		now: u64,
 		chance: &mut impl FnMut() -> Option<[u8; 32]>,
 	) -> Option<Self> {
@@ -285,6 +320,10 @@ impl Online {
 			seq: 0,
 			expires: 0,
 			bound: HashMap::new(),
+			beside: false,
+			renewing: false,
+			wanted: Vec::new(),
+			making: Vec::new(),
 			points: HashMap::new(),
 			names: HashMap::new(),
 			paying: Vec::new(),
@@ -378,11 +417,81 @@ impl Online {
 	/// that is the time, so that it is higher than any made before,
 	/// even by this wallet before it was started again.
 	fn renew(&mut self, now: u64, chance: &mut impl FnMut() -> Option<[u8; 32]>) -> Option<()> {
+		let job = self.renewal(now, chance)?;
+		let announce = job.signed(&self.identity);
+		self.done(job, announce);
+		Some(())
+	}
+
+	/// Another key to seal to, to be announced: what is to be signed for
+	/// that.
+	fn renewal(&mut self, now: u64, chance: &mut impl FnMut() -> Option<[u8; 32]>) -> Option<Job> {
 		let key = mlkem::keygen(&chance64(chance)?);
 		let seq = now.max(self.seq + 1);
-		let kyber = key.public_key().try_into().expect("a key to seal to");
 		let expires = (now + LASTS) / 1000;
-		let announce = sealed::announce(&self.identity, kyber, (seq, expires), 0);
+		Some(Job {
+			key: Some(Box::new(key)),
+			kyber: Vec::new(),
+			numbers: (seq, expires),
+			bind: 0,
+			made: now,
+		})
+	}
+
+	/// What the wallet signs is signed beside from now on
+	/// ([`Online::jobs`]).
+	pub fn beside(&mut self) {
+		self.beside = true;
+	}
+
+	/// What is to be signed, at `now`, of a wallet whose signatures are
+	/// made beside: a new key announced, when one is due; and the
+	/// announcement as it is said along each way that it was wanted for.
+	/// Each is to be signed ([`Job::signed`]) and given back
+	/// ([`Online::done`]).
+	pub fn jobs(&mut self, now: u64, chance: &mut impl FnMut() -> Option<[u8; 32]>) -> Vec<Job> {
+		let mut jobs = Vec::new();
+		let renewed = self.keys.first().map_or(0, |key| key.1);
+		if self.beside && !self.renewing && now.saturating_sub(renewed) >= RENEW {
+			jobs.extend(self.renewal(now, chance));
+			self.renewing = !jobs.is_empty();
+		}
+		let kyber = self.keys.first().map(|(key, _)| key.public_key().to_vec());
+		for bind in std::mem::take(&mut self.wanted) {
+			let Some(kyber) = kyber.clone().filter(|_| !self.making.contains(&bind)) else {
+				continue;
+			};
+			self.making.push(bind);
+			jobs.push(Job {
+				key: None,
+				kyber,
+				numbers: (self.seq, self.expires),
+				bind,
+				made: now,
+			});
+		}
+		jobs
+	}
+
+	/// What was to be signed, `job`, signed: `announce`. A new key is the
+	/// wallet's from now, and announced; an announcement for a way is
+	/// said along it when the wallet next says that it is there.
+	pub fn done(&mut self, job: Job, announce: Vec<u8>) {
+		let (seq, expires) = job.numbers;
+		let Some(key) = job.key else {
+			self.making.retain(|bind| *bind != job.bind);
+			if seq == self.seq {
+				self.bound.insert(job.bind, Arc::new(announce));
+				// (Said at the next look, and not when it is next due.)
+				for point in self.points.values_mut() {
+					point.said = 0;
+				}
+			}
+			return;
+		};
+		let (key, now) = (*key, job.made);
+		self.renewing = false;
+		self.making.clear();
 		self.hash = sealed::announce_hash(&announce);
 		self.announce = Arc::new(announce);
 		(self.seq, self.expires) = (seq, expires);
@@ -399,37 +508,51 @@ impl Online {
 			self.hold(point, cert.to_vec());
 		}
 		self.keys.insert(0, (key, now));
-		Some(())
 	}
 
 	/// The wallet's key that signs: which, of a node that relays, is the
 	/// key that the consensus file knows it by ([`crate::onion`]).
-	pub fn identity(&self) -> &mldsa::SecretKey {
+	pub fn identity(&self) -> &slhdsa::SecretKey {
 		&self.identity
 	}
 
 	/// What is announced for `id` along the way of the number `bind`:
 	/// the wallet's announcement ([`Online::bound`]), and of a name it is
 	/// reached by, that name's certificate after it.
-	pub fn bound_for(&mut self, bind: u64, id: &Digest) -> Vec<u8> {
-		let bound = self.bound(bind);
-		match self.names.get(id) {
+	///
+	/// None, where it is signed beside and has not been yet: it is wanted
+	/// from then, and said once it is made.
+	pub fn bound_for(&mut self, bind: u64, id: &Digest) -> Option<Vec<u8>> {
+		let bound = self.bound(bind)?;
+		Some(match self.names.get(id) {
 			Some(alias) => [&bound[..], &alias.cert].concat(),
 			None => bound.to_vec(),
-		}
+		})
 	}
 
 	/// The last announcement, as it is said along the way of the number
 	/// `bind` ([`sealed::Announced::bind`]): made once for each way.
-	pub fn bound(&mut self, bind: u64) -> Arc<Vec<u8>> {
-		let (identity, seq, expires) = (&self.identity, self.seq, self.expires);
-		let kyber = self.keys.first().map(|(key, _)| key.public_key().to_vec());
-		let made = self.bound.entry(bind).or_insert_with(|| {
-			let kyber = kyber.as_deref().and_then(|kyber| kyber.try_into().ok());
-			let kyber = kyber.expect("a key to seal to");
-			Arc::new(sealed::announce(identity, kyber, (seq, expires), bind))
-		});
-		Arc::clone(made)
+	pub fn bound(&mut self, bind: u64) -> Option<Arc<Vec<u8>>> {
+		if let Some(made) = self.bound.get(&bind) {
+			return Some(Arc::clone(made));
+		}
+		if self.beside {
+			if !self.wanted.contains(&bind) && !self.making.contains(&bind) {
+				self.wanted.push(bind);
+			}
+			return None;
+		}
+		let kyber = self.keys.first()?.0.public_key().to_vec();
+		let job = Job {
+			key: None,
+			kyber,
+			numbers: (self.seq, self.expires),
+			bind,
+			made: 0,
+		};
+		let made = Arc::new(job.signed(&self.identity));
+		self.bound.insert(bind, Arc::clone(&made));
+		Some(made)
 	}
 
 	/// The node at `point` holds nothing of the wallet that it knows of,
@@ -465,7 +588,7 @@ impl Online {
 	) -> (Vec<Out>, Vec<Event>) {
 		let (mut out, mut events) = (Vec::new(), Vec::new());
 		let renewed = self.keys.first().map_or(0, |key| key.1);
-		if now.saturating_sub(renewed) >= RENEW {
+		if !self.beside && now.saturating_sub(renewed) >= RENEW {
 			let _ = self.renew(now, chance);
 		}
 		self.keys
@@ -920,15 +1043,29 @@ impl Online {
 		now: u64,
 		chance: &mut impl FnMut() -> Option<[u8; 32]>,
 	) -> Option<Out> {
+		let sealed = Self::sealed_answer(&self.identity, asked, answer, &chance()?)?;
+		Some(self.answered(asked, sealed, now))
+	}
+
+	/// `answer`, the answer to the slate that came as `asked`, sealed to
+	/// the key that it carried and signed by `identity`: which is a third
+	/// of a second's work and more, for whoever has let go of the wallet
+	/// online to do, and then give it ([`Online::answered`]). `chance` is
+	/// 32 random bytes.
+	pub fn sealed_answer(
+		identity: &slhdsa::SecretKey,
+		asked: &Asked,
+		answer: &Slate,
+		chance: &[u8; 32],
+	) -> Option<Vec<u8>> {
 		let body = answer.to_bytes();
-		let sealed = sealed::seal_answer(
-			&self.identity,
-			&asked.reply,
-			&asked.id,
-			KIND_SLATE,
-			&body,
-			&chance()?,
-		)?;
+		sealed::seal_answer(identity, &asked.reply, &asked.id, KIND_SLATE, &body, chance)
+	}
+
+	/// Gives back the answer to the slate that came as `asked`, sealed
+	/// and signed already, `sealed`: offered to the node it came by, to
+	/// pass back.
+	pub fn answered(&mut self, asked: &Asked, sealed: Vec<u8>, now: u64) -> Out {
 		let id = sealed::sealed_id(&sealed);
 		let len = sealed.len() as u32;
 		self.giving.insert(id, (Arc::new(sealed), now));
@@ -939,19 +1076,19 @@ impl Online {
 			offered: now,
 		};
 		self.answering.insert(id, answering);
-		Some(Out::Offer(asked.by, asked.id, id, len))
+		Out::Offer(asked.by, asked.id, id, len)
 	}
 }
 
 #[cfg(test)]
 mod test {
 	use crate::hash::Digest;
-	use crate::mldsa;
 	use crate::name::Name;
 	use crate::online::{Event, KEPT, Online, Out, RENEW, RESEND, SAY_EVERY, WAIT};
 	use crate::relay::{Act, Notice, Relay, Values};
 	use crate::sealed;
 	use crate::slate::Slate;
+	use crate::slhdsa;
 	use crate::subname;
 	use crate::sync::Object;
 	use std::collections::VecDeque;
@@ -971,7 +1108,7 @@ mod test {
 	}
 
 	fn online(seed: u8, now: u64) -> Online {
-		Online::new(mldsa::keygen(&[seed; 32]), now, &mut chance()).unwrap()
+		Online::new(slhdsa::keygen(&[seed; 32]), now, &mut chance()).unwrap()
 	}
 
 	fn slate(amount: u64) -> Slate {
@@ -982,14 +1119,82 @@ mod test {
 	/// at here.
 	fn with_answer(slate: Slate, to: Digest) -> Slate {
 		let receipt = crate::proofs::Receipt {
-			key: vec![0; mldsa::PK_LEN],
-			signature: vec![0; mldsa::SIG_LEN],
+			key: vec![0; slhdsa::PK_LEN],
+			signature: vec![0; slhdsa::SIG_LEN],
 		};
 		Slate {
 			to: Some(to),
 			receipt: Some(receipt),
 			..slate
 		}
+	}
+
+	#[test]
+	fn online_signs_beside() {
+		// A wallet whose signatures are made beside signs nothing itself:
+		// what is to be signed is taken, signed, and given back. Its
+		// announcement for a way is not there until then, and is wanted
+		// once; a new key is the wallet's when its announcement is signed,
+		// and not before.
+		const T: u64 = 1_000_000;
+		let mut wallet = online(1, T);
+		let identity = wallet.identity().clone();
+		let (seq, id) = (wallet.seq(), wallet.id());
+		// (Not beside: made as it is asked for.)
+		assert!(wallet.bound(7).is_some());
+		assert!(wallet.jobs(T, &mut chance()).is_empty());
+		wallet.beside();
+		assert_eq!(
+			wallet.bound(7).map(|bound| bound.len()),
+			Some(sealed::ANNOUNCE_LEN)
+		);
+		assert_eq!(wallet.bound_for(8, &id), None);
+		assert_eq!(wallet.bound_for(8, &id), None);
+		let mut jobs = wallet.jobs(T + 1, &mut chance());
+		assert_eq!(jobs.len(), 1);
+		// (Being made: not wanted again.)
+		assert_eq!(wallet.bound_for(8, &id), None);
+		assert!(wallet.jobs(T + 2, &mut chance()).is_empty());
+		let job = jobs.pop().unwrap();
+		let announce = job.signed(&identity);
+		wallet.done(job, announce.clone());
+		assert_eq!(wallet.bound_for(8, &id), Some(announce.clone()));
+		let read = sealed::Announced::read(&announce, T / 1000).unwrap();
+		assert_eq!((read.bind(), read.seq()), (8, seq));
+		// A new key, when it is due: asked for once, and the wallet's when
+		// it is signed. What was made for the ways is of the key before,
+		// and is wanted again.
+		let later = T + RENEW;
+		let (outs, _) = wallet.tick(&[], later, &mut chance());
+		assert!(outs.is_empty());
+		assert_eq!(wallet.seq(), seq);
+		let mut jobs = wallet.jobs(later, &mut chance());
+		assert_eq!(jobs.len(), 1);
+		assert!(wallet.jobs(later + 1, &mut chance()).is_empty());
+		assert_eq!(wallet.seq(), seq);
+		let job = jobs.pop().unwrap();
+		let announce = job.signed(&identity);
+		wallet.done(job, announce);
+		assert!(wallet.seq() > seq);
+		assert_eq!(wallet.bound_for(8, &id), None);
+		let mut jobs = wallet.jobs(later + 2, &mut chance());
+		assert_eq!(jobs.len(), 1);
+		// One made for the key before, that comes late: not taken.
+		let stale = super::Job {
+			key: None,
+			kyber: vec![0; crate::mlkem::EK_LEN],
+			numbers: (seq, 0),
+			bind: 9,
+			made: later,
+		};
+		let announce = stale.signed(&identity);
+		wallet.done(stale, announce);
+		assert_eq!(wallet.bound_for(9, &id), None);
+		let job = jobs.pop().unwrap();
+		let announce = job.signed(&identity);
+		wallet.done(job, announce);
+		assert!(wallet.bound_for(8, &id).is_some());
+		assert!(wallet.jobs(later + 3, &mut chance()).len() == 1);
 	}
 
 	#[test]
@@ -1450,7 +1655,7 @@ mod test {
 			.unwrap();
 		alice.tick(&[], now, &mut chance());
 		let mut forged = bob.object(&bob.hash).unwrap().to_vec();
-		forged[mldsa::PK_LEN + 3] ^= 1;
+		forged[slhdsa::PK_LEN + 3] ^= 1;
 		let hash = sealed::announce_hash(&forged);
 		alice.announced_is(relay_at, &bob_id, &hash, now);
 		let (_, events) = alice.announcement(relay_at, (&hash, &forged), &none, now, &mut chance());

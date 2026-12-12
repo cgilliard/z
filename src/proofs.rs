@@ -46,12 +46,12 @@
 
 use crate::chain::state_of;
 use crate::hash::{Digest, Domain, hash_in};
-use crate::mldsa;
 use crate::name::Name;
 use crate::outputs;
 use crate::payment::{MEMO, Output};
 use crate::sealed;
 use crate::slate;
+use crate::slhdsa;
 use crate::subname;
 use crate::tree;
 
@@ -120,40 +120,62 @@ pub struct Paid<'a> {
 }
 
 impl Paid<'_> {
-	fn digest(&self) -> Digest {
+	/// What both wallets sign of it.
+	pub fn digest(&self) -> Digest {
 		signed(self.output, self.slate, self.tag, self.note, self.name)
 	}
 }
 
 impl Receipt {
-	pub const LEN: usize = mldsa::PK_LEN + mldsa::SIG_LEN;
+	pub const LEN: usize = slhdsa::PK_LEN + slhdsa::SIG_LEN;
 
-	fn by(key: &mldsa::SecretKey, paid: &Paid, ctx: &[u8]) -> Self {
+	fn by(key: &slhdsa::SecretKey, paid: &Paid, ctx: &[u8]) -> Self {
+		Self::of(key, &paid.digest(), ctx)
+	}
+
+	fn of(key: &slhdsa::SecretKey, digest: &Digest, ctx: &[u8]) -> Self {
 		Self {
 			key: key.public_key().to_vec(),
-			signature: key.sign(&paid.digest(), ctx).to_vec(),
+			signature: key.sign(digest, ctx).to_vec(),
 		}
 	}
 
 	/// The receipt of the wallet that is paid, whose address's key is
+	/// `key`, for the payment that both wallets sign as `digest`
+	/// ([`Paid::digest`]). A signature is a third of a second and more
+	/// to make: this is for whoever has let go of the wallet first.
+	pub fn signed(key: &slhdsa::SecretKey, digest: &Digest) -> Self {
+		Self::of(key, digest, CTX_RECEIPT)
+	}
+
+	/// The word of the wallet that pays, whose address's key is `key`,
+	/// over the payment that is signed as `digest`: if this, the paid
+	/// wallet's receipt, is of that payment. (Checked and signed with
+	/// the wallet let go of.)
+	pub fn answered(&self, key: &slhdsa::SecretKey, digest: &Digest) -> Option<Self> {
+		let holds = slhdsa::verify(&self.key, digest, CTX_RECEIPT, &self.signature);
+		holds.then(|| Self::of(key, digest, CTX_PAYER))
+	}
+
+	/// The receipt of the wallet that is paid, whose address's key is
 	/// `key`.
-	pub fn sign(key: &mldsa::SecretKey, paid: &Paid) -> Self {
+	pub fn sign(key: &slhdsa::SecretKey, paid: &Paid) -> Self {
 		Self::by(key, paid, CTX_RECEIPT)
 	}
 
 	/// The word of the wallet that pays, over the same.
-	pub fn sign_as_payer(key: &mldsa::SecretKey, paid: &Paid) -> Self {
+	pub fn sign_as_payer(key: &slhdsa::SecretKey, paid: &Paid) -> Self {
 		Self::by(key, paid, CTX_PAYER)
 	}
 
 	/// Whether it is the paid wallet's receipt for `paid`.
 	pub fn verify(&self, paid: &Paid) -> bool {
-		mldsa::verify(&self.key, &paid.digest(), CTX_RECEIPT, &self.signature)
+		slhdsa::verify(&self.key, &paid.digest(), CTX_RECEIPT, &self.signature)
 	}
 
 	/// Whether it is the paying wallet's word for `paid`.
 	pub fn verify_as_payer(&self, paid: &Paid) -> bool {
-		mldsa::verify(&self.key, &paid.digest(), CTX_PAYER, &self.signature)
+		slhdsa::verify(&self.key, &paid.digest(), CTX_PAYER, &self.signature)
 	}
 
 	/// The address of the wallet that signed it.
@@ -169,7 +191,7 @@ impl Receipt {
 		if bytes.len() != Self::LEN {
 			return None;
 		}
-		let (key, signature) = bytes.split_at(mldsa::PK_LEN);
+		let (key, signature) = bytes.split_at(slhdsa::PK_LEN);
 		Some(Self {
 			key: key.to_vec(),
 			signature: signature.to_vec(),
@@ -535,13 +557,13 @@ impl Reader<'_> {
 mod test {
 	use crate::chain::state_of;
 	use crate::hash::{Digest, Domain};
-	use crate::mldsa;
 	use crate::outputs;
 	use crate::payment::Output;
 	use crate::proofs::{
 		BURN_KEY, Beneficiary, Burn, Claim, Paid, Proof, ProofError, Receipt, sender_tag,
 	};
 	use crate::sealed;
+	use crate::slhdsa;
 	use crate::tree::Tree;
 
 	/// A tree of outputs with `output` at the position 5, made at the
@@ -571,7 +593,7 @@ mod test {
 
 	/// A payment of 50 by the wallet of the key `payer` to that of the key
 	/// `payee`, for `note`, as `name`: the output, and what is claimed.
-	fn payment(payer: &mldsa::SecretKey, payee: &mldsa::SecretKey) -> (Output, Claim) {
+	fn payment(payer: &slhdsa::SecretKey, payee: &slhdsa::SecretKey) -> (Output, Claim) {
 		let output = Output {
 			key: [7; 32],
 			amount: 50,
@@ -604,7 +626,7 @@ mod test {
 		// A payment's proof holds against the state that the chain had,
 		// and is read back as it was written; and holds no longer when
 		// anything of it is other than it was.
-		let (payer, payee) = (mldsa::keygen(&[1; 32]), mldsa::keygen(&[2; 32]));
+		let (payer, payee) = (slhdsa::keygen(&[1; 32]), slhdsa::keygen(&[2; 32]));
 		let (output, claim) = payment(&payer, &payee);
 		let (proof, state) = proof(output, claim);
 		assert_eq!(proof.check(&state), Ok(()));
@@ -736,7 +758,7 @@ mod test {
 			assert_eq!(Beneficiary::read(none), None, "{}", none);
 		}
 		// A payment's proof is no burn, though to the key that no key is.
-		let (payer, payee) = (mldsa::keygen(&[1; 32]), mldsa::keygen(&[2; 32]));
+		let (payer, payee) = (slhdsa::keygen(&[1; 32]), slhdsa::keygen(&[2; 32]));
 		let (paid, claim) = payment(&payer, &payee);
 		let burned = Output {
 			key: BURN_KEY,

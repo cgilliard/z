@@ -88,10 +88,10 @@ enum Handle {
 }
 
 impl Logger {
-	pub fn logger(config: Config) -> Self {
+	pub fn new(config: Config) -> Self {
 		let writer = match config.sync {
-			true => Handle::Shared(Arc::new(Mutex::new(Writer::writer(config)))),
-			false => Handle::Own(Writer::writer(config)),
+			true => Handle::Shared(Arc::new(Mutex::new(Writer::new(config)))),
+			false => Handle::Own(Writer::new(config)),
 		};
 		Self { writer }
 	}
@@ -160,7 +160,7 @@ struct Writer {
 }
 
 impl Writer {
-	fn writer(config: Config) -> Self {
+	fn new(config: Config) -> Self {
 		Self {
 			config,
 			file: None,
@@ -297,7 +297,7 @@ mod test {
 			sync: true,
 			..Default::default()
 		};
-		let mut l = Logger::logger(c);
+		let mut l = Logger::new(c);
 		l.log("first").unwrap();
 
 		// Eight threads, each with a logger of its own to the one file,
@@ -340,7 +340,7 @@ mod test {
 		// A log is not shared unless it is made to be.
 		let c = Config::default();
 		assert!(!c.sync);
-		let l = Logger::logger(c);
+		let l = Logger::new(c);
 		assert_eq!(
 			l.share().err().map(|err| err.code()),
 			Some(Code::LogNotSync)
@@ -357,7 +357,7 @@ mod test {
 			path: path.clone(),
 			..Default::default()
 		};
-		let mut l = Logger::logger(c);
+		let mut l = Logger::new(c);
 		l.log_all("abc").unwrap();
 		let mut f = OpenOptions::new().read(true).open(path).unwrap();
 		let mut s = String::new();
@@ -381,7 +381,7 @@ mod test {
 			max_size: 100,
 			..Default::default()
 		};
-		let mut l = Logger::logger(c);
+		let mut l = Logger::new(c);
 		l.log_all("0123456789").unwrap();
 
 		let entries: Vec<_> = fs::read_dir(&dir)
@@ -403,10 +403,9 @@ mod test {
 
 		let mut rot = 0;
 		for ent in &entries {
-			match ent.find(".R_") {
-				Some(_) => rot += 1,
-				None => {}
-			};
+			if ent.contains(".R_") {
+				rot += 1;
+			}
 		}
 		assert_eq!(rot, 1);
 		assert_eq!(entries.len(), 2);
@@ -429,7 +428,7 @@ mod test {
 		let dir = crate::testing::scratch(name);
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
-		let writer = Writer::writer(Config {
+		let writer = Writer::new(Config {
 			path: dir.join(file),
 			max_age,
 			max_size,
@@ -495,7 +494,7 @@ mod test {
 
 		// What a file has in it when it is opened counts to its size.
 		drop(w);
-		let mut w = Writer::writer(Config {
+		let mut w = Writer::new(Config {
 			path: dir.join("tmp.log"),
 			max_size: 3,
 			..Default::default()

@@ -3,8 +3,8 @@
 //!
 //! # A wallet's id
 //!
-//! A wallet that is to be reached has a key that signs (ML-DSA-65,
-//! [`crate::mldsa`]), made from its seed: so a wallet made again from
+//! A wallet that is to be reached has a key that signs (SLH-DSA,
+//! [`crate::slhdsa`]), made from its seed: so a wallet made again from
 //! its seed has the same one. Its **id** is the hash of that key
 //! ([`id_of`]), and is what whoever pays it is given. The id has
 //! nothing to do with the keys that outputs are paid to, and says
@@ -53,13 +53,13 @@ use crate::aead;
 use crate::consensus::EPOCH;
 use crate::hash::{Digest, Domain, hash_in};
 use crate::keccak::{Sponge, sha3_256};
-use crate::{mldsa, mlkem};
+use crate::{mlkem, slhdsa};
 
 /// The bytes of an announcement: the key that signs, the key to seal
 /// to, the number, the time it holds until, the number of the way that
 /// it is said along (nothing, of one said from an address), and the
 /// signature.
-pub const ANNOUNCE_LEN: usize = mldsa::PK_LEN + mlkem::EK_LEN + 24 + mldsa::SIG_LEN;
+pub const ANNOUNCE_LEN: usize = slhdsa::PK_LEN + mlkem::EK_LEN + 24 + slhdsa::SIG_LEN;
 /// The most a message may say: what it carries, not what carries it.
 pub const MAX_BODY: usize = 16 << 10;
 /// The bytes a sealed message is longer than what it says by: one sent
@@ -67,7 +67,7 @@ pub const MAX_BODY: usize = 16 << 10;
 /// which is signed.
 pub const OVERHEAD: usize = 1 + 32 + mlkem::CT_LEN + mlkem::EK_LEN + 1 + aead::TAG_LEN;
 pub const ANSWER_OVERHEAD: usize =
-	1 + 32 + mlkem::CT_LEN + mldsa::PK_LEN + 1 + mldsa::SIG_LEN + aead::TAG_LEN;
+	1 + 32 + mlkem::CT_LEN + slhdsa::PK_LEN + 1 + slhdsa::SIG_LEN + aead::TAG_LEN;
 /// The longest sealed message.
 pub const MAX_SEALED: usize = ANSWER_OVERHEAD + MAX_BODY;
 /// The first byte of a sealed message: one sent to a wallet, or the
@@ -87,7 +87,7 @@ const CTX_ANNOUNCE: &[u8] = b"tab announce";
 const CTX_MESSAGE: &[u8] = b"tab message";
 
 /// What of an announcement is signed: the two keys and the numbers.
-const SIGNED: std::ops::Range<usize> = 0..mldsa::PK_LEN + mlkem::EK_LEN + 24;
+const SIGNED: std::ops::Range<usize> = 0..slhdsa::PK_LEN + mlkem::EK_LEN + 24;
 
 /// The id of the wallet whose key that signs is `key`.
 pub fn id_of(key: &[u8]) -> Digest {
@@ -96,8 +96,20 @@ pub fn id_of(key: &[u8]) -> Digest {
 
 /// The key that signs of the wallet whose seed is `seed`: the same
 /// each time.
-pub fn identity(seed: &[u8; 32]) -> mldsa::SecretKey {
-	mldsa::keygen(&hash_in(Domain::Identity, &[seed]))
+pub fn identity(seed: &[u8; 32]) -> slhdsa::SecretKey {
+	identity_of(&identity_seed(seed))
+}
+
+/// What the key that signs of the wallet whose seed is `seed` is made
+/// of ([`identity_of`]).
+pub fn identity_seed(seed: &[u8; 32]) -> [u8; 32] {
+	hash_in(Domain::Identity, &[seed])
+}
+
+/// The key that signs, made of `seed` ([`identity_seed`]). It is kept
+/// once made, so that it is made once ([`slhdsa::keygen`]).
+pub fn identity_of(seed: &[u8; 32]) -> slhdsa::SecretKey {
+	slhdsa::keygen(seed)
 }
 
 /// An announcement of the wallet whose key that signs is `identity`:
@@ -106,7 +118,7 @@ pub fn identity(seed: &[u8; 32]) -> mldsa::SecretKey {
 /// seen; said along the way of the number `bind`, or from an address
 /// (nothing).
 pub fn announce(
-	identity: &mldsa::SecretKey,
+	identity: &slhdsa::SecretKey,
 	kyber: &[u8; mlkem::EK_LEN],
 	(seq, expires): (u64, u64),
 	bind: u64,
@@ -118,7 +130,7 @@ pub fn announce(
 	out.extend_from_slice(&expires.to_le_bytes());
 	out.extend_from_slice(&bind.to_le_bytes());
 	let signature = identity.sign(&out[SIGNED], CTX_ANNOUNCE);
-	out.extend_from_slice(&signature);
+	out.extend_from_slice(&signature[..]);
 	out
 }
 
@@ -143,7 +155,7 @@ impl<'a> Announced<'a> {
 		let signature = &bytes[SIGNED.end..];
 		let sound = said.expires() > now
 			&& mlkem::valid_public_key(said.kyber())
-			&& mldsa::verify(said.key(), &bytes[SIGNED], CTX_ANNOUNCE, signature);
+			&& slhdsa::verify(said.key(), &bytes[SIGNED], CTX_ANNOUNCE, signature);
 		sound.then_some(said)
 	}
 
@@ -153,7 +165,7 @@ impl<'a> Announced<'a> {
 
 	/// The key that signs, of whoever said it.
 	pub fn key(&self) -> &'a [u8] {
-		&self.0[..mldsa::PK_LEN]
+		&self.0[..slhdsa::PK_LEN]
 	}
 
 	/// Whose it is: the hash of that key.
@@ -163,11 +175,11 @@ impl<'a> Announced<'a> {
 
 	/// The key to seal to.
 	pub fn kyber(&self) -> &'a [u8] {
-		&self.0[mldsa::PK_LEN..mldsa::PK_LEN + mlkem::EK_LEN]
+		&self.0[slhdsa::PK_LEN..slhdsa::PK_LEN + mlkem::EK_LEN]
 	}
 
 	fn number(&self, at: usize) -> u64 {
-		let from = mldsa::PK_LEN + mlkem::EK_LEN + 8 * at;
+		let from = slhdsa::PK_LEN + mlkem::EK_LEN + 8 * at;
 		let bytes = self.0[from..from + 8].try_into().expect("eight bytes");
 		u64::from_le_bytes(bytes)
 	}
@@ -273,7 +285,7 @@ pub fn seal_for(
 /// message carried for it (`reply`), signed by `signer`, the wallet
 /// the message was for.
 pub fn seal_answer(
-	signer: &mldsa::SecretKey,
+	signer: &slhdsa::SecretKey,
 	reply: &[u8],
 	answers: &Digest,
 	kind: u8,
@@ -284,12 +296,12 @@ pub fn seal_answer(
 		return None;
 	}
 	let (secret, ct) = mlkem::encapsulate_with(reply, chance)?;
-	let mut inner = Vec::with_capacity(mldsa::PK_LEN + 1 + body.len() + mldsa::SIG_LEN);
+	let mut inner = Vec::with_capacity(slhdsa::PK_LEN + 1 + body.len() + slhdsa::SIG_LEN);
 	inner.extend_from_slice(signer.public_key());
 	inner.push(kind);
 	inner.extend_from_slice(body);
 	let signed = signed_of(answers, &ct, kind, body);
-	inner.extend_from_slice(&signer.sign(&signed, CTX_MESSAGE));
+	inner.extend_from_slice(&signer.sign(&signed, CTX_MESSAGE)[..]);
 	let mut out = Vec::with_capacity(ANSWER_OVERHEAD + body.len());
 	out.push(ANSWER);
 	out.extend_from_slice(answers);
@@ -364,11 +376,11 @@ pub fn open_answer(reply: &mlkem::SecretKey, answers: &Digest, sealed: &[u8]) ->
 	}
 	let secret = reply.decapsulate(ct)?;
 	let inner = aead::open(&key_of(&secret, of), &[0; aead::NONCE_LEN], head, rest)?;
-	let (key, said) = inner.split_at_checked(mldsa::PK_LEN)?;
-	let at = said.len().checked_sub(mldsa::SIG_LEN)?;
+	let (key, said) = inner.split_at_checked(slhdsa::PK_LEN)?;
+	let at = said.len().checked_sub(slhdsa::SIG_LEN)?;
 	let (said, signature) = said.split_at_checked(at)?;
 	let (kind, body) = said.split_first()?;
-	if !mldsa::verify(key, &signed_of(of, ct, *kind, body), CTX_MESSAGE, signature) {
+	if !slhdsa::verify(key, &signed_of(of, ct, *kind, body), CTX_MESSAGE, signature) {
 		return None;
 	}
 	Some(Opened {
@@ -440,19 +452,19 @@ pub fn reached_points(id: &Digest, height: u32, nodes: usize) -> Vec<usize> {
 #[cfg(test)]
 mod test {
 	use crate::consensus::EPOCH;
-	use crate::mldsa;
 	use crate::mlkem;
 	use crate::sealed::{
 		ANNOUNCE_LEN, ANSWER_OVERHEAD, Announced, KIND_SLATE, MAX_BODY, OVERHEAD, OVERLAP, SIGNED,
 		announce, announce_hash, id_of, identity, open, open_answer, points, reached_epochs,
 		reached_points, seal, seal_answer, sealed_answers, sealed_id, sealed_to,
 	};
+	use crate::slhdsa;
 
-	type Wallet = (mldsa::SecretKey, mlkem::SecretKey);
+	type Wallet = (slhdsa::SecretKey, mlkem::SecretKey);
 
 	fn wallet(seed: u8) -> Wallet {
 		(
-			mldsa::keygen(&[seed; 32]),
+			slhdsa::keygen(&[seed; 32]),
 			mlkem::keygen(&[seed.wrapping_add(100); 64]),
 		)
 	}
@@ -489,7 +501,7 @@ mod test {
 		assert_eq!(reached_epochs(EPOCH + OVERLAP - 1), [1, 0]);
 		assert_eq!(reached_epochs(EPOCH + OVERLAP), [1]);
 		assert_eq!(reached_epochs(7 * EPOCH + 70), [7]);
-		let id = id_of(mldsa::keygen(&[5; 32]).public_key());
+		let id = id_of(slhdsa::keygen(&[5; 32]).public_key());
 		for height in 0..3 * EPOCH {
 			let reached = reached_points(&id, height, 50);
 			let near = height.saturating_sub(OVERLAP)..=height + OVERLAP;
@@ -534,7 +546,7 @@ mod test {
 		// and the numbers; and the key that signs is the id.
 		let places = [
 			0,
-			mldsa::PK_LEN,
+			slhdsa::PK_LEN,
 			SIGNED.end - 20,
 			SIGNED.end - 12,
 			SIGNED.end - 4,
@@ -640,8 +652,8 @@ mod test {
 		// A wallet's points are of its id and the epoch: the same for
 		// whoever reckons them, others at another epoch, as many as
 		// there are nodes up to three, and none twice.
-		let id = id_of(mldsa::keygen(&[1; 32]).public_key());
-		let other = id_of(mldsa::keygen(&[2; 32]).public_key());
+		let id = id_of(slhdsa::keygen(&[1; 32]).public_key());
+		let other = id_of(slhdsa::keygen(&[2; 32]).public_key());
 		assert_eq!(points(&id, 5, 2).len(), 2);
 		assert_eq!(points(&id, 5, 1), [0]);
 		assert_eq!(points(&id, 5, 0), [] as [usize; 0]);

@@ -4721,14 +4721,15 @@ and the chain's rules do not read the miner's bytes that will say,
 once a consensus file names relays, which nodes those are.
 
 **A wallet's id.** A wallet that is reached online has a key that
-signs, ML-DSA-65 ([`mldsa`](../src/mldsa.rs)), made from its seed, so
+signs, SLH-DSA-SHAKE-128s ([`slhdsa`](../src/slhdsa.rs)), made from its seed, so
 that a wallet made again from its seed has the same one. Its id is the
 hash of that key ([`sealed`](../src/sealed.rs), `id_of`). It is what a
 wallet that pays it is given (`address` at the prompt), and it has nothing
 to do with the keys that outputs are paid to: those are made anew for
 each payment, as for one by file. The chain's own signatures stay
-those of hashes alone ([`signature`](../src/signature.rs)): ML-DSA
-signs only what wallets say to each other, which is no block's.
+those of hashes alone ([`signature`](../src/signature.rs)): SLH-DSA,
+which is of hashes alone too, signs only what wallets say to each
+other, which is no block's.
 
 **Its address** ([`address`](../src/address.rs)). The id is written in
 bech32m (BIP 350) after the letters `tab`: `tab1` and 58 characters
@@ -4876,7 +4877,7 @@ rules: no block, and no block's proof, is other than it was.
 
 The answer carries the key and memo to be paid, as before, and a
 **receipt**: the paid wallet's signature, by the key that its address is
-the hash of (ML-DSA-65), over the output's item (its commitment, memo
+the hash of (SLH-DSA), over the output's item (its commitment, memo
 and amount), the slate's id, the tag, the note, and the name. The name
 is signed for only if the wallet says it is its own: a name whose value
 is its address, or a name under a name whose certificate it holds,
@@ -4980,11 +4981,17 @@ goes from one peer to the next.
 first a peer of the node that opens it), and the node that it goes
 to; or fewer, where there are not so many others. It is opened a relay
 at a time. Whoever opens it sends the first relay a key to seal to
-(ML-KEM-768) made for the purpose; the relay seals a secret to it and
-signs the exchange with its key, which whoever opened the way holds to
-the relay's id in the file, so that it is that relay and nobody who
-answers at its address. Of the secret both have four keys of their
-own, for the way alone. Whoever opened the way then tells the first,
+(ML-KEM-768) made for the purpose; the relay seals a secret to it, and
+sends with what it sealed a certificate of its **handshake key**
+(ML-KEM-768 too), which it makes about once a day and signs with its
+wallet's key, unless whoever opens the way says that it holds that
+certificate already. Whoever opens the way holds the certificate to
+the relay's id in the file, seals a second secret to the handshake
+key, and sends what it sealed with the next thing that it says: so
+that only that relay, and nobody who answers at its address, has the
+keys of both secrets, which all that follows is under. A relay signs
+nothing as a way is opened. Of the secrets both have their keys, for
+the way alone. Whoever opened the way then tells the first,
 under those, to go on to the second, and agrees keys with the second
 through the first, which learns nothing of them; and so on to the
 last. What is said along the way is sealed for the last relay
@@ -4995,22 +5002,37 @@ wrapped again by each relay nearer, and opened by whoever opened the
 way alone. So a relay knows who gave it a thing and whom it gives it
 to, and no more: not what it says, not where it began, not where it
 ends. What is said is filled out to one of seven lengths (one
-datagram, 8, 16, 32, 48 and 80 KiB, and 264 KiB, which holds a
+datagram, 12, 16, 32, 48 and 80 KiB, and 264 KiB, which holds a
 transaction as long as a node takes of a peer unless it is told
 otherwise), and saying that a wallet is there, asking after one and
 going on to another relay are all of the second, both ways, so that
 they look alike to the relays between. What a node keeps to be asked
 for by the next along a way is 64 MiB at the most, and 4,096 things. A relay passes
-nothing along a way twice, nor out of a way's count by more than 64;
-it holds 50,000 ways, 256 of a host that is not a relay of the file,
+nothing along a way twice, nor out of a way's count by more than 64.
+The count that a thing has is another on every stretch of the way,
+which only the relay between two stretches can tell is of the same
+thing, and the numbers that ways are known by are in no order: so
+that no two relays of a way know it for one way by what passes. A relay
+holds 50,000 ways, 256 of a host that is not a relay of the file,
 of which it answers 8 a second; and it lets go of a way that nothing
 has passed along for 150 seconds.
 
+**Spare ways.** A wallet that is online keeps two ways open through
+two relays each, for nothing yet, each saying every thirty seconds
+that it is there. When the wallet pays, one of them goes on to the
+relay that the other wallet is reached at, at once: so that a payment
+waits for one relay to answer, and not three. A way that the wallet
+sends by is for one wallet, or for one transaction given to be told
+of, and another spare is opened in its stead.
+
 **Between two nodes of a way**, a step (STEP, 22) carries what is no
-more than 1,152 bytes in its own datagram; a longer one, and every
-opening and its answer, is told of (CARRY, 23) by its hash, and asked
-for with GET_PARTS as anything is that is more than a datagram: told
-of again every 400 ms until it is, and kept for 30 seconds.
+more than 1,152 bytes in its own datagram. A longer one, of no more
+than sixteen datagrams, goes at once in as many, each marked as a part
+of it; and is told of once (CARRY, 23), 400 ms later, by its hash, to
+be asked for with GET_PARTS as anything is that is more than a
+datagram, should a part have been lost. A longer one yet is told of
+and asked for: told of again every 400 ms until it is, and kept for 30
+seconds.
 
 **Being reached.** A wallet keeps a way to each relay that it is
 reached at, and says there what it would say to a relay of init mode:
@@ -5027,7 +5049,7 @@ A way that is made anew, as when one goes nowhere any more (nothing
 said along it is answered in ten seconds), has the wallet say that it
 is there along the new one at once.
 
-**Paying.** The wallet that pays keeps a way to each relay that the
+**Paying.** The wallet that pays has a way to the relay that the
 wallet it pays is reached at, which is never the way it is reached by:
 the relay at the end of that would know who pays whom. It asks there
 what the other announces (ASK, answered ANNOUNCED or ABSENT), and gives

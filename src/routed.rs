@@ -5,11 +5,14 @@
 //! # Carrying
 //!
 //! A step ([`crate::way::Step`]) that is short goes to the neighbour in
-//! a datagram of its own (STEP); a longer one is told of (CARRY), and
-//! the neighbour asks for it by its hash, as it asks for anything that is
-//! more than a datagram, and has it in parts. What is told of is kept
-//! until it is asked for, and told of again now and then until it is
-//! ([`TELL_AGAIN`], [`KEPT`]).
+//! a datagram of its own (STEP). One that is longer, and no more than a
+//! few datagrams ([`PUSHED`]), goes at once in as many, each a part of it
+//! ([`PART`]): the neighbour puts them together, and nothing is asked
+//! for. Should a part be lost, the step is told of a little later
+//! (CARRY), once, and the neighbour asks for it by its hash, as it asks
+//! for anything that is more than a datagram. A step longer than that is
+//! told of and asked for, and told of again now and then until it is
+//! asked for ([`TELL_AGAIN`], [`KEPT`]).
 //!
 //! # The wallet's ways
 //!
@@ -37,13 +40,13 @@
 
 use crate::blake3;
 use crate::hash::Digest;
-use crate::mldsa;
+use crate::onion::Handshakes;
 use crate::online::{self, Event, Online};
 use crate::relay::{Act, Notice, Relay, Values};
 use crate::sealed;
 use crate::subname;
 use crate::sync::Object;
-use crate::way::{self, Came, Limits, Purpose, Relayed, Step, Way};
+use crate::way::{self, Came, Certs, Limits, Purpose, Relayed, Step, Way};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -54,11 +57,38 @@ use std::sync::Arc;
 pub const TELL_AGAIN: u64 = 400;
 pub const KEPT: u64 = 30_000;
 
+/// What marks the kind of a step that is a part of a longer one: before
+/// its bytes are which part it is, of how many, and the first bytes of
+/// the hash of the whole.
+pub const PART: u8 = 0x80;
+const PART_HEAD: usize = 2 + CHECK;
+const CHECK: usize = 8;
+/// How many bytes of a step a part carries, how many parts a step goes
+/// in at the most, and so the longest step that goes at once: which
+/// holds what is said of the length of a slate, sealed, and all that is
+/// shorter.
+const PART_LEN: usize = way::STEPPED - PART_HEAD;
+const PARTS: usize = 16;
+pub const PUSHED: usize = PARTS * PART_LEN;
+const _: () = assert!(PUSHED >= way::SIZES[2] + crate::onion::SEAL);
+/// How many steps are being put together of their parts at the most,
+/// for how long each (in milliseconds); and how many steps that came
+/// whole are remembered, so that none comes twice.
+const GATHERING: usize = 256;
+const GATHERED: u64 = 5_000;
+const HAD: usize = 1024;
+
 /// How long a way that the wallet sends by is kept with nothing coming
 /// back along it; and how long one that it is reached by, with nothing
 /// coming back though it says it is there every so often.
 const SEND_IDLE: u64 = 120_000;
 const SESSION_IDLE: u64 = 3 * online::SAY_EVERY;
+
+/// How many spare ways a wallet keeps open, through two relays each, to
+/// go on from when it pays: and how often a spare says that it is there
+/// yet, so that its relays keep it.
+const SPARES: usize = 2;
+const SPARE_SAYS: u64 = online::SAY_EVERY;
 
 /// How long a relay that did not answer is not gone by, while there are
 /// others.
@@ -118,7 +148,20 @@ struct Leaving {
 	told: u64,
 	asked: bool,
 	since: u64,
+	/// Whether it went at once, in parts: it is told of once, should a
+	/// part have been lost, and no more.
+	pushed: bool,
 }
+
+/// A step that is being put together of its parts.
+struct Gathering {
+	parts: Vec<Option<Vec<u8>>>,
+	at: u64,
+}
+
+/// What a step that comes in parts is known by: who sent it, the way,
+/// its kind and count, and the first bytes of its hash.
+type Parted = (SocketAddr, u64, u8, u64, [u8; CHECK]);
 
 /// Something that a neighbour told of, being asked for.
 #[derive(Clone, Copy)]
@@ -130,11 +173,11 @@ struct Coming {
 	at: u64,
 }
 
-/// What a node needs, to do what comes along a way: the key that it
-/// signs with as a relay, if it relays; whether a node is a relay of the
-/// list; and random bytes.
+/// What a node needs, to do what comes along a way: its handshake keys
+/// as a relay, if it relays; whether a node is a relay of the list; and
+/// random bytes.
 pub struct Ctx<'a> {
-	pub identity: Option<&'a mldsa::SecretKey>,
+	pub handshakes: Option<&'a Handshakes>,
 	pub listed: &'a dyn Fn(&SocketAddr) -> bool,
 	pub chance: &'a mut dyn FnMut() -> Option<[u8; 32]>,
 }
@@ -157,16 +200,24 @@ pub struct Plan<'a> {
 	pub sessions: &'a [Listed],
 	pub peers: &'a [SocketAddr],
 	pub own: Option<Digest>,
+	/// Whether spare ways are kept: a wallet is online, that may pay.
+	pub spares: bool,
 }
 
 /// What a node keeps of ways.
 pub struct Routed {
 	relayed: Relayed,
 	ways: Vec<Way>,
+	/// The handshake keys of the relays that its ways went through.
+	certs: Certs,
 	leaving: HashMap<Digest, Leaving>,
 	/// The bytes of what is told of and kept ([`LEAVING_BYTES`]).
 	leaving_bytes: usize,
 	coming: HashMap<Digest, Coming>,
+	/// The steps that are being put together of their parts; and the
+	/// hashes of those that came whole of late, the oldest first.
+	gathering: HashMap<Parted, Gathering>,
+	had: std::collections::VecDeque<(SocketAddr, Digest)>,
 	/// What is to be said along a way that is not open yet: for what, to
 	/// which node, and since when.
 	waiting: Vec<(Purpose, Listed, Vec<u8>, u64)>,
@@ -177,8 +228,30 @@ pub struct Routed {
 	/// that came down its way, that it is to say came.
 	stash: HashMap<Digest, Vec<u8>>,
 	taken: HashSet<Digest>,
-	/// The number of the next way, or stretch of one.
+	/// What the numbers of ways, and of stretches of them, are made of:
+	/// a number at random, and how many have been made.
 	next: u64,
+	made: u64,
+	/// Random bytes kept, to go on from a spare with as soon as the
+	/// wallet pays, and not when the ways are next looked to.
+	chance: Option<[u8; 96]>,
+}
+
+/// What a way that the wallet sends by is for, by what is first said
+/// along it: the wallet that is asked after or given something; or, of
+/// a transaction given to be told of, the transaction. A way is for one
+/// of these, so that the node at its end does not learn from the way
+/// that two wallets are paid by one, or which transaction pays whom.
+fn tag_of(purpose: Purpose, said: &[u8]) -> Digest {
+	let Some((code, rest)) = said.split_first().filter(|_| purpose == Purpose::Send) else {
+		return [0; 32];
+	};
+	let whom = match *code {
+		way::ASK => rest.try_into().ok(),
+		way::GIVE => sealed::sealed_to(rest),
+		_ => None,
+	};
+	whom.unwrap_or_else(|| blake3::hash(said))
 }
 
 /// What is said: the first byte `code`, and then `parts`.
@@ -203,15 +276,29 @@ impl Routed {
 		Self {
 			relayed: Relayed::new(Limits::default()),
 			ways: Vec::new(),
+			certs: Certs::new(),
 			leaving: HashMap::new(),
 			leaving_bytes: 0,
 			coming: HashMap::new(),
+			gathering: HashMap::new(),
+			had: std::collections::VecDeque::new(),
 			waiting: Vec::new(),
 			suspect: HashMap::new(),
 			stash: HashMap::new(),
 			taken: HashSet::new(),
 			next: start,
+			made: 0,
+			chance: None,
 		}
+	}
+
+	/// The relays of each way of this node's that is for `purpose`, by
+	/// where they are.
+	#[cfg(test)]
+	fn paths(&self, purpose: Purpose) -> Vec<Vec<SocketAddr>> {
+		let of = |way: &&Way| way.purpose == purpose;
+		let path = |way: &Way| way.relays().iter().map(|relay| relay.1).collect();
+		self.ways.iter().filter(of).map(path).collect()
 	}
 
 	/// How many ways pass through this node, and how many it opened.
@@ -236,32 +323,52 @@ impl Routed {
 			.collect()
 	}
 
+	/// A number to know a way by, or a stretch of one: of the number
+	/// that this node's began from, which is its secret, and of how many
+	/// it has made, so that whoever is given two of them learns nothing of
+	/// how many ways were opened between.
 	fn number(&mut self) -> u64 {
-		self.next = self.next.wrapping_add(1);
-		self.next
+		self.made = self.made.wrapping_add(1);
+		let of = [self.next.to_le_bytes(), self.made.to_le_bytes()].concat();
+		u64::from_le_bytes(blake3::hash(&of)[..8].try_into().expect("eight bytes"))
 	}
 
-	/// How `step` goes to its neighbour, at `now`: whole, if it is short
-	/// and of a way that the two know already; or told of, and kept to be
-	/// asked for. (What opens a way, and its answer, are asked for: so that
-	/// whoever asks is where it says it is.)
-	pub fn carry(&mut self, step: Step, now: u64) -> Option<Sent> {
-		let whole = matches!(step.kind, way::FORWARD | way::BACK | way::CLOSE);
-		if whole && step.bytes.len() <= way::STEPPED {
-			return Some(Sent::Whole(step));
+	/// How `step` goes to its neighbour, at `now`: whole, if it is short;
+	/// in parts, at once, if it is of a few datagrams, and kept to be told
+	/// of once should a part be lost; or told of, and kept to be asked
+	/// for. Nothing, if there is no room to keep it.
+	pub fn carry(&mut self, step: Step, now: u64) -> Vec<Sent> {
+		if step.bytes.len() <= way::STEPPED {
+			return vec![Sent::Whole(step)];
 		}
 		let over = self.leaving_bytes + step.bytes.len() > LEAVING_BYTES;
 		if self.leaving.len() >= LEAVING || over {
-			return None;
+			return Vec::new();
 		}
 		let hash = blake3::hash(&step.bytes);
-		let sent = Sent::Told {
-			to: step.to,
-			circuit: step.circuit,
-			kind: step.kind,
-			count: step.count,
-			hash,
-			length: step.bytes.len() as u32,
+		let pushed = step.bytes.len() <= PUSHED;
+		let sent = match pushed {
+			true => {
+				let parts = step.bytes.chunks(PART_LEN);
+				let total = parts.len() as u8;
+				let part = |(index, part): (usize, &[u8])| {
+					let head = [index as u8, total];
+					Sent::Whole(Step {
+						kind: step.kind | PART,
+						bytes: [&head[..], &hash[..CHECK], part].concat(),
+						..step
+					})
+				};
+				parts.enumerate().map(part).collect()
+			}
+			false => vec![Sent::Told {
+				to: step.to,
+				circuit: step.circuit,
+				kind: step.kind,
+				count: step.count,
+				hash,
+				length: step.bytes.len() as u32,
+			}],
 		};
 		let bytes = Arc::new(step.bytes.clone());
 		let leaving = Leaving {
@@ -270,12 +377,72 @@ impl Routed {
 			told: now,
 			asked: false,
 			since: now,
+			pushed,
 		};
 		self.leaving_bytes += leaving.bytes.len();
 		if let Some(was) = self.leaving.insert(hash, leaving) {
 			self.leaving_bytes -= was.bytes.len();
 		}
-		Some(sent)
+		sent
+	}
+
+	/// What `step` is carried as, if there is one: to be sent.
+	fn carried(&mut self, step: Option<Step>, now: u64) -> Vec<Moved> {
+		let sent = step.map_or_else(Vec::new, |step| self.carry(step, now));
+		sent.into_iter().map(Moved::Send).collect()
+	}
+
+	/// A step that came whole from `from`, of the hash `hash`: whether it
+	/// has not come from there before. It is remembered, so that it does
+	/// not come twice: in parts, and then asked for.
+	fn first(&mut self, from: SocketAddr, hash: Digest) -> bool {
+		if self.had.contains(&(from, hash)) {
+			return false;
+		}
+		self.had.push_back((from, hash));
+		if self.had.len() > HAD {
+			self.had.pop_front();
+		}
+		true
+	}
+
+	/// A part of a step has come from `from`, at `now`: the step, if that
+	/// was the last of its parts to come, and it is what its parts said.
+	fn gathered(
+		&mut self,
+		from: SocketAddr,
+		(circuit, kind, count): (u64, u8, u64),
+		bytes: &[u8],
+		now: u64,
+	) -> Option<Vec<u8>> {
+		let (head, part) = bytes.split_at_checked(PART_HEAD)?;
+		let (index, total) = (usize::from(head[0]), usize::from(head[1]));
+		let check: [u8; CHECK] = head[2..].try_into().ok()?;
+		let last = index + 1 == total;
+		let fits = part.len() == PART_LEN || (last && !part.is_empty() && part.len() < PART_LEN);
+		if !(2..=PARTS).contains(&total) || index >= total || !fits {
+			return None;
+		}
+		let key = (from, circuit, kind, count, check);
+		if !self.gathering.contains_key(&key) && self.gathering.len() >= GATHERING {
+			return None;
+		}
+		let new = || Gathering {
+			parts: vec![None; total],
+			at: now,
+		};
+		let gathering = self.gathering.entry(key).or_insert_with(new);
+		if gathering.parts.len() != total {
+			return None;
+		}
+		gathering.parts[index] = Some(part.to_vec());
+		if gathering.parts.iter().any(Option::is_none) {
+			return None;
+		}
+		let parts = self.gathering.remove(&key)?.parts;
+		let whole: Vec<u8> = parts.into_iter().flatten().flatten().collect();
+		let hash = blake3::hash(&whole);
+		(hash[..CHECK] == check && self.first(from, hash)).then_some(whole)
 	}
 
 	/// What was told of to `from`, which asks for it by `hash`.
@@ -303,7 +470,9 @@ impl Routed {
 			_ => way::MAX_STEP,
 		};
 		let fits = length as usize <= most && length > 0;
-		if !fits || self.coming.contains_key(&hash) || self.coming.len() >= COMING {
+		// (What came whole already, in its parts, is not asked for.)
+		let had = self.had.contains(&(from, hash));
+		if !fits || had || self.coming.contains_key(&hash) || self.coming.len() >= COMING {
 			return false;
 		}
 		let coming = Coming {
@@ -328,7 +497,7 @@ impl Routed {
 		let coming = self.coming.get(hash).filter(|coming| coming.from == from)?;
 		let step = (coming.circuit, coming.kind, coming.count);
 		self.coming.remove(hash);
-		(blake3::hash(bytes) == *hash).then_some(step)
+		(blake3::hash(bytes) == *hash && self.first(from, *hash)).then_some(step)
 	}
 
 	/// A step has come from the neighbour at `from`, at `now`: what comes
@@ -343,6 +512,15 @@ impl Routed {
 		now: u64,
 	) -> Vec<Moved> {
 		let mut moved = Vec::new();
+		// A part of a longer step: which is nothing until all of it has
+		// come.
+		let (kind, bytes) = match kind & PART {
+			0 => (kind, bytes),
+			_ => match self.gathered(from, (circuit, kind & !PART, count), &bytes, now) {
+				Some(whole) => (kind & !PART, whole),
+				None => return moved,
+			},
+		};
 		let own = |ways: &[Way]| {
 			ways.iter()
 				.position(|way| way.first() == from && way.circuit() == circuit)
@@ -351,15 +529,11 @@ impl Routed {
 			way::OPEN => {
 				let chance: Option<[u8; 32]> = (ctx.chance)();
 				let listed = (ctx.listed)(&from);
-				if let (Some(identity), Some(chance)) = (ctx.identity, chance) {
+				if let (Some(handshakes), Some(chance)) = (ctx.handshakes, chance) {
 					let opened = self
 						.relayed
-						.open(identity, from, circuit, &bytes, &chance, listed, now);
-					moved.extend(
-						opened
-							.and_then(|step| self.carry(step, now))
-							.map(Moved::Send),
-					);
+						.open(handshakes, from, circuit, &bytes, &chance, listed, now);
+					moved.extend(self.carried(opened, now));
 				}
 			}
 			way::OPENED => match own(&self.ways) {
@@ -367,21 +541,22 @@ impl Routed {
 					let Some(chance) = ctx.chance96() else {
 						return moved;
 					};
-					let came = self.ways[at].opened(&bytes, &chance, now);
+					let came = self.ways[at].opened(&bytes, (&chance, &mut self.certs), now);
 					moved.extend(self.came(at, came, now));
 				}
 				None => {
 					let step = self.relayed.opened(from, circuit, &bytes, now);
-					moved.extend(step.and_then(|step| self.carry(step, now)).map(Moved::Send));
+					moved.extend(self.carried(step, now));
 				}
 			},
 			way::FORWARD => {
 				let fresh = self.number();
+				let keys = ctx.handshakes;
 				match self
 					.relayed
-					.forward(from, circuit, count, bytes, fresh, now)
+					.forward(keys, from, circuit, count, bytes, fresh, now)
 				{
-					way::Out::Step(step) => moved.extend(self.carry(step, now).map(Moved::Send)),
+					way::Out::Step(step) => moved.extend(self.carried(Some(step), now)),
 					way::Out::Said { way, said } => moved.push(Moved::Point(way, said)),
 					way::Out::Nothing => {}
 				}
@@ -391,17 +566,17 @@ impl Routed {
 					let Some(chance) = ctx.chance96() else {
 						return moved;
 					};
-					let came = self.ways[at].back(count, &bytes, &chance, now);
+					let came = self.ways[at].back(count, &bytes, (&chance, &mut self.certs), now);
 					moved.extend(self.came(at, came, now));
 				}
 				None => {
 					let step = self.relayed.back(from, circuit, count, bytes, now);
-					moved.extend(step.and_then(|step| self.carry(step, now)).map(Moved::Send));
+					moved.extend(self.carried(step, now));
 				}
 			},
 			way::CLOSE => {
 				let step = self.relayed.close(from, circuit);
-				moved.extend(step.and_then(|step| self.carry(step, now)).map(Moved::Send));
+				moved.extend(self.carried(step, now));
 			}
 			_ => {}
 		}
@@ -411,14 +586,10 @@ impl Routed {
 	/// What came back along the way at `at` of this node's ways.
 	fn came(&mut self, at: usize, came: Came, now: u64) -> Vec<Moved> {
 		match came {
-			Came::Step(step) => self.carry(step, now).map(Moved::Send).into_iter().collect(),
+			Came::Step(step) => self.carried(Some(step), now),
 			// Open: what waited for it is said along it.
 			Came::Ready => {
 				let (purpose, end) = (self.ways[at].purpose, self.ways[at].end().1);
-				let (ready, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting)
-					.into_iter()
-					.partition(|waits| waits.0 == purpose && waits.1.1 == end);
-				self.waiting = waiting;
 				let mut moved = Vec::new();
 				// A way that the wallet is reached by, open: the wallet
 				// says that it is there, along it, and not along the one
@@ -426,47 +597,100 @@ impl Routed {
 				if purpose == Purpose::Session {
 					moved.push(Moved::Wallet(purpose, end, Vec::new()));
 				}
-				for (_, _, said, _) in ready {
-					let way = &mut self.ways[at];
-					way.awaits(now);
-					let step = way.say(&said);
-					moved.extend(step.and_then(|step| self.carry(step, now)).map(Moved::Send));
-				}
+				moved.extend(self.waited(at, now));
 				moved
 			}
+			// Its last relay has the keys, if it had not: what waited for
+			// that is said.
 			Came::Said(said) => {
 				let way = &self.ways[at];
-				vec![Moved::Wallet(way.purpose, way.end().1, said)]
+				let mut moved = vec![Moved::Wallet(way.purpose, way.end().1, said)];
+				moved.extend(self.waited(at, now));
+				moved
 			}
 			Came::Late => Vec::new(),
 			// Not of the way: it is given up.
 			Came::Bad => {
 				let way = self.ways.remove(at);
-				self.carry(way.closing(), now)
-					.map(Moved::Send)
-					.into_iter()
-					.collect()
+				self.carried(Some(way.closing()), now)
 			}
 		}
 	}
 
+	/// What waits to be said along the way at `at` of this node's ways,
+	/// said: the first thing alone, where its last relay has not the keys
+	/// yet, and the rest when that relay has answered.
+	fn waited(&mut self, at: usize, now: u64) -> Vec<Moved> {
+		let (purpose, end) = (self.ways[at].purpose, self.ways[at].end().1);
+		let mut moved = Vec::new();
+		let mut waiting = Vec::new();
+		for waits in std::mem::take(&mut self.waiting) {
+			let way = &mut self.ways[at];
+			let other =
+				waits.0 != purpose || waits.1.1 != end || tag_of(purpose, &waits.2) != way.tag;
+			if other || !way.ready() || way.keying() {
+				waiting.push(waits);
+				continue;
+			}
+			way.awaits(now);
+			let step = way.say(&waits.2);
+			moved.extend(self.carried(step, now));
+		}
+		self.waiting = waiting;
+		moved
+	}
+
 	/// Says `said` along the way that this node's wallet has for `purpose`
-	/// to the node `point`, at `now`: or, if none is open, once one is
-	/// ([`Routed::keep`]).
+	/// to the node `point`, at `now`: or, if none is open, or its last
+	/// relay has not the keys yet, once it is and has ([`Routed::keep`]).
 	pub fn say(&mut self, purpose: Purpose, point: Listed, said: Vec<u8>, now: u64) -> Vec<Moved> {
-		let of = |way: &&mut Way| way.purpose == purpose && way.end().1 == point.1 && way.ready();
+		let tag = tag_of(purpose, &said);
+		let there = |way: &Way| way.purpose == purpose && way.end().1 == point.1 && way.tag == tag;
+		let of = |way: &&mut Way| there(way) && way.ready() && !way.keying();
 		let Some(way) = self.ways.iter_mut().find(of) else {
+			// A way that the wallet is to send by, and has not: a spare
+			// goes on to the node, now.
+			let moved = match self.ways.iter().any(there) {
+				false => self.go_on(purpose, point, tag, now),
+				true => Vec::new(),
+			};
 			self.waiting
 				.retain(|waits| !(waits.0 == purpose && waits.1 == point && waits.2 == said));
 			self.waiting.push((purpose, point, said, now));
-			return Vec::new();
+			return moved;
 		};
 		way.awaits(now);
 		let step = way.say(&said);
-		step.and_then(|step| self.carry(step, now))
-			.map(Moved::Send)
-			.into_iter()
-			.collect()
+		self.carried(step, now)
+	}
+
+	/// A spare way goes on to `point`, for the wallet to send by it what
+	/// `tag` says: if there is one that does not pass through that node
+	/// already. What is to be sent.
+	fn go_on(&mut self, purpose: Purpose, point: Listed, tag: Digest, now: u64) -> Vec<Moved> {
+		let spare = |way: &Way| way.spare() && !way.passes(&point.0) && !way.passes_at(&point.1);
+		let at = self.ways.iter().position(spare);
+		let (Some(at), true) = (at, purpose == Purpose::Send) else {
+			return Vec::new();
+		};
+		let Some(chance) = self.chance.take() else {
+			return Vec::new();
+		};
+		let way = &mut self.ways[at];
+		let step = way.extend(point, (&chance, &self.certs), now);
+		(way.purpose, way.tag) = (purpose, tag);
+		self.carried(step, now)
+	}
+
+	/// `points`, with those first that a spare way can go on to now: so
+	/// that a wallet that is reached at several nodes is paid at one that
+	/// no way has to be opened whole for.
+	pub fn prefer(&self, points: &mut [SocketAddr]) {
+		let whole = |point: &SocketAddr| {
+			let spare = |way: &Way| way.spare() && !way.passes_at(point);
+			!self.ways.iter().any(spare)
+		};
+		points.sort_by_key(whole);
 	}
 
 	/// The number of the way that this node's wallet is reached at `point`
@@ -485,10 +709,13 @@ impl Routed {
 		let mut moved = Vec::new();
 		self.relayed.prune(now);
 		self.suspect.retain(|_, until| *until > now);
+		self.certs.retain(|_, cert| cert.holds(now / 1000));
 		self.waiting
 			.retain(|waits| now.saturating_sub(waits.3) < WAITS);
 		self.coming
 			.retain(|_, coming| now.saturating_sub(coming.at) < KEPT);
+		self.gathering
+			.retain(|_, gathering| now.saturating_sub(gathering.at) < GATHERED);
 		self.leaving
 			.retain(|_, leaving| now.saturating_sub(leaving.since) < KEPT);
 		self.leaving_bytes = (self.leaving.values())
@@ -496,11 +723,18 @@ impl Routed {
 			.sum();
 		// Ways that go nowhere, or are for nothing.
 		let sessions: Vec<SocketAddr> = plan.sessions.iter().map(|point| point.1).collect();
-		let wanted: Vec<(Purpose, SocketAddr)> = self
+		let wanted: Vec<(Purpose, SocketAddr, Digest)> = self
 			.waiting
 			.iter()
-			.map(|waits| (waits.0, waits.1.1))
+			.map(|waits| (waits.0, waits.1.1, tag_of(waits.0, &waits.2)))
 			.collect();
+		if self.chance.is_none() {
+			self.chance = ctx.chance96();
+		}
+		let listed = |way: &Way| {
+			let relays = way.relays().iter();
+			relays.clone().all(|relay| plan.relays.contains(relay))
+		};
 		let mut kept = Vec::new();
 		for way in std::mem::take(&mut self.ways) {
 			let gone =
@@ -509,16 +743,17 @@ impl Routed {
 			let useless = match way.purpose {
 				Purpose::Session => !sessions.contains(&way.end().1) || idle >= SESSION_IDLE,
 				Purpose::Send => {
-					idle >= SEND_IDLE && !wanted.contains(&(Purpose::Send, way.end().1))
+					let for_it = (Purpose::Send, way.end().1, way.tag);
+					idle >= SEND_IDLE && !wanted.contains(&for_it)
 				}
-				Purpose::Spare => true,
+				Purpose::Spare => !plan.spares || !listed(&way),
 			};
 			match gone || useless {
 				true => {
 					if gone && way.unanswered() {
 						self.suspect.insert(way.first(), now + SUSPECT_FOR);
 					}
-					moved.extend(self.carry(way.closing(), now).map(Moved::Send));
+					moved.extend(self.carried(Some(way.closing()), now));
 				}
 				false => kept.push(way),
 			}
@@ -526,27 +761,60 @@ impl Routed {
 		self.ways = kept;
 		// Ways that are wanted: to each node the wallet is reached at, and
 		// to each that something waits to be said to.
-		let mut ends: Vec<(Purpose, Listed)> = plan
+		let mut ends: Vec<(Purpose, Listed, Digest)> = plan
 			.sessions
 			.iter()
-			.map(|point| (Purpose::Session, *point))
+			.map(|point| (Purpose::Session, *point, [0; 32]))
 			.collect();
-		for (purpose, point, _, _) in &self.waiting {
-			if !ends.contains(&(*purpose, *point)) {
-				ends.push((*purpose, *point));
+		for (purpose, point, said, _) in &self.waiting {
+			let end = (*purpose, *point, tag_of(*purpose, said));
+			if !ends.contains(&end) {
+				ends.push(end);
 			}
 		}
-		for (purpose, point) in ends {
-			let there = |way: &Way| way.purpose == purpose && way.end().1 == point.1;
+		for (purpose, point, tag) in ends {
+			let there =
+				|way: &Way| way.purpose == purpose && way.end().1 == point.1 && way.tag == tag;
 			if self.ways.iter().any(there) {
 				continue;
 			}
-			moved.extend(self.begin(plan, ctx, purpose, point, now));
+			let mut begun = self.go_on(purpose, point, tag, now);
+			if !self.ways.iter().any(there) {
+				begun = self.begin(plan, ctx, (purpose, tag), Some(point), now);
+			}
+			moved.extend(begun);
+		}
+		// Spares: as many as are kept, each saying now and then that it
+		// is there yet (which is also what its last relay has the keys
+		// by).
+		let spares = |ways: &[Way]| {
+			let spare = |way: &&Way| way.purpose == Purpose::Spare;
+			ways.iter().filter(spare).count()
+		};
+		while plan.spares && spares(&self.ways) < SPARES {
+			let begun = self.begin(plan, ctx, (Purpose::Spare, [0; 32]), None, now);
+			if begun.is_empty() {
+				break;
+			}
+			moved.extend(begun);
+		}
+		for at in 0..self.ways.len() {
+			let way = &mut self.ways[at];
+			let due = way.said == 0 || now.saturating_sub(way.said) >= SPARE_SAYS;
+			let open = way.purpose == Purpose::Spare && way.ready() && !way.keying();
+			if open && due {
+				way.said = now.max(1);
+				way.awaits(now);
+				let step = way.say(&[way::PING]);
+				moved.extend(self.carried(step, now));
+			}
 		}
 		// What a neighbour was told of and has not asked for.
 		for leaving in self.leaving.values_mut() {
 			if !leaving.asked && now.saturating_sub(leaving.told) >= TELL_AGAIN {
 				leaving.told = now;
+				// (What went at once is told of this once.)
+				leaving.asked = leaving.pushed;
 				let step = &leaving.step;
 				let told = Sent::Told {
 					to: step.to,
@@ -562,23 +830,30 @@ impl Routed {
 		moved
 	}
 
-	/// Begins a way for `purpose` to `point`, through two other relays of
-	/// the plan's drawn by chance (or as many as there are), the first a
+	/// Begins a way for `purpose` (and, of one that the wallet sends by,
+	/// for what `tag` says) to `point`, through two other relays of the
+	/// plan's drawn by chance (or as many as there are), the first a
 	/// peer: none of them this node's own, nor one that lately did not
-	/// answer, while there are others.
+	/// answer, while there are others. With no `point`, a spare: through
+	/// two relays alone, where there is a third to go on to, and not the
+	/// two that another spare is through, where there are others.
 	fn begin(
 		&mut self,
 		plan: &Plan,
 		ctx: &mut Ctx,
-		purpose: Purpose,
-		point: Listed,
+		(purpose, tag): (Purpose, Digest),
+		point: Option<Listed>,
 		now: u64,
 	) -> Vec<Moved> {
 		let Some(chance) = ctx.chance96() else {
 			return Vec::new();
 		};
-		let others = |relay: &&Listed| relay.0 != point.0 && Some(relay.0) != plan.own;
+		let end = point.map(|point| point.0);
+		let others = |relay: &&Listed| Some(relay.0) != end && Some(relay.0) != plan.own;
 		let mut others: Vec<Listed> = plan.relays.iter().filter(others).copied().collect();
+		if point.is_none() && others.len() < 3 {
+			return Vec::new();
+		}
 		if others
 			.iter()
 			.any(|relay| !self.suspect.contains_key(&relay.1))
@@ -597,23 +872,44 @@ impl Routed {
 			.filter(|relay| plan.peers.contains(&relay.1))
 			.copied()
 			.collect();
+		// (A spare does not begin at a node that the wallet is reached at,
+		// while there are others: that node knows the wallet by its id, at
+		// the end of another way, and is not to see where it is.)
+		let reached = |relay: &Listed| plan.sessions.contains(relay);
+		if point.is_none() && peers.iter().any(|relay| !reached(relay)) {
+			peers.retain(|relay| !reached(relay));
+		}
 		if !peers.is_empty() {
 			let first = peers.swap_remove(draw(0, peers.len()));
 			others.retain(|relay| relay.0 != first.0);
 			path.push(first);
+			// (A spare is not through the two that another is, in either
+			// order: so that between them they go on to any node.)
+			let taken = |second: &Listed| {
+				let same = |way: &Way| way.passes(&first.0) && way.passes(&second.0);
+				let spare = |way: &&Way| way.purpose == Purpose::Spare;
+				self.ways.iter().filter(spare).any(same)
+			};
+			if point.is_none() && others.iter().any(|second| !taken(second)) {
+				others.retain(|second| !taken(second));
+			}
 			if !others.is_empty() {
 				path.push(others.swap_remove(draw(1, others.len())));
 			}
 		}
-		path.push(point);
+		path.extend(point);
 		// (A way of the node alone is to a peer, or not at all.)
-		if !plan.peers.contains(&path[0].1) {
+		if !path
+			.first()
+			.is_some_and(|first| plan.peers.contains(&first.1))
+		{
 			return Vec::new();
 		}
 		let circuit = self.number();
-		let (way, step) = Way::begin(circuit, path, purpose, &chance, now);
+		let (mut way, step) = Way::begin(circuit, path, purpose, (&chance, &self.certs), now);
+		way.tag = tag;
 		self.ways.push(way);
-		self.carry(step, now).map(Moved::Send).into_iter().collect()
+		self.carried(Some(step), now)
 	}
 
 	/// What the wallet online says, `outs`, as it is said: to a node that
@@ -650,7 +946,12 @@ impl Routed {
 					let held = online.point(&to, &id).is_some_and(|at| at.held == seq);
 					let said = match held {
 						true => made(way::STILL, &[&id, &seq.to_le_bytes()]),
-						false => made(way::HERE, &[&online.bound_for(bind, &id)]),
+						// (Said once it is signed, where that is done
+						// beside.)
+						false => match online.bound_for(bind, &id) {
+							Some(bound) => made(way::HERE, &[&bound]),
+							None => continue,
+						},
 					};
 					moved.extend(self.say(Purpose::Session, point, said, now));
 				}
@@ -843,7 +1144,7 @@ impl Routed {
 			match act {
 				Act::Say(way, said) => {
 					let step = self.relayed.say(way, &said, now);
-					moved.extend(step.and_then(|step| self.carry(step, now)).map(Moved::Send));
+					moved.extend(self.carried(step, now));
 				}
 				act => rest.push(act),
 			}
@@ -855,13 +1156,13 @@ impl Routed {
 #[cfg(test)]
 mod test {
 	use crate::hash::Digest;
-	use crate::mldsa;
 	use crate::name::Name;
 	use crate::online::{Event, Online};
 	use crate::relay::{Act, Relay};
 	use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 	use crate::sealed::id_of;
 	use crate::slate::Slate;
+	use crate::slhdsa;
 	use crate::subname;
 	use crate::way::{self, Purpose, Step};
 	use std::collections::HashMap;
@@ -891,7 +1192,9 @@ mod test {
 	/// A node of the network of the tests: its wallet, its ways, and, of a
 	/// relay, what it holds.
 	struct Node {
-		key: mldsa::SecretKey,
+		key: slhdsa::SecretKey,
+		/// Of a relay: its handshake keys.
+		keys: Option<crate::onion::Handshakes>,
 		online: Online,
 		routed: Routed,
 		relay: Option<Relay>,
@@ -908,6 +1211,8 @@ mod test {
 		given: Vec<(SocketAddr, SocketAddr, Step)>,
 		/// What names stand for, on the chain of the tests.
 		named: Vec<(Name, Digest)>,
+		/// Whether the wallets that are no relays keep spare ways.
+		spares: bool,
 	}
 
 	impl Net {
@@ -915,7 +1220,7 @@ mod test {
 			let mut nodes = HashMap::new();
 			let mut relays = Vec::new();
 			for host in [1u8, 2, 3, 4, 5, 10, 20] {
-				let key = mldsa::keygen(&[host; 32]);
+				let key = slhdsa::keygen(&[host; 32]);
 				let online = Online::new(key.clone(), T, &mut chance()).unwrap();
 				let relay = (host < 10).then(|| Relay::new(100));
 				if host < 10 {
@@ -926,6 +1231,7 @@ mod test {
 					at(host),
 					Node {
 						key,
+						keys: (host < 10).then(|| crate::onion::relay_of(host, T / 1000).1),
 						online,
 						routed,
 						relay,
@@ -939,6 +1245,7 @@ mod test {
 				events: Vec::new(),
 				given: Vec::new(),
 				named: Vec::new(),
+				spares: false,
 			}
 		}
 
@@ -973,13 +1280,13 @@ mod test {
 								hash,
 								length,
 							} => {
+								// (Told of, having gone in its parts already:
+								// which the neighbour has, and asks for nothing.)
 								let node = self.nodes.get_mut(&to).unwrap();
-								assert!(node.routed.told(
-									here,
-									(circuit, kind, count),
-									(hash, length),
-									now
-								));
+								let step = (circuit, kind, count);
+								if !node.routed.told(here, step, (hash, length), now) {
+									continue;
+								}
 								let bytes = self
 									.nodes
 									.get_mut(&here)
@@ -1003,7 +1310,7 @@ mod test {
 						self.given.push((here, to, step.clone()));
 						let node = self.nodes.get_mut(&to).unwrap();
 						let mut ctx = Ctx {
-							identity: node.relay.as_ref().map(|_| &node.key),
+							handshakes: node.keys.as_ref(),
 							listed: &listed,
 							chance: &mut chance,
 						};
@@ -1031,7 +1338,7 @@ mod test {
 					Moved::Wallet(purpose, point, said) => {
 						let node = self.nodes.get_mut(&here).unwrap();
 						let mut ctx = Ctx {
-							identity: None,
+							handshakes: None,
 							listed: &listed,
 							chance: &mut chance,
 						};
@@ -1075,11 +1382,12 @@ mod test {
 				sessions: points,
 				peers: &peers,
 				own,
+				spares: self.spares && node.relay.is_none(),
 			};
 			let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 			let onion = |addr: &SocketAddr| relays.iter().find(|relay| relay.1 == *addr).copied();
 			let mut ctx = Ctx {
-				identity: None,
+				handshakes: None,
 				listed: &listed,
 				chance: &mut random,
 			};
@@ -1123,33 +1431,154 @@ mod test {
 		};
 		let fits = super::LEAVING_BYTES / way::MAX_STEP;
 		for count in 0..fits as u64 {
-			assert!(routed.carry(step(count), T).is_some(), "{}", count);
+			assert!(!routed.carry(step(count), T).is_empty(), "{}", count);
 		}
-		assert!(routed.carry(step(fits as u64), T).is_none());
+		assert!(routed.carry(step(fits as u64), T).is_empty());
 		assert_eq!(routed.leaving_bytes, fits * way::MAX_STEP);
 		// (One that is short goes whole, and is kept by nobody.)
 		let short = Step {
 			bytes: vec![0; way::STEPPED],
 			..step(0)
 		};
-		assert!(matches!(routed.carry(short, T), Some(Sent::Whole(_))));
+		assert!(matches!(routed.carry(short, T)[..], [Sent::Whole(_)]));
 		// Old, they are let go: and there is room again.
 		let plan = Plan {
 			relays: &[],
 			sessions: &[],
 			peers: &[],
 			own: None,
+			spares: false,
 		};
 		let listed = |_: &SocketAddr| false;
 		let mut random = chance();
 		let mut ctx = Ctx {
-			identity: None,
+			handshakes: None,
 			listed: &listed,
 			chance: &mut random,
 		};
 		routed.keep(&plan, &mut ctx, T + super::KEPT);
 		assert_eq!(routed.leaving_bytes, 0);
-		assert!(routed.carry(step(fits as u64), T + super::KEPT).is_some());
+		assert!(!routed.carry(step(fits as u64), T + super::KEPT).is_empty());
+	}
+
+	#[test]
+	fn routed_pushed() {
+		// A step of a few datagrams goes at once, in parts: the neighbour
+		// has it when the last of them has come, in whatever order, and
+		// has it once. Should a part be lost, the step is told of once, a
+		// little later, and asked for as anything is.
+		let (mut here, mut there) = (Routed::new(1), Routed::new(2));
+		let step = |count: u64, len: usize| Step {
+			to: at(2),
+			circuit: 7,
+			kind: way::FORWARD,
+			count,
+			bytes: (0..len).map(|at| (at as u64 * 31 + count) as u8).collect(),
+		};
+		let parts = |sent: Vec<Sent>| -> Vec<Step> {
+			let part = |sent: Sent| match sent {
+				Sent::Whole(step) => step,
+				other => panic!("{:?}", other),
+			};
+			sent.into_iter().map(part).collect()
+		};
+		let whole = step(3, 5000);
+		let sent = parts(here.carry(whole.clone(), T));
+		assert_eq!(sent.len(), 5);
+		let part = |step: &Step| step.kind == way::FORWARD | super::PART && step.count == 3;
+		assert!(sent.iter().all(part));
+		assert!(sent.iter().all(|step| step.bytes.len() <= way::STEPPED));
+		let of = (7, way::FORWARD, 3);
+		let mut gathered = Vec::new();
+		for part in sent.iter().rev().chain([&sent[2]]) {
+			gathered.extend(there.gathered(at(1), of, &part.bytes, T));
+		}
+		assert_eq!(gathered, std::slice::from_ref(&whole.bytes));
+		// Its parts again: not again. Nor is it asked for, told of by the
+		// one that sent it: but by another it would be.
+		for part in &sent {
+			assert_eq!(there.gathered(at(1), of, &part.bytes, T), None);
+		}
+		let hash = crate::blake3::hash(&whole.bytes);
+		assert!(!there.told(at(1), of, (hash, 5000), T));
+		assert!(there.told(at(3), of, (hash, 5000), T));
+		// A part lost: nothing comes of the others. It is told of, once.
+		let lost = step(4, 13_000);
+		let sent = parts(here.carry(lost.clone(), T));
+		assert_eq!(sent.len(), 12);
+		let of = (7, way::FORWARD, 4);
+		for part in &sent[1..] {
+			assert_eq!(there.gathered(at(1), of, &part.bytes, T), None);
+		}
+		let plan = Plan {
+			relays: &[],
+			sessions: &[],
+			peers: &[],
+			own: None,
+			spares: false,
+		};
+		let listed = |_: &SocketAddr| false;
+		let mut random = chance();
+		let mut ctx = Ctx {
+			handshakes: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		assert!(
+			here.keep(&plan, &mut ctx, T + super::TELL_AGAIN - 1)
+				.is_empty()
+		);
+		let told = here.keep(&plan, &mut ctx, T + super::TELL_AGAIN);
+		let hash = crate::blake3::hash(&lost.bytes);
+		// (Both steps are told of: the one that came whole is not asked
+		// for.)
+		let tells: Vec<Digest> = (told.iter())
+			.map(|moved| match moved {
+				Moved::Send(Sent::Told { hash, to, .. }) if *to == at(2) => *hash,
+				other => panic!("{:?}", other),
+			})
+			.collect();
+		assert_eq!(tells.len(), 2);
+		assert!(tells.contains(&hash));
+		assert!(
+			here.keep(&plan, &mut ctx, T + 3 * super::TELL_AGAIN)
+				.is_empty()
+		);
+		assert!(there.told(at(1), of, (hash, 13_000), T + 400));
+		let bytes = here.object(&at(2), &hash).unwrap();
+		assert_eq!(there.fetched(at(1), &hash, &bytes), Some(of));
+		// The part that was late comes after all: the step does not come
+		// twice.
+		assert_eq!(there.gathered(at(1), of, &sent[0].bytes, T + 500), None);
+		// What is not a part of anything: nothing.
+		let sent = parts(here.carry(step(5, 3000), T));
+		let of = (7, way::FORWARD, 5);
+		let mut changed = sent[0].bytes.clone();
+		changed[20] ^= 1;
+		assert_eq!(there.gathered(at(1), of, &changed, T), None);
+		assert_eq!(there.gathered(at(1), of, &sent[1].bytes, T), None);
+		assert_eq!(there.gathered(at(1), of, &sent[2].bytes, T), None);
+		for head in [[0, 1], [0, 17], [3, 3], [0, 0]] {
+			let mut wrong = sent[0].bytes.clone();
+			wrong[..2].copy_from_slice(&head);
+			assert_eq!(there.gathered(at(1), of, &wrong, T), None, "{:?}", head);
+		}
+		assert_eq!(there.gathered(at(1), of, &sent[0].bytes[..9], T), None);
+		// What was begun and never ended is let go.
+		assert_eq!(there.gathered(at(1), of, &sent[1].bytes, T), None);
+		assert!(!there.gathering.is_empty());
+		there.keep(&plan, &mut ctx, T + super::GATHERED);
+		assert!(there.gathering.is_empty());
+		// One datagram goes whole; and what is longer than goes at once
+		// is told of, and asked for.
+		let short = here.carry(step(6, way::STEPPED), T);
+		assert!(matches!(&short[..], [Sent::Whole(step)] if step.kind == way::FORWARD));
+		assert_eq!(
+			parts(here.carry(step(7, super::PUSHED), T)).len(),
+			super::PARTS
+		);
+		let long = here.carry(step(8, super::PUSHED + 1), T);
+		assert!(matches!(&long[..], [Sent::Told { .. }]));
 	}
 
 	#[test]
@@ -1163,12 +1592,12 @@ mod test {
 		let (moved, acts) = routed.at_point(&mut relay, way, &given, &none, T);
 		assert!(moved.is_empty());
 		assert_eq!(acts, [Act::Publish(way, b"a transaction".to_vec())]);
-		let key = mldsa::keygen(&[3; 32]);
+		let key = slhdsa::keygen(&[3; 32]);
 		let mut online = Online::new(key, T, &mut chance()).unwrap();
 		let listed = |_: &SocketAddr| false;
 		let mut random = chance();
 		let mut ctx = Ctx {
-			identity: None,
+			handshakes: None,
 			listed: &listed,
 			chance: &mut random,
 		};
@@ -1280,8 +1709,8 @@ mod test {
 			.any(|(at_, event)| *at_ == payer && matches!(event, Event::Passed(..)));
 		assert!(passed, "{:?}", net.events);
 		let receipt = crate::proofs::Receipt {
-			key: vec![0; crate::mldsa::PK_LEN],
-			signature: vec![0; crate::mldsa::SIG_LEN],
+			key: vec![0; crate::slhdsa::PK_LEN],
+			signature: vec![0; crate::slhdsa::SIG_LEN],
 		};
 		let answer = Slate {
 			to: Some([9; 32]),
@@ -1298,7 +1727,7 @@ mod test {
 		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 		let mut chance = chance();
 		let mut ctx = Ctx {
-			identity: None,
+			handshakes: None,
 			listed: &listed,
 			chance: &mut chance,
 		};
@@ -1333,6 +1762,107 @@ mod test {
 	}
 
 	#[test]
+	fn routed_spares() {
+		// A wallet keeps two spare ways, each through two relays and not
+		// the same two, and each says now and then that it is there. When
+		// it pays, a spare goes on to the node that the other wallet is
+		// reached at, at once: nothing is opened anew from the wallet, and
+		// another spare is opened in its stead.
+		let mut net = Net::new();
+		net.spares = true;
+		let (payer, paid) = (at(10), at(20));
+		net.tick(payer, &[], T + 1000);
+		net.tick(payer, &[], T + 1500);
+		let spares = net.nodes[&payer].routed.paths(Purpose::Spare);
+		assert_eq!(spares.len(), 2);
+		assert!(
+			spares
+				.iter()
+				.all(|path| path.len() == 2 && path[0] != path[1])
+		);
+		assert!(!spares[0].iter().all(|relay| spares[1].contains(relay)));
+		let ends = net.nodes[&payer].routed.ends(Purpose::Spare);
+		assert!(ends.iter().all(|end| end.1), "{:?}", ends);
+		// Each said that it is there, and was answered: its last relay
+		// has the keys.
+		let ways = &net.nodes[&payer].routed.ways;
+		assert!(ways.iter().all(|way| way.spare()));
+		// No more of them, and nothing said again before it is time.
+		net.given.clear();
+		net.tick(payer, &[], T + 2000);
+		assert_eq!(net.nodes[&payer].routed.paths(Purpose::Spare), spares);
+		assert!(!net.given.iter().any(|given| given.0 == payer));
+		net.tick(payer, &[], T + 1500 + super::SPARE_SAYS);
+		let said: Vec<_> = (net.given.iter().filter(|given| given.0 == payer)).collect();
+		assert_eq!(said.len(), 2);
+		assert!(said.iter().all(|given| given.2.kind == way::FORWARD));
+		// The other wallet is reached at a relay that the first spare does
+		// not pass through, and at one that it does: the wallet that pays
+		// goes to the first of those.
+		let off = |relay: &&Listed| !spares[0].contains(&relay.1);
+		let point = *net.relays.iter().find(off).unwrap();
+		net.tick(paid, &[point], T + 40_000);
+		net.tick(paid, &[point], T + 41_000);
+		let on = |relay: &&Listed| spares.iter().all(|spare| spare.contains(&relay.1));
+		let on = net.relays.iter().find(on).map(|relay| relay.1);
+		println!("a relay that both spares pass through: {:?}", on);
+		if let Some(on) = on {
+			let mut points = vec![on, point.1];
+			net.nodes[&payer].routed.prefer(&mut points);
+			assert_eq!(points, [point.1, on]);
+		}
+		let mut points = vec![point.1, spares[0][0]];
+		net.nodes[&payer].routed.prefer(&mut points);
+		assert_eq!(points[0], point.1);
+		let to = net.nodes[&paid].online.id();
+		let slate = Slate::begun([7; 16], (5, 1), [2; 32], b"", b"");
+		let node = net.nodes.get_mut(&payer).unwrap();
+		(node.online)
+			.pay((to, false), slate.clone(), vec![point.1], T + 42_000)
+			.unwrap();
+		net.given.clear();
+		net.events.clear();
+		net.tick(payer, &[], T + 42_000);
+		let passed = (net.events.iter())
+			.any(|(at_, event)| *at_ == payer && matches!(event, Event::Passed(..)));
+		assert!(passed, "{:?}", net.events);
+		let asked = (net.events.iter())
+			.any(|(at_, event)| *at_ == paid && matches!(event, Event::Asked(..)));
+		assert!(asked);
+		// It went by a spare that was open: the wallet opened nothing in
+		// that look but the spare that is in its stead.
+		let sent = net.nodes[&payer].routed.paths(Purpose::Send);
+		assert_eq!(sent.len(), 1);
+		assert_eq!(sent[0][2], point.1);
+		assert!(spares.contains(&sent[0][..2].to_vec()));
+		let opened = |given: &&(SocketAddr, SocketAddr, Step)| {
+			let first = given.2.kind == way::OPEN | super::PART && given.2.bytes[0] == 0;
+			given.0 == payer && first
+		};
+		assert_eq!(net.given.iter().filter(opened).count(), 0);
+		net.tick(payer, &[], T + 42_500);
+		assert_eq!(net.given.iter().filter(opened).count(), 1);
+		let again = net.nodes[&payer].routed.paths(Purpose::Spare);
+		assert_eq!(again.len(), 2);
+		// Another wallet paid at the same node goes by another way: a
+		// way is for one wallet.
+		let node = net.nodes.get_mut(&payer).unwrap();
+		let other = Slate::begun([8; 16], (5, 1), [2; 32], b"", b"");
+		(node.online)
+			.pay(([77; 32], false), other, vec![point.1], T + 43_000)
+			.unwrap();
+		net.tick(payer, &[], T + 43_000);
+		net.tick(payer, &[], T + 43_500);
+		let sent = net.nodes[&payer].routed.paths(Purpose::Send);
+		assert_eq!(sent.len(), 2);
+		assert!(sent.iter().all(|path| path[2] == point.1));
+		// A node that keeps none lets its spares go.
+		net.spares = false;
+		net.tick(payer, &[], T + 44_000);
+		assert!(net.nodes[&payer].routed.paths(Purpose::Spare).is_empty());
+	}
+
+	#[test]
 	fn routed_named() {
 		// A wallet reached by a name under a name, by ways: it says that it
 		// is there for the name along its way to the relay, with the
@@ -1342,7 +1872,7 @@ mod test {
 		let mut net = Net::new();
 		let (payer, paid) = (at(10), at(20));
 		let point = net.relays[2];
-		let owner = mldsa::keygen(&[30; 32]);
+		let owner = slhdsa::keygen(&[30; 32]);
 		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
 		net.named.push((shop, id_of(owner.public_key())));
 		let to = net.nodes[&paid].online.id();
@@ -1403,7 +1933,7 @@ mod test {
 		let mut chance = chance();
 		let node = net.nodes.get_mut(&other).unwrap();
 		let mut ctx = Ctx {
-			identity: None,
+			handshakes: None,
 			listed: &listed,
 			chance: &mut chance,
 		};
@@ -1420,6 +1950,7 @@ mod test {
 			sessions: &[],
 			peers: &peers,
 			own: None,
+			spares: false,
 		};
 		let moved = node.routed.keep(&plan, &mut ctx, T + 3000);
 		net.run(other, moved, T + 3000);

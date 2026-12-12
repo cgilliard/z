@@ -397,10 +397,10 @@ impl Node {
 	/// its value if the value has cells of its own.
 	fn free(&self, txn: &mut Txn, cell: u64) {
 		txn.free(cell, self.cells());
-		if let Node::Leaf { value, .. } = self {
-			if let Some((cell, cells)) = value.run() {
-				txn.free(cell, cells);
-			}
+		if let Node::Leaf { value, .. } = self
+			&& let Some((cell, cells)) = value.run()
+		{
+			txn.free(cell, cells);
 		}
 	}
 }
@@ -434,7 +434,7 @@ fn write_leaf(
 fn symbol(key: &[u8], at: usize) -> u32 {
 	match key.get(at / 2) {
 		None => 0,
-		Some(byte) if at % 2 == 0 => 1 + (byte >> 4) as u32,
+		Some(byte) if at.is_multiple_of(2) => 1 + (byte >> 4) as u32,
 		Some(byte) => 1 + (byte & 0x0f) as u32,
 	}
 }
@@ -1205,7 +1205,7 @@ mod test {
 					1 => 2,
 					_ => 32,
 				});
-				if choice[2] % 3 == 0 {
+				if choice[2].is_multiple_of(3) {
 					assert_eq!(txn.delete(T, &key).unwrap(), model.remove(&key).is_some());
 				} else {
 					let value = choice[3..3 + (choice[4] % 29) as usize].to_vec();

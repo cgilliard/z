@@ -706,12 +706,12 @@ impl Relay {
 #[cfg(test)]
 mod test {
 	use crate::hash::Digest;
-	use crate::mldsa;
 	use crate::mlkem;
 	use crate::name::Name;
 	use crate::relay::Values;
 	use crate::relay::{Act, EACH_HOST, Heard, IDLE, KEPT, Notice, Relay, Where};
 	use crate::sealed::{self, KIND_SLATE};
+	use crate::slhdsa;
 	use crate::subname;
 	use crate::sync::Object;
 	use std::net::SocketAddr;
@@ -721,13 +721,13 @@ mod test {
 	}
 
 	/// A wallet: its key that signs, its key to seal to, and its id.
-	fn wallet(seed: u8) -> (mldsa::SecretKey, mlkem::SecretKey, Digest) {
-		let identity = mldsa::keygen(&[seed; 32]);
+	fn wallet(seed: u8) -> (slhdsa::SecretKey, mlkem::SecretKey, Digest) {
+		let identity = slhdsa::keygen(&[seed; 32]);
 		let id = sealed::id_of(identity.public_key());
 		(identity, mlkem::keygen(&[seed; 64]), id)
 	}
 
-	fn announced(w: &(mldsa::SecretKey, mlkem::SecretKey, Digest), seq: u64) -> Vec<u8> {
+	fn announced(w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest), seq: u64) -> Vec<u8> {
 		let kyber = w.1.public_key().try_into().unwrap();
 		sealed::announce(&w.0, kyber, (seq, 10_000), 0)
 	}
@@ -735,7 +735,7 @@ mod test {
 	/// Has the relay hold a session for `w`, at `at`, of `seq`.
 	fn hold(
 		relay: &mut Relay,
-		w: &(mldsa::SecretKey, mlkem::SecretKey, Digest),
+		w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest),
 		at: SocketAddr,
 		seq: u64,
 	) {
@@ -812,7 +812,7 @@ mod test {
 		assert_eq!(heard, Heard::Ignored);
 		// Nor one whose signature is not of what it says.
 		let mut wrong = bobs.clone();
-		wrong[mldsa::PK_LEN + 3] ^= 1;
+		wrong[slhdsa::PK_LEN + 3] ^= 1;
 		let wrong_hash = sealed::announce_hash(&wrong);
 		relay.said(at, (bob.2, 1, wrong_hash), 3000);
 		let heard = relay.announced(at, &wrong_hash, wrong, &none, 3000);
@@ -842,7 +842,7 @@ mod test {
 		};
 		let (bob_at, dave_at) = (addr(2, 1), addr(4, 1));
 		let present = |relay: &mut Relay,
-		               w: &(mldsa::SecretKey, mlkem::SecretKey, Digest),
+		               w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest),
 		               at: SocketAddr,
 		               (seq, cert): (u64, Vec<u8>),
 		               values: Values,

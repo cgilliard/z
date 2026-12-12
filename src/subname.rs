@@ -26,9 +26,9 @@
 //! ([`RENEWED`]) by the wallet that gave it, while it runs.
 
 use crate::hash::{Digest, Domain, hash_in};
-use crate::mldsa;
 use crate::name::Name;
 use crate::sealed::{self, ANNOUNCE_LEN, Announced};
+use crate::slhdsa;
 
 /// How long a certificate holds, in seconds; how long after it was
 /// signed it is signed again; and how far ahead of the time it is read
@@ -49,8 +49,8 @@ const CTX_CERT: &[u8] = b"tab subname";
 /// name is held), the holder's id, the number and the time it holds
 /// until (8 each, the lowest byte first), the key that signs, and its
 /// signature over all before it.
-pub const CERT_LEN: usize = 3 * 32 + 16 + mldsa::PK_LEN + mldsa::SIG_LEN;
-const SIGNED: usize = 3 * 32 + 16 + mldsa::PK_LEN;
+pub const CERT_LEN: usize = 3 * 32 + 16 + slhdsa::PK_LEN + slhdsa::SIG_LEN;
+const SIGNED: usize = 3 * 32 + 16 + slhdsa::PK_LEN;
 
 /// What `label@name` is reached by: its point.
 pub fn point(label: &Name, name: &Name) -> Digest {
@@ -87,7 +87,7 @@ impl Cert {
 /// A certificate that `label@name` is the wallet `holder`, signed by
 /// `signer`: of the number `seq`, holding until `expires`.
 pub fn certify(
-	signer: &mldsa::SecretKey,
+	signer: &slhdsa::SecretKey,
 	(label, name): (&Name, &Name),
 	holder: &Digest,
 	(seq, expires): (u64, u64),
@@ -100,7 +100,7 @@ pub fn certify(
 	out.extend_from_slice(&expires.to_le_bytes());
 	out.extend_from_slice(signer.public_key());
 	let signature = signer.sign(&out, CTX_CERT);
-	out.extend_from_slice(&signature);
+	out.extend_from_slice(&signature[..]);
 	out
 }
 
@@ -119,7 +119,7 @@ pub fn read(bytes: &[u8], now: u64) -> Option<Cert> {
 	if expires <= now || expires > now.saturating_add(MOST_HOLDS) {
 		return None;
 	}
-	if !mldsa::verify(key, &bytes[..SIGNED], CTX_CERT, &bytes[SIGNED..]) {
+	if !slhdsa::verify(key, &bytes[..SIGNED], CTX_CERT, &bytes[SIGNED..]) {
 		return None;
 	}
 	Some(Cert {
@@ -170,7 +170,7 @@ pub fn forged(bytes: &[u8]) -> bool {
 		return false;
 	}
 	let signed = cert.len() == CERT_LEN
-		&& mldsa::verify(
+		&& slhdsa::verify(
 			&cert[112..SIGNED],
 			&cert[..SIGNED],
 			CTX_CERT,
@@ -181,9 +181,9 @@ pub fn forged(bytes: &[u8]) -> bool {
 
 #[cfg(test)]
 mod test {
-	use crate::mldsa;
 	use crate::name::Name;
 	use crate::sealed;
+	use crate::slhdsa;
 	use crate::subname::{CERT_LEN, HOLDS, MOST_HOLDS, certify, point, reached, read, split};
 
 	#[test]
@@ -191,7 +191,7 @@ mod test {
 		// A certificate is read back as it was signed, while it holds;
 		// and is none when it is changed, of another length, run out, or
 		// holds too far ahead.
-		let signer = mldsa::keygen(&[1; 32]);
+		let signer = slhdsa::keygen(&[1; 32]);
 		let (label, name) = split("pay@shop").unwrap();
 		let holder = [7; 32];
 		let now = 1_000_000;
@@ -227,12 +227,12 @@ mod test {
 		// that wallet after it, signed by the key that the name stands
 		// for, it reaches the name under the name: and with one of another
 		// wallet, or signed by another key, nothing.
-		let holder = mldsa::keygen(&[2; 32]);
+		let holder = slhdsa::keygen(&[2; 32]);
 		let id = sealed::id_of(holder.public_key());
 		let kyber = crate::mlkem::keygen(&[3; 64]);
 		let kyber = kyber.public_key().try_into().unwrap();
 		let announce = sealed::announce(&holder, kyber, (5, 2_000), 0);
-		let owner = mldsa::keygen(&[1; 32]);
+		let owner = slhdsa::keygen(&[1; 32]);
 		let owner_id = sealed::id_of(owner.public_key());
 		let shop = Name::new("shop").unwrap();
 		let value = |name: &Name| (*name == shop).then_some(owner_id);
@@ -240,7 +240,7 @@ mod test {
 		let alone = reached(&announce, now, &value).map(|(at, _, cert)| (at, cert));
 		assert_eq!(alone, Some((id, None)));
 		let label = Name::new("pay").unwrap();
-		let with = |signer: &mldsa::SecretKey, holder: &[u8; 32]| {
+		let with = |signer: &slhdsa::SecretKey, holder: &[u8; 32]| {
 			let cert = certify(signer, (&label, &shop), holder, (1, now + 60));
 			[&announce[..], &cert].concat()
 		};

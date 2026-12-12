@@ -221,6 +221,9 @@ pub struct Console {
 	pub(crate) submit: Option<Submit>,
 	/// The time, in milliseconds since the start of 1970.
 	pub(crate) now: fn() -> u64,
+	/// What tells the node to look to its ways and its wallet now, and
+	/// not when the second is over.
+	pub(crate) timer: Arc<crate::server::Timer>,
 }
 
 /// An amount as coins: whole coins with commas between the thousands,
@@ -576,10 +579,16 @@ impl Console {
 
 	/// The wallet's address: its id online, which is of its seed.
 	fn address(&self) -> Result<String, String> {
-		self.wallet()?;
-		let guard = chained(&self.chain);
-		let online = guard.online.as_ref().ok_or("the node has no wallet")?;
-		Ok(format!("{}\n", address::encode(&online.id())))
+		let wallet = self.wallet()?;
+		// (Of the wallet itself, where it is not online yet: which it is
+		// a little after the node is ready.)
+		let online = chained(&self.chain)
+			.online
+			.as_ref()
+			.map(|online| online.id());
+		let own = || crate::sealed::id_of(crate::server::signing_key(wallet).public_key());
+		let id = online.unwrap_or_else(own);
+		Ok(format!("{}\n", address::encode(&id)))
 	}
 
 	/// The hash of the wallet's current key: which is another once
@@ -735,16 +744,11 @@ impl Console {
 		slate_named(&out)?;
 		let wallet = self.wallet()?;
 		let slate = read(file)?;
-		// The wallet first, and then the chain: as wherever both are
-		// taken.
-		let mut wallet = purse(wallet);
+		// (What it signs, it signs with neither the wallet nor the chain
+		// held.)
 		let now = (self.now)() / 1000;
-		let answer = {
-			let guard = chained(&self.chain);
-			let value = |name: &Name| guard.chain.names().record(name).map(|record| record.value);
-			wallet.answer(&slate, &value, now).map_err(unable)?
-		};
-		drop(wallet);
+		let answer =
+			crate::server::answer_slate(wallet, &self.chain, &slate, now).map_err(unable)?;
 		written(&out, &answer)?;
 		let to = answer.to.as_ref().map_or_else(String::new, short);
 		let mut told = format!(
@@ -767,15 +771,14 @@ impl Console {
 			.as_ref()
 			.ok_or("the node takes no transactions")?;
 		let slate = read(file)?;
-		// The wallet first, and then the chain: as wherever both
-		// are taken.
-		let mut wallet = purse(wallet);
-		let transaction = wallet.finish(&slate, None).map_err(unable)?;
+		// (What it signs, it signs with the wallet let go of.)
+		let transaction = crate::server::finish_slate(wallet, &slate, None).map_err(unable)?;
 		let id = transaction.id();
 		let (spends, makes) = (transaction.inputs.len(), transaction.outputs.len());
 		if let Err(unwanted) = submit(transaction) {
 			// It is the wallet's again, and the slate is to be
 			// finished yet.
+			let mut wallet = purse(wallet);
 			wallet.release(&id);
 			wallet.reopen(&slate);
 			let _ = wallet.save();
@@ -848,8 +851,9 @@ impl Console {
 		let begun = {
 			let mut guard = chained(&self.chain);
 			let mut nodes = guard.reached_at(&to);
-			if !guard.by_ways() {
-				nodes.retain(peer);
+			match guard.by_ways() {
+				true => guard.routed.prefer(&mut nodes),
+				false => nodes.retain(peer),
 			}
 			let now = (self.now)();
 			match guard.online.as_mut() {
@@ -862,6 +866,8 @@ impl Console {
 			return Err(why);
 		}
 		purse(wallet).paying(&slate.id, payee);
+		// (Its way is gone on with now, and the wallet it pays asked after.)
+		self.timer.hurry();
 		Ok(format!(
 			"Payment {} begun: {} to {}, leaving {}. It goes to that wallet through the nodes it \
 			 is reached at, and what comes of it is told here\n",
@@ -1129,13 +1135,15 @@ impl Console {
 		let (label, name) = subname::split(full).ok_or_else(none)?;
 		let none = || format!("'{}' is no address (tab1…)", to);
 		let holder = address::decode(to).ok_or_else(none)?;
-		// The wallet first, and then the chain: as wherever both are
-		// taken.
-		let mut wallet = purse(self.wallet()?);
-		let mut guard = chained(&self.chain);
-		let own = guard.online.as_ref().map(|online| online.id());
-		let own = own.ok_or("the node has no wallet online")?;
-		let value = guard.chain.names().record(&name).map(|record| record.value);
+		// (The wallet and the chain are taken one after the other, and
+		// never both; and the certificate is signed with neither.)
+		let wallet = self.wallet()?;
+		let (own, value) = {
+			let guard = chained(&self.chain);
+			let own = guard.online.as_ref().map(|online| online.id());
+			let value = guard.chain.names().record(&name).map(|record| record.value);
+			(own.ok_or("the node has no wallet online")?, value)
+		};
 		if value != Some(own) {
 			return Err(format!(
 				"'@{}' does not stand for this wallet's address: it gives no names under it",
@@ -1145,11 +1153,12 @@ impl Console {
 		let now = (self.now)();
 		let seconds = now / 1000;
 		let point = subname::point(&label, &name);
-		let seq = (wallet.given_names().get(&point))
+		let seq = (purse(wallet).given_names().get(&point))
 			.map_or(0, |given| given.seq + 1)
 			.max(seconds);
 		let expires = seconds + subname::HOLDS;
-		let cert = subname::certify(&wallet.identity(), (&label, &name), &holder, (seq, expires));
+		let identity = crate::server::signing_key(wallet);
+		let cert = subname::certify(&identity, (&label, &name), &holder, (seq, expires));
 		let given = Given {
 			label,
 			name,
@@ -1158,17 +1167,11 @@ impl Console {
 			expires,
 			given: false,
 		};
-		wallet.give_name(point, given).map_err(unable)?;
-		guard.naming.insert(point, now);
+		purse(wallet).give_name(point, given).map_err(unable)?;
+		chained(&self.chain).naming.insert(point, now);
 		let reachable = self.peers.reachable();
-		let not_now = crate::server::give_cert(
-			&mut wallet,
-			&mut guard,
-			&reachable,
-			(point, given),
-			cert,
-			now,
-		);
+		let given = (point, given);
+		let not_now = crate::server::give_cert(wallet, &self.chain, &reachable, given, cert, now);
 		let sent = match (holder == own, not_now) {
 			(true, _) => String::from("this wallet is reached by it"),
 			(false, None) => {
@@ -1545,7 +1548,10 @@ impl Console {
 					to
 				)
 			})?,
-			None => Beneficiary::Address(purse(wallet).online_id()),
+			None => {
+				let key = crate::server::signing_key(wallet);
+				Beneficiary::Address(crate::sealed::id_of(key.public_key()))
+			}
 		};
 		let fee = self.fee(fee)?;
 		let mut wallet = purse(wallet);
@@ -2680,6 +2686,7 @@ mod test {
 			seeds: Vec::new(),
 			routed: crate::routed::Routed::new(0),
 			relay_key: None,
+			handshakes: None,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
@@ -2694,6 +2701,7 @@ mod test {
 			wallet: None,
 			submit: None,
 			now: || NOW,
+			timer: Arc::default(),
 		}
 	}
 
@@ -3630,6 +3638,7 @@ mod test {
 			wallet: Some(Arc::clone(&paid_wallet)),
 			submit: payer.submit.clone(),
 			now: || NOW,
+			timer: Arc::default(),
 		};
 		follow(&payer, &wallet);
 		follow(&paid, &paid_wallet);
@@ -3800,6 +3809,7 @@ mod test {
 			wallet: Some(Arc::clone(&paid_wallet)),
 			submit: payer.submit.clone(),
 			now: || NOW,
+			timer: Arc::default(),
 		};
 		follow(&payer, &wallet);
 		follow(&paid, &paid_wallet);
@@ -3972,6 +3982,7 @@ mod test {
 			wallet: Some(Arc::clone(&other_wallet)),
 			submit: first.submit.clone(),
 			now: || NOW,
+			timer: Arc::default(),
 		};
 		let both = [&wallet, &other_wallet];
 		follow(&first, &wallet);

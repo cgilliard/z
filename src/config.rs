@@ -446,6 +446,10 @@ pub struct NodeConfig {
 	/// is not started at a terminal, where it would be asked for. A new
 	/// wallet is locked under it.
 	pub password_file: Option<PathBuf>,
+	/// Whether the wallet is made with no password, and none is asked
+	/// for: for a node that is started by no one at a terminal, or whose
+	/// wallet holds nothing (a relay's).
+	pub no_password: bool,
 	/// In how many blocks, the one that made it counted, what the wallet
 	/// spends is to be before it is spent; and a commitment to a name
 	/// before the name is revealed ([`crate::wallet::Wallet::min_confirmations`]).
@@ -528,6 +532,7 @@ impl Default for NodeConfig {
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			restore: false,
 			password_file: None,
+			no_password: false,
 			min_confirmations: DEFAULT_MIN_CONFIRMATIONS,
 			no_prompt: false,
 			no_wallet: false,
@@ -971,6 +976,7 @@ impl NodeConfig {
 				Some("--relay") => config.relay = true,
 				Some("--restore") => config.restore = true,
 				Some("--password-file") => config.password_file = Some(path(a, "--password-file")?),
+				Some("--no-password") => config.no_password = true,
 				Some("--min-confirmations") => {
 					let most = crate::chain::UNDO;
 					config.min_confirmations = count(a, "--min-confirmations", 1, most)? as u32
@@ -1103,6 +1109,17 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	check_log("--pow-table", &config.pow_table)?;
 	if config.restore && config.no_wallet {
 		return Err(Usage::Clash("--restore", "--no-wallet"));
+	}
+	if config.no_password && config.no_wallet {
+		return Err(Usage::Clash("--no-password", "--no-wallet"));
+	}
+	// A relay is known by its wallet's key, and signs with it: with no
+	// wallet it is no relay of ways.
+	if config.relay && config.no_wallet {
+		return Err(Usage::Clash("--relay", "--no-wallet"));
+	}
+	if config.no_password && config.password_file.is_some() {
+		return Err(Usage::Clash("--no-password", "--password-file"));
 	}
 	// The peers that the node seeks are among those it has at once: with
 	// as many of the one as of the other, none that come are taken.
@@ -1315,6 +1332,7 @@ General node configuration options:
   --no-wallet                     Run the node with no wallet: it keeps no seed, and makes no key
   --restore                       Make the wallet again from its 12 words, asked for at the terminal
   --password-file <file>          The wallet's password: the first line of this file
+  --no-password                   Make the wallet with no password, and ask for none
   --min-confirmations <n>         Blocks that what the wallet spends is to be in [default: {confirms}]
   --relay                         Stand between wallets: hold their sessions, pass on what they seal
   --max-sessions <n>              With --relay: most wallets held a session for [default: {sessions}]
@@ -1473,8 +1491,10 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 
-		let mut c = NodeConfig::default();
-		c.logs_path = Some(dir.clone());
+		let mut c = NodeConfig {
+			logs_path: Some(dir.clone()),
+			..NodeConfig::default()
+		};
 		assert!(check_config(&c).is_ok());
 
 		let missing = dir.join("missing");
@@ -1500,10 +1520,12 @@ mod test {
 		fs::create_dir_all(&dir).unwrap();
 
 		// The logs need not exist, only the directory they go in.
-		let mut c = NodeConfig::default();
-		c.main_log = Some(dir.join("main.log"));
-		c.stat_log = Some(dir.join("stat.log"));
-		c.request_log = Some(dir.join("request.log"));
+		let mut c = NodeConfig {
+			main_log: Some(dir.join("main.log")),
+			stat_log: Some(dir.join("stat.log")),
+			request_log: Some(dir.join("request.log")),
+			..NodeConfig::default()
+		};
 		assert!(check_config(&c).is_ok());
 
 		// A bare name is in the current directory.
@@ -2201,6 +2223,13 @@ mod test {
 		);
 		assert!(
 			has(
+				"  --no-password                   Make the wallet with no password, and ask for none"
+			),
+			"{}",
+			"  --no-password                   Make the wallet with no password, and ask for none"
+		);
+		assert!(
+			has(
 				"  --min-confirmations <n>         Blocks that what the wallet spends is to be in [default: 6]"
 			),
 			"{}",
@@ -2235,7 +2264,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 84 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 85 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2380,7 +2409,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 66 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 67 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -2571,8 +2600,10 @@ mod test {
 		let dir = crate::testing::scratch("config_data_path");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
-		let mut c = NodeConfig::default();
-		c.data_path = Some(dir.clone());
+		let mut c = NodeConfig {
+			data_path: Some(dir.clone()),
+			..NodeConfig::default()
+		};
 		assert!(check_config(&c).is_ok());
 		c.data_path = Some(dir.join("missing"));
 		assert!(check_config(&c).is_ok());
@@ -2630,6 +2661,26 @@ mod test {
 		let both = parse(&["--restore", "--no-wallet"]).unwrap();
 		let told = check_config(&both).unwrap_err().to_string();
 		assert_eq!(told, "--restore and --no-wallet cannot both be given");
+		// With no password, and none asked for: of a wallet, and not with
+		// a file that has one.
+		assert!(!parse(&[]).unwrap().no_password);
+		let bare = parse(&["--no-password", "--relay"]).unwrap();
+		assert!(bare.no_password && check_config(&bare).is_ok());
+		for (other, said) in [
+			(&["--no-wallet"][..], "--no-password and --no-wallet"),
+			(
+				&["--password-file", "/etc/pass"][..],
+				"--no-password and --password-file",
+			),
+		] {
+			let both = parse(&[&["--no-password"][..], other].concat()).unwrap();
+			let told = check_config(&both).unwrap_err().to_string();
+			assert_eq!(told, format!("{} cannot both be given", said));
+		}
+		// A relay has a wallet: its key is what the relay is known by.
+		let both = parse(&["--relay", "--no-wallet"]).unwrap();
+		let told = check_config(&both).unwrap_err().to_string();
+		assert_eq!(told, "--relay and --no-wallet cannot both be given");
 		assert!(parse(&["--max-sessions", "0"]).is_err());
 	}
 

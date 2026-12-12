@@ -19,3 +19,10 @@ required-features = ["dev"]
 [profile.release]
 codegen-units = 1
 lto = true
+
+# A signature of the message layer is two million hashes (src/slhdsa.rs):
+# seconds built this way, and a third of a minute with nothing optimized.
+# So builds that are not for release, the tests among them, are
+# optimized a little.
+[profile.dev]
+opt-level = 1

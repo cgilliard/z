@@ -234,15 +234,15 @@ fn short(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
 
 #[cfg(test)]
 mod test {
-	use crate::mldsa;
 	use crate::payment::MEMO;
 	use crate::proofs::{MAX_NOTE, Receipt};
 	use crate::slate::{BEGIN, END, Slate, read, written};
+	use crate::slhdsa;
 
 	/// A slate answered, of `begun`: with a receipt that signs nothing in
 	/// particular, which is not looked at here.
 	fn answered(begun: &Slate) -> Slate {
-		let key = mldsa::keygen(&[1; 32]);
+		let key = slhdsa::keygen(&[1; 32]);
 		let receipt = Receipt {
 			key: key.public_key().to_vec(),
 			signature: key.sign(b"anything", b"").to_vec(),

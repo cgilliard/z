@@ -26,9 +26,8 @@
 //! with no network.
 
 use crate::hash::Digest;
-use crate::mldsa;
-use crate::onion::{self, Hop, Opening};
-use std::collections::VecDeque;
+use crate::onion::{self, Cert, Handshakes, Hop, Opening, Pending};
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 
 /// The kinds of steps. OPEN begins a way at a relay, and OPENED is its
@@ -48,6 +47,10 @@ pub const CLOSE: u8 = 5;
 /// hello. And what it says back of that: the other relay's answer.
 const TELL_EXTEND: u8 = 1;
 const SAID_EXTENDED: u8 = 1;
+/// What the last relay of a way is told first of all: what it has the
+/// keys of ([`onion::KEYED_LEN`]), and after it, sealed under those
+/// keys, whatever is said to it then.
+const TELL_KEYED: u8 = 2;
 /// The first byte of anything else that is said either way: what
 /// follows is for whoever uses the way, not for the way itself.
 const SAID: u8 = 0x80;
@@ -108,7 +111,7 @@ pub const STEPPED: usize = 1152;
 /// whatever it spends.
 pub const SIZES: [usize; 7] = [
 	STEPPED - onion::SEAL,
-	8 << 10,
+	12 << 10,
 	16 << 10,
 	32 << 10,
 	48 << 10,
@@ -193,25 +196,50 @@ pub struct Step {
 	pub bytes: Vec<u8>,
 }
 
+/// The handshake keys of relays that whoever opens ways holds, by the
+/// relays' ids: each of a certificate that the relay sent as a way was
+/// opened through it, and that was checked.
+pub type Certs = HashMap<Digest, Cert>;
+
+/// The serial of the certificate of the relay `relay` that is held, if
+/// it holds yet at `now` (in milliseconds): or nothing.
+fn serial_held(certs: &Certs, relay: &Digest, now: u64) -> u64 {
+	let held = certs.get(relay).filter(|cert| cert.holds(now / 1000));
+	held.map_or(0, |cert| cert.serial)
+}
+
 /// A way through this relay: who is before it, who after, its keys.
 struct Through {
 	before: (SocketAddr, u64),
 	after: Option<(SocketAddr, u64)>,
+	/// The keys: or, until whoever opened the way has sent what they are
+	/// made of, the first keys, with what is `pending`.
 	hop: Hop,
-	/// The highest count of what has gone out through here, and which
-	/// of the 64 up to it have: what has been here before does not pass
-	/// again, and what overtook another on the way does.
+	pending: Option<Pending>,
+	/// Of a way that this relay is the last of: the highest count of
+	/// what has come to it, and which of the 64 up to it have. What has
+	/// been here before is not taken again, and what overtook another on
+	/// the way is.
 	out: u64,
 	window: u64,
+	/// Of a way that goes on from this relay: the counts of what passed
+	/// of late, which are in no order here. What has been here before
+	/// does not pass again.
+	passed: VecDeque<u64>,
 	/// How many things this relay itself has said back.
 	said: u64,
 	seen: u64,
 }
 
 impl Through {
-	/// Whether nothing of the count `count` has gone out through here
-	/// before: after which something has.
-	fn fresh(&mut self, count: u64) -> bool {
+	/// Whether nothing of the count `count` has come here before.
+	fn fresh(&self, count: u64) -> bool {
+		let behind = self.out.saturating_sub(count);
+		count > self.out || (behind < 64 && self.window >> behind & 1 == 0)
+	}
+
+	/// Something of the count `count` has come here.
+	fn came(&mut self, count: u64) {
 		if count > self.out {
 			let ahead = count - self.out;
 			self.window = if ahead >= 64 {
@@ -220,13 +248,21 @@ impl Through {
 				self.window << ahead | 1
 			};
 			self.out = count;
-			return true;
+		} else if self.out - count < 64 {
+			self.window |= 1 << (self.out - count);
 		}
-		let behind = self.out - count;
-		if behind >= 64 || self.window >> behind & 1 == 1 {
+	}
+
+	/// Whether nothing of the count `count` has passed here of late:
+	/// after which something has.
+	fn passes(&mut self, count: u64) -> bool {
+		if self.passed.contains(&count) {
 			return false;
 		}
-		self.window |= 1 << behind;
+		self.passed.push_back(count);
+		if self.passed.len() > 64 {
+			self.passed.pop_front();
+		}
 		true
 	}
 }
@@ -305,14 +341,14 @@ impl Relayed {
 
 	/// Whoever is at `from` opens a way through this relay, known between
 	/// the two as `circuit`, with `hello`, at the time `now`: the answer,
-	/// to be sent back. `identity` is the relay's key; `chance` 32 random
+	/// to be sent back. `handshakes` are the relay's keys; `chance` 32 random
 	/// bytes; `listed` whether `from` is a relay of the list, which is
 	/// held to no number of ways. None, if it is no hello, the way is
 	/// open already, or there is no room.
 	#[allow(clippy::too_many_arguments)]
 	pub fn open(
 		&mut self,
-		identity: &mldsa::SecretKey,
+		handshakes: &Handshakes,
 		from: SocketAddr,
 		circuit: u64,
 		hello: &[u8],
@@ -347,13 +383,15 @@ impl Relayed {
 			return None;
 		}
 		self.opened.push_back((from.ip(), now));
-		let (hop, answer) = onion::answer(identity, hello, chance)?;
+		let (pending, answer) = onion::answer(handshakes, hello, chance)?;
 		self.through.push(Through {
 			before: (from, circuit),
 			after: None,
-			hop,
+			hop: pending.first.clone(),
+			pending: Some(pending),
 			out: 0,
 			window: 1,
+			passed: VecDeque::new(),
 			said: base(hello),
 			seen: now,
 		});
@@ -371,9 +409,12 @@ impl Relayed {
 	/// one's wrapping. Or, of a way that this relay is the last of,
 	/// opened: and gone on with to another relay, if that is what it
 	/// says (`fresh` is a number to know that stretch by), or given to
-	/// whoever uses the way.
+	/// whoever uses the way. The first thing said to it is what it has
+	/// the keys of, with `handshakes`, and whatever else under those.
+	#[allow(clippy::too_many_arguments)]
 	pub fn forward(
 		&mut self,
+		handshakes: Option<&Handshakes>,
 		from: SocketAddr,
 		circuit: u64,
 		count: u64,
@@ -384,25 +425,54 @@ impl Relayed {
 		let Some(way) = self.of_before(from, circuit) else {
 			return Out::Nothing;
 		};
-		if !way.fresh(count) {
-			return Out::Nothing;
-		}
-		way.seen = now;
 		if let Some((to, circuit)) = way.after {
+			if !way.passes(count) {
+				return Out::Nothing;
+			}
+			way.seen = now;
 			way.hop.peel(count, &mut bytes);
 			return Out::Step(Step {
 				to,
 				circuit,
 				kind: FORWARD,
-				count,
+				count: way.hop.turned(count),
 				bytes,
 			});
+		}
+		// The last: which thing of the way it is, is its to know. (And
+		// only what opens counts as having come.)
+		let which = way.hop.turned(count);
+		if !way.fresh(which) {
+			return Out::Nothing;
 		}
 		let Some(said) = onion::open(&way.hop, count, &bytes) else {
 			return Out::Nothing;
 		};
+		way.came(which);
+		way.seen = now;
 		let Some(said) = emptied(&said) else {
 			return Out::Nothing;
+		};
+		// The keys, first of all: and what is said under them.
+		let under;
+		let said = match &way.pending {
+			Some(pending) => {
+				let rest = said.strip_prefix(&[TELL_KEYED]);
+				let Some((keyed, sealed)) =
+					rest.and_then(|rest| rest.split_at_checked(onion::KEYED_LEN))
+				else {
+					return Out::Nothing;
+				};
+				let hop = handshakes.and_then(|handshakes| pending.keyed(handshakes, keyed));
+				let opened = hop.and_then(|hop| Some((onion::open(&hop, count, sealed)?, hop)));
+				let Some((opened, hop)) = opened else {
+					return Out::Nothing;
+				};
+				(way.hop, way.pending) = (hop, None);
+				under = opened;
+				&under[..]
+			}
+			None => said,
 		};
 		match said.split_first() {
 			Some((&TELL_EXTEND, rest)) if rest.len() == 6 + onion::HELLO_LEN => {
@@ -472,6 +542,7 @@ impl Relayed {
 			.iter_mut()
 			.find(|through| through.after == Some((from, circuit)))?;
 		way.seen = now;
+		let count = way.hop.turn(count);
 		way.hop.cover(count, &mut bytes);
 		Some(Step {
 			to: way.before.0,
@@ -487,7 +558,7 @@ impl Relayed {
 	pub fn say(&mut self, way: (SocketAddr, u64), said: &[u8], now: u64) -> Option<Step> {
 		let way = self
 			.of_before(way.0, way.1)
-			.filter(|through| through.after.is_none())?;
+			.filter(|through| through.after.is_none() && through.pending.is_none())?;
 		let mut whole = Vec::with_capacity(1 + said.len());
 		whole.push(SAID);
 		whole.extend_from_slice(said);
@@ -509,10 +580,10 @@ impl Relayed {
 	}
 
 	/// The number that the way known by who is before this relay on it
-	/// is bound by ([`Hop::bind`]).
+	/// is bound by ([`Hop::bind`]): once it has its keys.
 	pub fn bind_of(&self, way: &(SocketAddr, u64)) -> Option<u64> {
-		let through = self.through.iter().find(|through| through.before == *way)?;
-		Some(through.hop.bind())
+		let of = |through: &&Through| through.before == *way && through.pending.is_none();
+		Some(self.through.iter().find(of)?.hop.bind())
 	}
 
 	/// Whether a way through here goes on to `after`, known between the
@@ -591,9 +662,22 @@ pub struct Way {
 	hops: Vec<Hop>,
 	/// The opening of the relay that is being added, until it answers.
 	opening: Option<Opening>,
+	/// What the last relay is to be sent for it to have the keys, with
+	/// the next thing said along the way, and the keys: until then the
+	/// last of `hops` is the first keys.
+	keyed: Option<([u8; onion::KEYED_LEN], Hop)>,
+	/// Whether that was sent, and the last relay has said nothing since:
+	/// what is said to it before it has the keys says nothing to it, so
+	/// nothing more is said until it is known to have them.
+	keying: bool,
 	/// How many things have been sent out along it.
 	sent: u64,
 	pub purpose: Purpose,
+	/// Of a way that the wallet sends by: what it is for, so that no two
+	/// things go by one way unless they are for one wallet.
+	pub tag: Digest,
+	/// When a spare last said that it is there yet.
+	pub said: u64,
 	/// Since when something said along it is unanswered: none, while
 	/// nothing is.
 	waiting: Option<u64>,
@@ -609,15 +693,15 @@ impl Way {
 	/// Begins a way through `path` (the nearest first, and not empty),
 	/// for `purpose`, known to its first relay as `circuit`, at the time
 	/// `now`: and the opening to send to that relay. `chance` is 96
-	/// random bytes.
+	/// random bytes, and `certs` what is held of relays' handshake keys.
 	pub fn begin(
 		circuit: u64,
 		path: Vec<(Digest, SocketAddr)>,
 		purpose: Purpose,
-		chance: &[u8; 96],
+		(chance, certs): (&[u8; 96], &Certs),
 		now: u64,
 	) -> (Self, Step) {
-		let opening = Opening::new(chance);
+		let opening = Opening::new(chance, serial_held(certs, &path[0].0, now));
 		let step = Step {
 			to: path[0].1,
 			circuit,
@@ -630,8 +714,12 @@ impl Way {
 			hops: Vec::with_capacity(path.len()),
 			path,
 			opening: Some(opening),
+			keyed: None,
+			keying: false,
 			sent: 0,
 			purpose,
+			tag: [0; 32],
+			said: 0,
 			waiting: Some(now),
 			began: now,
 			seen: now,
@@ -659,39 +747,54 @@ impl Way {
 		self.hops.len() == self.path.len()
 	}
 
+	/// Whether its last relay was sent what its keys are made of, and has
+	/// not said anything since: what is to be said along the way waits.
+	pub fn keying(&self) -> bool {
+		self.keying
+	}
+
 	/// The number that this way and its last relay know, and nobody
 	/// else: none (nothing) until it is open.
 	pub fn bind(&self) -> u64 {
-		self.hops
-			.last()
+		let keys = self.keyed.as_ref().map(|keyed| &keyed.1);
+		keys.or(self.hops.last())
 			.filter(|_| self.ready())
 			.map_or(0, Hop::bind)
 	}
 
 	/// The relay that is being added has answered with `answer`: the way
 	/// is a relay longer, and goes on to the next, if there is one.
-	fn grown(&mut self, answer: &[u8], chance: &[u8; 96]) -> Came {
+	fn grown(&mut self, answer: &[u8], chance: &[u8; 96], certs: &mut Certs) -> Came {
 		let relay = self.path[self.hops.len()].0;
-		let Some(hop) = self
+		// (What the second secret is sealed with is of the chance, and
+		// is nothing that is sent.)
+		let mut sponge = crate::keccak::Sponge::shake256();
+		let sealing: [u8; 32] = sponge.absorb(b"tab way seal").absorb(chance).squeezed();
+		let now = self.seen / 1000;
+		let Some(agreed) = self
 			.opening
 			.take()
-			.and_then(|opening| opening.agreed(&relay, answer))
+			.and_then(|opening| opening.agreed(&relay, answer, certs.get(&relay), &sealing, now))
 		else {
 			return Came::Bad;
 		};
-		self.hops.push(hop);
+		if let Some(cert) = agreed.cert {
+			certs.insert(relay, cert);
+		}
+		self.hops.push(agreed.first);
+		self.keyed = Some((agreed.keyed, agreed.hop));
 		if self.ready() {
 			return Came::Ready;
 		}
 		self.waiting = Some(self.seen);
-		Came::Step(self.reach(chance))
+		Came::Step(self.reach(chance, certs))
 	}
 
 	/// Tells the last relay that there is to go on to the next of the
 	/// path.
-	fn reach(&mut self, chance: &[u8; 96]) -> Step {
-		let opening = Opening::new(chance);
-		let next = self.path[self.hops.len()].1;
+	fn reach(&mut self, chance: &[u8; 96], certs: &Certs) -> Step {
+		let (id, next) = self.path[self.hops.len()];
+		let opening = Opening::new(chance, serial_held(certs, &id, self.seen));
 		let ip = match next.ip() {
 			IpAddr::V4(ip) => ip.octets(),
 			IpAddr::V6(_) => [0; 4],
@@ -727,12 +830,28 @@ impl Way {
 		self.path.iter().any(|relay| relay.0 == *id)
 	}
 
+	/// Whether the relay at `at` is one of the way's.
+	pub fn passes_at(&self, at: &SocketAddr) -> bool {
+		self.path.iter().any(|relay| relay.1 == *at)
+	}
+
+	/// Its relays, the nearest first.
+	pub fn relays(&self) -> &[(Digest, SocketAddr)] {
+		&self.path
+	}
+
+	/// Whether it is a spare that can be gone on from now: open, and its
+	/// last relay known to have the keys.
+	pub fn spare(&self) -> bool {
+		self.purpose == Purpose::Spare && self.ready() && !self.keying && self.keyed.is_none()
+	}
+
 	/// Goes on from a way that is open, to one relay more: what is to be
 	/// sent. It is open again when that relay has answered.
 	pub fn extend(
 		&mut self,
 		to: (Digest, SocketAddr),
-		chance: &[u8; 96],
+		(chance, certs): (&[u8; 96], &Certs),
 		now: u64,
 	) -> Option<Step> {
 		if !self.ready() || self.passes(&to.0) {
@@ -740,29 +859,49 @@ impl Way {
 		}
 		self.path.push(to);
 		(self.began, self.waiting) = (now, Some(now));
-		Some(self.reach(chance))
+		Some(self.reach(chance, certs))
 	}
 
 	fn wrapped(&mut self, whole: &[u8], least: usize) -> Step {
 		self.sent += 1;
-		let bytes = onion::wrap(&self.hops, self.sent, &filled(whole, least));
+		// To a relay that has not the keys yet: what they are made of, and
+		// what is said under them, all under the first keys. From then
+		// on the keys are the relay's.
+		let (count, bytes) = match self.keyed.take() {
+			Some((keyed, hop)) => {
+				let last = self.hops.last_mut().expect("a relay that answered");
+				let under = onion::seal_out(&hop, last.turn(self.sent), whole);
+				let first = [&[TELL_KEYED][..], &keyed, &under].concat();
+				let wrapped =
+					onion::wrap(&self.hops, self.sent, &filled(&first, least.max(MIDDLE)));
+				*self.hops.last_mut().expect("a relay that answered") = hop;
+				self.keying = true;
+				wrapped
+			}
+			None => onion::wrap(&self.hops, self.sent, &filled(whole, least)),
+		};
 		Step {
 			to: self.path[0].1,
 			circuit: self.circuit,
 			kind: FORWARD,
-			count: self.sent,
+			count,
 			bytes,
 		}
 	}
 
 	/// The first relay has answered the opening, at `now`.
-	pub fn opened(&mut self, answer: &[u8], chance: &[u8; 96], now: u64) -> Came {
+	pub fn opened(
+		&mut self,
+		answer: &[u8],
+		(chance, certs): (&[u8; 96], &mut Certs),
+		now: u64,
+	) -> Came {
 		// (Only what is the answer counts as one: what is not leaves the
 		// way waiting as it was.)
 		let before = (self.seen, self.waiting);
 		(self.seen, self.waiting) = (now, None);
 		let came = match self.hops.is_empty() {
-			true => self.grown(answer, chance),
+			true => self.grown(answer, chance, certs),
 			false => Came::Bad,
 		};
 		if came == Came::Bad {
@@ -773,7 +912,13 @@ impl Way {
 
 	/// Something has come back along the way, at `now`: the `count`-th of
 	/// whichever relay said it.
-	pub fn back(&mut self, count: u64, bytes: &[u8], chance: &[u8; 96], now: u64) -> Came {
+	pub fn back(
+		&mut self,
+		count: u64,
+		bytes: &[u8],
+		(chance, certs): (&[u8; 96], &mut Certs),
+		now: u64,
+	) -> Came {
 		// (Only what a relay of the way said counts as heard: what is not,
 		// or what was heard before and is sent again by whoever kept it,
 		// leaves the way waiting as it was, to be given up in its time if
@@ -794,10 +939,10 @@ impl Way {
 		if self.heard.len() > HEARD {
 			self.heard.pop_front();
 		}
-		(self.seen, self.waiting) = (now, None);
+		(self.seen, self.waiting, self.keying) = (now, None, false);
 		match said.split_first() {
 			Some((&SAID_EXTENDED, answer)) if !self.ready() => {
-				let came = self.grown(answer, chance);
+				let came = self.grown(answer, chance, certs);
 				if came == Came::Bad {
 					(self.seen, self.waiting) = before;
 				}
@@ -821,7 +966,7 @@ impl Way {
 	/// Says `said` to the last relay of the way, which is open: what is to
 	/// be sent.
 	pub fn say(&mut self, said: &[u8]) -> Option<Step> {
-		if !self.ready() {
+		if !self.ready() || self.keying {
 			return None;
 		}
 		let mut whole = Vec::with_capacity(1 + said.len());
@@ -845,13 +990,12 @@ impl Way {
 #[cfg(test)]
 mod test {
 	use crate::hash::Digest;
-	use crate::mldsa;
-	use crate::onion;
-	use crate::sealed::{self, id_of};
+	use crate::onion::{self, Handshakes, relay_of};
+	use crate::sealed;
 	use crate::way::{
-		ABSENT, ANNOUNCED, ASK, BACK, CLOSE, Came, FORWARD, GIVE, HELD, HERE, HERE_HELD, Limits,
-		MIDDLE, NOTICE, OPEN, OPENED, Out, PING, PONG, PUBLISH, PUBLISHED, Purpose, Relayed, SIZES,
-		STEPPED, STILL, Step, Way, emptied, filled,
+		ABSENT, ANNOUNCED, ASK, BACK, CLOSE, Came, Certs, FORWARD, GIVE, HELD, HERE, HERE_HELD,
+		Limits, MIDDLE, NOTICE, OPEN, OPENED, Out, PING, PONG, PUBLISH, PUBLISHED, Purpose,
+		Relayed, SIZES, STEPPED, STILL, Step, Way, emptied, filled,
 	};
 	use std::net::SocketAddr;
 
@@ -862,7 +1006,9 @@ mod test {
 	/// Three relays and whoever opens a way through them, with nothing
 	/// between them but what each says is to be sent.
 	struct World {
-		keys: Vec<mldsa::SecretKey>,
+		keys: Vec<(Digest, Handshakes)>,
+		/// What whoever opens the ways holds of the relays' handshake keys.
+		certs: Certs,
 		relays: Vec<Relayed>,
 		/// What each relay was given, as it was given: to see what each
 		/// could know.
@@ -878,10 +1024,11 @@ mod test {
 
 	impl World {
 		fn new() -> Self {
-			let keys: Vec<_> = (1..=3u8).map(|seed| mldsa::keygen(&[seed; 32])).collect();
+			let keys: Vec<_> = (1..=3u8).map(|seed| relay_of(seed, 0)).collect();
 			let relays = (0..3).map(|_| Relayed::new(Limits::default())).collect();
 			Self {
 				keys,
+				certs: Certs::new(),
 				relays,
 				given: vec![Vec::new(); 3],
 				fresh: 1000,
@@ -890,7 +1037,7 @@ mod test {
 
 		fn path(&self) -> Vec<(Digest, SocketAddr)> {
 			(0..3)
-				.map(|at_| (id_of(self.keys[at_].public_key()), at(at_ as u8 + 1)))
+				.map(|at_| (self.keys[at_].0, at(at_ as u8 + 1)))
 				.collect()
 		}
 
@@ -911,7 +1058,7 @@ mod test {
 				let (here, relay) = (step.to, &mut self.relays[i]);
 				let next = match step.kind {
 					OPEN => relay.open(
-						&self.keys[i],
+						&self.keys[i].1,
 						from,
 						step.circuit,
 						&step.bytes,
@@ -923,6 +1070,7 @@ mod test {
 					BACK => relay.back(from, step.circuit, step.count, step.bytes, 0),
 					CLOSE => relay.close(from, step.circuit),
 					FORWARD => match relay.forward(
+						Some(&self.keys[i].1),
 						from,
 						step.circuit,
 						step.count,
@@ -943,24 +1091,55 @@ mod test {
 			}
 		}
 
-		/// Opens a way through all three, known to the first as
-		/// `circuit`.
+		/// Opens a way through `path`, known to the first as `circuit`,
+		/// and says something along it and has the answer: so that its
+		/// last relay has the keys.
 		fn open(&mut self, circuit: u64, path: Vec<(Digest, SocketAddr)>) -> Way {
-			let (mut way, mut step) = Way::begin(circuit, path, Purpose::Session, &[50; 96], 0);
+			let mut way = self.opened(circuit, path);
+			let last = way.end().1;
+			let step = way.say(&[PING]).unwrap();
+			assert!(way.keying() && way.say(b"too soon").is_none());
+			let (known_by, said) = self.carry(at(ME), step).1.expect("it comes there");
+			assert_eq!(said, [PING]);
+			let SocketAddr::V4(there) = last else {
+				panic!("an address of the tests");
+			};
+			let relay = &mut self.relays[there.ip().octets()[3] as usize - 1];
+			let step = relay.say(known_by, &[PONG], 0).unwrap();
+			let came = self.carry(last, step).0.unwrap();
+			assert_eq!(self.back(&mut way, &came), Came::Said(vec![PONG]));
+			assert!(!way.keying());
+			way
+		}
+
+		/// Opens a way through `path`, known to the first as `circuit`:
+		/// with nothing said along it yet.
+		fn opened(&mut self, circuit: u64, path: Vec<(Digest, SocketAddr)>) -> Way {
+			let mut certs = std::mem::take(&mut self.certs);
+			let begun = Way::begin(circuit, path, Purpose::Session, (&[50; 96], &certs), 0);
+			let (mut way, mut step) = begun;
 			let mut chance = 51u8;
 			loop {
 				let came = self.carry(at(ME), step).0.expect("an answer comes back");
 				chance += 1;
+				let with = (&[chance; 96], &mut certs);
 				let next = match came.kind {
-					OPENED => way.opened(&came.bytes, &[chance; 96], 0),
-					_ => way.back(came.count, &came.bytes, &[chance; 96], 0),
+					OPENED => way.opened(&came.bytes, with, 0),
+					_ => way.back(came.count, &came.bytes, with, 0),
 				};
 				match next {
 					Came::Step(next) => step = next,
-					Came::Ready => return way,
+					Came::Ready => break,
 					other => panic!("{:?}", other),
 				}
 			}
+			self.certs = certs;
+			way
+		}
+
+		/// What came back along `way`, to whoever opened it.
+		fn back(&mut self, way: &mut Way, came: &Step) -> Came {
+			way.back(came.count, &came.bytes, (&[0; 96], &mut self.certs), 0)
 		}
 	}
 
@@ -979,7 +1158,7 @@ mod test {
 			world.relays.iter().map(Relayed::len).collect::<Vec<_>>(),
 			[1, 1, 1]
 		);
-		assert_eq!(world.relays[2].bind_of(&(at(2), world.fresh - 1)), None);
+		assert_eq!(world.relays[2].bind_of(&(at(2), world.fresh + 9)), None);
 		let secret = b"what is said to the node the wallet is reached at";
 		world.given.iter_mut().for_each(Vec::clear);
 		let step = way.say(secret).unwrap();
@@ -1003,28 +1182,19 @@ mod test {
 		let step = world.relays[2].say(known_by, answer, 0).unwrap();
 		let came = world.carry(at(3), step).0.unwrap();
 		assert_eq!((came.to, came.circuit, came.kind), (at(ME), 7, BACK));
-		assert_eq!(
-			way.back(came.count, &came.bytes, &[0; 96], 0),
-			Came::Said(answer.to_vec())
-		);
+		assert_eq!(world.back(&mut way, &came), Came::Said(answer.to_vec()));
 		for round in 0..3u8 {
 			let step = way.say(&[round; 40]).unwrap();
 			assert_eq!(world.carry(at(ME), step).1.unwrap().1, [round; 40]);
 			let step = world.relays[2].say(known_by, &[round; 9], 0).unwrap();
 			let came = world.carry(at(3), step).0.unwrap();
-			assert_eq!(
-				way.back(came.count, &came.bytes, &[0; 96], 0),
-				Came::Said(vec![round; 9])
-			);
+			assert_eq!(world.back(&mut way, &came), Came::Said(vec![round; 9]));
 		}
 		// What came back once, again: late.
 		let step = world.relays[2].say(known_by, b"once", 0).unwrap();
 		let came = world.carry(at(3), step).0.unwrap();
-		assert_eq!(
-			way.back(came.count, &came.bytes, &[0; 96], 0),
-			Came::Said(b"once".to_vec())
-		);
-		assert_eq!(way.back(came.count, &came.bytes, &[0; 96], 0), Came::Late);
+		assert_eq!(world.back(&mut way, &came), Came::Said(b"once".to_vec()));
+		assert_eq!(world.back(&mut way, &came), Came::Late);
 	}
 
 	#[test]
@@ -1042,10 +1212,28 @@ mod test {
 		assert!(
 			opening
 				.iter()
-				.all(|len| [hello, answer, MIDDLE + seal].contains(len)),
+				.all(|len| [hello, answer, MIDDLE + seal, STEPPED].contains(len)),
 			"{:?}",
 			opening
 		);
+		// A way opened by whoever holds the relays' certificates already:
+		// the answers are a datagram each.
+		world.given.iter_mut().for_each(Vec::clear);
+		world.open(8, world.path());
+		let opening: Vec<usize> = world.given.iter().flatten().map(Vec::len).collect();
+		assert!(
+			opening
+				.iter()
+				.all(|len| [hello, onion::SEALED_LEN, MIDDLE + seal, STEPPED].contains(len)),
+			"{:?}",
+			opening
+		);
+		// The first thing said to the last relay carries what its keys
+		// are made of, and is of the middle length whatever it is.
+		let mut unsaid = world.opened(9, world.path());
+		let first = unsaid.say(&[PING; 10]).unwrap();
+		assert_eq!(first.bytes.len(), MIDDLE + seal);
+		assert_eq!(world.carry(at(ME), first).1.unwrap().1, [PING; 10]);
 		let mut lengths = |said: &[u8], answer: &[u8]| {
 			world.given.iter_mut().for_each(Vec::clear);
 			let step = way.say(said).unwrap();
@@ -1062,10 +1250,8 @@ mod test {
 			let back = step.bytes.len();
 			let came = world.carry(at(3), step).0.unwrap();
 			assert_eq!(came.bytes.len(), back);
-			assert_eq!(
-				way.back(came.count, &came.bytes, &[0; 96], 0),
-				Came::Said(answer.to_vec())
-			);
+			let came = way.back(came.count, &came.bytes, (&[0; 96], &mut Certs::new()), 0);
+			assert_eq!(came, Came::Said(answer.to_vec()));
 			(out - seal, back - seal)
 		};
 		let (id, announce) = ([1u8; 33], [2u8; 1 + sealed::ANNOUNCE_LEN]);
@@ -1098,6 +1284,10 @@ mod test {
 		);
 		assert_eq!(
 			lengths(&message(6_000), &with(NOTICE, &[0; 34])),
+			(SIZES[1], SIZES[0])
+		);
+		assert_eq!(
+			lengths(&message(11_000), &with(NOTICE, &[0; 34])),
 			(SIZES[2], SIZES[0])
 		);
 		assert_eq!(
@@ -1154,25 +1344,40 @@ mod test {
 		assert_eq!(world.carry(at(ME), later), (None, None));
 		assert!(world.carry(at(ME), way.say(b"thrice").unwrap()).1.is_some());
 		// The same way opened twice: once.
-		let (_, again) = Way::begin(7, path.clone(), Purpose::Send, &[50; 96], 0);
+		let none = Certs::new();
+		let (_, again) = Way::begin(7, path.clone(), Purpose::Send, (&[50; 96], &none), 0);
 		assert_eq!(world.carry(at(ME), again), (None, None));
 		// A way through a relay that is not the one that the list names.
 		let mut wrong = path.clone();
-		wrong[0].0 = id_of(world.keys[1].public_key());
-		let (mut way, step) = Way::begin(9, wrong, Purpose::Send, &[60; 96], 0);
+		wrong[0].0 = world.keys[1].0;
+		let (mut way, step) = Way::begin(9, wrong.clone(), Purpose::Send, (&[60; 96], &none), 0);
 		let came = world.carry(at(ME), step).0.unwrap();
-		assert_eq!(way.opened(&came.bytes, &[61; 96], 0), Came::Bad);
+		let opened = way.opened(&came.bytes, (&[61; 96], &mut Certs::new()), 0);
+		assert_eq!(opened, Came::Bad);
+		// And where whoever opens the way holds the named relay's key
+		// already, and is sent none: the way seems open, and what is said
+		// along it comes to nothing, for whoever answered has not the
+		// keys.
+		let mut posed = world.opened(10, wrong[..1].to_vec());
+		let step = posed.say(b"to nobody").unwrap();
+		assert_eq!(world.carry(at(ME), step), (None, None));
 		// What comes back that is not of the way.
 		let mut way = world.open(11, path.clone());
-		assert_eq!(way.back(1, b"nothing", &[0; 96], 0), Came::Bad);
+		let nothing = Step {
+			count: 1,
+			bytes: b"nothing".to_vec(),
+			..way.closing()
+		};
+		assert_eq!(world.back(&mut way, &nothing), Came::Bad);
 		assert_eq!(way.say(b"x").map(|step| step.kind), Some(FORWARD));
-		assert_eq!(way.extend(path[0], &[80; 96], 0), None);
+		assert_eq!(way.extend(path[0], (&[80; 96], &none), 0), None);
 		// A way of two that goes on to a third.
 		let mut two = world.open(21, path[..2].to_vec());
-		let step = two.extend(path[2], &[84; 96], 5).unwrap();
+		let step = two.extend(path[2], (&[84; 96], &world.certs), 5).unwrap();
 		assert!(!two.ready() && two.say(b"x").is_none());
 		let came = world.carry(at(ME), step).0.unwrap();
-		assert_eq!(two.back(came.count, &came.bytes, &[85; 96], 0), Came::Ready);
+		let grown = two.back(came.count, &came.bytes, (&[85; 96], &mut world.certs), 0);
+		assert_eq!(grown, Came::Ready);
 		assert_eq!(two.end().1, at(3));
 		let (known_by, said) = world
 			.carry(at(ME), two.say(b"to the third").unwrap())
@@ -1198,13 +1403,13 @@ mod test {
 		// A host that is not a relay of the list opens only so many ways
 		// through a relay in a second; and a relay holds so many of one
 		// host.
-		let key = mldsa::keygen(&[1; 32]);
+		let key = relay_of(1, 0).1;
 		let mut relay = Relayed::new(Limits {
 			most: 100,
 			each_host: 10,
 			idle: 60_000,
 		});
-		let hello = |n: u8| onion::Opening::new(&[n; 96]).hello().to_vec();
+		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
 		let opens = (0..9u8).filter(|n| {
 			relay
 				.open(&key, at(5), u64::from(*n), &hello(*n), &[0; 32], false, 0)

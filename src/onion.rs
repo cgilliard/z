@@ -16,39 +16,270 @@
 //! thing and whom it gives it to, and nothing else: not what it says,
 //! not where it began, not where it ends.
 //!
-//! A relay is known by the hash of its key that signs (ML-DSA-65), as a
+//! # Who a relay is
+//!
+//! A relay is known by the hash of its key that signs (SLH-DSA), as a
 //! wallet is ([`crate::sealed::id_of`]): it is the key of the wallet of
 //! the node that relays, and the consensus file lists it by that and
-//! where it is. In agreeing keys the relay signs the exchange, so that
-//! whoever opens a way through it knows that it is the relay that the
-//! list names, and not whoever answers at its address. Whoever opens
-//! the way signs nothing, and is nobody to the relay.
+//! where it is. A signature of that key is a third of a second to
+//! make, so a relay signs nothing as a way is opened. About once a day
+//! it makes a **handshake key** (ML-KEM-768) and signs a certificate of
+//! it ([`Handshakes`]): and it shows that it is the relay by opening
+//! what was sealed to that key.
+//!
+//! # Agreeing keys
+//!
+//! Whoever opens a way sends a key made for this relay of this way
+//! alone, and the serial of the relay's certificate, if it holds one
+//! ([`Opening`]). The relay seals a secret to that key and answers with
+//! what it sealed, and with its certificate if another serial came than
+//! its last ([`answer`]). Of that secret both have the **first keys**,
+//! which anyone at the relay's address would have too.
+//!
+//! Whoever opens the way then checks the certificate, seals a second
+//! secret to the handshake key, and sends what it sealed with the next
+//! thing that it says ([`Agreed::keyed`], [`Pending::keyed`]): under
+//! the first keys, and what it says under the **keys** of both secrets,
+//! which only the relay that the list names can have. Everything after
+//! is under those. Whoever answers in the relay's stead reads nothing
+//! and answers nothing that is taken. Whoever opens the way signs
+//! nothing, and is nobody to the relay.
 //!
 //! The keys agreed are of the way alone, and gone with it: what went
 //! along it cannot be read afterwards by anyone who then takes a relay,
-//! or a wallet.
+//! its handshake key, or a wallet.
 
 use crate::aead;
 use crate::hash::Digest;
 use crate::keccak::Sponge;
 use crate::sealed::id_of;
-use crate::{mldsa, mlkem};
+use crate::{mlkem, slhdsa};
 use std::fmt;
 
 /// What whoever opens a way sends a relay: a key to seal to (ML-KEM-768)
-/// made for it, and 32 bytes for the relay to sign with the rest.
-pub const HELLO_LEN: usize = mlkem::EK_LEN + 32;
+/// made for it, 32 bytes of chance, and the serial of the certificate
+/// of the relay's that it holds (nothing, if it holds none).
+pub const HELLO_LEN: usize = mlkem::EK_LEN + 32 + 8;
+/// What the relay answers: what it sealed to the key that it was sent,
+/// and a tag of the keys so agreed. And after it, its certificate, where
+/// whoever opens the way does not hold the last.
+pub const SEALED_LEN: usize = mlkem::CT_LEN + 32;
+/// (Which is one datagram.)
+const _: () = assert!(SEALED_LEN <= crate::way::STEPPED);
+/// A certificate: the relay's key that signs, its handshake key, the
+/// serial, the time it holds until (in seconds), and the signature.
+pub const CERT_LEN: usize = slhdsa::PK_LEN + mlkem::EK_LEN + 16 + slhdsa::SIG_LEN;
+/// The longest answer.
+pub const ANSWER_LEN: usize = SEALED_LEN + CERT_LEN;
+/// What whoever opens the way sends next: the serial of the handshake
+/// key that it sealed its second secret to, and what it sealed.
+pub const KEYED_LEN: usize = 8 + mlkem::CT_LEN;
 
-/// What the relay answers: its key that signs, what it sealed to the
-/// key that it was sent, and its signature over the exchange.
-pub const ANSWER_LEN: usize = mldsa::PK_LEN + mlkem::CT_LEN + mldsa::SIG_LEN;
+/// What a certificate's signature is under.
+const CONTEXT: &[u8] = b"tab way key";
 
-/// What the relay's signature is under.
-const CONTEXT: &[u8] = b"tab way";
+/// How long a handshake key is the relay's last, and how much longer
+/// its certificate holds: in seconds. A way opened to a key that is no
+/// more the last is opened still.
+pub const HANDSHAKE_FOR: u64 = 24 * 3600;
+pub const HANDSHAKE_OVER: u64 = 3600;
+/// How long a certificate is to hold yet, for a way to be opened by it.
+const HOLDS_YET: u64 = 60;
 
 /// How much longer what is sent is than what it says: so that the relay
 /// that it is for knows that it is what was sent, whole.
 pub const SEAL: usize = aead::TAG_LEN;
+
+/// A relay's handshake key, as whoever opens a way through it holds it:
+/// of a certificate that was checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Cert {
+	key: Vec<u8>,
+	pub serial: u64,
+	pub until: u64,
+}
+
+impl Cert {
+	/// Whether it holds long enough yet, at `now` (in seconds), for a way
+	/// to be opened by it.
+	pub fn holds(&self, now: u64) -> bool {
+		self.until > now + HOLDS_YET
+	}
+}
+
+/// The handshake key that `cert` is a certificate of, if it is one of
+/// the relay of the id `relay` and holds at `now` (in seconds).
+pub fn certified(relay: &Digest, cert: &[u8], now: u64) -> Option<Cert> {
+	if cert.len() != CERT_LEN {
+		return None;
+	}
+	let (signed, signature) = cert.split_at(CERT_LEN - slhdsa::SIG_LEN);
+	let (signer, rest) = signed.split_at(slhdsa::PK_LEN);
+	let (key, numbers) = rest.split_at(mlkem::EK_LEN);
+	let number = |at: usize| u64::from_le_bytes(numbers[at..at + 8].try_into().expect("8 bytes"));
+	let cert = Cert {
+		key: key.to_vec(),
+		serial: number(0),
+		until: number(8),
+	};
+	let holds = id_of(signer) == *relay && cert.serial > 0 && cert.holds(now);
+	(holds && slhdsa::verify(signer, signed, CONTEXT, signature)).then_some(cert)
+}
+
+/// One handshake key of a relay's: the key, its serial, since when and
+/// until when it holds, and its certificate.
+#[derive(Clone)]
+pub struct Held {
+	key: mlkem::SecretKey,
+	serial: u64,
+	since: u64,
+	until: u64,
+	cert: Vec<u8>,
+}
+
+impl Held {
+	/// A handshake key of the relay whose key that signs is `identity`,
+	/// from `now` (in seconds): made and signed, which is a third of a
+	/// second's work. `chance` is 64 random bytes. Its serial is the time,
+	/// so that a relay that begins again has a later one.
+	pub fn new(identity: &slhdsa::SecretKey, chance: &[u8; 64], now: u64) -> Self {
+		let key = mlkem::keygen(chance);
+		let (serial, until) = (now.max(1), now + HANDSHAKE_FOR + HANDSHAKE_OVER);
+		let mut cert = Vec::with_capacity(CERT_LEN);
+		cert.extend_from_slice(identity.public_key());
+		cert.extend_from_slice(key.public_key());
+		cert.extend_from_slice(&serial.to_le_bytes());
+		cert.extend_from_slice(&until.to_le_bytes());
+		let signature = identity.sign(&cert, CONTEXT);
+		cert.extend_from_slice(&signature[..]);
+		Self {
+			key,
+			serial,
+			since: now,
+			until,
+			cert,
+		}
+	}
+}
+
+impl Held {
+	/// As it is kept in a file, for the relay to have it when it begins
+	/// again: its serial, since when and until when it holds, the key,
+	/// and its certificate.
+	pub fn to_bytes(&self) -> Vec<u8> {
+		let numbers = [self.serial, self.since, self.until];
+		let mut bytes: Vec<u8> = numbers
+			.iter()
+			.flat_map(|number| number.to_le_bytes())
+			.collect();
+		bytes.extend_from_slice(self.key.to_bytes());
+		bytes.extend_from_slice(&self.cert);
+		bytes
+	}
+
+	/// The handshake key that was kept as `bytes`: if it is whole, its
+	/// certificate is of the relay of the id `relay` and of this key, and
+	/// it holds yet at `now` (in seconds).
+	pub fn from_bytes(bytes: &[u8], relay: &Digest, now: u64) -> Option<Self> {
+		let (numbers, rest) = bytes.split_at_checked(24)?;
+		let (key, cert) = rest.split_at_checked(mlkem::DK_LEN)?;
+		let number = |at: usize| u64::from_le_bytes(numbers[at..at + 8].try_into().expect("8"));
+		let key = mlkem::SecretKey::from_bytes(key)?;
+		let certified = certified(relay, cert, now)?;
+		let (serial, since, until) = (number(0), number(8), number(16));
+		// (And the key opens what is sealed to it: it is the one that
+		// the certificate is of, whole.)
+		let (secret, sealed) = mlkem::encapsulate_with(&certified.key, &[0; 32])?;
+		let same = certified.key == key.public_key()
+			&& key.decapsulate(&sealed) == Some(secret)
+			&& (certified.serial, certified.until) == (serial, until)
+			&& since <= now;
+		same.then(|| Self {
+			key,
+			serial,
+			since,
+			until,
+			cert: cert.to_vec(),
+		})
+	}
+}
+
+/// The handshake keys of a relay: its last, and those before it whose
+/// certificates hold yet.
+#[derive(Clone)]
+pub struct Handshakes {
+	held: Vec<Held>,
+}
+
+impl fmt::Debug for Handshakes {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Handshakes(..)")
+	}
+}
+
+impl Handshakes {
+	pub fn new(first: Held) -> Self {
+		Self { held: vec![first] }
+	}
+
+	fn last(&self) -> &Held {
+		self.held.last().expect("a key at the least")
+	}
+
+	/// Whether another key is to be made, at `now` (in seconds).
+	pub fn due(&self, now: u64) -> bool {
+		now >= self.last().since + HANDSHAKE_FOR
+	}
+
+	/// `next` is the last key from now on; and those that hold no more,
+	/// at `now`, are dropped.
+	pub fn renew(&mut self, next: Held, now: u64) {
+		self.held.retain(|held| held.until > now);
+		self.held.push(next);
+	}
+
+	/// The serial of the last key.
+	pub fn serial(&self) -> u64 {
+		self.last().serial
+	}
+
+	/// The last key, as it is kept in a file ([`Held::to_bytes`]).
+	pub fn kept(&self) -> Vec<u8> {
+		self.last().to_bytes()
+	}
+}
+
+/// Keys, a number to go on from, and a tag: of what both ends have, in
+/// that order.
+fn derived(label: &[u8], parts: &[&[u8]]) -> (Hop, [u8; 32], [u8; 32]) {
+	let mut sponge = Sponge::shake256();
+	sponge.absorb(label);
+	parts.iter().for_each(|part| {
+		sponge.absorb(part);
+	});
+	let keys: [u8; 224] = sponge.squeezed();
+	let key = |at: usize| keys[32 * at..32 * at + 32].try_into().expect("32 bytes");
+	let hop = Hop {
+		out: key(0),
+		out_seal: key(1),
+		back: key(2),
+		back_seal: key(3),
+		count: key(4),
+	};
+	(hop, key(5), key(6))
+}
+
+/// The first keys: of the secret sealed to the key of whoever opens
+/// the way, and of the exchange.
+fn first_keys(secret: &[u8], hello: &[u8], sealed: &[u8]) -> (Hop, [u8; 32], [u8; 32]) {
+	derived(b"tab way 1", &[secret, hello, sealed])
+}
+
+/// The keys: of the first, and of the secret sealed to the relay's
+/// handshake key.
+fn keys(chain: &[u8; 32], secret: &[u8], keyed: &[u8]) -> Hop {
+	derived(b"tab way 2", &[chain, secret, keyed]).0
+}
 
 /// Whoever opens a way's half of the agreeing of keys with a relay,
 /// until the relay has answered.
@@ -57,13 +288,27 @@ pub struct Opening {
 	hello: [u8; HELLO_LEN],
 }
 
+/// What whoever opens a way has of a relay that answered: the first
+/// keys, the keys, and what is to be sent to the relay for it to have
+/// the keys too ([`KEYED_LEN`]). And the relay's certificate, if it
+/// sent one: to be kept.
+#[derive(Debug)]
+pub struct Agreed {
+	pub first: Hop,
+	pub hop: Hop,
+	pub keyed: [u8; KEYED_LEN],
+	pub cert: Option<Cert>,
+}
+
 impl Opening {
-	/// Begins: `chance` is 96 random bytes.
-	pub fn new(chance: &[u8; 96]) -> Self {
+	/// Begins: `chance` is 96 random bytes, and `serial` that of the
+	/// certificate of the relay's that is held, or nothing.
+	pub fn new(chance: &[u8; 96], serial: u64) -> Self {
 		let key = mlkem::keygen(chance[..64].try_into().expect("64 bytes"));
 		let mut hello = [0; HELLO_LEN];
 		hello[..mlkem::EK_LEN].copy_from_slice(key.public_key());
-		hello[mlkem::EK_LEN..].copy_from_slice(&chance[64..]);
+		hello[mlkem::EK_LEN..mlkem::EK_LEN + 32].copy_from_slice(&chance[64..]);
+		hello[mlkem::EK_LEN + 32..].copy_from_slice(&serial.to_le_bytes());
 		Self { key, hello }
 	}
 
@@ -72,47 +317,91 @@ impl Opening {
 		&self.hello
 	}
 
-	/// The relay's answer, `answer`: the keys agreed with it, if it is
-	/// the relay of the id `relay` that answered, and to this opening.
-	pub fn agreed(&self, relay: &Digest, answer: &[u8]) -> Option<Hop> {
-		if answer.len() != ANSWER_LEN {
+	/// The relay's answer, `answer`: what is agreed with it, if it
+	/// answered this opening, and its handshake key is known: by the
+	/// certificate that it sent, which is to be of the relay of the id
+	/// `relay` and to hold at `now` (in seconds), or else by `held`, the
+	/// one that is held. `chance` is 32 random bytes.
+	pub fn agreed(
+		&self,
+		relay: &Digest,
+		answer: &[u8],
+		held: Option<&Cert>,
+		chance: &[u8; 32],
+		now: u64,
+	) -> Option<Agreed> {
+		let (sealed, cert) = answer.split_at_checked(SEALED_LEN)?;
+		let (sealed, tag) = sealed.split_at(mlkem::CT_LEN);
+		let (first, chain, tagged) =
+			first_keys(&self.key.decapsulate(sealed)?, &self.hello, sealed);
+		if tagged != tag {
 			return None;
 		}
-		let (key, rest) = answer.split_at(mldsa::PK_LEN);
-		let (sealed, signature) = rest.split_at(mlkem::CT_LEN);
-		let signs = mldsa::verify(key, &signed(&self.hello, sealed), CONTEXT, signature);
-		if id_of(key) != *relay || !signs {
-			return None;
-		}
-		Some(Hop::of(&self.key.decapsulate(sealed)?, &self.hello, sealed))
+		let sent = match cert.is_empty() {
+			true => None,
+			false => Some(certified(relay, cert, now)?),
+		};
+		let cert = sent.as_ref().or(held.filter(|held| held.holds(now)))?;
+		let (secret, to_key) = mlkem::encapsulate_with(&cert.key, chance)?;
+		let mut keyed = [0; KEYED_LEN];
+		keyed[..8].copy_from_slice(&cert.serial.to_le_bytes());
+		keyed[8..].copy_from_slice(&to_key);
+		Some(Agreed {
+			first,
+			hop: keys(&chain, &secret, &keyed),
+			keyed,
+			cert: sent,
+		})
 	}
 }
 
-/// What a relay signs: the hello that it answers and what it sealed to
-/// it, so that its answer is to that opening and no other.
-fn signed(hello: &[u8], sealed: &[u8]) -> [u8; 64] {
-	let mut sponge = Sponge::shake256();
-	sponge.absorb(hello).absorb(sealed);
-	sponge.squeezed()
+/// What a relay has of a way that was opened through it, until whoever
+/// opened it has sent its second secret: the first keys, and what the
+/// keys are made of with that.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Pending {
+	pub first: Hop,
+	chain: [u8; 32],
 }
 
-/// A relay's answer to `hello`: its side of the keys, and what is sent
-/// back. `identity` is the relay's key that signs; `chance` is 32 random
-/// bytes. None, if the hello is none.
+impl Pending {
+	/// The keys, of what whoever opened the way sent for them, `keyed`:
+	/// none, if it is sealed to no handshake key that the relay holds.
+	pub fn keyed(&self, handshakes: &Handshakes, keyed: &[u8]) -> Option<Hop> {
+		if keyed.len() != KEYED_LEN {
+			return None;
+		}
+		let serial = u64::from_le_bytes(keyed[..8].try_into().expect("8 bytes"));
+		let held = handshakes.held.iter().find(|held| held.serial == serial)?;
+		Some(keys(
+			&self.chain,
+			&held.key.decapsulate(&keyed[8..])?,
+			keyed,
+		))
+	}
+}
+
+/// A relay's answer to `hello`: its side of the first keys, and what is
+/// sent back. `chance` is 32 random bytes. None, if the hello is none.
 pub fn answer(
-	identity: &mldsa::SecretKey,
+	handshakes: &Handshakes,
 	hello: &[u8],
 	chance: &[u8; 32],
-) -> Option<(Hop, Vec<u8>)> {
+) -> Option<(Pending, Vec<u8>)> {
 	if hello.len() != HELLO_LEN {
 		return None;
 	}
 	let (secret, sealed) = mlkem::encapsulate_with(&hello[..mlkem::EK_LEN], chance)?;
+	let (first, chain, tag) = first_keys(&secret, hello, &sealed);
+	let last = handshakes.last();
+	let serial = u64::from_le_bytes(hello[HELLO_LEN - 8..].try_into().expect("8 bytes"));
 	let mut out = Vec::with_capacity(ANSWER_LEN);
-	out.extend_from_slice(identity.public_key());
 	out.extend_from_slice(&sealed);
-	out.extend_from_slice(&identity.sign(&signed(hello, &sealed), CONTEXT));
-	Some((Hop::of(&secret, hello, &sealed), out))
+	out.extend_from_slice(&tag);
+	if serial != last.serial {
+		out.extend_from_slice(&last.cert);
+	}
+	Some((Pending { first, chain }, out))
 }
 
 /// The keys agreed with one relay of a way, which both ends have: one
@@ -126,6 +415,9 @@ pub struct Hop {
 	out_seal: [u8; aead::KEY_LEN],
 	back: [u8; aead::KEY_LEN],
 	back_seal: [u8; aead::KEY_LEN],
+	/// And one that the count of a thing is turned by as it passes the
+	/// relay ([`Hop::turn`]).
+	count: [u8; 32],
 }
 
 impl fmt::Debug for Hop {
@@ -135,18 +427,37 @@ impl fmt::Debug for Hop {
 }
 
 impl Hop {
-	/// Of the secret agreed, and of the whole exchange.
-	fn of(secret: &[u8; mlkem::SS_LEN], hello: &[u8], sealed: &[u8]) -> Self {
+	/// Half of a count, made of the other half: for the `round`-th time.
+	fn half(&self, round: u8, half: u32) -> u32 {
 		let mut sponge = Sponge::shake256();
-		sponge.absorb(secret).absorb(hello).absorb(sealed);
-		let keys: [u8; 128] = sponge.squeezed();
-		let key = |at: usize| keys[32 * at..32 * at + 32].try_into().expect("32 bytes");
-		Self {
-			out: key(0),
-			out_seal: key(1),
-			back: key(2),
-			back_seal: key(3),
+		sponge.absorb(&self.count).absorb(&[round]);
+		sponge.absorb(&half.to_le_bytes());
+		u32::from_le_bytes(sponge.squeezed())
+	}
+
+	/// The count of a thing as it is on the side of the relay that is
+	/// nearer whoever opened the way, of what it is on the further side:
+	/// another number altogether, that only the two who have these keys
+	/// can tell is of the same thing. So no two relays of a way, and
+	/// nobody who watches two stretches of it, know it for one way by
+	/// the counts that pass. (A number of 64 bits to another, and each to
+	/// one only: four rounds of halves.)
+	pub fn turn(&self, count: u64) -> u64 {
+		let (mut left, mut right) = ((count >> 32) as u32, count as u32);
+		for round in 0..4 {
+			(left, right) = (right, left ^ self.half(round, right));
 		}
+		u64::from(left) << 32 | u64::from(right)
+	}
+
+	/// The count on the further side, of what it is on the nearer:
+	/// [`Hop::turn`], undone.
+	pub fn turned(&self, count: u64) -> u64 {
+		let (mut left, mut right) = ((count >> 32) as u32, count as u32);
+		for round in (0..4).rev() {
+			(left, right) = (right ^ self.half(round, left), left);
+		}
+		u64::from(left) << 32 | u64::from(right)
 	}
 
 	/// A number that both ends of these keys know, and nobody else: so
@@ -161,15 +472,17 @@ impl Hop {
 		u64::from_le_bytes(sponge.squeezed())
 	}
 
-	/// The relay takes its wrapping off what goes out, the `count`-th
-	/// thing sent along the way: what is left is the next relay's to
-	/// peel, or, of the last, what was sent.
+	/// The relay takes its wrapping off what goes out, which came to it
+	/// with the count `count`: what is left is the next relay's to peel,
+	/// with that count turned ([`Hop::turned`]), or, of the last, what was
+	/// sent.
 	pub fn peel(&self, count: u64, bytes: &mut [u8]) {
 		aead::xor_stream(&self.out, 0, &nonce(count), bytes);
 	}
 
-	/// The relay puts its wrapping on what comes back, the `count`-th
-	/// thing sent back along the way.
+	/// The relay puts its wrapping on what comes back, which goes on from
+	/// it with the count `count`: the count that it came with, turned
+	/// ([`Hop::turn`]).
 	pub fn cover(&self, count: u64, bytes: &mut [u8]) {
 		aead::xor_stream(&self.back, 0, &nonce(count), bytes);
 	}
@@ -185,64 +498,96 @@ fn nonce(count: u64) -> [u8; aead::NONCE_LEN] {
 /// Wraps `said` for the last of `hops` (the nearest first), as the
 /// `count`-th thing sent out: sealed for it, then wrapped for each relay
 /// before it, the furthest first. Each of those peels its wrapping, and
-/// the last opens what is left ([`open`]).
-pub fn wrap(hops: &[Hop], count: u64, said: &[u8]) -> Vec<u8> {
+/// the last opens what is left ([`open`]). With it, the count that it
+/// goes to the first relay with: each relay has another, and the last
+/// alone has `count` of its own ([`Hop::turned`]).
+pub fn wrap(hops: &[Hop], count: u64, said: &[u8]) -> (u64, Vec<u8>) {
 	let (last, before) = hops.split_last().expect("a way of a relay at the least");
-	let mut bytes = aead::seal(&last.out_seal, &nonce(count), b"sent", said);
+	let mut wire = last.turn(count);
+	let mut bytes = seal_out(last, wire, said);
 	for hop in before.iter().rev() {
-		hop.peel(count, &mut bytes);
+		wire = hop.turn(wire);
+		hop.peel(wire, &mut bytes);
 	}
-	bytes
+	(wire, bytes)
 }
 
-/// The last relay of a way opens what came to it: what was said, if it
-/// is whole, and was sent along the way as the `count`-th.
-pub fn open(hop: &Hop, count: u64, came: &[u8]) -> Option<Vec<u8>> {
-	aead::open(&hop.out_seal, &nonce(count), b"sent", came)
+/// `said`, sealed for the relay that these keys are agreed with, which
+/// it comes to with the count `wire`.
+pub fn seal_out(hop: &Hop, wire: u64, said: &[u8]) -> Vec<u8> {
+	aead::seal(&hop.out_seal, &nonce(wire), b"sent", said)
+}
+
+/// The last relay of a way opens what came to it with the count
+/// `wire`: what was said, if it is whole, and was sent along the way
+/// with that count.
+pub fn open(hop: &Hop, wire: u64, came: &[u8]) -> Option<Vec<u8>> {
+	aead::open(&hop.out_seal, &nonce(wire), b"sent", came)
 }
 
 /// The last relay of a way seals what it says back, the `count`-th that
-/// it says back: each relay nearer then covers it ([`Hop::cover`]).
+/// it says back: each relay nearer then turns the count and covers it
+/// ([`Hop::turn`], [`Hop::cover`]).
 pub fn seal_back(hop: &Hop, count: u64, said: &[u8]) -> Vec<u8> {
 	aead::seal(&hop.back_seal, &nonce(count), b"back", said)
 }
 
-/// Whoever opened the way takes every wrapping off what came back, the
-/// `count`-th that its last relay said, and opens it: what that relay
-/// said, if it is whole.
+/// Whoever opened the way takes every wrapping off what came back to
+/// it with the count `count`, and opens it: what its last relay said,
+/// if it is whole.
 pub fn unwrap(hops: &[Hop], count: u64, came: &[u8]) -> Option<Vec<u8>> {
 	let (last, before) = hops.split_last()?;
-	let mut bytes = came.to_vec();
+	let (mut bytes, mut count) = (came.to_vec(), count);
 	for hop in before {
 		hop.cover(count, &mut bytes);
+		count = hop.turned(count);
 	}
 	aead::open(&last.back_seal, &nonce(count), b"back", &bytes)
 }
 
+/// For tests, here and elsewhere: the id and the handshake keys of the
+/// relay whose key that signs is of the seed `seed`, made at `now` (in
+/// seconds). Made once, and kept: a certificate is a signature.
+#[cfg(test)]
+pub(crate) fn relay_of(seed: u8, now: u64) -> (Digest, Handshakes) {
+	use std::sync::{Mutex, PoisonError};
+	type Made = Vec<((u8, u64), (Digest, Handshakes))>;
+	static MADE: Mutex<Made> = Mutex::new(Vec::new());
+	let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+	if let Some((_, relay)) = made.iter().find(|(of, _)| *of == (seed, now)) {
+		return relay.clone();
+	}
+	let key = slhdsa::keygen(&[seed; 32]);
+	let held = Held::new(&key, &[seed.wrapping_add(90); 64], now);
+	let relay = (id_of(key.public_key()), Handshakes::new(held));
+	made.push(((seed, now), relay.clone()));
+	relay
+}
+
 #[cfg(test)]
 mod test {
-	use crate::hash::Digest;
-	use crate::mldsa;
 	use crate::mlkem;
-	use crate::onion::{ANSWER_LEN, Hop, Opening, SEAL, answer, open, seal_back, unwrap, wrap};
-	use crate::sealed::id_of;
+	use crate::onion::{
+		ANSWER_LEN, CERT_LEN, HANDSHAKE_FOR, HANDSHAKE_OVER, Handshakes, Held, Hop, KEYED_LEN,
+		Opening, SEAL, SEALED_LEN, answer, certified, open, relay_of, seal_back, unwrap, wrap,
+	};
+	use crate::slhdsa;
 
-	fn relay(seed: u8) -> (mldsa::SecretKey, Digest) {
-		let key = mldsa::keygen(&[seed; 32]);
-		let id = id_of(key.public_key());
-		(key, id)
-	}
+	const NOW: u64 = 1_000_000;
 
 	/// The hops of a way through relays of these seeds: as whoever
 	/// opened it has them, and as the relays have them.
 	fn way(seeds: &[u8]) -> (Vec<Hop>, Vec<Hop>) {
 		let mut both = (Vec::new(), Vec::new());
 		for (at, seed) in seeds.iter().enumerate() {
-			let (key, id) = relay(*seed);
-			let opening = Opening::new(&[at as u8 + 40; 96]);
-			let (theirs, answered) = answer(&key, opening.hello(), &[at as u8 + 60; 32]).unwrap();
-			both.0.push(opening.agreed(&id, &answered).unwrap());
-			both.1.push(theirs);
+			let (id, keys) = relay_of(*seed, NOW);
+			let opening = Opening::new(&[at as u8 + 40; 96], 0);
+			let (pending, answered) = answer(&keys, opening.hello(), &[at as u8 + 60; 32]).unwrap();
+			let agreed = opening
+				.agreed(&id, &answered, None, &[at as u8 + 80; 32], NOW)
+				.unwrap();
+			both.0.push(agreed.hop);
+			both.1.push(pending.keyed(&keys, &agreed.keyed).unwrap());
 		}
 		both
 	}
@@ -252,88 +597,260 @@ mod test {
 		// Keys are agreed with the relay that the list names, and with
 		// nobody who answers in its place; and an answer to one opening
 		// is no answer to another.
-		let ((key, id), (other, other_id)) = (relay(1), relay(2));
-		let opening = Opening::new(&[7; 96]);
-		let (theirs, answered) = answer(&key, opening.hello(), &[8; 32]).unwrap();
+		let ((id, keys), (other_id, other)) = (relay_of(1, NOW), relay_of(2, NOW));
+		let opening = Opening::new(&[7; 96], 0);
+		let (pending, answered) = answer(&keys, opening.hello(), &[8; 32]).unwrap();
 		assert_eq!(answered.len(), ANSWER_LEN);
-		assert_eq!(opening.agreed(&id, &answered), Some(theirs.clone()));
+		let agreed = opening.agreed(&id, &answered, None, &[9; 32], NOW).unwrap();
+		// The first keys are both ends' at once: the keys, once the relay
+		// has what they are made of. And they are others.
+		assert_eq!(agreed.first, pending.first);
+		assert_eq!(
+			pending.keyed(&keys, &agreed.keyed),
+			Some(agreed.hop.clone())
+		);
+		assert_ne!(agreed.hop, agreed.first);
+		assert_eq!(
+			agreed.cert.as_ref().map(|cert| cert.serial),
+			Some(keys.serial())
+		);
+		// Whoever answers in its place has the first keys, and not the
+		// keys: with its own certificate it is not the relay, and with the
+		// relay's it cannot open what is sealed to the relay's key.
 		let (_, forged) = answer(&other, opening.hello(), &[8; 32]).unwrap();
-		assert_eq!(opening.agreed(&id, &forged), None);
-		assert!(opening.agreed(&other_id, &forged).is_some());
-		let elsewhere = Opening::new(&[9; 96]);
-		let (_, to_another) = answer(&key, elsewhere.hello(), &[8; 32]).unwrap();
-		assert_eq!(opening.agreed(&id, &to_another), None);
+		assert!(opening.agreed(&id, &forged, None, &[9; 32], NOW).is_none());
+		assert!(
+			opening
+				.agreed(&other_id, &forged, None, &[9; 32], NOW)
+				.is_some()
+		);
+		let posed = [&forged[..SEALED_LEN], &answered[SEALED_LEN..]].concat();
+		let (posing, _) = answer(&other, opening.hello(), &[8; 32]).unwrap();
+		let taken = opening.agreed(&id, &posed, None, &[9; 32], NOW).unwrap();
+		assert_eq!(taken.first, posing.first);
+		assert_ne!(posing.keyed(&other, &taken.keyed), Some(taken.hop));
+		// An answer to another opening is none to this.
+		let elsewhere = Opening::new(&[10; 96], 0);
+		let (again, to_another) = answer(&keys, elsewhere.hello(), &[8; 32]).unwrap();
+		assert!(
+			opening
+				.agreed(&id, &to_another, None, &[9; 32], NOW)
+				.is_none()
+		);
+		assert_ne!(again.first, pending.first);
 		// Changed on the way, anywhere, or cut short.
 		for at in [
 			0,
-			mldsa::PK_LEN,
-			mldsa::PK_LEN + mlkem::CT_LEN,
+			mlkem::CT_LEN,
+			SEALED_LEN,
+			SEALED_LEN + 40,
 			ANSWER_LEN - 1,
 		] {
 			let mut changed = answered.clone();
 			changed[at] ^= 1;
-			assert_eq!(opening.agreed(&id, &changed), None, "byte {}", at);
+			let agreed = opening.agreed(&id, &changed, None, &[9; 32], NOW);
+			assert!(agreed.is_none(), "byte {}", at);
 		}
-		assert_eq!(opening.agreed(&id, &answered[1..]), None);
-		assert!(answer(&key, &opening.hello()[1..], &[8; 32]).is_none());
-		// Another opening, other keys.
-		let (again, _) = answer(&key, elsewhere.hello(), &[8; 32]).unwrap();
-		assert_ne!(again, theirs);
-		assert_ne!(again.bind(), theirs.bind());
+		assert!(
+			opening
+				.agreed(&id, &answered[1..], None, &[9; 32], NOW)
+				.is_none()
+		);
+		assert!(answer(&keys, &opening.hello()[1..], &[8; 32]).is_none());
+		// What the keys are made of, changed or cut short, makes none: nor
+		// what is sealed to a key that the relay does not hold.
+		let mut changed = agreed.keyed;
+		changed[KEYED_LEN - 1] ^= 1;
+		assert_ne!(pending.keyed(&keys, &changed), Some(agreed.hop.clone()));
+		changed = agreed.keyed;
+		changed[0] ^= 1;
+		assert_eq!(pending.keyed(&keys, &changed), None);
+		assert_eq!(pending.keyed(&keys, &agreed.keyed[1..]), None);
+		assert_ne!(agreed.hop.bind(), agreed.first.bind());
+	}
+
+	#[test]
+	fn onion_certified() {
+		// Whoever holds a relay's certificate says so, and is sent none:
+		// and agrees the same keys by the one that it holds. One that
+		// holds another, or one that has run out, is sent the last.
+		let (id, keys) = relay_of(1, NOW);
+		let opening = Opening::new(&[7; 96], 0);
+		let (_, answered) = answer(&keys, opening.hello(), &[8; 32]).unwrap();
+		let first = opening.agreed(&id, &answered, None, &[9; 32], NOW).unwrap();
+		let cert = first.cert.unwrap();
+		assert_eq!(
+			certified(&id, &answered[SEALED_LEN..], NOW),
+			Some(cert.clone())
+		);
+		let holding = Opening::new(&[7; 96], cert.serial);
+		let (pending, short) = answer(&keys, holding.hello(), &[8; 32]).unwrap();
+		assert_eq!(short.len(), SEALED_LEN);
+		let agreed = holding
+			.agreed(&id, &short, Some(&cert), &[9; 32], NOW)
+			.unwrap();
+		assert_eq!(agreed.cert, None);
+		assert_eq!(pending.keyed(&keys, &agreed.keyed), Some(agreed.hop));
+		assert!(holding.agreed(&id, &short, None, &[9; 32], NOW).is_none());
+		let stale = Opening::new(&[7; 96], cert.serial + 1);
+		let (_, whole) = answer(&keys, stale.hello(), &[8; 32]).unwrap();
+		assert_eq!(whole.len(), ANSWER_LEN);
+		// A certificate holds until its time, less a little; is of the
+		// relay that signed it and no other; and is whole.
+		let until = NOW + HANDSHAKE_FOR + HANDSHAKE_OVER;
+		assert_eq!(cert.until, until);
+		assert!(cert.holds(until - 61) && !cert.holds(until - 60));
+		let late = holding.agreed(&id, &short, Some(&cert), &[9; 32], until);
+		assert!(late.is_none());
+		let sent = &answered[SEALED_LEN..];
+		assert_eq!(sent.len(), CERT_LEN);
+		assert_eq!(certified(&id, sent, until), None);
+		assert_eq!(certified(&relay_of(2, NOW).0, sent, NOW), None);
+		assert_eq!(certified(&id, &sent[1..], NOW), None);
+		for at in [
+			0,
+			slhdsa::PK_LEN,
+			CERT_LEN - slhdsa::SIG_LEN - 1,
+			CERT_LEN - 1,
+		] {
+			let mut changed = sent.to_vec();
+			changed[at] ^= 1;
+			assert_eq!(certified(&id, &changed, NOW), None, "byte {}", at);
+		}
+	}
+
+	#[test]
+	fn onion_renewed() {
+		// A relay makes its key anew when it is due. A way opened to the
+		// key before is opened still, while that key's certificate holds:
+		// and not after.
+		let key = slhdsa::keygen(&[1; 32]);
+		let id = crate::sealed::id_of(key.public_key());
+		let mut keys = Handshakes::new(Held::new(&key, &[2; 64], NOW));
+		let before = keys.serial();
+		let opening = Opening::new(&[7; 96], 0);
+		let (pending, answered) = answer(&keys, opening.hello(), &[8; 32]).unwrap();
+		let agreed = opening.agreed(&id, &answered, None, &[9; 32], NOW).unwrap();
+		assert!(!keys.due(NOW + HANDSHAKE_FOR - 1) && keys.due(NOW + HANDSHAKE_FOR));
+		let then = NOW + HANDSHAKE_FOR;
+		keys.renew(Held::new(&key, &[3; 64], then), then);
+		assert!(keys.serial() > before && !keys.due(then));
+		assert_eq!(
+			pending.keyed(&keys, &agreed.keyed),
+			Some(agreed.hop.clone())
+		);
+		// Whoever holds the one before is sent the last.
+		let holding = Opening::new(&[7; 96], before);
+		assert_eq!(
+			answer(&keys, holding.hello(), &[8; 32]).unwrap().1.len(),
+			ANSWER_LEN
+		);
+		let later = then + HANDSHAKE_FOR;
+		keys.renew(Held::new(&key, &[4; 64], later), later);
+		assert_eq!(pending.keyed(&keys, &agreed.keyed), None);
+		// A key that is kept is the same key when it is read again: while
+		// it holds, and for the relay that it is of, and whole.
+		let kept = keys.kept();
+		let read = Held::from_bytes(&kept, &id, later + 5).unwrap();
+		assert_eq!(read.to_bytes(), kept);
+		let read = Handshakes::new(read);
+		assert_eq!(read.serial(), keys.serial());
+		let opening = Opening::new(&[7; 96], 0);
+		let (pending, answered) = answer(&read, opening.hello(), &[8; 32]).unwrap();
+		let agreed = opening
+			.agreed(&id, &answered, None, &[9; 32], later)
+			.unwrap();
+		assert_eq!(pending.keyed(&keys, &agreed.keyed), Some(agreed.hop));
+		let over = later + HANDSHAKE_FOR + HANDSHAKE_OVER;
+		assert!(Held::from_bytes(&kept, &id, over).is_none());
+		assert!(Held::from_bytes(&kept, &relay_of(2, NOW).0, later).is_none());
+		assert!(Held::from_bytes(&kept[1..], &id, later).is_none());
+		assert!(Held::from_bytes(&kept, &id, later - 1).is_none());
+		let mut changed = kept.clone();
+		changed[30] ^= 1;
+		assert!(Held::from_bytes(&changed, &id, later).is_none());
 	}
 
 	#[test]
 	fn onion_through() {
 		// What is sent through three relays is peeled once by each, and is
-		// to none of them what it was to the one before: the last opens
-		// it. What comes back is covered by each, and opened by whoever
-		// opened the way, and by nobody on it.
+		// to none of them what it was to the one before, nor of the count
+		// that it had there: the last opens it. What comes back is
+		// covered by each, and opened by whoever opened the way, and by
+		// nobody on it.
 		let (mine, theirs) = way(&[1, 2, 3]);
 		let said = b"a slate, or anything else";
-		let sent = wrap(&mine, 5, said);
+		let (first, sent) = wrap(&mine, 5, said);
 		assert_eq!(sent.len(), said.len() + SEAL);
-		let mut bytes = sent.clone();
+		let (mut bytes, mut wire) = (sent.clone(), first);
 		let mut seen = vec![sent.clone()];
+		let mut counts = vec![first];
 		for hop in &theirs[..2] {
-			hop.peel(5, &mut bytes);
-			assert!(!seen.contains(&bytes));
+			hop.peel(wire, &mut bytes);
+			wire = hop.turned(wire);
+			assert!(!seen.contains(&bytes) && !counts.contains(&wire));
 			seen.push(bytes.clone());
+			counts.push(wire);
 		}
-		assert_eq!(open(&theirs[2], 5, &bytes).as_deref(), Some(&said[..]));
+		assert_eq!(open(&theirs[2], wire, &bytes).as_deref(), Some(&said[..]));
+		assert_eq!(theirs[2].turned(wire), 5);
+		assert!(!counts.contains(&5));
 		for stage in &seen {
 			assert!(!stage.windows(said.len()).any(|window| window == said));
-			assert_eq!(open(&theirs[0], 5, stage), None);
-			assert_eq!(open(&theirs[1], 5, stage), None);
+			assert_eq!(open(&theirs[0], wire, stage), None);
+			assert_eq!(open(&theirs[1], wire, stage), None);
 		}
 		// Not as another thing of the way, nor changed.
-		assert_eq!(open(&theirs[2], 6, &bytes), None);
-		let mut changed = sent.clone();
+		assert_eq!(open(&theirs[2], wire + 1, &bytes), None);
+		let (mut changed, mut wire) = (sent.clone(), first);
 		changed[3] ^= 1;
-		theirs[..2].iter().for_each(|hop| hop.peel(5, &mut changed));
-		assert_eq!(open(&theirs[2], 5, &changed), None);
-		// Back: sealed by the last, covered by the second and the first.
+		for hop in &theirs[..2] {
+			hop.peel(wire, &mut changed);
+			wire = hop.turned(wire);
+		}
+		assert_eq!(open(&theirs[2], wire, &changed), None);
+		// The count of the next thing is nothing like this one's, at any
+		// relay: and a count is turned back to what it was.
+		let (next, _) = wrap(&mine, 6, said);
+		assert!(next.abs_diff(first) > 1 << 16);
+		for count in [0, 1, 5, u64::MAX, 1 << 40] {
+			assert_eq!(theirs[0].turned(theirs[0].turn(count)), count);
+			assert_ne!(theirs[0].turn(count), theirs[1].turn(count));
+		}
+		// Back: sealed by the last, covered by the second and the first,
+		// each with the count turned.
 		let answered = b"its answer";
 		let mut back = seal_back(&theirs[2], 9, answered);
-		theirs[1].cover(9, &mut back);
-		theirs[0].cover(9, &mut back);
-		assert_eq!(unwrap(&mine, 9, &back).as_deref(), Some(&answered[..]));
-		assert_eq!(unwrap(&mine, 10, &back), None);
-		assert_eq!(unwrap(&mine[..2], 9, &back), None);
-		back[0] ^= 1;
+		let second = theirs[1].turn(9);
+		theirs[1].cover(second, &mut back);
+		let first = theirs[0].turn(second);
+		theirs[0].cover(first, &mut back);
+		assert!(first != 9 && second != 9 && first != second);
+		assert_eq!(unwrap(&mine, first, &back).as_deref(), Some(&answered[..]));
+		assert_eq!(unwrap(&mine, first + 1, &back), None);
 		assert_eq!(unwrap(&mine, 9, &back), None);
+		assert_eq!(unwrap(&mine[..2], first, &back), None);
+		back[0] ^= 1;
+		assert_eq!(unwrap(&mine, first, &back), None);
 		// A way of one relay; and a way that grows: what was for the
 		// second of two is not the third's to open.
 		let (one, its) = way(&[4]);
+		let (wire, sent) = wrap(&one, 0, said);
+		assert_eq!(open(&its[0], wire, &sent).as_deref(), Some(&said[..]));
+		let (wire, mut for_second) = wrap(&mine[..2], 1, said);
+		theirs[0].peel(wire, &mut for_second);
+		let wire = theirs[0].turned(wire);
 		assert_eq!(
-			open(&its[0], 0, &wrap(&one, 0, said)).as_deref(),
+			open(&theirs[1], wire, &for_second).as_deref(),
 			Some(&said[..])
 		);
-		let mut for_second = wrap(&mine[..2], 1, said);
-		theirs[0].peel(1, &mut for_second);
-		assert_eq!(open(&theirs[1], 1, &for_second).as_deref(), Some(&said[..]));
-		assert_eq!(open(&theirs[2], 1, &for_second), None);
+		assert_eq!(open(&theirs[2], wire, &for_second), None);
 		let mut back = seal_back(&theirs[1], 3, answered);
-		theirs[0].cover(3, &mut back);
-		assert_eq!(unwrap(&mine[..2], 3, &back).as_deref(), Some(&answered[..]));
+		let count = theirs[0].turn(3);
+		theirs[0].cover(count, &mut back);
+		assert_eq!(
+			unwrap(&mine[..2], count, &back).as_deref(),
+			Some(&answered[..])
+		);
 	}
 }

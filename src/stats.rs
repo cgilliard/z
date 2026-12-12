@@ -295,7 +295,7 @@ impl Writer {
 		let written = self.log.log_no_header(&line);
 		let written = self.wrote(written, tell);
 		self.told(written, tell);
-		if self.intervals % INTERVALS == 0 {
+		if self.intervals.is_multiple_of(INTERVALS) {
 			self.total(at.uptime, counts, gauges, tell);
 		}
 	}
@@ -592,7 +592,7 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("stat.log");
-		let mut writer = Writer::new(Logger::logger(Config {
+		let mut writer = Writer::new(Logger::new(Config {
 			path: path.clone(),
 			max_age: 0,
 			max_size: 10,
@@ -659,7 +659,7 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 	}
 
 	fn logger(path: &std::path::Path) -> Logger {
-		Logger::logger(Config {
+		Logger::new(Config {
 			path: path.to_path_buf(),
 			max_age: 0,
 			max_size: 0,

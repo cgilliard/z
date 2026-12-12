@@ -474,7 +474,7 @@ mod test {
 	}
 
 	fn logger(path: &Path) -> Logger {
-		Logger::logger(Config {
+		Logger::new(Config {
 			path: path.to_path_buf(),
 			max_age: 0,
 			max_size: 0,
@@ -797,7 +797,7 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
 		let path = dir.join("request.log");
-		let log = Logger::logger(Config {
+		let log = Logger::new(Config {
 			path: path.clone(),
 			max_age: 0,
 			max_size: 10,

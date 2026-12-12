@@ -197,6 +197,32 @@ jobs:
           cargo fmt --check
           cargo fmt --check --manifest-path tools/Cargo.toml
 
+  # Clippy, with every warning an error: of the node, with and without
+  # the dev networks, and of the tools.
+  clippy:
+    name: clippy
+    runs-on: ubuntu-24.04
+    steps:
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustup component add clippy
+      - name: Clippy
+        run: |
+          cargo clippy --all-targets -- -D warnings
+          cargo clippy --all-targets --features dev -- -D warnings
+          cargo clippy --all-targets --manifest-path tools/Cargo.toml -- -D warnings
+
   coverage:
     name: coverage
     runs-on: ubuntu-24.04

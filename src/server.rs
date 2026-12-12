@@ -14,9 +14,9 @@ use crate::header::Header;
 use crate::kept::{self, Kept};
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Check, Cookie, Id, Message, Run};
-use crate::mldsa;
 use crate::name::{Name, Op};
 use crate::names::Names;
+use crate::onion::{self, Handshakes};
 use crate::online::{Event, Online, Out};
 use crate::outputs::Outputs;
 use crate::pagestate::{Past, Snapshot};
@@ -32,6 +32,7 @@ use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 use crate::sealed;
 use crate::serve::Serve;
 use crate::slate::Slate;
+use crate::slhdsa;
 use crate::stats::{self, Gauges, Stats};
 use crate::store::Store;
 use crate::subname;
@@ -51,7 +52,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, Sender};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -178,7 +179,10 @@ pub(crate) struct Chained {
 	pub(crate) routed: Routed,
 	/// The key that the node signs with as a relay of onion mode: its
 	/// wallet's, where it relays and has one.
-	pub(crate) relay_key: Option<mldsa::SecretKey>,
+	pub(crate) relay_key: Option<slhdsa::SecretKey>,
+	/// And its handshake keys, by which ways are opened through it
+	/// ([`crate::onion`]).
+	pub(crate) handshakes: Option<Handshakes>,
 	/// What the names of relays that are no addresses were looked up as:
 	/// none, of one that could not be.
 	pub(crate) resolved: HashMap<String, Option<SocketAddr>>,
@@ -375,7 +379,7 @@ struct Through<'a> {
 	relay: &'a mut Option<Relay>,
 	online: &'a mut Option<Online>,
 	routed: &'a mut Routed,
-	relay_key: &'a Option<mldsa::SecretKey>,
+	handshakes: &'a Option<Handshakes>,
 	relays: &'a [Listed],
 	/// What each name stands for on the chain: for the relay, to check
 	/// the certificates of names under names ([`crate::subname`]).
@@ -439,7 +443,7 @@ fn said(
 		relay,
 		online,
 		routed,
-		relay_key,
+		handshakes,
 		relays,
 		values,
 	} = through;
@@ -447,7 +451,7 @@ fn said(
 	let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 	let mut random = chance;
 	let mut ctx = Ctx {
-		identity: relay_key.as_ref(),
+		handshakes: handshakes.as_ref(),
 		listed: &listed,
 		chance: &mut random,
 	};
@@ -518,32 +522,43 @@ fn said(
 /// the wallet it names, as `given` says: held at once, if that is this
 /// wallet; or sent to it, as a payment is ([`Online::give`]). What is
 /// told of it.
+///
+/// The wallet and the chain are taken one after the other, and never
+/// both: what the wallet keeps, it writes to its file, which is not done
+/// with the chain held.
 pub(crate) fn give_cert(
-	wallet: &mut Wallet,
-	guard: &mut Chained,
+	wallet: &Purse,
+	chain: &Shared,
 	reachable: &[(SocketAddr, Cookie)],
 	(point, given): (Digest, Given),
 	cert: Vec<u8>,
 	now: u64,
 ) -> Option<String> {
-	let own = guard.online.as_ref().map(Online::id)?;
+	let (own, most) = {
+		let guard = chained(chain);
+		(guard.online.as_ref().map(Online::id)?, guard.max_names)
+	};
 	if given.holder == own {
 		let held = wallet::Held {
 			seq: given.seq,
 			expires: given.expires,
 			cert: cert.clone(),
 		};
-		wallet.hold_name(point, held, guard.max_names);
-		let _ = wallet.give_name(
-			point,
-			Given {
-				given: true,
-				..given
-			},
-		);
-		guard.online.as_mut()?.hold(point, cert);
+		{
+			let mut wallet = purse(wallet);
+			wallet.hold_name(point, held, most);
+			let _ = wallet.give_name(
+				point,
+				Given {
+					given: true,
+					..given
+				},
+			);
+		}
+		chained(chain).online.as_mut()?.hold(point, cert);
 		return None;
 	}
+	let mut guard = chained(chain);
 	let mut nodes = guard.reached_at(&given.holder);
 	if !guard.by_ways() {
 		nodes.retain(|node| reachable.iter().any(|(at, _)| at == node));
@@ -625,6 +640,113 @@ fn acted(acts: &[Act]) -> String {
 /// gives none.
 fn chance() -> Option<[u8; 32]> {
 	random::bytes::<32>().ok()
+}
+
+/// The file that a relay's last handshake key is kept in, with its
+/// certificate: so that a relay that begins again has it, and signs no
+/// other until that one is a day old.
+const HANDSHAKE_FILE: &str = "handshake";
+
+/// What signs for the wallet, beside: its announcements, and of a node
+/// that relays, the certificates of its handshake keys.
+struct Signer {
+	wallet: Purse,
+	relays: bool,
+	/// Where the last handshake key is kept.
+	kept: PathBuf,
+}
+
+impl Signer {
+	/// Keeps the handshake keys `handshakes`, in a file for the node
+	/// alone to read. (Not kept, the relay makes another when it begins
+	/// again, and is none the worse.)
+	fn keep_key(&self, kept: &[u8]) {
+		use std::io::Write;
+		let _ = fs::remove_file(&self.kept);
+		if let Ok(mut file) = crate::platform::private(&self.kept) {
+			let _ = file.write_all(kept);
+		}
+	}
+
+	/// Makes the wallet's key that signs, and has the wallet online
+	/// with it; and, of a node that relays, has its handshake key: the
+	/// one kept, if it holds yet, or a new one. The key that signs, if
+	/// the wallet is online.
+	fn begin(&self, shared: &Shared) -> Option<slhdsa::SecretKey> {
+		let identity = signing_key(&self.wallet);
+		let mut random = chance;
+		let mut online = Online::new(identity.clone(), time::now(), &mut random)?;
+		let held: Vec<(Digest, Vec<u8>)> = (purse(&self.wallet).held_names().iter())
+			.map(|(point, held)| (*point, held.cert.clone()))
+			.collect();
+		for (point, cert) in held {
+			online.hold(point, cert);
+		}
+		online.beside();
+		let handshakes = self.relays.then(|| {
+			let (id, now) = (online.id(), time::now() / 1000);
+			let kept = fs::read(&self.kept).ok();
+			let kept = kept.and_then(|bytes| onion::Held::from_bytes(&bytes, &id, now));
+			let made = kept.is_none();
+			let handshakes = kept.or_else(|| handshake(&identity)).map(Handshakes::new);
+			if let Some(handshakes) = handshakes.as_ref().filter(|_| made) {
+				self.keep_key(&handshakes.kept());
+			}
+			handshakes
+		});
+		let mut guard = chained(shared);
+		guard.online = Some(online);
+		guard.relay_key = self.relays.then(|| identity.clone());
+		guard.handshakes = handshakes.flatten();
+		Some(identity)
+	}
+
+	/// Signs what the wallet has to be signed, for as long as the node
+	/// runs: looked for twice a second. And a relay's handshake key is
+	/// made anew when it is due.
+	fn keep(&self, identity: Option<slhdsa::SecretKey>, shared: Weak<Mutex<Chained>>) {
+		let Some(identity) = identity else {
+			return;
+		};
+		loop {
+			thread::sleep(Duration::from_millis(500));
+			let Some(shared) = shared.upgrade() else {
+				return;
+			};
+			let now = time::now();
+			let mut random = chance;
+			let (jobs, due) = {
+				let mut guard = chained(&shared);
+				let due = (guard.handshakes.as_ref()).is_some_and(|held| held.due(now / 1000));
+				let jobs = (guard.online.as_mut()).map(|online| online.jobs(now, &mut random));
+				(jobs.unwrap_or_default(), due)
+			};
+			for job in jobs {
+				let announce = job.signed(&identity);
+				if let Some(online) = chained(&shared).online.as_mut() {
+					online.done(job, announce);
+				}
+			}
+			let next = due.then(|| handshake(&identity)).flatten();
+			if let Some(next) = next {
+				// (Kept in its file once the chain is let go of.)
+				let kept = (chained(&shared).handshakes.as_mut()).map(|handshakes| {
+					handshakes.renew(next, now / 1000);
+					handshakes.kept()
+				});
+				if let Some(kept) = kept {
+					self.keep_key(&kept);
+				}
+			}
+		}
+	}
+}
+
+/// A handshake key of the relay whose key that signs is `identity`,
+/// from now: made and signed, which is a third of a second's work.
+fn handshake(identity: &slhdsa::SecretKey) -> Option<onion::Held> {
+	let chance = random::bytes::<64>().ok()?;
+	Some(onion::Held::new(identity, &chance, time::now() / 1000))
 }
 
 /// The messages that what a wallet online and a relay say is to be
@@ -756,6 +878,53 @@ pub(crate) type Shared = Arc<Mutex<Chained>>;
 pub(crate) type Purse = Arc<Mutex<Wallet>>;
 
 /// The wallet, with no other thread at it meanwhile.
+/// The key that the wallet signs with on the message layer: made with
+/// the wallet let go of, which is a tenth of a second's work and more
+/// the first time, and nothing after.
+pub(crate) fn signing_key(wallet: &Purse) -> slhdsa::SecretKey {
+	let seed = purse(wallet).identity_seed();
+	sealed::identity_of(&seed)
+}
+
+/// The wallet's answer to `slate`, at `now` (in seconds), with its
+/// receipt ([`Wallet::answer`]): what the name that the slate is paid to
+/// stands for is looked up on the chain first, and the receipt signed
+/// last, with neither the wallet nor the chain held. A signature is a
+/// third of a second and more to make.
+pub(crate) fn answer_slate(
+	wallet: &Purse,
+	chain: &Shared,
+	slate: &Slate,
+	now: u64,
+) -> Result<Slate, crate::wallet::Unable> {
+	let name = Wallet::paid_name(&slate.name);
+	let stands = name.as_ref().and_then(|name| {
+		let guard = chained(chain);
+		guard.chain.names().record(name).map(|record| record.value)
+	});
+	let value = |asked: &Name| (Some(asked) == name.as_ref()).then_some(stands).flatten();
+	let (answer, digest) = purse(wallet).answer_unsigned(slate, &value, now)?;
+	let receipt = crate::proofs::Receipt::signed(&signing_key(wallet), &digest);
+	Ok(Slate {
+		receipt: Some(receipt),
+		..answer
+	})
+}
+
+/// The transaction that finishes the payment of `slate`, which is
+/// answered ([`Wallet::finish`]): the receipt checked and the wallet's
+/// own word signed with the wallet let go of.
+pub(crate) fn finish_slate(
+	wallet: &Purse,
+	slate: &Slate,
+	to: Option<Digest>,
+) -> Result<Transaction, crate::wallet::Unable> {
+	let (digest, receipt) = purse(wallet).finishing(slate, to)?;
+	let payer = receipt.answered(&signing_key(wallet), &digest);
+	let payer = payer.ok_or(crate::wallet::Unable::Receipt)?;
+	purse(wallet).finish_signed(slate, to, (digest, payer))
+}
+
 pub(crate) fn purse(wallet: &Purse) -> MutexGuard<'_, Wallet> {
 	wallet.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -968,6 +1137,8 @@ pub struct Server {
 	/// none. And what gives a transaction to the node.
 	wallet: OnceLock<Option<Purse>>,
 	submit: OnceLock<Submit>,
+	/// What wakes the thread that keeps the time.
+	timer: OnceLock<Arc<Timer>>,
 }
 
 /// The main log, as the server writes to it. What the node tells of
@@ -990,7 +1161,7 @@ impl MainLog {
 	fn new(config: Config) -> Self {
 		Self {
 			path: config.path.clone(),
-			log: Logger::logger(config),
+			log: Logger::new(config),
 			failing: Arc::new(AtomicBool::new(false)),
 		}
 	}
@@ -1157,9 +1328,20 @@ pub(crate) struct Timer {
 	/// may have changed: it is told once, and no more until it has
 	/// looked again.
 	listening: AtomicBool,
+	/// Whether what is done every second is to be done now, and not when
+	/// the second is over: the wallet has begun something that is waited
+	/// for at the prompt.
+	hurried: AtomicBool,
 }
 
 impl Timer {
+	/// What is done every second is to be done now.
+	pub(crate) fn hurry(&self) {
+		self.hurried.store(true, Ordering::Relaxed);
+		self.told().0 = true;
+		self.wake.notify_one();
+	}
+
 	fn told(&self) -> MutexGuard<'_, (bool, bool)> {
 		self.told.lock().unwrap_or_else(PoisonError::into_inner)
 	}
@@ -1845,6 +2027,7 @@ impl Server {
 			asking: false,
 			wallet: OnceLock::new(),
 			submit: OnceLock::new(),
+			timer: OnceLock::new(),
 		}
 	}
 
@@ -1926,6 +2109,7 @@ impl Server {
 			wallet: self.wallet.get()?.clone(),
 			submit: self.submit.get().cloned(),
 			now: time::now,
+			timer: self.timer.get().cloned().unwrap_or_default(),
 		})
 	}
 
@@ -2188,7 +2372,10 @@ impl Server {
 		let (wallet, phrase) = loop {
 			match Wallet::open_with(&path, &mut |asked| self.password(asked)) {
 				Err(err)
-					if err.code() == Code::WalletPassword && self.at_terminal() && tries < 2 =>
+					if err.code() == Code::WalletPassword
+						&& self.at_terminal()
+						&& !self.config.no_password
+						&& tries < 2 =>
 				{
 					tries += 1;
 					eprintln!("That is not the wallet's password.");
@@ -2220,6 +2407,10 @@ impl Server {
 	/// configuration names, or typed at the terminal; or, where there is
 	/// neither, none for a new wallet.
 	fn password(&self, asked: Ask) -> Result<String, Error> {
+		// None, and none asked for: a wallet that has one is not opened.
+		if self.config.no_password {
+			return Ok(String::new());
+		}
 		if let Some(file) = &self.config.password_file {
 			let text = fs::read_to_string(file)?;
 			return Ok(String::from(text.lines().next().unwrap_or("")));
@@ -2377,27 +2568,12 @@ impl Server {
 			let ready = thread::Builder::new().name(String::from("setup"));
 			ready.spawn(move || proofs.ready())?;
 		}
-		// The wallet is online, with a key that signs of its seed; and
-		// the node holds sessions for wallets, if it is a relay.
-		// It is reached by the names under names that it holds, too.
-		let online = wallet.as_ref().and_then(|wallet| {
-			let wallet = purse(wallet);
-			let mut online = Online::new(wallet.identity(), time::now(), &mut chance)?;
-			for (point, held) in wallet.held_names() {
-				online.hold(*point, held.cert.clone());
-			}
-			Some(online)
-		});
+		// The node holds sessions for wallets, if it is a relay. (Its
+		// wallet is online a little later: see below.)
 		let relay = self
 			.config
 			.relay
 			.then(|| Relay::new(self.config.max_sessions));
-		// A node that relays relays ways too, in onion mode, by its
-		// wallet's key: the key that the consensus file knows it by.
-		let relay_key = online
-			.as_ref()
-			.filter(|_| self.config.relay)
-			.map(|online| online.identity().clone());
 		let numbered = chance().map_or(0, |bytes| {
 			u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"))
 		});
@@ -2411,10 +2587,11 @@ impl Server {
 			aux: Aux::new(own),
 			consensus: Consensus::new(held),
 			relay,
-			online,
+			online: None,
 			seeds: vec![None; names.len()],
 			routed: Routed::new(numbered),
-			relay_key,
+			relay_key: None,
+			handshakes: None,
 			resolved: HashMap::new(),
 			publishing: HashMap::new(),
 			max_names: self.config.max_names,
@@ -2422,6 +2599,41 @@ impl Server {
 			pool_file: Some(self.data_path.join(POOL_FILE)),
 			pool_kept: (time::now(), (0, 0, 0)),
 		}));
+		// The wallet is online, with a key that signs of its seed, and is
+		// reached by the names under names that it holds, too. A node that
+		// relays relays ways too, in onion mode, by its wallet's key, which
+		// the consensus file knows it by, and by a handshake key that it
+		// signs with that. A signature is a third of a second to make,
+		// and seconds on a slow machine: so all that the wallet signs is
+		// signed beside, by a thread of its own, and the wallet is online
+		// a little after the node is ready. But a relay that has no
+		// handshake key kept from before makes its first before it is
+		// ready: a way opened through a relay that has none yet is
+		// answered nothing, and whoever opened it goes by that relay no
+		// more for a while.
+		if let Some(wallet) = wallet.clone() {
+			let signer = Signer {
+				wallet,
+				relays: self.config.relay,
+				kept: self.data_path.join(HANDSHAKE_FILE),
+			};
+			let weak = Arc::downgrade(&chain);
+			let beside = thread::Builder::new().name(String::from("online"));
+			match signer.relays && !signer.kept.is_file() {
+				true => {
+					let identity = signer.begin(&chain);
+					beside.spawn(move || signer.keep(identity, weak))?;
+				}
+				false => {
+					let shared = Arc::clone(&chain);
+					beside.spawn(move || {
+						let identity = signer.begin(&shared);
+						drop(shared);
+						signer.keep(identity, weak)
+					})?;
+				}
+			}
+		}
 		// The pool as it was kept when the node last ran: each that holds
 		// still, taken again as it came.
 		if let Ok(bytes) = fs::read(self.data_path.join(POOL_FILE)) {
@@ -2497,7 +2709,7 @@ impl Server {
 		// hand it each request when it is done with, and do not wait.
 		let (requests, queue) = request::channel(self.config.request_log_queue);
 		let requests = requests.verbose(self.config.verbose_request_log);
-		let request_log = Logger::logger(Config {
+		let request_log = Logger::new(Config {
 			path: self.config.request_log_path(&self.logs_path),
 			max_age: self.config.request_log_max_age,
 			max_size: self.config.request_log_max_size,
@@ -2513,7 +2725,7 @@ impl Server {
 		// And the log of statistics a third's, which wakes to write a
 		// line of what the others have counted.
 		let counted = Arc::new(Stats::default());
-		let stat_log = Logger::logger(Config {
+		let stat_log = Logger::new(Config {
 			path: self.config.stat_log_path(&self.logs_path),
 			max_age: self.config.stat_log_max_age,
 			max_size: self.config.stat_log_max_size,
@@ -2540,6 +2752,7 @@ impl Server {
 			)),
 		});
 		let timer = Arc::new(Timer::default());
+		let _ = self.timer.set(Arc::clone(&timer));
 		let link = |name: String, thread: usize| -> Result<Listener, Error> {
 			Ok(Listener {
 				timer: Arc::clone(&timer),
@@ -2755,6 +2968,7 @@ impl Server {
 					.as_deref()
 					.map_or(String::from("none"), quoted),
 			),
+			("no_password", c.no_password.to_string()),
 		]
 	}
 
@@ -3176,7 +3390,7 @@ impl Listener {
 					relay,
 					online,
 					routed,
-					relay_key,
+					handshakes,
 					..
 				} = &mut *guard;
 				self.rebase(chain);
@@ -3202,7 +3416,7 @@ impl Listener {
 								|addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 							let mut random = chance;
 							let mut ctx = Ctx {
-								identity: relay_key.as_ref(),
+								handshakes: handshakes.as_ref(),
 								listed: &listed,
 								chance: &mut random,
 							};
@@ -3230,7 +3444,7 @@ impl Listener {
 					relay,
 					online,
 					routed,
-					relay_key,
+					handshakes,
 					relays: &relays,
 					values: &values,
 				};
@@ -3660,7 +3874,7 @@ impl Listener {
 				online,
 				sync,
 				routed,
-				relay_key,
+				handshakes,
 				..
 			} = &mut *guard;
 			let (mut back, mut outs, mut acts, mut events) =
@@ -3760,7 +3974,7 @@ impl Listener {
 				relay,
 				online,
 				routed,
-				relay_key,
+				handshakes,
 				relays: &relays,
 				values: &values,
 			};
@@ -3799,7 +4013,7 @@ impl Listener {
 				online,
 				sync,
 				routed,
-				relay_key,
+				handshakes,
 				..
 			} = &mut *guard;
 			let (mut moved, mut asked) = (Vec::new(), Vec::new());
@@ -3814,7 +4028,7 @@ impl Listener {
 					let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 					let mut random = chance;
 					let mut ctx = Ctx {
-						identity: relay_key.as_ref(),
+						handshakes: handshakes.as_ref(),
 						listed: &listed,
 						chance: &mut random,
 					};
@@ -3840,7 +4054,7 @@ impl Listener {
 				relay,
 				online,
 				routed,
-				relay_key,
+				handshakes,
 				relays: &relays,
 				values: &values,
 			};
@@ -3896,16 +4110,9 @@ impl Listener {
 			};
 			match event {
 				Event::Asked(asked) => {
-					// The wallet first, and then the chain: whose names say
-					// whether one that it is paid as is its own.
-					let answered = {
-						let mut wallet = purse(&wallet);
-						let guard = chained(shared);
-						let value = |name: &Name| {
-							guard.chain.names().record(name).map(|record| record.value)
-						};
-						wallet.answer(&asked.slate, &value, now / 1000)
-					};
+					// (What it signs, it signs with neither the wallet nor
+					// the chain held.)
+					let answered = answer_slate(&wallet, shared, &asked.slate, now / 1000);
 					let (payment, paid) =
 						(payment(&asked.slate), console::coins(asked.slate.amount));
 					let answer = match answered {
@@ -3921,6 +4128,11 @@ impl Listener {
 							continue;
 						}
 					};
+					// Sealed and signed, before the chain is taken.
+					let sealed = chance().and_then(|chance| {
+						let identity = signing_key(&wallet);
+						Online::sealed_answer(&identity, &asked, &answer, &chance)
+					});
 					let send = {
 						let mut guard = chained(shared);
 						let relays = guard.onion_relays();
@@ -3930,12 +4142,11 @@ impl Listener {
 							sync,
 							relay,
 							routed,
-							relay_key,
+							handshakes,
 							..
 						} = &mut *guard;
-						let out = online
-							.as_mut()
-							.and_then(|online| online.answer(&asked, &answer, now, &mut chance));
+						let out = (online.as_mut().zip(sealed))
+							.map(|(online, sealed)| online.answered(&asked, sealed, now));
 						let values =
 							|name: &Name| chain.names().record(name).map(|record| record.value);
 						let through = Through {
@@ -3943,7 +4154,7 @@ impl Listener {
 							relay,
 							online,
 							routed,
-							relay_key,
+							handshakes,
 							relays: &relays,
 							values: &values,
 						};
@@ -3970,7 +4181,7 @@ impl Listener {
 					let (payment, paid) = (payment(&answer), console::coins(answer.amount));
 					// (Of a name under a name: whom it was found to be.)
 					purse(&wallet).answered_by(&answer.id, to);
-					let finished = purse(&wallet).finish(&answer, Some(to));
+					let finished = finish_slate(&wallet, &answer, Some(to));
 					let transaction = match finished {
 						Ok(transaction) => transaction,
 						Err(why) => {
@@ -4171,45 +4382,54 @@ impl Listener {
 			return;
 		};
 		let seconds = now / 1000;
-		let mut wallet = purse(&wallet);
-		let mut guard = chained(shared);
-		if guard.online.is_none() {
-			return;
-		}
-		let ran_out: Vec<Digest> = (wallet.held_names().iter())
-			.filter(|(_, held)| held.expires <= seconds)
-			.map(|(point, _)| *point)
-			.collect();
-		for point in &ran_out {
-			wallet.let_go_name(point);
-			if let Some(online) = guard.online.as_mut() {
-				online.let_go(point);
+		// (The wallet and the chain are taken one after the other, and
+		// never both; and what is signed is signed with neither.)
+		let (ran_out, given): (Vec<Digest>, Vec<(Digest, Given)>) = {
+			let wallet = purse(&wallet);
+			let ran_out = (wallet.held_names().iter())
+				.filter(|(_, held)| held.expires <= seconds)
+				.map(|(point, _)| *point)
+				.collect();
+			let given = wallet.given_names().iter();
+			(
+				ran_out,
+				given.map(|(point, given)| (*point, *given)).collect(),
+			)
+		};
+		if !ran_out.is_empty() {
+			let mut wallet = purse(&wallet);
+			for point in &ran_out {
+				wallet.let_go_name(point);
+			}
+			drop(wallet);
+			if let Some(online) = chained(shared).online.as_mut() {
+				ran_out.iter().for_each(|point| online.let_go(point));
 			}
 		}
-		// (Its id, and its key that signs, as the node has them: they are
-		// long to make of the seed, and this is done each second.)
-		let own = guard.online.as_ref().map(|online| online.id());
+		if given.is_empty() {
+			return;
+		}
 		let due = |given: &Given, tried: Option<&u64>| {
 			let renew = given.expires.saturating_sub(seconds) <= subname::HOLDS - subname::RENEWED;
 			let again = !given.given && tried.is_none_or(|at| now.saturating_sub(*at) >= AGAIN);
 			renew || again
 		};
-		let mut due: Vec<(Digest, Given)> = (wallet.given_names().iter())
-			.filter(|(point, given)| due(given, guard.naming.get(*point)))
-			.map(|(point, given)| (*point, *given))
-			.collect();
-		let stands = |name: &Name| guard.chain.names().record(name).map(|record| record.value);
-		due.retain(|(_, given)| own.is_some() && stands(&given.name) == own);
+		let due: Vec<(Digest, Given)> = {
+			let guard = chained(shared);
+			// (Its id as the node has it: it is long to make of the seed,
+			// and this is done each second.)
+			let own = guard.online.as_ref().map(|online| online.id());
+			let stands = |name: &Name| guard.chain.names().record(name).map(|record| record.value);
+			let due = |(point, given): &(Digest, Given)| {
+				let own = own.is_some() && stands(&given.name) == own;
+				own && due(given, guard.naming.get(point))
+			};
+			given.into_iter().filter(due).collect()
+		};
 		if due.is_empty() {
 			return;
 		}
-		let identity = guard
-			.online
-			.as_ref()
-			.map(|online| online.identity().clone());
-		let Some(identity) = identity else {
-			return;
-		};
+		let identity = signing_key(&wallet);
 		let mut told = Vec::new();
 		for (point, given) in due {
 			let renew = given.expires.saturating_sub(seconds) <= subname::HOLDS - subname::RENEWED;
@@ -4225,20 +4445,13 @@ impl Listener {
 				given: given.given && !renew,
 				..given
 			};
-			if wallet.give_name(point, again).is_err() {
+			if purse(&wallet).give_name(point, again).is_err() {
 				continue;
 			}
-			guard.naming.insert(point, now);
-			told.extend(give_cert(
-				&mut wallet,
-				&mut guard,
-				reachable,
-				(point, again),
-				cert,
-				now,
-			));
+			chained(shared).naming.insert(point, now);
+			let given = (point, again);
+			told.extend(give_cert(&wallet, shared, reachable, given, cert, now));
 		}
-		drop((wallet, guard));
 		for line in told {
 			self.main_log.log(&line);
 		}
@@ -4675,7 +4888,7 @@ impl Listener {
 				sync,
 				relay,
 				routed,
-				relay_key,
+				handshakes,
 				..
 			} = &mut *guard;
 			let values = |name: &Name| chain.names().record(name).map(|record| record.value);
@@ -4684,7 +4897,7 @@ impl Listener {
 				relay,
 				online,
 				routed,
-				relay_key,
+				handshakes,
 				relays: &relays,
 				values: &values,
 			};
@@ -5373,6 +5586,9 @@ impl Listener {
 			if asked {
 				due = Some(Instant::now());
 			}
+			if self.timer.hurried.swap(false, Ordering::Relaxed) {
+				self.tick(time::now());
+			}
 		}
 		// (To this machine, at the port that the node listens on: or to
 		// the address itself, where it listens on one.)
@@ -5458,10 +5674,12 @@ impl Listener {
 					pool,
 					aux,
 					consensus,
+					publishing,
 					..
 				} = &mut *guard;
 				self.rebase(chain);
 				self.staged(sync);
+				sync.withheld = publishing.keys().copied().collect();
 				let mut outcome = sync.tick(chain, pool, &reachable, now);
 				// A node that is behind tells how far it has come, every
 				// so often: the headers, and the outputs that it is to
@@ -5538,6 +5756,7 @@ impl Listener {
 					online,
 					routed,
 					relay_key,
+					handshakes,
 					resolved: looked_up,
 					..
 				} = &mut *guard;
@@ -5560,11 +5779,12 @@ impl Listener {
 					own: relay_key
 						.as_ref()
 						.map(|key| sealed::id_of(key.public_key())),
+					spares: online.is_some(),
 				};
 				let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 				let mut random = chance;
 				let mut ctx = Ctx {
-					identity: relay_key.as_ref(),
+					handshakes: handshakes.as_ref(),
 					listed: &listed,
 					chance: &mut random,
 				};
@@ -5580,7 +5800,7 @@ impl Listener {
 					relay,
 					online,
 					routed,
-					relay_key,
+					handshakes,
 					relays: &relays,
 					values: &values,
 				};
@@ -5711,24 +5931,25 @@ mod test {
 	/// A configuration that listens on a port of this machine that is
 	/// free.
 	pub(super) fn local() -> NodeConfig {
-		let mut config = NodeConfig::default();
-		config.listener = "127.0.0.1:0".parse().unwrap();
-		config.threads = 2;
-		// The nodes of a test are all at the one address.
-		config.max_peers_per_host = 8;
-		// What is to be put in the store is, without waiting.
-		config.peer_store_interval = 0;
-		// The nodes of the tests have no wallet, but those that say
-		// so: a key takes a while to make. What it has is spent once it
-		// is in a block.
-		config.no_wallet = true;
-		config.min_confirmations = 1;
-		// The nodes of the tests do not mine, but those that say so,
-		// and their blocks have no proofs, but where a test gives
-		// them some.
-		config.no_mine = true;
-		config.no_proofs = true;
-		config
+		NodeConfig {
+			listener: "127.0.0.1:0".parse().unwrap(),
+			threads: 2,
+			// The nodes of a test are all at the one address.
+			max_peers_per_host: 8,
+			// What is to be put in the store is, without waiting.
+			peer_store_interval: 0,
+			// The nodes of the tests have no wallet, but those that say
+			// so: a key takes a while to make. What it has is spent once
+			// it is in a block.
+			no_wallet: true,
+			min_confirmations: 1,
+			// The nodes of the tests do not mine, but those that say so,
+			// and their blocks have no proofs, but where a test gives
+			// them some.
+			no_mine: true,
+			no_proofs: true,
+			..NodeConfig::default()
+		}
 	}
 
 	/// Waits until `done` is true, and for no more than five seconds.
@@ -5767,8 +5988,10 @@ mod test {
 
 	#[test]
 	fn server_new() {
-		let mut config = NodeConfig::default();
-		config.no_mine = true;
+		let config = NodeConfig {
+			no_mine: true,
+			..NodeConfig::default()
+		};
 		let server = Server::new(
 			config.clone(),
 			PathBuf::from("/logs"),
@@ -5787,14 +6010,16 @@ mod test {
 		fs::create_dir_all(&data).unwrap();
 
 		// With no log given, the main log is `main.log` in the directory.
-		let mut config = NodeConfig::default();
-		config.main_log_max_size = 1_000_000;
-		config.request_log_max_age = 0;
-		config.request_log_max_size = 0;
-		config.no_mine = true;
-		config.threads = 3;
-		// Port 0 is any port that is free.
-		config.listener = "127.0.0.1:0".parse().unwrap();
+		let config = NodeConfig {
+			main_log_max_size: 1_000_000,
+			request_log_max_age: 0,
+			request_log_max_size: 0,
+			no_mine: true,
+			threads: 3,
+			// Port 0 is any port that is free.
+			listener: "127.0.0.1:0".parse().unwrap(),
+			..NodeConfig::default()
+		};
 		let mut server = Server::new(config, dir.clone(), data.clone());
 		let opened = server.open().unwrap();
 		let addr = opened.listener.local_addr().unwrap();
@@ -5807,7 +6032,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 66);
+		assert_eq!(lines.len(), 67);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -5832,7 +6057,12 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[65], "-".repeat(100));
+		assert_eq!(lines[66], "-".repeat(100));
+		assert!(
+			lines[65].ends_with("] no_password:             false"),
+			"{}",
+			s
+		);
 
 		// The values are in one column, set by the longest name, and the
 		// strings are between quotes.
@@ -6590,7 +6820,7 @@ mod test {
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[65..68], all);
+		assert_eq!(lines[66..69], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -6610,7 +6840,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[68], "-".repeat(100));
+		assert_eq!(lines[69], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -7380,6 +7610,15 @@ mod test {
 
 	/// Waits until `done` is true, and for no more than half a minute:
 	/// for what takes nodes some seconds to come to.
+	/// The id of the wallet of `server`, once it is online: which is a
+	/// little after the server is ready.
+	fn online_id(server: &Server) -> Digest {
+		let shared = server.chain().unwrap();
+		let id = || chained(&shared).online.as_ref().map(|online| online.id());
+		assert!(wait_long(|| id().is_some()));
+		id().unwrap()
+	}
+
 	fn wait_long(done: impl Fn() -> bool) -> bool {
 		let deadline = Instant::now() + 2 * PATIENCE;
 		while !done() && Instant::now() < deadline {
@@ -7672,11 +7911,7 @@ mod test {
 		let (relay, _relaying, at) = wallet_node(&dir.join("relay"), &[], network, (false, true));
 		let (alice, _mining, _) = wallet_node(&dir.join("alice"), &[at], network, (true, false));
 		let (bob, _following, _) = wallet_node(&dir.join("bob"), &[at], network, (false, false));
-		let id_of = |server: &Server| {
-			let shared = server.chain().unwrap();
-			let guard = chained(&shared);
-			guard.online.as_ref().unwrap().id()
-		};
+		let id_of = online_id;
 		let (alice_id, bob_id) = (id_of(&alice), id_of(&bob));
 		assert_ne!(alice_id, bob_id);
 		// Bob is reached at the relay: and says so.
@@ -7873,11 +8108,7 @@ mod test {
 			let told = |name: &&str| format!("--- {}\n{}", name, log(name));
 			names.iter().map(told).collect::<Vec<_>>().join("\n")
 		};
-		let bob_id = {
-			let shared = bob.chain().unwrap();
-			let guard = chained(&shared);
-			guard.online.as_ref().unwrap().id()
-		};
+		let bob_id = online_id(&bob);
 		let relayed = relay.chain().unwrap();
 		let held = |id: &Digest| {
 			let guard = chained(&relayed);
@@ -7959,13 +8190,7 @@ mod test {
 		let (alice, _mining, alice_at) =
 			onion_node(&dir.join("alice"), &addrs, network, (true, false));
 		let (bob, _following, _) = onion_node(&dir.join("bob"), &addrs, network, (false, false));
-		let id_of = |server: &Server| {
-			chained(&server.chain().unwrap())
-				.online
-				.as_ref()
-				.unwrap()
-				.id()
-		};
+		let id_of = online_id;
 		let lines: String = relays
 			.iter()
 			.map(|(server, _, addr)| {
@@ -8121,6 +8346,24 @@ mod test {
 			Some(Code::NoTerminal)
 		);
 		drop(none);
+		// Nor with none, where the node is told that there is none: and
+		// it is not asked for.
+		config.no_password = true;
+		let mut none = Server::new(config.clone(), dir.clone(), dir.clone());
+		assert_eq!(
+			none.open().err().map(|err| err.code()),
+			Some(Code::WalletPassword)
+		);
+		drop(none);
+		// A wallet made by a node that is told so has no password, and is
+		// opened again with none.
+		let bare = dir.join("bare");
+		fs::create_dir_all(&bare).unwrap();
+		for _ in 0..2 {
+			let mut server = Server::new(config.clone(), bare.clone(), bare.clone());
+			assert!(!server.open().unwrap().wallet.unwrap().locked());
+		}
+		config.no_password = false;
 		// Nor is a wallet made again from its words, which are asked for
 		// at the terminal.
 		config.restore = true;
@@ -9792,6 +10035,7 @@ mod test {
 			seeds: Vec::new(),
 			routed: crate::routed::Routed::new(0),
 			relay_key: None,
+			handshakes: None,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,

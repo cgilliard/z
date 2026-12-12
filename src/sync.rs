@@ -1796,6 +1796,10 @@ pub struct Sync {
 	tags: u64,
 	/// When each peer was last told of the last header.
 	told: HashMap<SocketAddr, u64>,
+	/// The transactions of the pool that the peers are not told of: the
+	/// wallet's own, given to a relay to tell of as the relay's
+	/// ([`crate::way::PUBLISH`]), until the relay has.
+	pub withheld: HashSet<Digest>,
 	/// Who told of each header whose block is not yet had.
 	source: HashMap<Digest, SocketAddr>,
 	/// How many times each block was sent and did not hold, and of how
@@ -4403,8 +4407,10 @@ impl Sync {
 			.copied()
 			.collect();
 		outcome.send.extend(self.announce(chain, &to, now));
-		// And of the first of the pool, with it.
-		let ids = pool.ids(MAX_HAVE);
+		// And of the first of the pool, with it: but what the wallet gave
+		// to a relay to tell of, which nobody is to learn of from here.
+		let mut ids = pool.ids(MAX_HAVE);
+		ids.retain(|id| !self.withheld.contains(id));
 		if !ids.is_empty() {
 			let told = to.iter().map(|(peer, echo)| {
 				(
@@ -4852,7 +4858,8 @@ impl Sync {
 		now: u64,
 	) -> Vec<(SocketAddr, Message)> {
 		let mut send = self.announce(chain, &[peer], now);
-		let ids = pool.ids(MAX_HAVE);
+		let mut ids = pool.ids(MAX_HAVE);
+		ids.retain(|id| !self.withheld.contains(id));
 		if !ids.is_empty() {
 			let (to, echo) = peer;
 			send.push((to, Message::Have { echo, ids }));
@@ -6570,6 +6577,41 @@ mod test {
 			assert_eq!(node.pool.get(&id).is_some(), taken, "{}", most);
 			assert!(node.sync.loose.is_empty());
 		}
+	}
+
+	#[test]
+	fn sync_withholds() {
+		// What is in the pool is told of to the peers now and then, and
+		// to a peer that has just come to be one: but not what is
+		// withheld, which is the wallet's own, given to a relay to tell
+		// of.
+		let spend = spending(&[0]);
+		let mut net = settled(2);
+		let id = spend.id();
+		assert_eq!(net.submit(0, spend), Ok(id));
+		net.deliver();
+		let haves = |net: &Net| {
+			let have = |sent: &&(usize, usize, Message)| sent.0 == 0 && sent.2.name() == "HAVE";
+			net.sent.iter().filter(have).count()
+		};
+		net.sent.clear();
+		net.nodes[0].sync.withheld.insert(id);
+		net.now += TELL_EVERY;
+		net.tick();
+		assert_eq!(haves(&net), 0);
+		let node = &mut net.nodes[0];
+		let peer = (SocketAddr::from(([10, 0, 0, 9], 3737)), [0; 16]);
+		let greeted = node.sync.greet(&node.chain, &node.pool, peer, net.now);
+		assert!(greeted.iter().all(|(_, message)| message.name() != "HAVE"));
+		net.deliver();
+		net.sent.clear();
+		net.nodes[0].sync.withheld.clear();
+		net.now += TELL_EVERY;
+		net.tick();
+		assert_eq!(haves(&net), 1);
+		let node = &mut net.nodes[0];
+		let greeted = node.sync.greet(&node.chain, &node.pool, peer, net.now);
+		assert!(greeted.iter().any(|(_, message)| message.name() == "HAVE"));
 	}
 
 	#[test]

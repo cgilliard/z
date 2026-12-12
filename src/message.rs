@@ -175,10 +175,11 @@
 //! What goes along a way through relays ([`crate::way`]) goes from one
 //! node of it to the next as a step: the number the two know the way
 //! by, what kind of step it is, its count, and its bytes. STEP carries
-//! a step whose bytes are no more than 1,152 in its own datagram; CARRY
-//! tells of a longer one, by its hash and length, which is then asked
-//! for with GET_PARTS by its hash and comes in PARTs. Both are between
-//! peers, with an echo.
+//! a step whose bytes are no more than 1,152 in its own datagram, or one
+//! part of a step of a few datagrams, which go at once
+//! ([`crate::routed::PART`]); CARRY tells of a longer one, by its hash
+//! and length, which is then asked for with GET_PARTS by its hash and
+//! comes in PARTs. Both are between peers, with an echo.
 
 use crate::auxiliary::{self, Leaves};
 use crate::hash::Digest;

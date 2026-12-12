@@ -627,6 +627,6 @@ mod test {
 		assert_eq!(bytes[8..16], 7u64.to_be_bytes());
 		assert_eq!(bytes[16..24], 200u64.to_be_bytes());
 		// The head block has room for the first block of every list.
-		assert!(HEADS_AT + 8 * LISTS + 32 <= BLOCK_LEN);
+		const { assert!(HEADS_AT + 8 * LISTS + 32 <= BLOCK_LEN) };
 	}
 }

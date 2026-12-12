@@ -1277,10 +1277,10 @@ impl Peers {
 /// What this node calls itself: what the store has, or if this is the
 /// first time the node runs, 32 random bytes, which are put there.
 pub fn node_id(store: &mut Store) -> Result<Id, Error> {
-	if let Some(id) = store.table(NODE_TABLE)?.get(NODE_ID_KEY)? {
-		if let Ok(id) = Id::try_from(id.as_slice()) {
-			return Ok(id);
-		}
+	if let Some(id) = store.table(NODE_TABLE)?.get(NODE_ID_KEY)?
+		&& let Ok(id) = Id::try_from(id.as_slice())
+	{
+		return Ok(id);
 	}
 	let id: Id = random::bytes()?;
 	let mut txn = store.begin();

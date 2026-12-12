@@ -124,7 +124,6 @@ use crate::body::Body;
 use crate::chain::{Chain, Seen, UNDO};
 use crate::error::{Code, Error};
 use crate::hash::{Digest, Domain, hash_in};
-use crate::mldsa;
 use crate::name::{Name, Op, REVEAL_UNTIL, Record};
 use crate::names::Names;
 use crate::outputs::Outputs;
@@ -138,6 +137,7 @@ use crate::random::{self, Rng};
 use crate::sealed;
 use crate::signature::{PLAIN, Public, Secret, Signature};
 use crate::slate::Slate;
+use crate::slhdsa;
 use crate::store::Store;
 use crate::subname;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -2224,6 +2224,24 @@ impl Wallet {
 		value: &dyn Fn(&Name) -> Option<Digest>,
 		now: u64,
 	) -> Result<Slate, Unable> {
+		let (answer, digest) = self.answer_unsigned(slate, value, now)?;
+		let receipt = Receipt::signed(&self.identity(), &digest);
+		Ok(Slate {
+			receipt: Some(receipt),
+			..answer
+		})
+	}
+
+	/// [`Wallet::answer`], but for the receipt: the answer with none,
+	/// and what the receipt is to sign ([`Receipt::signed`]). A signature
+	/// is a third of a second and more to make, and is made by whoever
+	/// asks, with the wallet let go of.
+	pub fn answer_unsigned(
+		&mut self,
+		slate: &Slate,
+		value: &dyn Fn(&Name) -> Option<Digest>,
+		now: u64,
+	) -> Result<(Slate, Digest), Unable> {
 		if slate.to.is_some() {
 			return Err(Unable::Answered);
 		}
@@ -2260,15 +2278,29 @@ impl Wallet {
 			note: &slate.note,
 			name: &name,
 		};
-		let receipt = Receipt::sign(&self.identity(), &paid);
-		Ok(Slate {
+		let digest = paid.digest();
+		let answer = Slate {
 			to: Some(output.key),
 			memo: output.memo,
 			name,
-			receipt: Some(receipt),
+			receipt: None,
 			bundle,
 			..slate.clone()
-		})
+		};
+		Ok((answer, digest))
+	}
+
+	/// The name on the chain that whether a slate is paid to the wallet's
+	/// own name goes by, where it says `said` that it is paid to
+	/// ([`Wallet::answer`]): the name itself, or the one that a name
+	/// under a name is under. So that what that name stands for is looked
+	/// up before the wallet is taken, and not with it.
+	pub fn paid_name(said: &[u8]) -> Option<Name> {
+		let said = std::str::from_utf8(said).ok()?;
+		match said.strip_prefix('@') {
+			Some(name) => Name::new(name),
+			None => subname::split(said).map(|(_, name)| name),
+		}
 	}
 
 	/// The name `said` (as it is written) that a slate says it is paid
@@ -2317,6 +2349,59 @@ impl Wallet {
 	/// not take the transaction, the slate is to be begun again as it
 	/// was ([`Wallet::reopen`]).
 	pub fn finish(&mut self, slate: &Slate, to: Option<Digest>) -> Result<Transaction, Unable> {
+		let (digest, receipt) = self.finishing(slate, to)?;
+		let payer = receipt.answered(&self.identity(), &digest);
+		self.finish_signed(slate, to, (digest, payer.ok_or(Unable::Receipt)?))
+	}
+
+	/// What finishing the payment of `slate` is to sign, and the receipt
+	/// that it is to hold to that ([`Receipt::answered`]): if the slate is
+	/// one that this wallet began, and as it began it. A signature is a
+	/// third of a second and more to check and make, and is made by
+	/// whoever asks, with the wallet let go of: and the payment then
+	/// finished with it ([`Wallet::finish_signed`]).
+	pub fn finishing(
+		&self,
+		slate: &Slate,
+		to: Option<Digest>,
+	) -> Result<(Digest, Receipt), Unable> {
+		let key = slate.to.ok_or(Unable::Unanswered)?;
+		let begun = self.begun.get(&slate.id).ok_or(Unable::Unknown)?;
+		let tag = proofs::sender_tag(&self.online_id(), &begun.secret);
+		let named = slate.name.is_empty() || slate.name == begun.name;
+		let same = (begun.amount, begun.fee, &begun.note) == (slate.amount, slate.fee, &slate.note);
+		if !same || slate.tag != tag || !named {
+			return Err(Unable::Changed);
+		}
+		let paid = Output {
+			key,
+			amount: slate.amount,
+			memo: slate.memo,
+		};
+		let signed = Paid {
+			output: &paid,
+			slate: &slate.id,
+			tag: &tag,
+			note: &slate.note,
+			name: &slate.name,
+		};
+		let receipt = slate.receipt.clone().ok_or(Unable::Receipt)?;
+		let whose = to.is_none_or(|to| receipt.signer() == to);
+		if key == BURN_KEY || !whose {
+			return Err(Unable::Receipt);
+		}
+		Ok((signed.digest(), receipt))
+	}
+
+	/// [`Wallet::finish`], with the wallet's own word over the payment
+	/// made already, `payer`, for what [`Wallet::finishing`] said was to
+	/// be signed, `digest`: which is what the slate is still to come to.
+	pub fn finish_signed(
+		&mut self,
+		slate: &Slate,
+		to: Option<Digest>,
+		(digest, payer): (Digest, Receipt),
+	) -> Result<Transaction, Unable> {
 		let key = slate.to.ok_or(Unable::Unanswered)?;
 		let begun = self.begun.get(&slate.id).ok_or(Unable::Unknown)?.clone();
 		let tag = proofs::sender_tag(&self.online_id(), &begun.secret);
@@ -2339,10 +2424,9 @@ impl Wallet {
 		};
 		let receipt = slate.receipt.clone().ok_or(Unable::Receipt)?;
 		let whose = to.is_none_or(|to| receipt.signer() == to);
-		if key == BURN_KEY || !whose || !receipt.verify(&signed) {
+		if key == BURN_KEY || !whose || signed.digest() != digest {
 			return Err(Unable::Receipt);
 		}
-		let payer = Receipt::sign_as_payer(&self.identity(), &signed);
 		let claim = Claim::Payment {
 			secret: begun.secret,
 			slate: slate.id,
@@ -2458,8 +2542,15 @@ impl Wallet {
 
 	/// The wallet's key that signs on the message layer, of its seed: the
 	/// same for a wallet made again from the seed ([`crate::sealed`]).
-	pub fn identity(&self) -> mldsa::SecretKey {
+	pub fn identity(&self) -> slhdsa::SecretKey {
 		sealed::identity(&self.seed)
+	}
+
+	/// What that key is made of ([`sealed::identity_of`]): for whoever
+	/// makes it with the wallet let go of, which is a tenth of a second's
+	/// work and more the first time.
+	pub fn identity_seed(&self) -> [u8; 32] {
+		sealed::identity_seed(&self.seed)
 	}
 
 	/// The wallet's address online: the id of its key on the message
@@ -4938,7 +5029,7 @@ mod test {
 		assert!(answer.name.is_empty());
 		assert!(payer.finish(&answer, Some(id)).is_ok());
 		// A name under it, whose certificate is held.
-		let owner = crate::mldsa::keygen(&[4; 32]);
+		let owner = crate::slhdsa::keygen(&[4; 32]);
 		let by = crate::sealed::id_of(owner.public_key());
 		let label = Name::new("pay").unwrap();
 		let now = 1_000_000;

@@ -1937,7 +1937,7 @@ mod test {
 					let len = match random(40) {
 						0 => 20_000 + random(30_000),
 						1..=7 => 1100 + random(4000),
-						4..=9 => 100 + random(700),
+						8..=9 => 100 + random(700),
 						_ => random(40),
 					};
 					let value = vec![round as u8; len as usize];

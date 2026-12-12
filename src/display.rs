@@ -22,7 +22,7 @@ pub fn commas(n: u64) -> String {
 	let digits = n.to_string();
 	let mut s = String::with_capacity(digits.len() + digits.len() / 3);
 	for (i, digit) in digits.chars().enumerate() {
-		if i > 0 && (digits.len() - i) % 3 == 0 {
+		if i > 0 && (digits.len() - i).is_multiple_of(3) {
 			s.push(',');
 		}
 		s.push(digit);
@@ -66,11 +66,11 @@ fn scaled(n: u64, units: &[(&str, u64)]) -> String {
 	let mut count = hundredths(units[unit].1);
 	// What rounds up to a whole one of the next unit is written in that
 	// unit: `1 hr`, not `60 min`.
-	if let Some(&(_, next)) = units.get(unit + 1) {
-		if count * units[unit].1 as u128 >= next as u128 * 100 {
-			unit += 1;
-			count = hundredths(next);
-		}
+	if let Some(&(_, next)) = units.get(unit + 1)
+		&& count * units[unit].1 as u128 >= next as u128 * 100
+	{
+		unit += 1;
+		count = hundredths(next);
 	}
 	let name = units[unit].0;
 	let whole = commas((count / 100) as u64);
