@@ -3438,8 +3438,11 @@ impl Sync {
 			return;
 		}
 		self.led = now;
+		// (One that begins from blocks and has given that up for a
+		// while has no use for the first blocks either: no peer need
+		// have them. It tries again after.)
 		let proven = self.point > 0 && chain.proofs().is_some();
-		if !proven || self.behind == 0 || now < self.quick_off {
+		if !proven || self.behind == 0 {
 			chain.raise();
 			return;
 		}
@@ -3801,17 +3804,25 @@ impl Sync {
 				// are asked for.
 				let taken = self.take(chain, &header, (from, true), now, &mut outcome);
 				self.weigh_again(from, peers, now, &mut outcome);
-				if taken.as_ref().is_err_and(condemns_header) {
+				// (Nor is one that could be no header: as one that claims
+				// to be higher than a chain can be by its time. Whoever
+				// tells of it is not asked for its chain, and its height
+				// is not what the node takes itself to be behind.)
+				let unknown = taken == Err(Invalid::Orphan);
+				let none = unknown && !chain.plausible(&header, now / 1000);
+				if taken.as_ref().is_err_and(condemns_header) || none {
 					outcome.strikes.push(from);
 				}
 				// Of the peers that told of so high a chain, as many as
 				// are ahead are asked: and one that tells of it while
 				// they are, is asked with them. A state being taken may
 				// be as of a block too old by now.
-				self.tip(from, header.height);
+				if !none {
+					self.tip(from, header.height);
+				}
 				self.aged(chain, now);
 				let ahead = header.height > chain.height();
-				if taken == Err(Invalid::Orphan) && ahead {
+				if unknown && ahead && !none {
 					let height = chain.height() + 1;
 					// One that is no higher than the headers that are
 					// known, and is not of them, is of another chain than
@@ -3832,8 +3843,15 @@ impl Sync {
 						};
 						self.apart.insert(from, own);
 					}
+					// (The others from after the best header that is
+					// known, which may be far above the node's own chain,
+					// as of a node that was taking the headers when it
+					// was last stopped: those are not asked for again.
+					// If the peers' chain is another, it is found by
+					// going back from there.)
 					if !apart {
-						self.climb.get_or_insert_with(|| Climb::new(height));
+						let from = top.unwrap_or(chain.height()) + 1;
+						self.climb.get_or_insert_with(|| Climb::new(from));
 					}
 					self.climb_on(peers, now, &mut outcome);
 					self.alone(&from, |sync| sync.climb_on(peers, now, &mut outcome));
@@ -4443,7 +4461,12 @@ impl Sync {
 	pub fn progress(&mut self, chain: &Chain, now: u64) -> Option<Progress> {
 		let told = self.tips.values().max().copied().unwrap_or(0);
 		let climbed = |climb: &Climb| (climb.next.saturating_sub(1), told);
-		let headers = self.climb.as_ref().map(climbed);
+		// (While they come, or are yet to: not of headers that were
+		// told of and have stopped coming, as those of a peer that told
+		// of more than it has do.)
+		let of_late = |at: u64| now.saturating_sub(at) < COMING;
+		let coming = |climb: &&Climb| climb.came.is_none_or(of_late);
+		let headers = self.climb.as_ref().filter(coming).map(climbed);
 		let state = self.quick_to.as_ref().map(|quick| {
 			let height = chain
 				.header(&quick.target)
@@ -4454,9 +4477,13 @@ impl Sync {
 		// Not while a chain yet to begin waits for the outputs it is
 		// to begin from: the blocks below those are never asked for,
 		// and to tell of block 0 of them would mislead.
+		// Nor while it waits for the headers of a chain that it is to
+		// begin from a block of: it asks for no block of that chain
+		// meanwhile.
 		let begins = state.is_some() && chain.fresh();
+		let waits = self.waited.is_some_and(|(at, _)| of_late(at));
 		let blocks = match self.behind(chain, now) {
-			Behind::Blocks { height, .. } if !begins => Some((chain.height(), height)),
+			Behind::Blocks { height, .. } if !begins && !waits => Some((chain.height(), height)),
 			Behind::Blocks { .. } | Behind::State | Behind::No => None,
 		};
 		let progress = Progress {
@@ -6373,8 +6400,9 @@ mod test {
 		net.grow(0, vec![reward(11)]);
 		net.announce(0);
 		net.deliver();
+		// (From the nine that it has: those are not asked for again.)
 		let told = progress(&mut net).expect("told at once");
-		assert_eq!((told.headers, told.blocks), (Some((0, 11)), Some((0, 9))));
+		assert_eq!((told.headers, told.blocks), (Some((9, 11)), Some((0, 9))));
 		assert_eq!(progress(&mut net), None);
 		net.now += super::TOLD_EVERY;
 		assert_eq!(progress(&mut net), None);
@@ -7158,23 +7186,39 @@ mod test {
 			(from != 2 && to != 2).then_some(0)
 		}));
 		let mut header = *net.nodes[0].chain.header(&heavy).unwrap();
-		(header.height, header.before) = (100_000, header.body);
 		let peers = net.peers(1);
-		let node = &mut net.nodes[1];
-		let message = Message::Tip {
-			echo: [1; 16],
-			header,
+		let tell = |net: &mut Net, header: Header| {
+			let node = &mut net.nodes[1];
+			let message = Message::Tip {
+				echo: [1; 16],
+				header,
+			};
+			let outcome = node.sync.handle(
+				&mut node.chain,
+				&mut node.pool,
+				&peers,
+				addr(2),
+				message,
+				net.now,
+			);
+			net.act(1, outcome);
 		};
-		let outcome = node.sync.handle(
-			&mut node.chain,
-			&mut node.pool,
-			&peers,
-			addr(2),
-			message,
-			net.now,
-		);
-		net.act(1, outcome);
-		assert_eq!(net.nodes[1].sync.tips.get(&addr(2)), Some(&100_000));
+		// One that is higher than a chain could be by now is no header:
+		// what it claims of its work meets no target of that height.
+		// Whoever tells of it is struck, and not taken to be so high.
+		(header.height, header.before) = (100_000, header.body);
+		tell(&mut net, header);
+		assert_eq!(net.nodes[1].sync.tips.get(&addr(2)), None);
+		assert_eq!(net.struck, [(1, addr(2))]);
+		// One that is somewhat higher than any can claim what would
+		// meet its target, with no work done: and is taken to be.
+		header.height = 100;
+		let now = net.now / 1000;
+		while !net.nodes[1].chain.plausible(&header, now) {
+			header.nonce[0] += 1;
+		}
+		tell(&mut net, header);
+		assert_eq!(net.nodes[1].sync.tips.get(&addr(2)), Some(&100));
 		net.announce(0);
 		let begun = (0..30).any(|_| {
 			net.deliver();
@@ -9976,5 +10020,83 @@ mod test {
 			made.iter()
 				.all(|header| node.chain.header(&header.id()).is_none())
 		);
+	}
+
+	#[test]
+	fn sync_headers_on() {
+		// A node that has headers and not their blocks, as one that was
+		// stopped while it took them, is asked no header again when it
+		// hears of the chain: it asks for those after the best that it
+		// has. And if the chain that it hears of is another, it finds
+		// where they part by going back from there.
+		let mut net = Net::new(3);
+		for memo in 1..=20 {
+			net.grow(0, vec![reward(memo)]);
+		}
+		let at = |net: &Net, node: usize, height: u32| {
+			let chain = &net.nodes[node].chain;
+			*chain.header(&chain.at(height).unwrap()).unwrap()
+		};
+		for height in 1..=12 {
+			let header = at(&net, 0, height);
+			net.nodes[1].chain.take_header(&header, NOW / 1000).unwrap();
+		}
+		net.away[2] = true;
+		net.meddle = Some(Box::new(|_, _, message, _| {
+			(!matches!(message, Message::Part { .. })).then_some(0)
+		}));
+		net.announce(0);
+		net.deliver();
+		let asked = |net: &Net| -> Vec<u32> {
+			let from = |(from, _, message): &(usize, usize, Message)| match message {
+				Message::GetHeaders { from: first, .. } if *from == 1 => Some(*first),
+				_ => None,
+			};
+			net.asked.iter().filter_map(from).collect()
+		};
+		assert_eq!(asked(&net).iter().min(), Some(&13));
+		let best = net.nodes[0].chain.best();
+		assert!(net.nodes[1].chain.header(&best).is_some());
+		// Of another chain than the one that it has the headers of:
+		// which it is asked from further and further back, until what
+		// comes goes on from a header that it has.
+		for memo in 101..=130 {
+			net.grow(2, vec![reward(memo)]);
+		}
+		let (other, sent) = (net.nodes[2].chain.best(), asked(&net).len());
+		(net.away[0], net.away[2]) = (true, false);
+		net.announce(2);
+		for _ in 0..10 {
+			net.deliver();
+			net.tick();
+		}
+		assert!(net.nodes[1].chain.header(&other).is_some());
+		let again = asked(&net)[sent..].to_vec();
+		assert_eq!((again.first(), again.iter().min()), (Some(&21), Some(&1)));
+	}
+
+	#[test]
+	fn sync_progress_waits() {
+		// A node that is to begin from a block of a chain whose headers
+		// are coming tells of the headers, and not of blocks: it asks
+		// for none of that chain meanwhile.
+		let (mut net, _, _) = proven_among(2, 9, true);
+		// (The first of them come, and no more: nor any block.)
+		net.meddle = Some(Box::new(|_, _, message, _| match message {
+			Message::Part { .. } => None,
+			Message::Headers { from, .. } if *from > 4 => None,
+			_ => Some(0),
+		}));
+		net.announce(0);
+		net.deliver();
+		let node = &mut net.nodes[1];
+		assert!(node.sync.waited.is_some() && node.sync.quick_to.is_none());
+		let behind = node.sync.behind(&node.chain, net.now);
+		assert!(matches!(behind, super::Behind::Blocks { height: 4, .. }));
+		let told = node
+			.sync
+			.progress(&node.chain, net.now)
+			.expect("told at once");
+		assert_eq!((told.headers, told.blocks), (Some((4, 9)), None));
 	}
 }

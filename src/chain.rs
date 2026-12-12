@@ -954,6 +954,11 @@ pub struct Chain {
 	trusting: bool,
 }
 
+/// What the work of the first header of each network came to, of
+/// those that it was done for, or that were told of
+/// ([`Network::first_known`]).
+static FIRSTS: Mutex<Vec<(Network, Digest)>> = Mutex::new(Vec::new());
+
 impl Network {
 	/// The first header: of no block before it, with nothing spent or
 	/// made.
@@ -973,9 +978,10 @@ impl Network {
 		reach
 	}
 
-	pub fn beginning(&self) -> Header {
+	/// The first header, with no mix: all that its work is done on.
+	fn unworked(&self) -> Header {
 		let names = Tree::new(HEIGHT_MOST, Domain::Names).root();
-		let mut header = Header {
+		Header {
 			before: [0; 32],
 			height: 0,
 			time: self.began,
@@ -985,13 +991,47 @@ impl Network {
 			aux: self.named,
 			mix: [0; 32],
 			nonce: self.nonce,
-		};
+		}
+	}
+
+	/// What the mix of the first header is kept by, where it is kept
+	/// ([`first_kept`]): all that the work is done on, and of which
+	/// kind the work is. Another network's is another.
+	fn first_key(&self) -> Vec<u8> {
+		let header = self.unworked();
+		let work = &self.work;
+		let params = [
+			work.steps,
+			work.reads,
+			work.log_items,
+			work.log_most,
+			work.epoch,
+			work.log_cache,
+		];
+		let params = params.iter().flat_map(|param| param.to_le_bytes());
+		let key = header.work().into_iter().chain(header.nonce);
+		key.chain(params).collect()
+	}
+
+	/// Notes what the work of the first header comes to, `mix`, where
+	/// that is known already, as from a store that has it
+	/// ([`first_kept`]): so that the work, which takes the making of
+	/// the cache that all work is done with, is not done to know the
+	/// header, and a node is not that much longer in starting.
+	pub fn first_known(&self, mix: Digest) {
+		let mut made = FIRSTS.lock().unwrap_or_else(PoisonError::into_inner);
+		if !made.iter().any(|(network, _)| network == self) {
+			made.push((*self, mix));
+		}
+	}
+
+	pub fn beginning(&self) -> Header {
+		let mut header = self.unworked();
 		// Its mix is what its work comes to, with its nonce: so that the proof of the block after it shows the
 		// work of this header as of any other. It meets no target, and
 		// is asked to meet none. The work is done once for a network,
 		// however often its first header is asked for.
-		static MADE: Mutex<Vec<(Network, Digest)>> = Mutex::new(Vec::new());
-		let mut made = MADE.lock().unwrap_or_else(PoisonError::into_inner);
+		let mut made = FIRSTS.lock().unwrap_or_else(PoisonError::into_inner);
 		let known = made.iter().find(|(network, _)| network == self);
 		header.mix = match known {
 			Some((_, mix)) => *mix,
@@ -2283,6 +2323,31 @@ impl Chain {
 		Ok(weighed.id)
 	}
 
+	/// Whether `header`, which comes after no header that is known,
+	/// could be a header of this network at the time `now`: it is not
+	/// from later than a header may be, and what it claims of its work
+	/// meets the target of a header of its height that came after one
+	/// of about its time. A header far higher than the chain can be by
+	/// then is one of a target that nothing meets: so whoever tells of
+	/// a chain that high, to be asked for it, is known by the header
+	/// that it tells of, at the cost of two hashes.
+	///
+	/// (The header before it may be of a somewhat later time than it,
+	/// as headers are held only to the middle of the times before
+	/// them: by no more than the times of headers are ahead of now.)
+	pub fn plausible(&self, header: &Header, now: u64) -> bool {
+		if header.time > now.saturating_add(AHEAD) {
+			return false;
+		}
+		let Some(before) = header.height.checked_sub(1) else {
+			return false;
+		};
+		let (network, time) = (&self.network, header.time.saturating_add(2 * AHEAD));
+		let target = network.schedule.after(network.began, before, time);
+		let claimed = work::claimed(&header.work(), &header.nonce, &header.mix);
+		target.met(&claimed)
+	}
+
 	/// Whether such a chain is of more work than any that is known.
 	pub fn outweighed(&self, weighed: &Weighed) -> bool {
 		self.sums.last().is_none_or(|(most, _)| weighed.sum > *most)
@@ -2882,6 +2947,9 @@ const SETTLED_TABLE: &str = "settled";
 /// And how far the blocks have been taken out of the store, of those
 /// that are kept no longer ([`prune`]): the height up to which.
 const PRUNED_TABLE: &str = "pruned";
+/// And what the work of the network's first header comes to
+/// ([`save_first`]).
+const FIRST_TABLE: &str = "first";
 const PRUNED_KEY: &[u8] = b"to";
 
 /// The blocks of how many heights are taken out of the store at once.
@@ -2914,6 +2982,20 @@ pub fn save_settled(
 		txn.delete(SETTLED_TABLE, &height.to_be_bytes())?;
 	}
 	Ok(())
+}
+
+/// What the work of the first header of `network` comes to, if
+/// `store` has it ([`save_first`]).
+pub fn first_kept(store: &Store, network: &Network) -> Result<Option<Digest>, Error> {
+	let kept = store.table(FIRST_TABLE)?.get(&network.first_key())?;
+	Ok(kept.and_then(|mix| Digest::try_from(&mix[..]).ok()))
+}
+
+/// Puts in the store what the work of the first header of `network`
+/// comes to, `mix`: by all that the work is done on, so that it is
+/// that network's and no other's.
+pub fn save_first(txn: &mut Txn, network: &Network, mix: &Digest) -> Result<(), Error> {
+	txn.put(FIRST_TABLE, &network.first_key(), mix)
 }
 
 /// How many headers `store` has settled, one after another from the

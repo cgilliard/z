@@ -236,11 +236,10 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--serve-queue"
 		| "--serve-queue-per-peer" => "a whole number from 1 to 1,048,576",
 		"--min-confirmations" => "a whole number from 1 to 1,008",
-		"--max-outbound-peers"
-		| "--max-stored-peers"
-		| "--max-unconfirmed-peers"
-		| "--sync-point"
-		| "--sync-behind" => "a whole number, 1,048,576 at the most",
+		"--max-outbound-peers" | "--max-stored-peers" | "--max-unconfirmed-peers" => {
+			"a whole number, 1,048,576 at the most"
+		}
+		"--sync-point" | "--sync-behind" => "a whole number from 1 to 1,048,576",
 		"--max-tx-size" => "a size from 1 byte to 72m, as 262144, 256k or 1m",
 		"--pool-size" => "a size from 8m to 64g, as 64m or 1g",
 		"--min-fee" => "a whole number from 1 to 1,048,576",
@@ -922,9 +921,11 @@ impl NodeConfig {
 				Some("--no-proofs") => config.no_proofs = true,
 				Some("--no-prompt") => config.no_prompt = true,
 				Some("--no-wallet") => config.no_wallet = true,
-				Some("--sync-point") => config.sync_point = count(a, "--sync-point", 0, MAX_COUNT)?,
+				// (Not none of either: a node takes the chain by its proof,
+				// as no peer need have the blocks from the first on.)
+				Some("--sync-point") => config.sync_point = count(a, "--sync-point", 1, MAX_COUNT)?,
 				Some("--sync-behind") => {
-					config.sync_behind = count(a, "--sync-behind", 0, MAX_COUNT)?
+					config.sync_behind = count(a, "--sync-behind", 1, MAX_COUNT)?
 				}
 				// No more than the state's window holds.
 				Some("--max-undo-blocks") => {
@@ -1302,8 +1303,8 @@ General node configuration options:
   --no-mine                       Run the node without mining
   --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]
   --no-proofs                     Take blocks without their proofs, and mine without proving
-  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: {point}]
-  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: {behind}]
+  --sync-point <n>                Blocks under the best header to begin from [default: {point}]
+  --sync-behind <n>               Blocks behind at which a node begins so [default: {behind}]
   --sync-peers <n>                Peers that a sync takes from at once, up to n [default: {sync_peers}]
   --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
   --keep-blocks <n>               Blocks under the last that are kept; 0: all [default: {keep}]
@@ -2116,17 +2117,17 @@ mod test {
 		);
 		assert!(
 			has(
-				"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
+				"  --sync-point <n>                Blocks under the best header to begin from [default: 144]"
 			),
 			"{}",
-			"  --sync-point <n>                Blocks under the best header to sync at; 0: never [default: 144]"
+			"  --sync-point <n>                Blocks under the best header to begin from [default: 144]"
 		);
 		assert!(
 			has(
-				"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 288]"
+				"  --sync-behind <n>               Blocks behind at which a node begins so [default: 288]"
 			),
 			"{}",
-			"  --sync-behind <n>               Blocks behind to sync so; 0: only if cut off [default: 288]"
+			"  --sync-behind <n>               Blocks behind at which a node begins so [default: 288]"
 		);
 		assert!(
 			has(
@@ -2796,14 +2797,15 @@ mod test {
 			"11",
 		];
 		assert_eq!(given(&args), ((10, 20, 11), None));
-		// Never: and only when it cannot go over another way.
-		assert_eq!(given(&["--sync-point", "0"]), ((0, 288, 1008), None));
-		assert_eq!(given(&["--sync-behind", "0"]), ((144, 0, 1008), None));
-		assert_eq!(given(&["--sync-point", "0", "--sync-behind", "1"]).1, None);
-		assert_eq!(
-			given(&["--sync-point", "600", "--sync-behind", "0"]).1,
-			None
-		);
+		// Neither is none: a node takes the chain by its proof.
+		for flag in ["--sync-point", "--sync-behind"] {
+			let told = parse(&[flag, "0"]).unwrap_err().to_string();
+			let expected = format!(
+				"invalid value '0' for {}: it takes a whole number from 1 to 1,048,576",
+				flag
+			);
+			assert_eq!(told, expected);
+		}
 		// The block that is begun from is one that can be gone back
 		// to.
 		let told = "--sync-point is 144, which is not less than --max-undo-blocks, which is 144";
@@ -2827,7 +2829,7 @@ mod test {
 		for flag in ["--sync-point", "--sync-behind"] {
 			let told = parse(&[flag, "many"]).unwrap_err().to_string();
 			let expected = format!(
-				"invalid value 'many' for {}: it takes a whole number, 1,048,576 at the most",
+				"invalid value 'many' for {}: it takes a whole number from 1 to 1,048,576",
 				flag
 			);
 			assert_eq!(told, expected);

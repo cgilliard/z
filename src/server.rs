@@ -1807,6 +1807,20 @@ fn chain_line(loaded: &chain::Loaded) -> Option<String> {
 	Some(told)
 }
 
+/// Has the work of the first header of `network` known by what `store`
+/// has of it, with the work not done: or does it, the first time, and
+/// puts what it came to in the store ([`chain::save_first`]).
+fn first_work(store: &mut Store, network: &Network) -> Result<(), Error> {
+	if let Some(mix) = chain::first_kept(store, network)? {
+		network.first_known(mix);
+		return Ok(());
+	}
+	let mix = network.beginning().mix;
+	let mut txn = store.begin();
+	chain::save_first(&mut txn, network, &mix)?;
+	txn.commit()
+}
+
 /// How many times blocks are taken out of the store each time that it
 /// is written to, at the most ([`chain::PRUNED_AT_ONCE`] each time).
 const PRUNES: usize = 4;
@@ -2097,7 +2111,20 @@ impl Server {
 		// The network, if it is a dev network: and the state that it
 		// begins with, if it begins with one, before the state is opened.
 		#[cfg(any(test, feature = "dev"))]
-		self.open_dev(&mut main_log)?;
+		self.open_dev(&mut store, &mut main_log)?;
+		// The work of the network's first header, which every node does
+		// to know the header: done the first time that the node starts,
+		// and kept. It takes the cache that all work is done with, which
+		// is long to make: that is made meanwhile, by a thread of its
+		// own, for the headers that come.
+		let network = self.network();
+		first_work(&mut store, &network)
+			.map_err(|err| main_log.failed(&of_store("Cannot keep the first header in"), err))?;
+		let cache = network.work.log_cache;
+		let warmed = thread::Builder::new().name("work".into());
+		let _ = warmed.spawn(move || {
+			crate::work::cache(cache);
+		});
 		// And the state, beside the store, in the directory that the store
 		// holds for this process alone: as many blocks are kept to undo
 		// as the node is to take back.

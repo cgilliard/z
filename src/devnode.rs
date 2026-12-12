@@ -45,7 +45,7 @@ impl Server {
 	/// that begins with a state is begun here: the state written before
 	/// the chain is read, or its root made. A test's own network, or its
 	/// proofs, are left as they are.
-	pub(super) fn open_dev(&mut self, log: &mut MainLog) -> Result<(), Error> {
+	pub(super) fn open_dev(&mut self, store: &mut Store, log: &mut MainLog) -> Result<(), Error> {
 		let settings = self.config.dev;
 		let Some(dev) = settings.network.filter(|_| self.network.is_none()) else {
 			return Ok(());
@@ -59,6 +59,10 @@ impl Server {
 		};
 		let network =
 			network.map_err(|err| log.failed("Cannot begin the dev network's state", err))?;
+		// (Its first header by what the store has of its work, if it has
+		// it: as of any network.)
+		super::first_work(store, &network)
+			.map_err(|err| log.failed("Cannot keep the dev network's first header", err))?;
 		log.log_all(&format!(
 			"debug network: the network is {}, whose first block is {}",
 			dev.name(),
@@ -502,7 +506,10 @@ mod test {
 			"{}",
 			told
 		);
-		sleep(Duration::from_millis(500));
+		// (Once the first has let go of the store: which its threads do
+		// when they have stopped, and that is not at once.)
+		let store = dir.join(super::super::STORE_FILE);
+		assert!(until(|| crate::store::Store::open(&store).is_ok()));
 		let (again, _) = node(&dir, settings, &[]);
 		assert_eq!((height(&again), block_at(&again, 30)), (30, first));
 		assert_eq!(log(&dir).matches("blocks made in").count(), 1);
