@@ -49,7 +49,7 @@ use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvError, Sender};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
@@ -932,6 +932,11 @@ pub(crate) fn chained(shared: &Shared) -> MutexGuard<'_, Chained> {
 
 /// The node as a whole: what is started with a configuration and runs by it.
 pub struct Server {
+	/// When the node was started: and how long of the time since,
+	/// in milliseconds, it waited on what was typed at the terminal,
+	/// which is no part of how long it took to start.
+	started: Instant,
+	typed: AtomicU64,
 	config: NodeConfig,
 	/// The directory a log goes in when the configuration gives it no path.
 	logs_path: PathBuf,
@@ -1759,50 +1764,18 @@ fn names_lines(body: &Body, next: u64, before: &Named) -> Vec<String> {
 }
 
 /// What is told of the chain that the store has, as the node starts:
-/// nothing, of a store that has none, and had nothing to pass over.
+/// the height that the state was read at, which is where the chain is.
+/// And how many blocks did not hold and were taken out, if any were.
+/// Nothing, of a store that has no chain, and had nothing to pass over.
 fn chain_line(loaded: &chain::Loaded) -> Option<String> {
 	if loaded.headers == 0 && loaded.bodies == 0 && loaded.strays == 0 && loaded.bad.is_empty() {
 		return None;
 	}
-	let count = |count: usize| display::commas(count as u64);
 	let height = display::commas(u64::from(loaded.chain.height()));
-	let (headers, bodies) = (count(loaded.headers), count(loaded.bodies));
-	// (Of a long chain, the headers that are settled are not read: only
-	// the last of it is, and is counted.)
-	let mut told = match loaded.under {
-		0 => format!(
-			"Chain is at height {}: {} headers and {} blocks kept",
-			height, headers, bodies
-		),
-		under => format!(
-			"Chain is at height {}: the headers from height {} read, {} of them, and {} blocks",
-			height,
-			display::commas(u64::from(under)),
-			headers,
-			bodies
-		),
-	};
-	if loaded.chain.begun() > 0 {
-		let base = display::commas(u64::from(loaded.chain.begun()));
-		told += &format!(", begun from the proof of block {}", base);
-	}
-	// Whether the state was read as it was kept, and how many blocks
-	// were applied to come to where the chain is.
-	if let Some(state) = loaded.state {
-		let applied = loaded.chain.height().saturating_sub(state);
-		let at = display::commas(u64::from(state));
-		told += &format!(", the state as it was kept at height {}", at);
-		if applied > 0 {
-			let applied = display::commas(u64::from(applied));
-			told += &format!(" and {} blocks applied", applied);
-		}
-	}
-	if loaded.strays > 0 || !loaded.bad.is_empty() {
-		let (strays, bad) = (count(loaded.strays), count(loaded.bad.len()));
-		told += &format!(
-			", {} not of this chain passed over, {} blocks that do not hold taken out",
-			strays, bad
-		);
+	let mut told = format!("Chain state read at height {}.", height);
+	if !loaded.bad.is_empty() {
+		let bad = display::commas(loaded.bad.len() as u64);
+		told += &format!(" Blocks that do not hold taken out: {}.", bad);
 	}
 	Some(told)
 }
@@ -1856,6 +1829,8 @@ impl Server {
 	/// `data_path`.
 	pub fn new(config: NodeConfig, logs_path: PathBuf, data_path: PathBuf) -> Self {
 		Self {
+			started: Instant::now(),
+			typed: AtomicU64::new(0),
 			config,
 			logs_path,
 			data_path,
@@ -1935,7 +1910,7 @@ impl Server {
 		// what waited, and stopped, and the node stops with no error.
 		if self.quit.load(Ordering::Relaxed) && matches!(ended, Ok(Ok(()))) {
 			if let Some(log) = &mut self.main_log {
-				log.log_all("Told to stop at the prompt: the node has stopped.");
+				log.log("Told to stop at the prompt: the node has stopped.");
 			}
 			return Ok(());
 		}
@@ -2250,7 +2225,10 @@ impl Server {
 			return Ok(String::from(text.lines().next().unwrap_or("")));
 		}
 		let secret = |asking: &str| -> Result<String, Error> {
-			Ok(terminal::ask_secret(asking)?.unwrap_or_default())
+			let began = Instant::now();
+			let typed = terminal::ask_secret(asking);
+			self.typed_for(began);
+			Ok(typed?.unwrap_or_default())
 		};
 		match (asked, self.at_terminal()) {
 			(Ask::Unlock, true) => secret("Wallet password: "),
@@ -2266,6 +2244,21 @@ impl Server {
 		}
 	}
 
+	/// Notes that the node waited on the terminal since `began`.
+	fn typed_for(&self, began: Instant) {
+		let waited = began.elapsed().as_millis() as u64;
+		self.typed.fetch_add(waited, Ordering::Relaxed);
+	}
+
+	/// What is told when the node is ready: with how long it took to
+	/// start, but for what it waited on the terminal.
+	fn ready_line(&self) -> String {
+		let waited = Duration::from_millis(self.typed.load(Ordering::Relaxed));
+		let took = self.started.elapsed().saturating_sub(waited);
+		let took = display::commas(took.as_millis() as u64);
+		format!("Server is ready! [Started in {}ms]", took)
+	}
+
 	/// The wallet, made again from its phrase, typed at the terminal: in
 	/// `path`, where there is no wallet.
 	fn restore(&self, path: &Path) -> Result<Wallet, Error> {
@@ -2276,7 +2269,10 @@ impl Server {
 			return Err(Code::WalletExists.into());
 		}
 		let entropy = loop {
-			let Some(words) = terminal::ask_line("The wallet's 12 words: ")? else {
+			let began = Instant::now();
+			let typed = terminal::ask_line("The wallet's 12 words: ");
+			self.typed_for(began);
+			let Some(words) = typed? else {
 				return Err(Code::NoTerminal.into());
 			};
 			match phrase::entropy(&words) {
@@ -2631,7 +2627,7 @@ impl Server {
 			let thread = thread::Builder::new().name(String::from("seeds"));
 			thread.spawn(move || look_up(names, (&seeded, &shared), &mut told, ended))?;
 		}
-		log()?.log_all("Server is ready!");
+		log()?.log_all(&self.ready_line());
 		Ok((results, peers))
 	}
 
@@ -4190,7 +4186,9 @@ impl Listener {
 				online.let_go(point);
 			}
 		}
-		let own = wallet.online_id();
+		// (Its id, and its key that signs, as the node has them: they are
+		// long to make of the seed, and this is done each second.)
+		let own = guard.online.as_ref().map(|online| online.id());
 		let due = |given: &Given, tried: Option<&u64>| {
 			let renew = given.expires.saturating_sub(seconds) <= subname::HOLDS - subname::RENEWED;
 			let again = !given.given && tried.is_none_or(|at| now.saturating_sub(*at) >= AGAIN);
@@ -4201,8 +4199,17 @@ impl Listener {
 			.map(|(point, given)| (*point, *given))
 			.collect();
 		let stands = |name: &Name| guard.chain.names().record(name).map(|record| record.value);
-		due.retain(|(_, given)| stands(&given.name) == Some(own));
-		let identity = wallet.identity();
+		due.retain(|(_, given)| own.is_some() && stands(&given.name) == own);
+		if due.is_empty() {
+			return;
+		}
+		let identity = guard
+			.online
+			.as_ref()
+			.map(|online| online.identity().clone());
+		let Some(identity) = identity else {
+			return;
+		};
 		let mut told = Vec::new();
 		for (point, given) in due {
 			let renew = given.expires.saturating_sub(seconds) <= subname::HOLDS - subname::RENEWED;
@@ -9742,7 +9749,7 @@ mod test {
 		assert_eq!(opened.chain.height(), 1);
 		assert_eq!(opened.chain.best(), blocks[0].header.id());
 		let told = fs::read_to_string(dir.join("main.log")).unwrap();
-		let line = "] Chain is at height 1: 3 headers and 1 blocks kept, 0 not of this chain passed over, 1 blocks that do not hold taken out";
+		let line = "] Chain state read at height 1. Blocks that do not hold taken out: 1.";
 		assert!(told.lines().last().unwrap().ends_with(line), "{}", told);
 		// What did not hold is in the store no longer.
 		let loaded = chain::load(&opened.store, opened.kept.state(), network, None).unwrap();
@@ -9754,7 +9761,7 @@ mod test {
 		let opened = elsewhere.open().unwrap();
 		assert_eq!(opened.chain.height(), 0);
 		let told = fs::read_to_string(dir.join("main.log")).unwrap();
-		let line = "] Chain is at height 0: 0 headers and 0 blocks kept, 3 not of this chain passed over, 0 blocks that do not hold taken out";
+		let line = "] Chain state read at height 0.";
 		assert!(told.lines().last().unwrap().ends_with(line), "{}", told);
 		let _ = fs::remove_dir_all(&dir);
 	}
