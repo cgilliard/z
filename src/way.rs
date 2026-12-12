@@ -634,6 +634,17 @@ pub enum Came {
 	Late,
 	/// Not what the way was waiting for: the way is to be given up.
 	Bad,
+	/// A relay answered with a certificate whose signature has not been
+	/// checked: which is not done with the ways held. Nothing of the way
+	/// is changed: what came is to come again once it is checked.
+	Unchecked(crate::slhdsa::Check),
+}
+
+/// The signature of the certificate that a relay's answer to an opening
+/// carries, if it carries one, and it has not been checked of late.
+fn unchecked(answer: &[u8]) -> Option<crate::slhdsa::Check> {
+	let (_, cert) = answer.split_at_checked(onion::SEALED_LEN)?;
+	onion::cert_check(cert).filter(|check| check.known().is_none())
 }
 
 /// What a way was opened for.
@@ -678,6 +689,10 @@ pub struct Way {
 	pub tag: Digest,
 	/// When a spare last said that it is there yet.
 	pub said: u64,
+	/// Whether a relay's certificate whose signature has not been
+	/// checked is put by, to be checked by whoever has let go of the
+	/// ways ([`Came::Unchecked`]): and not checked as it comes.
+	pub defers: bool,
 	/// Since when something said along it is unanswered: none, while
 	/// nothing is.
 	waiting: Option<u64>,
@@ -720,6 +735,7 @@ impl Way {
 			purpose,
 			tag: [0; 32],
 			said: 0,
+			defers: false,
 			waiting: Some(now),
 			began: now,
 			seen: now,
@@ -898,6 +914,10 @@ impl Way {
 	) -> Came {
 		// (Only what is the answer counts as one: what is not leaves the
 		// way waiting as it was.)
+		let put_by = self.defers && self.hops.is_empty();
+		if let Some(check) = unchecked(answer).filter(|_| put_by) {
+			return Came::Unchecked(check);
+		}
 		let before = (self.seen, self.waiting);
 		(self.seen, self.waiting) = (now, None);
 		let came = match self.hops.is_empty() {
@@ -928,6 +948,12 @@ impl Way {
 		let Some(said) = unwrapped.as_deref().and_then(emptied).map(<[u8]>::to_vec) else {
 			return Came::Bad;
 		};
+		let put_by = self.defers && !self.ready();
+		if let Some((&SAID_EXTENDED, answer)) = said.split_first().filter(|_| put_by)
+			&& let Some(check) = unchecked(answer)
+		{
+			return Came::Unchecked(check);
+		}
 		let mut mark = [0; 8];
 		let tail = &bytes[bytes.len().saturating_sub(8)..];
 		mark[..tail.len()].copy_from_slice(tail);
@@ -1396,6 +1422,52 @@ mod test {
 		world.relays[0].prune(Limits::default().idle);
 		assert!(world.relays[0].is_empty());
 		assert!(!way.gone(crate::way::ANSWERED_WITHIN - 1) || way.gone(0));
+	}
+
+	#[test]
+	fn way_checks_beside() {
+		// A way that puts by what is to be checked: a relay's certificate
+		// that has not been checked is not checked as it comes. What
+		// came is given back with what is to be checked, and nothing of
+		// the way is changed; and it comes again, once that is checked,
+		// as if for the first time.
+		let mut world = World::new();
+		// (A relay of the tests whose certificate nothing else checks.)
+		world.keys[0] = relay_of(91, 0);
+		let path = world.path()[..2].to_vec();
+		let none = Certs::new();
+		let (mut way, step) = Way::begin(41, path, Purpose::Send, (&[70; 96], &none), 0);
+		way.defers = true;
+		let came = world.carry(at(ME), step).0.unwrap();
+		let mut certs = Certs::new();
+		let Came::Unchecked(check) = way.opened(&came.bytes, (&[71; 96], &mut certs), 5) else {
+			panic!("checked as it came");
+		};
+		assert_eq!(check.known(), None);
+		assert!(certs.is_empty() && way.unanswered());
+		let again = way.opened(&came.bytes, (&[71; 96], &mut certs), 5);
+		assert_eq!(again, Came::Unchecked(check.clone()));
+		assert!(check.run());
+		let Came::Step(step) = way.opened(&came.bytes, (&[71; 96], &mut certs), 5) else {
+			panic!("not gone on with");
+		};
+		assert!(!way.unanswered() && certs.len() == 1);
+		// And the same of a relay further on, whose answer comes back
+		// along the way: here one whose certificate was checked before,
+		// which is not put by.
+		let came = world.carry(at(ME), step).0.unwrap();
+		let grown = way.back(came.count, &came.bytes, (&[72; 96], &mut certs), 6);
+		assert!(
+			matches!(grown, Came::Ready | Came::Unchecked(_)),
+			"{:?}",
+			grown
+		);
+		if let Came::Unchecked(check) = grown {
+			assert!(check.run());
+			let grown = way.back(came.count, &came.bytes, (&[72; 96], &mut certs), 6);
+			assert_eq!(grown, Came::Ready);
+		}
+		assert!(way.ready() && certs.len() == 2);
 	}
 
 	#[test]

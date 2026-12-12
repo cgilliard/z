@@ -235,7 +235,17 @@ pub struct Routed {
 	/// Random bytes kept, to go on from a spare with as soon as the
 	/// wallet pays, and not when the ways are next looked to.
 	chance: Option<[u8; 96]>,
+	/// The steps that came with a relay's certificate whose signature
+	/// has not been checked: each to be checked by whoever has let go of
+	/// the ways, and to come again ([`Routed::step`]). Put by so only
+	/// where signatures are checked beside ([`Routed::beside`]).
+	again: Vec<Again>,
+	beside: bool,
 }
+
+/// A step that is to come again once a signature is checked: who it
+/// came from, the step, its bytes, and what is to be checked.
+pub type Again = (SocketAddr, (u64, u8, u64), Vec<u8>, crate::slhdsa::Check);
 
 /// What a way that the wallet sends by is for, by what is first said
 /// along it: the wallet that is asked after or given something; or, of
@@ -289,6 +299,8 @@ impl Routed {
 			next: start,
 			made: 0,
 			chance: None,
+			again: Vec::new(),
+			beside: false,
 		}
 	}
 
@@ -299,6 +311,19 @@ impl Routed {
 		let of = |way: &&Way| way.purpose == purpose;
 		let path = |way: &Way| way.relays().iter().map(|relay| relay.1).collect();
 		self.ways.iter().filter(of).map(path).collect()
+	}
+
+	/// Signatures that come along this node's ways are checked beside
+	/// from now on: by whoever takes what is put by
+	/// ([`Routed::take_again`]), with the ways let go of.
+	pub fn beside(&mut self) {
+		self.beside = true;
+	}
+
+	/// The steps that were put by, a signature that came with each being
+	/// unchecked: to be checked, and given again.
+	pub fn take_again(&mut self) -> Vec<Again> {
+		std::mem::take(&mut self.again)
 	}
 
 	/// How many ways pass through this node, and how many it opened.
@@ -542,6 +567,11 @@ impl Routed {
 						return moved;
 					};
 					let came = self.ways[at].opened(&bytes, (&chance, &mut self.certs), now);
+					if let Came::Unchecked(check) = came {
+						self.again
+							.push((from, (circuit, kind, count), bytes, check));
+						return moved;
+					}
 					moved.extend(self.came(at, came, now));
 				}
 				None => {
@@ -567,6 +597,11 @@ impl Routed {
 						return moved;
 					};
 					let came = self.ways[at].back(count, &bytes, (&chance, &mut self.certs), now);
+					if let Came::Unchecked(check) = came {
+						self.again
+							.push((from, (circuit, kind, count), bytes, check));
+						return moved;
+					}
 					moved.extend(self.came(at, came, now));
 				}
 				None => {
@@ -608,7 +643,7 @@ impl Routed {
 				moved.extend(self.waited(at, now));
 				moved
 			}
-			Came::Late => Vec::new(),
+			Came::Late | Came::Unchecked(_) => Vec::new(),
 			// Not of the way: it is given up.
 			Came::Bad => {
 				let way = self.ways.remove(at);
@@ -907,7 +942,7 @@ impl Routed {
 		}
 		let circuit = self.number();
 		let (mut way, step) = Way::begin(circuit, path, purpose, (&chance, &self.certs), now);
-		way.tag = tag;
+		(way.tag, way.defers) = (tag, self.beside);
 		self.ways.push(way);
 		self.carried(Some(step), now)
 	}

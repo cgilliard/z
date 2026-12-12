@@ -183,6 +183,9 @@ pub(crate) struct Chained {
 	/// And its handshake keys, by which ways are opened through it
 	/// ([`crate::onion`]).
 	pub(crate) handshakes: Option<Handshakes>,
+	/// What came and was put by until its signatures are checked, with
+	/// the chain let go of ([`Aside`]).
+	pub(crate) aside: Vec<Waits>,
 	/// What the names of relays that are no addresses were looked up as:
 	/// none, of one that could not be.
 	pub(crate) resolved: HashMap<String, Option<SocketAddr>>,
@@ -380,6 +383,9 @@ struct Through<'a> {
 	online: &'a mut Option<Online>,
 	routed: &'a mut Routed,
 	handshakes: &'a Option<Handshakes>,
+	/// What is put by until signatures are checked with the chain let
+	/// go of ([`Aside`]).
+	aside: &'a mut Vec<Waits>,
 	relays: &'a [Listed],
 	/// What each name stands for on the chain: for the relay, to check
 	/// the certificates of names under names ([`crate::subname`]).
@@ -423,6 +429,25 @@ fn stepped(reachable: &[(SocketAddr, Cookie)], sent: Sent) -> Option<(SocketAddr
 	}
 }
 
+/// Something that came, put by until the signatures in it are checked:
+/// which is a thousand hashes and more each, and is not done with the
+/// chain held. Whoever has let go of the chain checks them
+/// ([`Listener::aside`]), and what was put by comes again, to find them
+/// checked.
+pub(crate) enum Aside {
+	/// Said at the end of a way, to the relay or to the wallet.
+	Moved(Moved),
+	/// A step of a way of this node's, with a relay's certificate.
+	Step(SocketAddr, (u64, u8, u64), Vec<u8>),
+	/// A sealed answer to the wallet: from whom, and its id.
+	Sealed(SocketAddr, Digest, Vec<u8>),
+	/// An announcement that came whole of a peer.
+	Came((Object, Digest, Vec<u8>, SocketAddr)),
+}
+
+/// What was put by, and the signatures to be checked for it.
+pub(crate) type Waits = (Aside, Vec<slhdsa::Check>);
+
 /// What the wallet online and the relay say is to be done, `outs` and
 /// `acts`, and what came along ways, `moved`: done, and all that comes
 /// of it, until nothing more does. What the wallet says to a relay of
@@ -444,6 +469,7 @@ fn said(
 		online,
 		routed,
 		handshakes,
+		aside,
 		relays,
 		values,
 	} = through;
@@ -490,6 +516,19 @@ fn said(
 		let Some(moved) = queue.pop() else {
 			break;
 		};
+		// A wallet's announcement, said to this node as a relay or to its
+		// wallet: its signatures are checked with the chain let go of, if
+		// they have not been, and it comes again then.
+		let announced = match &moved {
+			Moved::Point(_, said) => said.strip_prefix(&[way::HERE]),
+			Moved::Wallet(_, _, said) => said.strip_prefix(&[way::ANNOUNCED]),
+			Moved::Send(_) => None,
+		};
+		let unchecked = announced.map_or_else(Vec::new, subname::unchecked);
+		if !unchecked.is_empty() {
+			aside.push((Aside::Moved(moved), unchecked));
+			continue;
+		}
 		match moved {
 			Moved::Send(sent) => send.extend(stepped(reachable, sent)),
 			Moved::Point(way, said) => {
@@ -515,6 +554,19 @@ fn said(
 			}
 		}
 	}
+	// What was put by on the way, a signature being unchecked: an answer
+	// to the wallet, or a step of a way that carries a relay's
+	// certificate.
+	if let Some(online) = online.as_mut() {
+		let put_by = online.take_unchecked().into_iter();
+		aside.extend(
+			put_by.map(|(from, id, bytes, check)| (Aside::Sealed(from, id, bytes), vec![check])),
+		);
+	}
+	let put_by = routed.take_again().into_iter();
+	aside.extend(
+		put_by.map(|(from, step, bytes, check)| (Aside::Step(from, step, bytes), vec![check])),
+	);
 	(send, events)
 }
 
@@ -2589,9 +2641,14 @@ impl Server {
 			relay,
 			online: None,
 			seeds: vec![None; names.len()],
-			routed: Routed::new(numbered),
+			routed: {
+				let mut routed = Routed::new(numbered);
+				routed.beside();
+				routed
+			},
 			relay_key: None,
 			handshakes: None,
+			aside: Vec::new(),
 			resolved: HashMap::new(),
 			publishing: HashMap::new(),
 			max_names: self.config.max_names,
@@ -3391,6 +3448,7 @@ impl Listener {
 					online,
 					routed,
 					handshakes,
+					aside,
 					..
 				} = &mut *guard;
 				self.rebase(chain);
@@ -3424,6 +3482,16 @@ impl Listener {
 						}
 						continue;
 					}
+					// (An announcement's signatures are checked with the
+					// chain let go of, and it comes again then.)
+					let unchecked = match came.0 {
+						Object::Announce => subname::unchecked(&came.2),
+						_ => Vec::new(),
+					};
+					if !unchecked.is_empty() {
+						aside.push((Aside::Came(came), unchecked));
+						continue;
+					}
 					let values =
 						|name: &Name| chain.names().record(name).map(|record| record.value);
 					let (kind, id, of) = (came.0, came.1, came.3);
@@ -3445,6 +3513,7 @@ impl Listener {
 					online,
 					routed,
 					handshakes,
+					aside,
 					relays: &relays,
 					values: &values,
 				};
@@ -3875,6 +3944,7 @@ impl Listener {
 				sync,
 				routed,
 				handshakes,
+				aside,
 				..
 			} = &mut *guard;
 			let (mut back, mut outs, mut acts, mut events) =
@@ -3975,6 +4045,7 @@ impl Listener {
 				online,
 				routed,
 				handshakes,
+				aside,
 				relays: &relays,
 				values: &values,
 			};
@@ -4014,6 +4085,7 @@ impl Listener {
 				sync,
 				routed,
 				handshakes,
+				aside,
 				..
 			} = &mut *guard;
 			let (mut moved, mut asked) = (Vec::new(), Vec::new());
@@ -4055,6 +4127,7 @@ impl Listener {
 				online,
 				routed,
 				handshakes,
+				aside,
 				relays: &relays,
 				values: &values,
 			};
@@ -4082,6 +4155,84 @@ impl Listener {
 	/// sent finishes the payment, and each is told of
 	/// ([`Listener::tell`]). The wallet is taken before the chain, as
 	/// wherever both are.
+	/// What came and was put by, a signature in it not having been
+	/// checked ([`Aside`]): the signatures are checked here, with nothing
+	/// held, and each thing then comes again, to whatever it came to, and
+	/// finds them checked. Until nothing more is put by.
+	fn aside(&mut self, shared: &Shared, reachable: &[(SocketAddr, Cookie)], now: u64) {
+		loop {
+			let waits = std::mem::take(&mut chained(shared).aside);
+			if waits.is_empty() {
+				return;
+			}
+			for check in waits.iter().flat_map(|(_, checks)| checks) {
+				check.run();
+			}
+			let (send, events) = {
+				let mut guard = chained(shared);
+				let relays = guard.onion_relays();
+				let Chained {
+					chain,
+					online,
+					sync,
+					relay,
+					routed,
+					handshakes,
+					aside,
+					..
+				} = &mut *guard;
+				let values = |name: &Name| chain.names().record(name).map(|record| record.value);
+				let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+				let (mut outs, mut acts, mut moved, mut events) =
+					(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+				for (put_by, _) in waits {
+					match put_by {
+						Aside::Moved(put_by) => moved.push(put_by),
+						Aside::Step(from, step, bytes) => {
+							let mut random = chance;
+							let mut ctx = Ctx {
+								handshakes: handshakes.as_ref(),
+								listed: &listed,
+								chance: &mut random,
+							};
+							moved.extend(routed.step(&mut ctx, from, step, bytes, now));
+						}
+						Aside::Sealed(from, id, bytes) => {
+							if let Some(online) = online.as_mut() {
+								let (out, more) = online.sealed(from, &id, &bytes, now);
+								outs.extend(out);
+								events.extend(more);
+							}
+						}
+						Aside::Came(came) => {
+							let (out, act, more) = came_whole((relay, online), came, &values, now);
+							outs.extend(out);
+							acts.extend(act);
+							events.extend(more);
+						}
+					}
+				}
+				let through = Through {
+					sync,
+					relay,
+					online,
+					routed,
+					handshakes,
+					aside,
+					relays: &relays,
+					values: &values,
+				};
+				let (send, more) = said(through, reachable, (outs, acts), moved, now);
+				events.extend(more);
+				(send, events)
+			};
+			for (to, message) in &send {
+				self.send(*to, message);
+			}
+			self.wallet_events(shared, reachable, events);
+		}
+	}
+
 	fn wallet_events(
 		&mut self,
 		shared: &Shared,
@@ -4089,6 +4240,9 @@ impl Listener {
 		events: Vec<Event>,
 	) {
 		let now = time::now();
+		// (What was put by until its signatures are checked: now that the
+		// chain is let go of.)
+		self.aside(shared, reachable, now);
 		for event in events {
 			let event = match event {
 				Event::Publish(way, bytes) => {
@@ -4143,6 +4297,7 @@ impl Listener {
 							relay,
 							routed,
 							handshakes,
+							aside,
 							..
 						} = &mut *guard;
 						let out = (online.as_mut().zip(sealed))
@@ -4155,6 +4310,7 @@ impl Listener {
 							online,
 							routed,
 							handshakes,
+							aside,
 							relays: &relays,
 							values: &values,
 						};
@@ -4296,14 +4452,15 @@ impl Listener {
 		let Some(read) = subname::read(cert, now / 1000) else {
 			return;
 		};
-		let mut wallet = purse(&wallet);
-		let mut guard = chained(shared);
-		let value = guard
-			.chain
-			.names()
-			.record(&read.name)
-			.map(|record| record.value);
-		let own = guard.online.as_ref().map(Online::id);
+		// (The chain and the wallet are taken one after the other, and
+		// never both: the wallet writes what it holds to its file, which
+		// is not done with the chain held.)
+		let (value, own, most) = {
+			let guard = chained(shared);
+			let record = guard.chain.names().record(&read.name);
+			let own = guard.online.as_ref().map(Online::id);
+			(record.map(|record| record.value), own, guard.max_names)
+		};
 		if value != Some(read.by) || own != Some(read.holder) {
 			return;
 		}
@@ -4313,9 +4470,12 @@ impl Listener {
 			cert: cert.to_vec(),
 		};
 		let point = read.point();
-		let new = !wallet.held_names().contains_key(&point);
-		if !wallet.hold_name(point, held, guard.max_names) {
-			drop((wallet, guard));
+		let (new, holds) = {
+			let mut wallet = purse(&wallet);
+			let new = !wallet.held_names().contains_key(&point);
+			(new, wallet.hold_name(point, held, most))
+		};
+		if !holds {
 			if new {
 				let told = format!(
 					"Name {}@{} came, and is not held: the wallet is reached by as many names as it may be (--max-names)",
@@ -4325,10 +4485,9 @@ impl Listener {
 			}
 			return;
 		}
-		if let Some(online) = guard.online.as_mut() {
+		if let Some(online) = chained(shared).online.as_mut() {
 			online.hold(point, cert.to_vec());
 		}
-		drop((wallet, guard));
 		if new {
 			let told = format!(
 				"Name {}@{} is this wallet's, given by wallet {}: it is reached by it",
@@ -4889,6 +5048,7 @@ impl Listener {
 				relay,
 				routed,
 				handshakes,
+				aside,
 				..
 			} = &mut *guard;
 			let values = |name: &Name| chain.names().record(name).map(|record| record.value);
@@ -4898,6 +5058,7 @@ impl Listener {
 				online,
 				routed,
 				handshakes,
+				aside,
 				relays: &relays,
 				values: &values,
 			};
@@ -5757,6 +5918,7 @@ impl Listener {
 					routed,
 					relay_key,
 					handshakes,
+					aside,
 					resolved: looked_up,
 					..
 				} = &mut *guard;
@@ -5801,6 +5963,7 @@ impl Listener {
 					online,
 					routed,
 					handshakes,
+					aside,
 					relays: &relays,
 					values: &values,
 				};
@@ -10036,6 +10199,7 @@ mod test {
 			routed: crate::routed::Routed::new(0),
 			relay_key: None,
 			handshakes: None,
+			aside: Vec::new(),
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,

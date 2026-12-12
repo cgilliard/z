@@ -504,6 +504,37 @@ mod test {
 	}
 
 	/// The known answers in `tests/vectors/ML-KEM-768.kat` (NIST ACVP).
+	/// How long a key, a sealing and an opening take: told, not held to
+	/// anything.
+	#[test]
+	#[ignore]
+	fn mlkem_times() {
+		use std::time::Instant;
+		const ROUNDS: u32 = 200;
+		let began = Instant::now();
+		let keys: Vec<_> = (0..ROUNDS).map(|n| keygen(&[n as u8; 64])).collect();
+		println!(
+			"MLKEM keygen_us {}",
+			began.elapsed().as_micros() / u128::from(ROUNDS)
+		);
+		let began = Instant::now();
+		let sealed: Vec<_> = (keys.iter())
+			.map(|key| encapsulate_with(key.public_key(), &[7; 32]).unwrap())
+			.collect();
+		println!(
+			"MLKEM encapsulate_us {}",
+			began.elapsed().as_micros() / u128::from(ROUNDS)
+		);
+		let began = Instant::now();
+		for (key, (secret, sealed)) in keys.iter().zip(&sealed) {
+			assert_eq!(key.decapsulate(sealed), Some(*secret));
+		}
+		println!(
+			"MLKEM decapsulate_us {}",
+			began.elapsed().as_micros() / u128::from(ROUNDS)
+		);
+	}
+
 	#[test]
 	fn mlkem_fips_203_known_answers() {
 		let text = include_str!("../testdata/vectors/ML-KEM-768.kat");

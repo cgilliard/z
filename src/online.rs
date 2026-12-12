@@ -83,6 +83,10 @@ pub const RESEND: u64 = 2_000;
 /// message, or an answer.
 pub const KEPT: u64 = 300_000;
 
+/// An answer that came, put by until its signature is checked: from
+/// whom it came, its id, itself, and what is to be checked.
+pub type Unchecked = (SocketAddr, Digest, Vec<u8>, slhdsa::Check);
+
 /// Something for a wallet to sign, beside ([`Online::jobs`]): an
 /// announcement of a new key to seal to, which comes with it; or the
 /// announcement of the key that it has, as it is said along the way of
@@ -271,6 +275,11 @@ pub struct Online {
 	/// whether a new key is being announced so, and the ways that an
 	/// announcement is wanted for, and is being made for.
 	beside: bool,
+	/// The answers that came whose signatures have not been checked:
+	/// each from whom it came, its id, itself, and what is to be checked.
+	/// They are checked by whoever has let go of the wallet online, and
+	/// given again ([`Online::sealed`]).
+	unchecked: Vec<Unchecked>,
 	renewing: bool,
 	wanted: Vec<u64>,
 	making: Vec<u64>,
@@ -321,6 +330,7 @@ impl Online {
 			expires: 0,
 			bound: HashMap::new(),
 			beside: false,
+			unchecked: Vec::new(),
 			renewing: false,
 			wanted: Vec::new(),
 			making: Vec::new(),
@@ -436,6 +446,12 @@ impl Online {
 			bind: 0,
 			made: now,
 		})
+	}
+
+	/// The answers that came and were put by, their signatures being
+	/// unchecked: to be checked, and given again.
+	pub fn take_unchecked(&mut self) -> Vec<Unchecked> {
+		std::mem::take(&mut self.unchecked)
 	}
 
 	/// What the wallet signs is signed beside from now on
@@ -1015,6 +1031,16 @@ impl Online {
 		};
 		// Of the wallet that it was sent to: the holder of a name.
 		let whom = Self::whom(paying);
+		// (Its signature is checked with the wallet online let go of:
+		// where it has not been, the answer is put by, to be given again
+		// once it has.)
+		let check = sealed::answer_check(reply, &answers, bytes).filter(|_| self.beside);
+		if let Some(check) = check.filter(|check| check.known().is_none()) {
+			if !self.unchecked.iter().any(|unchecked| unchecked.1 == *id) {
+				self.unchecked.push((from, *id, bytes.to_vec(), check));
+			}
+			return (Vec::new(), Vec::new());
+		}
 		let opened = sealed::open_answer(reply, &answers, bytes);
 		let opened = opened.filter(|opened| opened.from == Some(whom) && opened.kind == KIND_SLATE);
 		let answer = opened.and_then(|opened| Slate::from_bytes(&opened.body));

@@ -126,6 +126,16 @@ pub fn certified(relay: &Digest, cert: &[u8], now: u64) -> Option<Cert> {
 	(holds && slhdsa::verify(signer, signed, CONTEXT, signature)).then_some(cert)
 }
 
+/// The signature of a certificate, `cert`, to be checked: if it is as
+/// long as one.
+pub fn cert_check(cert: &[u8]) -> Option<slhdsa::Check> {
+	let whole = cert.len() == CERT_LEN;
+	whole.then(|| {
+		let (signed, signature) = cert.split_at(CERT_LEN - slhdsa::SIG_LEN);
+		slhdsa::Check::of(&signed[..slhdsa::PK_LEN], signed, CONTEXT, signature)
+	})
+}
+
 /// One handshake key of a relay's: the key, its serial, since when and
 /// until when it holds, and its certificate.
 #[derive(Clone)]

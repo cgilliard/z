@@ -132,6 +132,34 @@ pub fn read(bytes: &[u8], now: u64) -> Option<Cert> {
 	})
 }
 
+/// The signature of a certificate, `bytes`, to be checked: if they are
+/// as long as one.
+pub fn cert_check(bytes: &[u8]) -> Option<slhdsa::Check> {
+	let whole = bytes.len() == CERT_LEN;
+	whole.then(|| {
+		slhdsa::Check::of(
+			&bytes[112..SIGNED],
+			&bytes[..SIGNED],
+			CTX_CERT,
+			&bytes[SIGNED..],
+		)
+	})
+}
+
+/// The signatures of an announcement, `bytes`, with a certificate after
+/// it or not, that are to be checked for it to be held to anything
+/// ([`reached`], [`forged`]): those that have not been of late. So that
+/// they are checked by whoever has let go of the chain, and found
+/// checked by whoever holds it.
+pub fn unchecked(bytes: &[u8]) -> Vec<slhdsa::Check> {
+	let Some((announce, cert)) = bytes.split_at_checked(ANNOUNCE_LEN) else {
+		return Vec::new();
+	};
+	let checks = [sealed::announce_check(announce), cert_check(cert)];
+	let unknown = |check: &slhdsa::Check| check.known().is_none();
+	checks.into_iter().flatten().filter(unknown).collect()
+}
+
 /// What an announcement, `bytes`, reaches, at the time `now` (in
 /// seconds): its wallet, by its id; or, with a certificate after it, a
 /// name under a name, by its point, if the certificate is of that

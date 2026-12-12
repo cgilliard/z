@@ -17,7 +17,8 @@
 //! thousand.
 
 use crate::keccak::{Sponge, keccak_f};
-use std::sync::{Mutex, PoisonError};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Bytes of a hash, and of each part of a key.
 const N: usize = 16;
@@ -567,8 +568,94 @@ impl SecretKey {
 	}
 }
 
-/// Whether `sig` is a signature of `msg` under `ctx` by the key `pk`.
+/// How many signatures that were checked are remembered ([`known`]).
+const CHECKED: usize = 8192;
+
+/// The signatures that were checked of late, each by a hash of all that
+/// was checked, and whether it held: the oldest first.
+type Checked = (HashMap<[u8; 32], bool>, VecDeque<[u8; 32]>);
+
+fn checked() -> MutexGuard<'static, Checked> {
+	static CHECKED_OF_LATE: OnceLock<Mutex<Checked>> = OnceLock::new();
+	let checked = CHECKED_OF_LATE.get_or_init(Mutex::default);
+	checked.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// What a signature that is checked is remembered by.
+fn mark(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> [u8; 32] {
+	let mut sponge = Sponge::shake256();
+	for part in [pk, ctx, msg, sig] {
+		sponge
+			.absorb(&(part.len() as u64).to_le_bytes())
+			.absorb(part);
+	}
+	sponge.squeezed()
+}
+
+/// Whether `sig` is known to be a signature of `msg` under `ctx` by the
+/// key `pk`, or known not to be: nothing, if it has not been checked of
+/// late. A check is a thousand hashes and more, which nothing that
+/// holds the chain is to wait for: whoever is to check a signature
+/// there asks this first, and if it is not known, has it checked with
+/// the chain let go of ([`Check`]) and comes back.
+pub fn known(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Option<bool> {
+	checked().0.get(&mark(pk, msg, ctx, sig)).copied()
+}
+
+/// Whether `sig` is a signature of `msg` under `ctx` by the key `pk`:
+/// as it was found when it was last checked, if it was of late, and
+/// else checked now, and remembered.
 pub fn verify(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
+	let mark = mark(pk, msg, ctx, sig);
+	if let Some(held) = checked().0.get(&mark) {
+		return *held;
+	}
+	let held = verified(pk, msg, ctx, sig);
+	let mut checked = checked();
+	if checked.0.insert(mark, held).is_none() {
+		checked.1.push_back(mark);
+	}
+	if checked.1.len() > CHECKED {
+		let oldest = checked.1.pop_front().expect("one that is there");
+		checked.0.remove(&oldest);
+	}
+	held
+}
+
+/// A signature to be checked: by whoever has let go of the chain, for
+/// whoever is to go on once it is ([`known`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Check {
+	key: Vec<u8>,
+	message: Vec<u8>,
+	context: Vec<u8>,
+	signature: Vec<u8>,
+}
+
+impl Check {
+	pub fn of(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> Self {
+		Self {
+			key: pk.to_vec(),
+			message: msg.to_vec(),
+			context: ctx.to_vec(),
+			signature: sig.to_vec(),
+		}
+	}
+
+	/// Whether it holds, if it has been checked of late.
+	pub fn known(&self) -> Option<bool> {
+		known(&self.key, &self.message, &self.context, &self.signature)
+	}
+
+	/// Checks it, and remembers whether it holds.
+	pub fn run(&self) -> bool {
+		verify(&self.key, &self.message, &self.context, &self.signature)
+	}
+}
+
+/// Whether `sig` is a signature of `msg` under `ctx` by the key `pk`:
+/// checked.
+fn verified(pk: &[u8], msg: &[u8], ctx: &[u8], sig: &[u8]) -> bool {
 	if pk.len() != PK_LEN || sig.len() != SIG_LEN || ctx.len() > 255 {
 		return false;
 	}
@@ -685,6 +772,15 @@ mod test {
 		assert_ne!(a, b);
 		assert_ne!(a, signature);
 		assert!(verify(pk, b"m", b"c", &a[..]) && verify(pk, b"m", b"c", &b[..]));
+		// What was checked is known, with no more work: and what was not,
+		// is not.
+		let check = Check::of(pk, b"m", b"c", &signature[..]);
+		assert_eq!(check.known(), Some(true));
+		assert_eq!(known(pk, b"n", b"c", &signature[..]), Some(false));
+		assert_eq!(known(pk, b"never checked", b"c", &signature[..]), None);
+		let fresh = Check::of(pk, b"never checked", b"c", &signature[..]);
+		assert!(!fresh.run());
+		assert_eq!(fresh.known(), Some(false));
 		// And the key is the same from its bytes.
 		let again = SecretKey::from_bytes(sk.to_bytes()).unwrap();
 		assert_eq!(again.sign(b"m", b"c"), signature);

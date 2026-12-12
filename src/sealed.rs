@@ -134,6 +134,16 @@ pub fn announce(
 	out
 }
 
+/// The signature of an announcement, `bytes`, to be checked: if they
+/// are as long as one.
+pub fn announce_check(bytes: &[u8]) -> Option<slhdsa::Check> {
+	let whole = bytes.len() == ANNOUNCE_LEN;
+	whole.then(|| {
+		let (key, signature) = (&bytes[..slhdsa::PK_LEN], &bytes[SIGNED.end..]);
+		slhdsa::Check::of(key, &bytes[SIGNED], CTX_ANNOUNCE, signature)
+	})
+}
+
 /// What an announcement is known by, and asked for by.
 pub fn announce_hash(bytes: &[u8]) -> Digest {
 	hash_in(Domain::Announced, &[bytes])
@@ -365,6 +375,27 @@ pub fn open(kyber: &mlkem::SecretKey, own: &Digest, sealed: &[u8]) -> Option<Ope
 /// [`Opened::from`], for whoever sent the message to hold against whom
 /// it sent it to.
 pub fn open_answer(reply: &mlkem::SecretKey, answers: &Digest, sealed: &[u8]) -> Option<Opened> {
+	let (opened, check) = answer_opened(reply, answers, sealed)?;
+	check.run().then_some(opened)
+}
+
+/// The signature of the answer to the message of id `answers`, to be
+/// checked: once it is opened with the key that message carried for it.
+/// None, if it is no answer to that message, or does not open.
+pub fn answer_check(
+	reply: &mlkem::SecretKey,
+	answers: &Digest,
+	sealed: &[u8],
+) -> Option<slhdsa::Check> {
+	Some(answer_opened(reply, answers, sealed)?.1)
+}
+
+/// The answer opened, and its signature, to be checked.
+fn answer_opened(
+	reply: &mlkem::SecretKey,
+	answers: &Digest,
+	sealed: &[u8],
+) -> Option<(Opened, slhdsa::Check)> {
 	let short = sealed.len() < ANSWER_OVERHEAD;
 	if short || sealed.len() > MAX_SEALED || sealed[0] != ANSWER {
 		return None;
@@ -380,17 +411,17 @@ pub fn open_answer(reply: &mlkem::SecretKey, answers: &Digest, sealed: &[u8]) ->
 	let at = said.len().checked_sub(slhdsa::SIG_LEN)?;
 	let (said, signature) = said.split_at_checked(at)?;
 	let (kind, body) = said.split_first()?;
-	if !slhdsa::verify(key, &signed_of(of, ct, *kind, body), CTX_MESSAGE, signature) {
-		return None;
-	}
-	Some(Opened {
+	let signed = signed_of(of, ct, *kind, body);
+	let check = slhdsa::Check::of(key, &signed, CTX_MESSAGE, signature);
+	let opened = Opened {
 		id: sealed_id(sealed),
 		from: Some(id_of(key)),
 		answers: Some(*answers),
 		reply: Vec::new(),
 		kind: *kind,
 		body: body.to_vec(),
-	})
+	};
+	Some((opened, check))
 }
 
 /// Which of `nodes` nodes a wallet of id `id` is to be reached at in

@@ -2687,6 +2687,7 @@ mod test {
 			routed: crate::routed::Routed::new(0),
 			relay_key: None,
 			handshakes: None,
+			aside: Vec::new(),
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
