@@ -1058,9 +1058,10 @@ mod test {
 			let plan = params.plan();
 			let first = opening.leaves[0].len() >> plan.leaf_log(0);
 			let mut before = first;
-			for tree in 1..plan.commits.len() {
+			let trees = opening.leaves.iter().enumerate();
+			for (tree, sent) in trees.take(plan.commits.len()).skip(1) {
 				let leaf = 1usize << plan.leaf_log(tree);
-				let sent = opening.leaves[tree].len();
+				let sent = sent.len();
 				// Some number of leaves, less the entries made.
 				let leaves = (sent + before).div_ceil(leaf);
 				assert_eq!(leaves * leaf, sent + before, "tree {}", tree);

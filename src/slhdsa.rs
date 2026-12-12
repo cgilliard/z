@@ -60,7 +60,13 @@ const _: () = assert!(SIG_LEN == 7856);
 
 /// How many threads a key's one tree is made by: a signature's eight
 /// parts are a thread each.
-const THREADS: usize = 8;
+///
+/// But one, in a build that counts what the tests run (`cfg(coverage)`,
+/// as `cargo llvm-cov` sets it): the threads would each count every
+/// hash in the same few places in memory, and wait on each other for
+/// them, and a signature would be two minutes' work and not a third of
+/// a second.
+const THREADS: usize = if cfg!(coverage) { 1 } else { 8 };
 /// How many keys are kept, by their seeds ([`keygen`]).
 const KEPT: usize = 64;
 
@@ -537,20 +543,28 @@ impl SecretKey {
 		let mut roots = [[0; N]; D];
 		let mut key = [0; N];
 		std::thread::scope(|scope| {
-			scope.spawn(|| {
+			let mut few = || {
 				let mut adrs = Adrs::new(0, tree);
 				adrs.kind(FORS_TREE);
 				adrs.pair(leaf);
 				key = fors_sign(&md, &sk_seed, &seed, &adrs, fors);
-			});
+			};
+			match THREADS > 1 {
+				true => drop(scope.spawn(few)),
+				false => few(),
+			}
 			let layers = trees.chunks_exact_mut(XMSS_LEN).zip(roots.iter_mut());
 			for (layer, (signed, root)) in layers.enumerate() {
 				let (tree_at, leaf_at) = places[layer];
 				let (sk_seed, seed) = (&sk_seed, &seed);
-				scope.spawn(move || {
+				let mut many = move || {
 					let adrs = Adrs::new(layer as u32, tree_at);
 					*root = xmss((sk_seed, seed), adrs, (leaf_at, 1), &mut signed[LEN * N..]);
-				});
+				};
+				match THREADS > 1 {
+					true => drop(scope.spawn(many)),
+					false => many(),
+				}
 			}
 		});
 		// Each layer signs the root of the one under it; the first, the

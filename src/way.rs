@@ -26,7 +26,7 @@
 //! with no network.
 
 use crate::hash::Digest;
-use crate::onion::{self, Cert, Handshakes, Hop, Opening, Pending};
+use crate::onion::{self, Bench, Cert, Handshakes, Hop, Opening, Pending};
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 
@@ -199,12 +199,40 @@ pub struct Step {
 /// The handshake keys of relays that whoever opens ways holds, by the
 /// relays' ids: each of a certificate that the relay sent as a way was
 /// opened through it, and that was checked.
-pub type Certs = HashMap<Digest, Cert>;
+///
+/// With it, where the agreeing of keys is done for the ways that are
+/// opened ([`Bench`]): as it is asked for, or beside.
+#[derive(Default)]
+pub struct Certs {
+	held: HashMap<Digest, Cert>,
+	pub bench: Bench,
+}
+
+impl Certs {
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	pub fn len(&self) -> usize {
+		self.held.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.held.is_empty()
+	}
+
+	/// Lets go of the certificates that do not hold at `now` (in
+	/// seconds).
+	pub fn prune(&mut self, now: u64) {
+		self.held.retain(|_, cert| cert.holds(now));
+	}
+}
 
 /// The serial of the certificate of the relay `relay` that is held, if
 /// it holds yet at `now` (in milliseconds): or nothing.
 fn serial_held(certs: &Certs, relay: &Digest, now: u64) -> u64 {
-	let held = certs.get(relay).filter(|cert| cert.holds(now / 1000));
+	let held = certs.held.get(relay);
+	let held = held.filter(|cert| cert.holds(now / 1000));
 	held.map_or(0, |cert| cert.serial)
 }
 
@@ -306,6 +334,9 @@ pub enum Out {
 	},
 	/// Of no way through here, or not in its turn: nothing.
 	Nothing,
+	/// What came, given back: the relay's keys are to be made beside
+	/// first ([`Bench`]), and it is to come again then.
+	Later(Vec<u8>),
 }
 
 /// The ways through a relay.
@@ -344,11 +375,13 @@ impl Relayed {
 	/// to be sent back. `handshakes` are the relay's keys; `chance` 32 random
 	/// bytes; `listed` whether `from` is a relay of the list, which is
 	/// held to no number of ways. None, if it is no hello, the way is
-	/// open already, or there is no room.
+	/// open already, or there is no room: or if the answer is to be made
+	/// beside first (`bench`), with nothing changed, for this to be asked
+	/// again once it is.
 	#[allow(clippy::too_many_arguments)]
 	pub fn open(
 		&mut self,
-		handshakes: &Handshakes,
+		(handshakes, bench): (&Handshakes, &mut Bench),
 		from: SocketAddr,
 		circuit: u64,
 		hello: &[u8],
@@ -382,8 +415,8 @@ impl Relayed {
 		if !listed && lately >= OPENS_EACH {
 			return None;
 		}
+		let (pending, answer) = bench.answer(handshakes, hello, chance)??;
 		self.opened.push_back((from.ip(), now));
-		let (pending, answer) = onion::answer(handshakes, hello, chance)?;
 		self.through.push(Through {
 			before: (from, circuit),
 			after: None,
@@ -410,11 +443,13 @@ impl Relayed {
 	/// opened: and gone on with to another relay, if that is what it
 	/// says (`fresh` is a number to know that stretch by), or given to
 	/// whoever uses the way. The first thing said to it is what it has
-	/// the keys of, with `handshakes`, and whatever else under those.
+	/// the keys of, with `handshakes`, and whatever else under those:
+	/// which are made beside first, where that is done (`bench`), with
+	/// nothing changed, and what came given back to come again.
 	#[allow(clippy::too_many_arguments)]
 	pub fn forward(
 		&mut self,
-		handshakes: Option<&Handshakes>,
+		(handshakes, bench): (Option<&Handshakes>, &mut Bench),
 		from: SocketAddr,
 		circuit: u64,
 		count: u64,
@@ -448,9 +483,8 @@ impl Relayed {
 		let Some(said) = onion::open(&way.hop, count, &bytes) else {
 			return Out::Nothing;
 		};
-		way.came(which);
-		way.seen = now;
 		let Some(said) = emptied(&said) else {
+			way.came(which);
 			return Out::Nothing;
 		};
 		// The keys, first of all: and what is said under them.
@@ -463,9 +497,19 @@ impl Relayed {
 				else {
 					return Out::Nothing;
 				};
-				let hop = handshakes.and_then(|handshakes| pending.keyed(handshakes, keyed));
+				let Some(hop) =
+					handshakes.map(|handshakes| bench.keyed(pending, handshakes, keyed))
+				else {
+					return Out::Nothing;
+				};
+				// (Made beside, and not yet: nothing has come, until it
+				// comes again.)
+				let Some(hop) = hop else {
+					return Out::Later(bytes);
+				};
 				let opened = hop.and_then(|hop| Some((onion::open(&hop, count, sealed)?, hop)));
 				let Some((opened, hop)) = opened else {
+					way.came(which);
 					return Out::Nothing;
 				};
 				(way.hop, way.pending) = (hop, None);
@@ -474,6 +518,8 @@ impl Relayed {
 			}
 			None => said,
 		};
+		way.came(which);
+		way.seen = now;
 		match said.split_first() {
 			Some((&TELL_EXTEND, rest)) if rest.len() == 6 + onion::HELLO_LEN => {
 				let ip: [u8; 4] = rest[..4].try_into().expect("four bytes");
@@ -634,17 +680,11 @@ pub enum Came {
 	Late,
 	/// Not what the way was waiting for: the way is to be given up.
 	Bad,
-	/// A relay answered with a certificate whose signature has not been
-	/// checked: which is not done with the ways held. Nothing of the way
-	/// is changed: what came is to come again once it is checked.
-	Unchecked(crate::slhdsa::Check),
-}
-
-/// The signature of the certificate that a relay's answer to an opening
-/// carries, if it carries one, and it has not been checked of late.
-fn unchecked(answer: &[u8]) -> Option<crate::slhdsa::Check> {
-	let (_, cert) = answer.split_at_checked(onion::SEALED_LEN)?;
-	onion::cert_check(cert).filter(|check| check.known().is_none())
+	/// A relay answered, and what is agreed with it is to be made beside
+	/// first ([`Bench`]): its certificate checked, if it sent one, and
+	/// the keys made. Nothing of the way is changed: what came is to
+	/// come again once that is made.
+	Later,
 }
 
 /// What a way was opened for.
@@ -689,10 +729,6 @@ pub struct Way {
 	pub tag: Digest,
 	/// When a spare last said that it is there yet.
 	pub said: u64,
-	/// Whether a relay's certificate whose signature has not been
-	/// checked is put by, to be checked by whoever has let go of the
-	/// ways ([`Came::Unchecked`]): and not checked as it comes.
-	pub defers: bool,
 	/// Since when something said along it is unanswered: none, while
 	/// nothing is.
 	waiting: Option<u64>,
@@ -713,10 +749,11 @@ impl Way {
 		circuit: u64,
 		path: Vec<(Digest, SocketAddr)>,
 		purpose: Purpose,
-		(chance, certs): (&[u8; 96], &Certs),
+		(chance, certs): (&[u8; 96], &mut Certs),
 		now: u64,
 	) -> (Self, Step) {
-		let opening = Opening::new(chance, serial_held(certs, &path[0].0, now));
+		let serial = serial_held(certs, &path[0].0, now);
+		let opening = certs.bench.opening(chance, serial);
 		let step = Step {
 			to: path[0].1,
 			circuit,
@@ -735,7 +772,6 @@ impl Way {
 			purpose,
 			tag: [0; 32],
 			said: 0,
-			defers: false,
 			waiting: Some(now),
 			began: now,
 			seen: now,
@@ -787,15 +823,21 @@ impl Way {
 		let mut sponge = crate::keccak::Sponge::shake256();
 		let sealing: [u8; 32] = sponge.absorb(b"tab way seal").absorb(chance).squeezed();
 		let now = self.seen / 1000;
-		let Some(agreed) = self
-			.opening
-			.take()
-			.and_then(|opening| opening.agreed(&relay, answer, certs.get(&relay), &sealing, now))
-		else {
+		let Some(opening) = self.opening.as_ref() else {
+			return Came::Bad;
+		};
+		let held = certs.held.get(&relay);
+		let agreed = (certs.bench).agreed(opening, (&relay, answer), held, &sealing, now);
+		// (Made beside, and not yet: the opening is as it was.)
+		let Some(agreed) = agreed else {
+			return Came::Later;
+		};
+		self.opening = None;
+		let Some(agreed) = agreed else {
 			return Came::Bad;
 		};
 		if let Some(cert) = agreed.cert {
-			certs.insert(relay, cert);
+			certs.held.insert(relay, cert);
 		}
 		self.hops.push(agreed.first);
 		self.keyed = Some((agreed.keyed, agreed.hop));
@@ -808,9 +850,10 @@ impl Way {
 
 	/// Tells the last relay that there is to go on to the next of the
 	/// path.
-	fn reach(&mut self, chance: &[u8; 96], certs: &Certs) -> Step {
+	fn reach(&mut self, chance: &[u8; 96], certs: &mut Certs) -> Step {
 		let (id, next) = self.path[self.hops.len()];
-		let opening = Opening::new(chance, serial_held(certs, &id, self.seen));
+		let serial = serial_held(certs, &id, self.seen);
+		let opening = certs.bench.opening(chance, serial);
 		let ip = match next.ip() {
 			IpAddr::V4(ip) => ip.octets(),
 			IpAddr::V6(_) => [0; 4],
@@ -867,7 +910,7 @@ impl Way {
 	pub fn extend(
 		&mut self,
 		to: (Digest, SocketAddr),
-		(chance, certs): (&[u8; 96], &Certs),
+		(chance, certs): (&[u8; 96], &mut Certs),
 		now: u64,
 	) -> Option<Step> {
 		if !self.ready() || self.passes(&to.0) {
@@ -914,17 +957,14 @@ impl Way {
 	) -> Came {
 		// (Only what is the answer counts as one: what is not leaves the
 		// way waiting as it was.)
-		let put_by = self.defers && self.hops.is_empty();
-		if let Some(check) = unchecked(answer).filter(|_| put_by) {
-			return Came::Unchecked(check);
-		}
 		let before = (self.seen, self.waiting);
 		(self.seen, self.waiting) = (now, None);
 		let came = match self.hops.is_empty() {
 			true => self.grown(answer, chance, certs),
-			false => Came::Bad,
+			// (The first relay's answer, come twice: as a datagram may.)
+			false => Came::Late,
 		};
-		if came == Came::Bad {
+		if matches!(came, Came::Bad | Came::Later | Came::Late) {
 			(self.seen, self.waiting) = before;
 		}
 		came
@@ -948,12 +988,6 @@ impl Way {
 		let Some(said) = unwrapped.as_deref().and_then(emptied).map(<[u8]>::to_vec) else {
 			return Came::Bad;
 		};
-		let put_by = self.defers && !self.ready();
-		if let Some((&SAID_EXTENDED, answer)) = said.split_first().filter(|_| put_by)
-			&& let Some(check) = unchecked(answer)
-		{
-			return Came::Unchecked(check);
-		}
 		let mut mark = [0; 8];
 		let tail = &bytes[bytes.len().saturating_sub(8)..];
 		mark[..tail.len()].copy_from_slice(tail);
@@ -965,12 +999,18 @@ impl Way {
 		if self.heard.len() > HEARD {
 			self.heard.pop_front();
 		}
+		let keying = self.keying;
 		(self.seen, self.waiting, self.keying) = (now, None, false);
 		match said.split_first() {
 			Some((&SAID_EXTENDED, answer)) if !self.ready() => {
 				let came = self.grown(answer, chance, certs);
-				if came == Came::Bad {
+				if matches!(came, Came::Bad | Came::Later) {
 					(self.seen, self.waiting) = before;
+				}
+				// (To come again, as if it had not come.)
+				if came == Came::Later {
+					self.heard.pop_back();
+					self.keying = keying;
 				}
 				came
 			}
@@ -1016,7 +1056,7 @@ impl Way {
 #[cfg(test)]
 mod test {
 	use crate::hash::Digest;
-	use crate::onion::{self, Handshakes, relay_of};
+	use crate::onion::{self, Bench, Handshakes, relay_of};
 	use crate::sealed;
 	use crate::way::{
 		ABSENT, ANNOUNCED, ASK, BACK, CLOSE, Came, Certs, FORWARD, GIVE, HELD, HERE, HERE_HELD,
@@ -1084,7 +1124,7 @@ mod test {
 				let (here, relay) = (step.to, &mut self.relays[i]);
 				let next = match step.kind {
 					OPEN => relay.open(
-						&self.keys[i].1,
+						(&self.keys[i].1, &mut Bench::new()),
 						from,
 						step.circuit,
 						&step.bytes,
@@ -1096,7 +1136,7 @@ mod test {
 					BACK => relay.back(from, step.circuit, step.count, step.bytes, 0),
 					CLOSE => relay.close(from, step.circuit),
 					FORWARD => match relay.forward(
-						Some(&self.keys[i].1),
+						(Some(&self.keys[i].1), &mut Bench::new()),
 						from,
 						step.circuit,
 						step.count,
@@ -1106,7 +1146,7 @@ mod test {
 					) {
 						Out::Step(step) => Some(step),
 						Out::Said { way, said } => return (None, Some((way, said))),
-						Out::Nothing => None,
+						Out::Nothing | Out::Later(_) => None,
 					},
 					_ => None,
 				};
@@ -1142,7 +1182,7 @@ mod test {
 		/// with nothing said along it yet.
 		fn opened(&mut self, circuit: u64, path: Vec<(Digest, SocketAddr)>) -> Way {
 			let mut certs = std::mem::take(&mut self.certs);
-			let begun = Way::begin(circuit, path, Purpose::Session, (&[50; 96], &certs), 0);
+			let begun = Way::begin(circuit, path, Purpose::Session, (&[50; 96], &mut certs), 0);
 			let (mut way, mut step) = begun;
 			let mut chance = 51u8;
 			loop {
@@ -1370,13 +1410,14 @@ mod test {
 		assert_eq!(world.carry(at(ME), later), (None, None));
 		assert!(world.carry(at(ME), way.say(b"thrice").unwrap()).1.is_some());
 		// The same way opened twice: once.
-		let none = Certs::new();
-		let (_, again) = Way::begin(7, path.clone(), Purpose::Send, (&[50; 96], &none), 0);
+		let mut none = Certs::new();
+		let (_, again) = Way::begin(7, path.clone(), Purpose::Send, (&[50; 96], &mut none), 0);
 		assert_eq!(world.carry(at(ME), again), (None, None));
 		// A way through a relay that is not the one that the list names.
 		let mut wrong = path.clone();
 		wrong[0].0 = world.keys[1].0;
-		let (mut way, step) = Way::begin(9, wrong.clone(), Purpose::Send, (&[60; 96], &none), 0);
+		let (mut way, step) =
+			Way::begin(9, wrong.clone(), Purpose::Send, (&[60; 96], &mut none), 0);
 		let came = world.carry(at(ME), step).0.unwrap();
 		let opened = way.opened(&came.bytes, (&[61; 96], &mut Certs::new()), 0);
 		assert_eq!(opened, Came::Bad);
@@ -1396,10 +1437,12 @@ mod test {
 		};
 		assert_eq!(world.back(&mut way, &nothing), Came::Bad);
 		assert_eq!(way.say(b"x").map(|step| step.kind), Some(FORWARD));
-		assert_eq!(way.extend(path[0], (&[80; 96], &none), 0), None);
+		assert_eq!(way.extend(path[0], (&[80; 96], &mut none), 0), None);
 		// A way of two that goes on to a third.
 		let mut two = world.open(21, path[..2].to_vec());
-		let step = two.extend(path[2], (&[84; 96], &world.certs), 5).unwrap();
+		let step = two
+			.extend(path[2], (&[84; 96], &mut world.certs), 5)
+			.unwrap();
 		assert!(!two.ready() && two.say(b"x").is_none());
 		let came = world.carry(at(ME), step).0.unwrap();
 		let grown = two.back(came.count, &came.bytes, (&[85; 96], &mut world.certs), 0);
@@ -1425,49 +1468,76 @@ mod test {
 	}
 
 	#[test]
-	fn way_checks_beside() {
-		// A way that puts by what is to be checked: a relay's certificate
-		// that has not been checked is not checked as it comes. What
-		// came is given back with what is to be checked, and nothing of
-		// the way is changed; and it comes again, once that is checked,
-		// as if for the first time.
-		let mut world = World::new();
-		// (A relay of the tests whose certificate nothing else checks.)
-		world.keys[0] = relay_of(91, 0);
-		let path = world.path()[..2].to_vec();
-		let none = Certs::new();
-		let (mut way, step) = Way::begin(41, path, Purpose::Send, (&[70; 96], &none), 0);
-		way.defers = true;
-		let came = world.carry(at(ME), step).0.unwrap();
+	fn way_agrees_beside() {
+		// Where keys are agreed beside, nothing of it is done as it is
+		// asked for: a relay's answer to an opening, a relay's keys, and
+		// what whoever opens the way agrees with a relay are each put by,
+		// with nothing changed, made by whoever takes what is wanted, and
+		// found made when what asked for them comes again. And a way is
+		// opened with a key that was made ready.
+		let made = |bench: &mut Bench, now: u64| {
+			let wanted = bench.take_wanted();
+			assert_eq!(wanted.len(), 1);
+			bench.made(wanted.into_iter().map(onion::Work::made).collect(), now);
+		};
+		let (id, keys) = relay_of(92, 0);
+		let mut relay = Relayed::new(Limits::default());
+		let mut bench = Bench::new();
+		bench.beside();
 		let mut certs = Certs::new();
-		let Came::Unchecked(check) = way.opened(&came.bytes, (&[71; 96], &mut certs), 5) else {
-			panic!("checked as it came");
+		assert_eq!(certs.bench.keys_wanted(), 0);
+		certs.bench.beside();
+		assert!(certs.bench.keys_wanted() > 1);
+		let ready = crate::mlkem::keygen(&[9; 64]);
+		certs.bench.stock(vec![ready.clone()]);
+		let path = vec![(id, at(1))];
+		let (mut way, open) = Way::begin(41, path, Purpose::Send, (&[70; 96], &mut certs), 0);
+		assert_eq!(open.bytes[..crate::mlkem::EK_LEN], *ready.public_key());
+		// The relay's answer.
+		let opened = |relay: &mut Relayed, bench: &mut Bench| {
+			relay.open((&keys, bench), at(ME), 41, &open.bytes, &[1; 32], false, 0)
 		};
-		assert_eq!(check.known(), None);
-		assert!(certs.is_empty() && way.unanswered());
-		let again = way.opened(&came.bytes, (&[71; 96], &mut certs), 5);
-		assert_eq!(again, Came::Unchecked(check.clone()));
-		assert!(check.run());
-		let Came::Step(step) = way.opened(&came.bytes, (&[71; 96], &mut certs), 5) else {
-			panic!("not gone on with");
-		};
-		assert!(!way.unanswered() && certs.len() == 1);
-		// And the same of a relay further on, whose answer comes back
-		// along the way: here one whose certificate was checked before,
-		// which is not put by.
-		let came = world.carry(at(ME), step).0.unwrap();
-		let grown = way.back(came.count, &came.bytes, (&[72; 96], &mut certs), 6);
-		assert!(
-			matches!(grown, Came::Ready | Came::Unchecked(_)),
-			"{:?}",
-			grown
+		assert_eq!(opened(&mut relay, &mut bench), None);
+		assert!(relay.is_empty());
+		made(&mut bench, 0);
+		let answer = opened(&mut relay, &mut bench).unwrap();
+		assert!(relay.len() == 1 && bench.take_wanted().is_empty());
+		// What whoever opens the way agrees: its certificate checked, and
+		// the keys made.
+		let with = &[71; 96];
+		assert_eq!(
+			way.opened(&answer.bytes, (with, &mut certs), 5),
+			Came::Later
 		);
-		if let Came::Unchecked(check) = grown {
-			assert!(check.run());
-			let grown = way.back(came.count, &came.bytes, (&[72; 96], &mut certs), 6);
-			assert_eq!(grown, Came::Ready);
-		}
-		assert!(way.ready() && certs.len() == 2);
+		assert!(way.unanswered() && certs.is_empty());
+		made(&mut certs.bench, 5);
+		assert_eq!(
+			way.opened(&answer.bytes, (with, &mut certs), 5),
+			Came::Ready
+		);
+		assert!(!way.unanswered() && certs.len() == 1);
+		// The relay's keys, of the first thing said to it: which comes
+		// again, and is then said, once.
+		let step = way.say(b"first").unwrap();
+		let forward = |relay: &mut Relayed, bench: &mut Bench, bytes: Vec<u8>| {
+			relay.forward((Some(&keys), bench), at(ME), 41, step.count, bytes, 77, 6)
+		};
+		let Out::Later(bytes) = forward(&mut relay, &mut bench, step.bytes.clone()) else {
+			panic!("not put by");
+		};
+		assert_eq!(bytes, step.bytes);
+		made(&mut bench, 6);
+		let said = forward(&mut relay, &mut bench, bytes);
+		assert!(
+			matches!(&said, Out::Said { said, .. } if said == b"first"),
+			"{:?}",
+			said
+		);
+		assert_eq!(
+			forward(&mut relay, &mut bench, step.bytes.clone()),
+			Out::Nothing
+		);
+		assert!(bench.take_wanted().is_empty());
 	}
 
 	#[test]
@@ -1484,33 +1554,81 @@ mod test {
 		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
 		let opens = (0..9u8).filter(|n| {
 			relay
-				.open(&key, at(5), u64::from(*n), &hello(*n), &[0; 32], false, 0)
+				.open(
+					(&key, &mut Bench::new()),
+					at(5),
+					u64::from(*n),
+					&hello(*n),
+					&[0; 32],
+					false,
+					0,
+				)
 				.is_some()
 		});
 		assert_eq!(opens.count(), 8);
 		assert!(
 			relay
-				.open(&key, at(5), 50, &hello(50), &[0; 32], true, 0)
+				.open(
+					(&key, &mut Bench::new()),
+					at(5),
+					50,
+					&hello(50),
+					&[0; 32],
+					true,
+					0
+				)
 				.is_some()
 		);
 		assert!(
 			relay
-				.open(&key, at(5), 51, &hello(51), &[0; 32], false, 1000)
+				.open(
+					(&key, &mut Bench::new()),
+					at(5),
+					51,
+					&hello(51),
+					&[0; 32],
+					false,
+					1000
+				)
 				.is_some()
 		);
 		assert!(
 			relay
-				.open(&key, at(5), 52, &hello(52), &[0; 32], false, 1000)
+				.open(
+					(&key, &mut Bench::new()),
+					at(5),
+					52,
+					&hello(52),
+					&[0; 32],
+					false,
+					1000
+				)
 				.is_none()
 		);
 		assert!(
 			relay
-				.open(&key, at(5), 52, &hello(52), &[0; 32], true, 1000)
+				.open(
+					(&key, &mut Bench::new()),
+					at(5),
+					52,
+					&hello(52),
+					&[0; 32],
+					true,
+					1000
+				)
 				.is_some()
 		);
 		assert!(
 			relay
-				.open(&key, at(5), 52, &hello(52), &[0; 32], true, 1000)
+				.open(
+					(&key, &mut Bench::new()),
+					at(5),
+					52,
+					&hello(52),
+					&[0; 32],
+					true,
+					1000
+				)
 				.is_none()
 		);
 	}

@@ -6028,12 +6028,12 @@ mod test {
 		// No word of any of the rows can be other than it is: the row
 		// no longer holds, or says another thing on the bus.
 		for kind in [0, 2, 7, 8, 9] {
-			for row in 0..logic.rows[kind].len() {
+			for (row, values) in logic.rows[kind].iter().enumerate() {
 				let item = match kind {
 					0..3 => &shared().0[kind],
 					kind => &policies()[kind - 7],
 				};
-				let values = logic.rows[kind][row].clone();
+				let values = values.clone();
 				let mut rows = item.rows(&[values], 0);
 				let said = spoken(item, &rows, &[]).unwrap();
 				for word in 0..item.used() {

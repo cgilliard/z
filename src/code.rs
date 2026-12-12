@@ -389,13 +389,13 @@ impl Code {
 	pub fn hats_at<A: Alg>(&self, alg: &mut A, y: &A::V, layers: Range<usize>) -> Vec<A::V> {
 		let mut hats = Vec::with_capacity(layers.len());
 		let mut w = y.clone();
-		for layer in 0..layers.end {
+		for (layer, root) in self.roots.iter().enumerate().take(layers.end) {
 			if layers.contains(&layer) {
-				hats.push(alg.scale(&w, self.roots[layer].inv()));
+				hats.push(alg.scale(&w, root.inv()));
 			}
 			if layer + 1 < layers.end {
 				let nothing = alg.zero();
-				w = alg.fused(&w, &nothing, self.roots[layer], &w, &nothing);
+				w = alg.fused(&w, &nothing, *root, &w, &nothing);
 			}
 		}
 		hats

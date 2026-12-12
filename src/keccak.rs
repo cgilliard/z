@@ -31,40 +31,114 @@ const RC: [u64; ROUNDS] = [
 	0x0000_0000_8000_0001,
 	0x8000_0000_8000_8008,
 ];
-const ROTC: [u32; 24] = [
-	1, 3, 6, 10, 15, 21, 28, 36, 45, 55, 2, 14, 27, 41, 56, 8, 25, 43, 62, 18, 39, 61, 20, 44,
-];
-const PILN: [usize; 24] = [
-	10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4, 15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
-];
+/// One round of the permutation, with `rc` for its constant: written out
+/// lane by lane, with no loop in it. (A build that counts what the tests
+/// run counts each turn of a loop, and a signature of the message layer
+/// is fifty million rounds: [`crate::slhdsa`].)
+#[inline(always)]
+fn round(a: &mut [u64; 25], rc: u64) {
+	// Theta: each lane with the parities of the columns beside its own.
+	let c0 = a[0] ^ a[5] ^ a[10] ^ a[15] ^ a[20];
+	let c1 = a[1] ^ a[6] ^ a[11] ^ a[16] ^ a[21];
+	let c2 = a[2] ^ a[7] ^ a[12] ^ a[17] ^ a[22];
+	let c3 = a[3] ^ a[8] ^ a[13] ^ a[18] ^ a[23];
+	let c4 = a[4] ^ a[9] ^ a[14] ^ a[19] ^ a[24];
+	let d0 = c4 ^ c1.rotate_left(1);
+	let d1 = c0 ^ c2.rotate_left(1);
+	let d2 = c1 ^ c3.rotate_left(1);
+	let d3 = c2 ^ c4.rotate_left(1);
+	let d4 = c3 ^ c0.rotate_left(1);
+	a[0] ^= d0;
+	a[1] ^= d1;
+	a[2] ^= d2;
+	a[3] ^= d3;
+	a[4] ^= d4;
+	a[5] ^= d0;
+	a[6] ^= d1;
+	a[7] ^= d2;
+	a[8] ^= d3;
+	a[9] ^= d4;
+	a[10] ^= d0;
+	a[11] ^= d1;
+	a[12] ^= d2;
+	a[13] ^= d3;
+	a[14] ^= d4;
+	a[15] ^= d0;
+	a[16] ^= d1;
+	a[17] ^= d2;
+	a[18] ^= d3;
+	a[19] ^= d4;
+	a[20] ^= d0;
+	a[21] ^= d1;
+	a[22] ^= d2;
+	a[23] ^= d3;
+	a[24] ^= d4;
+	// Rho and pi: each lane turned, and moved to another's place.
+	let mut t = a[1];
+	(a[10], t) = (t.rotate_left(1), a[10]);
+	(a[7], t) = (t.rotate_left(3), a[7]);
+	(a[11], t) = (t.rotate_left(6), a[11]);
+	(a[17], t) = (t.rotate_left(10), a[17]);
+	(a[18], t) = (t.rotate_left(15), a[18]);
+	(a[3], t) = (t.rotate_left(21), a[3]);
+	(a[5], t) = (t.rotate_left(28), a[5]);
+	(a[16], t) = (t.rotate_left(36), a[16]);
+	(a[8], t) = (t.rotate_left(45), a[8]);
+	(a[21], t) = (t.rotate_left(55), a[21]);
+	(a[24], t) = (t.rotate_left(2), a[24]);
+	(a[4], t) = (t.rotate_left(14), a[4]);
+	(a[15], t) = (t.rotate_left(27), a[15]);
+	(a[23], t) = (t.rotate_left(41), a[23]);
+	(a[19], t) = (t.rotate_left(56), a[19]);
+	(a[13], t) = (t.rotate_left(8), a[13]);
+	(a[12], t) = (t.rotate_left(25), a[12]);
+	(a[2], t) = (t.rotate_left(43), a[2]);
+	(a[20], t) = (t.rotate_left(62), a[20]);
+	(a[14], t) = (t.rotate_left(18), a[14]);
+	(a[22], t) = (t.rotate_left(39), a[22]);
+	(a[9], t) = (t.rotate_left(61), a[9]);
+	(a[6], t) = (t.rotate_left(20), a[6]);
+	(a[1], t) = (t.rotate_left(44), a[1]);
+	let _ = t;
+	// Chi: each lane with the two after it in its row.
+	let (b0, b1, b2, b3, b4) = (a[0], a[1], a[2], a[3], a[4]);
+	a[0] = b0 ^ (!b1 & b2);
+	a[1] = b1 ^ (!b2 & b3);
+	a[2] = b2 ^ (!b3 & b4);
+	a[3] = b3 ^ (!b4 & b0);
+	a[4] = b4 ^ (!b0 & b1);
+	let (b0, b1, b2, b3, b4) = (a[5], a[6], a[7], a[8], a[9]);
+	a[5] = b0 ^ (!b1 & b2);
+	a[6] = b1 ^ (!b2 & b3);
+	a[7] = b2 ^ (!b3 & b4);
+	a[8] = b3 ^ (!b4 & b0);
+	a[9] = b4 ^ (!b0 & b1);
+	let (b0, b1, b2, b3, b4) = (a[10], a[11], a[12], a[13], a[14]);
+	a[10] = b0 ^ (!b1 & b2);
+	a[11] = b1 ^ (!b2 & b3);
+	a[12] = b2 ^ (!b3 & b4);
+	a[13] = b3 ^ (!b4 & b0);
+	a[14] = b4 ^ (!b0 & b1);
+	let (b0, b1, b2, b3, b4) = (a[15], a[16], a[17], a[18], a[19]);
+	a[15] = b0 ^ (!b1 & b2);
+	a[16] = b1 ^ (!b2 & b3);
+	a[17] = b2 ^ (!b3 & b4);
+	a[18] = b3 ^ (!b4 & b0);
+	a[19] = b4 ^ (!b0 & b1);
+	let (b0, b1, b2, b3, b4) = (a[20], a[21], a[22], a[23], a[24]);
+	a[20] = b0 ^ (!b1 & b2);
+	a[21] = b1 ^ (!b2 & b3);
+	a[22] = b2 ^ (!b3 & b4);
+	a[23] = b3 ^ (!b4 & b0);
+	a[24] = b4 ^ (!b0 & b1);
+	// Iota.
+	a[0] ^= rc;
+}
 
 /// The permutation on 25 lanes.
 pub fn keccak_f(st: &mut [u64; 25]) {
 	for rc in RC {
-		let mut bc = [0u64; 5];
-		for i in 0..5 {
-			bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
-		}
-		for i in 0..5 {
-			let t = bc[(i + 4) % 5] ^ bc[(i + 1) % 5].rotate_left(1);
-			for j in (0..25).step_by(5) {
-				st[j + i] ^= t;
-			}
-		}
-		let mut t = st[1];
-		for i in 0..24 {
-			let j = PILN[i];
-			let tmp = st[j];
-			st[j] = t.rotate_left(ROTC[i]);
-			t = tmp;
-		}
-		for j in (0..25).step_by(5) {
-			bc.copy_from_slice(&st[j..j + 5]);
-			for i in 0..5 {
-				st[j + i] ^= (!bc[(i + 1) % 5]) & bc[(i + 2) % 5];
-			}
-		}
-		st[0] ^= rc;
+		round(st, rc);
 	}
 }
 

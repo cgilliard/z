@@ -715,6 +715,52 @@ pub enum Keep {
 	Unfile(Digest),
 }
 
+/// A block all of whose parts have come: put by, to be put together
+/// and read ([`Gathered::read`]).
+pub struct Gathered {
+	id: Digest,
+	from: SocketAddr,
+	check: Check,
+	parts: Vec<Option<Vec<u8>>>,
+	began: u64,
+}
+
+/// A block that came whole, read: its bytes; and, if they are the
+/// bytes that they were said to be, the block that they are, if they
+/// are one, with what its transactions come to
+/// ([`crate::chain::body_of`]).
+pub struct Read {
+	id: Digest,
+	from: SocketAddr,
+	began: u64,
+	parts: usize,
+	bytes: Vec<u8>,
+	block: Option<Option<(body::Body, Vec<u8>, Digest)>>,
+}
+
+impl Gathered {
+	/// Puts the block together, holds it to its hash, and reads it: all
+	/// of which is long, of a full block, and is done with nothing held.
+	pub fn read(self) -> Read {
+		let parts = self.parts.len();
+		let bytes: Vec<u8> = self.parts.into_iter().flatten().flatten().collect();
+		let held = check_of(&bytes) == self.check;
+		let block = held.then(|| {
+			let (body, proof) = body::unpack(&bytes)?;
+			let (spends, makes) = body.hashes();
+			Some((body, proof, crate::chain::body_of(&spends, &makes)))
+		});
+		Read {
+			id: self.id,
+			from: self.from,
+			began: self.began,
+			parts,
+			bytes,
+			block,
+		}
+	}
+}
+
 /// What is to be done about a message, or now that time has gone by.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
@@ -1796,6 +1842,11 @@ pub struct Sync {
 	tags: u64,
 	/// When each peer was last told of the last header.
 	told: HashMap<SocketAddr, u64>,
+	/// Whether a block whose parts have all come is put by, to be read
+	/// by whoever has let go of the chain ([`Sync::take_wholes`]): and
+	/// those put by.
+	pub beside: bool,
+	wholes: Vec<Gathered>,
 	/// The transactions of the pool that the peers are not told of: the
 	/// wallet's own, given to a relay to tell of as the relay's
 	/// ([`crate::way::PUBLISH`]), until the relay has.
@@ -3224,9 +3275,7 @@ impl Sync {
 			return;
 		};
 		if piece == ROOTS {
-			let roots = Some(&bytes)
-				.filter(|_| held)
-				.and_then(|bytes| roots_from(bytes));
+			let roots = held.then_some(&bytes).and_then(|bytes| roots_from(bytes));
 			// Held to what the block's header states, and to all that
 			// whoever keeps them holds them to.
 			let height = chain.header(&quick.target).map(|header| header.height);
@@ -3282,8 +3331,8 @@ impl Sync {
 		// held to the hash of its part of their tree.
 		let made = match piece & NAMED {
 			0 => {
-				let records = Some(&bytes)
-					.filter(|_| held)
+				let records = held
+					.then_some(&bytes)
 					.and_then(|bytes| piece_from(piece, bytes));
 				let root = roots.get(piece as usize);
 				let fits = |records: &Vec<(u64, Record)>| {
@@ -4119,18 +4168,71 @@ impl Sync {
 			Came::All => {}
 		}
 		// All of it: which is to be the bytes of that hash, and the
-		// transactions of the block.
+		// transactions of the block. To put it together, hash it and
+		// read it is long, of a full block: it is done by whoever has let
+		// go of the chain, where that is done ([`Sync::take_wholes`]), and
+		// taken then ([`Sync::whole`]).
 		let pull = self.fetches.remove(key).expect("a fetch that was found");
-		let (fetch, began) = (pull.fetch, pull.began);
-		let parts = fetch.parts.len();
-		let bytes: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
+		let whole = Gathered {
+			id,
+			from,
+			check,
+			parts: pull.fetch.parts,
+			began: pull.began,
+		};
+		if self.beside {
+			return self.wholes.push(whole);
+		}
+		let read = whole.read();
+		self.whole_taken(chain, read, now, outcome);
+	}
+
+	/// The blocks whose parts have all come, put by: each to be read
+	/// with the chain let go of ([`Gathered::read`]), and taken
+	/// ([`Sync::whole`]).
+	pub fn take_wholes(&mut self) -> Vec<Gathered> {
+		std::mem::take(&mut self.wholes)
+	}
+
+	/// A block that came whole, and was read with the chain let go of,
+	/// is taken, at `now`: and what follows of that is done, as when a
+	/// block's last part has come.
+	pub fn whole(
+		&mut self,
+		chain: &mut Chain,
+		peers: &[(SocketAddr, Cookie)],
+		read: Read,
+		now: u64,
+	) -> Outcome {
+		let mut outcome = Outcome::default();
+		self.whole_taken(chain, read, now, &mut outcome);
+		self.begin(chain, now, &mut outcome);
+		self.pursue(chain, peers, now, &mut outcome);
+		self.kept(chain, &mut outcome);
+		outcome
+	}
+
+	/// The block `read`, which came whole and was read, is the chain's
+	/// to take.
+	fn whole_taken(&mut self, chain: &mut Chain, read: Read, now: u64, outcome: &mut Outcome) {
+		let Read {
+			id,
+			from,
+			began,
+			parts,
+			bytes,
+			block,
+		} = read;
 		outcome.whole = Some(whole_of("BLOCK", &bytes, parts));
-		let held = check_of(&bytes) == check;
+		let held = block.is_some();
 		let was = chain.best();
 		if held {
 			self.bodied.insert(id, from);
 		}
-		let taken = held.then(|| chain.take_packed(&id, &bytes));
+		let taken = block.map(|block| match block {
+			Some((body, proof, said)) => chain.take_said(&id, body, proof, said),
+			None => Err(Invalid::Malformed),
+		});
 		// The chain may be at another block though a block on the way
 		// did not hold: as far as the blocks before that one.
 		outcome.moved = chain.best() != was;
@@ -7432,7 +7534,7 @@ mod test {
 			assert_eq!(over.beside(position), tree.beside(u128::from(position)));
 			assert_eq!(
 				over.record(position),
-				Some(record(position)).filter(|_| !spent(&position))
+				(!spent(&position)).then_some(record(position))
 			);
 		}
 
@@ -9330,8 +9432,8 @@ mod test {
 			node.chain = Chain::new(network()).proven_by(Stamped::new(true));
 		}
 		(net.nodes[1].sync.point, net.nodes[1].sync.behind) = (2, 4);
-		for at in 2..nodes {
-			net.nodes[at].mirror = Some(0);
+		for node in net.nodes.iter_mut().take(nodes).skip(2) {
+			node.mirror = Some(0);
 		}
 		let take = |net: &mut Net, (block, proof): (Block, Vec<u8>)| {
 			let node = &mut net.nodes[0];
@@ -9631,8 +9733,8 @@ mod test {
 	/// block.
 	fn chain_held_by(nodes: usize, blocks: u32) -> Net {
 		let mut net = Net::new(nodes);
-		for at in 2..nodes {
-			net.nodes[at].mirror = Some(0);
+		for node in net.nodes.iter_mut().take(nodes).skip(2) {
+			node.mirror = Some(0);
 		}
 		// At a time when the last is due.
 		let seconds = BEGAN + 600 * u64::from(blocks + 1);

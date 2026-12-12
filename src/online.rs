@@ -427,25 +427,32 @@ impl Online {
 	/// that is the time, so that it is higher than any made before,
 	/// even by this wallet before it was started again.
 	fn renew(&mut self, now: u64, chance: &mut impl FnMut() -> Option<[u8; 32]>) -> Option<()> {
-		let job = self.renewal(now, chance)?;
+		let job = self.renewal(now, mlkem::keygen(&chance64(chance)?));
 		let announce = job.signed(&self.identity);
 		self.done(job, announce);
 		Some(())
 	}
 
-	/// Another key to seal to, to be announced: what is to be signed for
-	/// that.
-	fn renewal(&mut self, now: u64, chance: &mut impl FnMut() -> Option<[u8; 32]>) -> Option<Job> {
-		let key = mlkem::keygen(&chance64(chance)?);
+	/// Another key to seal to, `key`, to be announced: what is to be
+	/// signed for that.
+	fn renewal(&mut self, now: u64, key: mlkem::SecretKey) -> Job {
 		let seq = now.max(self.seq + 1);
 		let expires = (now + LASTS) / 1000;
-		Some(Job {
+		Job {
 			key: Some(Box::new(key)),
 			kyber: Vec::new(),
 			numbers: (seq, expires),
 			bind: 0,
 			made: now,
-		})
+		}
+	}
+
+	/// Whether another key to seal to is due at `now`, of a wallet whose
+	/// signatures are made beside, and none is being announced: one is
+	/// then to be made and given ([`Online::jobs`]).
+	pub fn renews(&self, now: u64) -> bool {
+		let renewed = self.keys.first().map_or(0, |key| key.1);
+		self.beside && !self.renewing && now.saturating_sub(renewed) >= RENEW
 	}
 
 	/// The answers that came and were put by, their signatures being
@@ -465,12 +472,14 @@ impl Online {
 	/// announcement as it is said along each way that it was wanted for.
 	/// Each is to be signed ([`Job::signed`]) and given back
 	/// ([`Online::done`]).
-	pub fn jobs(&mut self, now: u64, chance: &mut impl FnMut() -> Option<[u8; 32]>) -> Vec<Job> {
+	///
+	/// `key` is the new key to seal to, made by whoever asks, where one
+	/// is due ([`Online::renews`]).
+	pub fn jobs(&mut self, now: u64, key: Option<mlkem::SecretKey>) -> Vec<Job> {
 		let mut jobs = Vec::new();
-		let renewed = self.keys.first().map_or(0, |key| key.1);
-		if self.beside && !self.renewing && now.saturating_sub(renewed) >= RENEW {
-			jobs.extend(self.renewal(now, chance));
-			self.renewing = !jobs.is_empty();
+		if let Some(key) = key.filter(|_| self.renews(now)) {
+			jobs.push(self.renewal(now, key));
+			self.renewing = true;
 		}
 		let kyber = self.keys.first().map(|(key, _)| key.public_key().to_vec());
 		for bind in std::mem::take(&mut self.wanted) {
@@ -1163,12 +1172,13 @@ mod test {
 		// once; a new key is the wallet's when its announcement is signed,
 		// and not before.
 		const T: u64 = 1_000_000;
+		let key = |now: u64| crate::mlkem::keygen(&[now as u8; 64]);
 		let mut wallet = online(1, T);
 		let identity = wallet.identity().clone();
 		let (seq, id) = (wallet.seq(), wallet.id());
 		// (Not beside: made as it is asked for.)
 		assert!(wallet.bound(7).is_some());
-		assert!(wallet.jobs(T, &mut chance()).is_empty());
+		assert!(wallet.jobs(T, None).is_empty());
 		wallet.beside();
 		assert_eq!(
 			wallet.bound(7).map(|bound| bound.len()),
@@ -1176,11 +1186,11 @@ mod test {
 		);
 		assert_eq!(wallet.bound_for(8, &id), None);
 		assert_eq!(wallet.bound_for(8, &id), None);
-		let mut jobs = wallet.jobs(T + 1, &mut chance());
+		let mut jobs = wallet.jobs(T + 1, None);
 		assert_eq!(jobs.len(), 1);
 		// (Being made: not wanted again.)
 		assert_eq!(wallet.bound_for(8, &id), None);
-		assert!(wallet.jobs(T + 2, &mut chance()).is_empty());
+		assert!(wallet.jobs(T + 2, None).is_empty());
 		let job = jobs.pop().unwrap();
 		let announce = job.signed(&identity);
 		wallet.done(job, announce.clone());
@@ -1194,16 +1204,16 @@ mod test {
 		let (outs, _) = wallet.tick(&[], later, &mut chance());
 		assert!(outs.is_empty());
 		assert_eq!(wallet.seq(), seq);
-		let mut jobs = wallet.jobs(later, &mut chance());
+		let mut jobs = wallet.jobs(later, Some(key(later)));
 		assert_eq!(jobs.len(), 1);
-		assert!(wallet.jobs(later + 1, &mut chance()).is_empty());
+		assert!(wallet.jobs(later + 1, Some(key(later + 1))).is_empty());
 		assert_eq!(wallet.seq(), seq);
 		let job = jobs.pop().unwrap();
 		let announce = job.signed(&identity);
 		wallet.done(job, announce);
 		assert!(wallet.seq() > seq);
 		assert_eq!(wallet.bound_for(8, &id), None);
-		let mut jobs = wallet.jobs(later + 2, &mut chance());
+		let mut jobs = wallet.jobs(later + 2, Some(key(later + 2)));
 		assert_eq!(jobs.len(), 1);
 		// One made for the key before, that comes late: not taken.
 		let stale = super::Job {
@@ -1220,7 +1230,7 @@ mod test {
 		let announce = job.signed(&identity);
 		wallet.done(job, announce);
 		assert!(wallet.bound_for(8, &id).is_some());
-		assert!(wallet.jobs(later + 3, &mut chance()).len() == 1);
+		assert!(wallet.jobs(later + 3, Some(key(later + 3))).len() == 1);
 	}
 
 	#[test]

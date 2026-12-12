@@ -126,16 +126,6 @@ pub fn certified(relay: &Digest, cert: &[u8], now: u64) -> Option<Cert> {
 	(holds && slhdsa::verify(signer, signed, CONTEXT, signature)).then_some(cert)
 }
 
-/// The signature of a certificate, `cert`, to be checked: if it is as
-/// long as one.
-pub fn cert_check(cert: &[u8]) -> Option<slhdsa::Check> {
-	let whole = cert.len() == CERT_LEN;
-	whole.then(|| {
-		let (signed, signature) = cert.split_at(CERT_LEN - slhdsa::SIG_LEN);
-		slhdsa::Check::of(&signed[..slhdsa::PK_LEN], signed, CONTEXT, signature)
-	})
-}
-
 /// One handshake key of a relay's: the key, its serial, since when and
 /// until when it holds, and its certificate.
 #[derive(Clone)]
@@ -293,6 +283,7 @@ fn keys(chain: &[u8; 32], secret: &[u8], keyed: &[u8]) -> Hop {
 
 /// Whoever opens a way's half of the agreeing of keys with a relay,
 /// until the relay has answered.
+#[derive(Clone)]
 pub struct Opening {
 	key: mlkem::SecretKey,
 	hello: [u8; HELLO_LEN],
@@ -315,9 +306,15 @@ impl Opening {
 	/// certificate of the relay's that is held, or nothing.
 	pub fn new(chance: &[u8; 96], serial: u64) -> Self {
 		let key = mlkem::keygen(chance[..64].try_into().expect("64 bytes"));
+		Self::with(key, chance[64..].try_into().expect("32 bytes"), serial)
+	}
+
+	/// Begins with a key that was made already, for this alone: `chance`
+	/// is 32 random bytes.
+	pub fn with(key: mlkem::SecretKey, chance: &[u8; 32], serial: u64) -> Self {
 		let mut hello = [0; HELLO_LEN];
 		hello[..mlkem::EK_LEN].copy_from_slice(key.public_key());
-		hello[mlkem::EK_LEN..mlkem::EK_LEN + 32].copy_from_slice(&chance[64..]);
+		hello[mlkem::EK_LEN..mlkem::EK_LEN + 32].copy_from_slice(chance);
 		hello[mlkem::EK_LEN + 32..].copy_from_slice(&serial.to_le_bytes());
 		Self { key, hello }
 	}
@@ -503,6 +500,224 @@ fn nonce(count: u64) -> [u8; aead::NONCE_LEN] {
 	let mut nonce = [0; aead::NONCE_LEN];
 	nonce[..8].copy_from_slice(&count.to_le_bytes());
 	nonce
+}
+
+/// How many keys are kept ready for the ways that a node opens
+/// ([`Bench::stock`]); and how long what was made beside is kept to be
+/// taken, in milliseconds.
+const READY: usize = 16;
+const MADE_FOR: u64 = 30_000;
+
+/// Something of the agreeing of keys to be made beside: by whoever has
+/// let go of the ways, for whoever is to go on once it is made
+/// ([`Bench`]). Each is a tenth of a millisecond's work and more, which
+/// a relay that many open ways through at once does not do with its
+/// chain held.
+pub enum Work {
+	/// A relay's answer to an opening.
+	Answer(Handshakes, Vec<u8>, [u8; 32]),
+	/// A relay's keys, of what whoever opened the way sent for them.
+	Keyed(Pending, Handshakes, Vec<u8>),
+	/// What whoever opens a way agrees with a relay that answered.
+	Agree(Box<Agree>),
+}
+
+/// What [`Opening::agreed`] is given.
+pub struct Agree {
+	opening: Opening,
+	relay: Digest,
+	answer: Vec<u8>,
+	held: Option<Cert>,
+	chance: [u8; 32],
+	now: u64,
+}
+
+/// What was made ([`Work::made`]).
+pub enum Made {
+	Answer(Option<(Pending, Vec<u8>)>),
+	Keyed(Option<Hop>),
+	Agreed(Option<Box<Agreed>>),
+}
+
+/// What something to be made, or made, is known by: a hash of what it
+/// is made of.
+fn mark(kind: &[u8], parts: &[&[u8]]) -> [u8; 32] {
+	let mut sponge = Sponge::shake256();
+	sponge.absorb(b"tab way made").absorb(kind);
+	for part in parts {
+		sponge
+			.absorb(&(part.len() as u64).to_le_bytes())
+			.absorb(part);
+	}
+	sponge.squeezed()
+}
+
+impl Work {
+	fn mark(&self) -> [u8; 32] {
+		match self {
+			Work::Answer(_, hello, _) => mark(b"answer", &[hello]),
+			Work::Keyed(pending, _, keyed) => mark(b"keyed", &[&pending.chain, keyed]),
+			Work::Agree(agree) => mark(b"agree", &[&agree.opening.hello, &agree.answer]),
+		}
+	}
+
+	/// Makes it: what it is known by, and what was made.
+	pub fn made(self) -> ([u8; 32], Made) {
+		let mark = self.mark();
+		let made = match self {
+			Work::Answer(handshakes, hello, chance) => {
+				Made::Answer(answer(&handshakes, &hello, &chance))
+			}
+			Work::Keyed(pending, handshakes, keyed) => {
+				Made::Keyed(pending.keyed(&handshakes, &keyed))
+			}
+			Work::Agree(agree) => {
+				let Agree {
+					opening,
+					relay,
+					answer,
+					held,
+					chance,
+					now,
+				} = *agree;
+				let agreed = opening.agreed(&relay, &answer, held.as_ref(), &chance, now);
+				Made::Agreed(agreed.map(Box::new))
+			}
+		};
+		(mark, made)
+	}
+}
+
+/// Where the agreeing of keys is done for a node's ways: as it is
+/// asked for; or, of a node that does it beside ([`Bench::beside`]), by
+/// whoever takes what is to be made ([`Bench::take_wanted`]), makes it
+/// with the ways let go of ([`Work::made`]), and gives it back
+/// ([`Bench::made`]). What asked for it is then asked for again, and
+/// finds it made. With the keys that are kept ready for the ways that
+/// the node opens, made beside likewise ([`Bench::stock`]).
+#[derive(Default)]
+pub struct Bench {
+	beside: bool,
+	made: Vec<([u8; 32], Made, u64)>,
+	wanted: Vec<Work>,
+	keys: Vec<mlkem::SecretKey>,
+}
+
+impl Bench {
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Keys are agreed beside from now on.
+	pub fn beside(&mut self) {
+		self.beside = true;
+	}
+
+	/// What is to be made, since this was last asked.
+	pub fn take_wanted(&mut self) -> Vec<Work> {
+		std::mem::take(&mut self.wanted)
+	}
+
+	/// What was made, `made`, at `now` (in milliseconds): kept for
+	/// whatever asked for it to take, and what was made long ago and
+	/// never taken let go of.
+	pub fn made(&mut self, made: Vec<([u8; 32], Made)>, now: u64) {
+		self.made
+			.retain(|(_, _, at)| now.saturating_sub(*at) < MADE_FOR);
+		let made = made.into_iter();
+		self.made.extend(made.map(|(mark, made)| (mark, made, now)));
+	}
+
+	/// How many keys more are to be made, for as many to be ready as are
+	/// kept: of a node that agrees keys beside.
+	pub fn keys_wanted(&self) -> usize {
+		match self.beside {
+			true => READY.saturating_sub(self.keys.len()),
+			false => 0,
+		}
+	}
+
+	/// Keys made, each for one opening.
+	pub fn stock(&mut self, keys: Vec<mlkem::SecretKey>) {
+		self.keys.extend(keys);
+		self.keys.truncate(READY);
+	}
+
+	/// An opening: with a key that is ready, if there is one, or else
+	/// one made now of `chance` (96 random bytes).
+	pub fn opening(&mut self, chance: &[u8; 96], serial: u64) -> Opening {
+		match self.keys.pop() {
+			Some(key) => Opening::with(key, chance[64..].try_into().expect("32"), serial),
+			None => Opening::new(chance, serial),
+		}
+	}
+
+	/// What `work` makes: made now; or, where it is made beside, taken,
+	/// if it was made, and else wanted (nothing).
+	fn done(&mut self, work: Work) -> Option<Made> {
+		if !self.beside {
+			return Some(work.made().1);
+		}
+		let mark = work.mark();
+		let Some(at) = self.made.iter().position(|(made, _, _)| *made == mark) else {
+			self.wanted.push(work);
+			return None;
+		};
+		Some(self.made.swap_remove(at).1)
+	}
+
+	/// [`answer`]: or nothing, where it is to be made beside first.
+	pub fn answer(
+		&mut self,
+		handshakes: &Handshakes,
+		hello: &[u8],
+		chance: &[u8; 32],
+	) -> Option<Option<(Pending, Vec<u8>)>> {
+		let work = Work::Answer(handshakes.clone(), hello.to_vec(), *chance);
+		match self.done(work)? {
+			Made::Answer(made) => Some(made),
+			_ => Some(None),
+		}
+	}
+
+	/// [`Pending::keyed`]: or nothing, where it is to be made beside
+	/// first.
+	pub fn keyed(
+		&mut self,
+		pending: &Pending,
+		handshakes: &Handshakes,
+		keyed: &[u8],
+	) -> Option<Option<Hop>> {
+		let work = Work::Keyed(pending.clone(), handshakes.clone(), keyed.to_vec());
+		match self.done(work)? {
+			Made::Keyed(made) => Some(made),
+			_ => Some(None),
+		}
+	}
+
+	/// [`Opening::agreed`]: or nothing, where it is to be made beside
+	/// first.
+	pub fn agreed(
+		&mut self,
+		opening: &Opening,
+		(relay, answer): (&Digest, &[u8]),
+		held: Option<&Cert>,
+		chance: &[u8; 32],
+		now: u64,
+	) -> Option<Option<Agreed>> {
+		let agree = Agree {
+			opening: opening.clone(),
+			relay: *relay,
+			answer: answer.to_vec(),
+			held: held.cloned(),
+			chance: *chance,
+			now,
+		};
+		match self.done(Work::Agree(Box::new(agree)))? {
+			Made::Agreed(made) => Some(made.map(|made| *made)),
+			_ => Some(None),
+		}
+	}
 }
 
 /// Wraps `said` for the last of `hops` (the nearest first), as the

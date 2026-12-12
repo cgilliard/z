@@ -403,7 +403,7 @@ impl Outputs {
 				ahead = reader.next_run();
 			}
 			let read = ahead.get(u128::from(*position)).map(|read| read.record);
-			let spent = |(record, live): (Record, bool)| Some(record).filter(|_| !live);
+			let spent = |(record, live): (Record, bool)| (!live).then_some(record);
 			taken.push(match read {
 				Some(record) => record.and_then(spent),
 				None => self.taken(*position),

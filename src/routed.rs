@@ -40,7 +40,7 @@
 
 use crate::blake3;
 use crate::hash::Digest;
-use crate::onion::Handshakes;
+use crate::onion::{Handshakes, Made, Work};
 use crate::online::{self, Event, Online};
 use crate::relay::{Act, Notice, Relay, Values};
 use crate::sealed;
@@ -235,17 +235,17 @@ pub struct Routed {
 	/// Random bytes kept, to go on from a spare with as soon as the
 	/// wallet pays, and not when the ways are next looked to.
 	chance: Option<[u8; 96]>,
-	/// The steps that came with a relay's certificate whose signature
-	/// has not been checked: each to be checked by whoever has let go of
-	/// the ways, and to come again ([`Routed::step`]). Put by so only
-	/// where signatures are checked beside ([`Routed::beside`]).
+	/// The steps that came, of which something of the agreeing of keys
+	/// is to be made beside first ([`crate::onion::Bench`]): each to be
+	/// made by whoever has let go of the ways, and to come again
+	/// ([`Routed::step`]). Put by so only where keys are agreed beside
+	/// ([`Routed::beside`]).
 	again: Vec<Again>,
-	beside: bool,
 }
 
 /// A step that is to come again once a signature is checked: who it
 /// came from, the step, its bytes, and what is to be checked.
-pub type Again = (SocketAddr, (u64, u8, u64), Vec<u8>, crate::slhdsa::Check);
+pub type Again = (SocketAddr, (u64, u8, u64), Vec<u8>, Work);
 
 /// What a way that the wallet sends by is for, by what is first said
 /// along it: the wallet that is asked after or given something; or, of
@@ -300,7 +300,6 @@ impl Routed {
 			made: 0,
 			chance: None,
 			again: Vec::new(),
-			beside: false,
 		}
 	}
 
@@ -313,17 +312,42 @@ impl Routed {
 		self.ways.iter().filter(of).map(path).collect()
 	}
 
-	/// Signatures that come along this node's ways are checked beside
-	/// from now on: by whoever takes what is put by
+	/// Keys are agreed beside from now on, for this node's ways and for
+	/// those through it: by whoever takes what is put by
 	/// ([`Routed::take_again`]), with the ways let go of.
 	pub fn beside(&mut self) {
-		self.beside = true;
+		self.certs.bench.beside();
 	}
 
-	/// The steps that were put by, a signature that came with each being
-	/// unchecked: to be checked, and given again.
+	/// The steps that were put by, something being to be made beside
+	/// first for each: to be made ([`Work::made`]), given
+	/// ([`Routed::made`]), and the steps given again.
 	pub fn take_again(&mut self) -> Vec<Again> {
 		std::mem::take(&mut self.again)
+	}
+
+	/// What was made beside, at `now`: for the steps that come again to
+	/// find.
+	pub fn made(&mut self, made: Vec<([u8; 32], Made)>, now: u64) {
+		self.certs.bench.made(made, now);
+	}
+
+	/// How many keys are to be made, for the ways that this node opens
+	/// to have one ready each; and those keys, made.
+	pub fn keys_wanted(&self) -> usize {
+		self.certs.bench.keys_wanted()
+	}
+
+	pub fn stock(&mut self, keys: Vec<crate::mlkem::SecretKey>) {
+		self.certs.bench.stock(keys);
+	}
+
+	/// What is to be made beside for the step that came from `from`,
+	/// if anything: the step is put by with it, to come again.
+	fn put_by(&mut self, from: SocketAddr, step: (u64, u8, u64), bytes: &[u8]) {
+		for work in self.certs.bench.take_wanted() {
+			self.again.push((from, step, bytes.to_vec(), work));
+		}
 	}
 
 	/// How many ways pass through this node, and how many it opened.
@@ -555,9 +579,11 @@ impl Routed {
 				let chance: Option<[u8; 32]> = (ctx.chance)();
 				let listed = (ctx.listed)(&from);
 				if let (Some(handshakes), Some(chance)) = (ctx.handshakes, chance) {
+					let keys = (handshakes, &mut self.certs.bench);
 					let opened = self
 						.relayed
-						.open(handshakes, from, circuit, &bytes, &chance, listed, now);
+						.open(keys, from, circuit, &bytes, &chance, listed, now);
+					self.put_by(from, (circuit, kind, count), &bytes);
 					moved.extend(self.carried(opened, now));
 				}
 			}
@@ -567,11 +593,7 @@ impl Routed {
 						return moved;
 					};
 					let came = self.ways[at].opened(&bytes, (&chance, &mut self.certs), now);
-					if let Came::Unchecked(check) = came {
-						self.again
-							.push((from, (circuit, kind, count), bytes, check));
-						return moved;
-					}
+					self.put_by(from, (circuit, kind, count), &bytes);
 					moved.extend(self.came(at, came, now));
 				}
 				None => {
@@ -581,11 +603,12 @@ impl Routed {
 			},
 			way::FORWARD => {
 				let fresh = self.number();
-				let keys = ctx.handshakes;
+				let keys = (ctx.handshakes, &mut self.certs.bench);
 				match self
 					.relayed
 					.forward(keys, from, circuit, count, bytes, fresh, now)
 				{
+					way::Out::Later(bytes) => self.put_by(from, (circuit, kind, count), &bytes),
 					way::Out::Step(step) => moved.extend(self.carried(Some(step), now)),
 					way::Out::Said { way, said } => moved.push(Moved::Point(way, said)),
 					way::Out::Nothing => {}
@@ -597,11 +620,7 @@ impl Routed {
 						return moved;
 					};
 					let came = self.ways[at].back(count, &bytes, (&chance, &mut self.certs), now);
-					if let Came::Unchecked(check) = came {
-						self.again
-							.push((from, (circuit, kind, count), bytes, check));
-						return moved;
-					}
+					self.put_by(from, (circuit, kind, count), &bytes);
 					moved.extend(self.came(at, came, now));
 				}
 				None => {
@@ -643,7 +662,7 @@ impl Routed {
 				moved.extend(self.waited(at, now));
 				moved
 			}
-			Came::Late | Came::Unchecked(_) => Vec::new(),
+			Came::Late | Came::Later => Vec::new(),
 			// Not of the way: it is given up.
 			Came::Bad => {
 				let way = self.ways.remove(at);
@@ -712,7 +731,7 @@ impl Routed {
 			return Vec::new();
 		};
 		let way = &mut self.ways[at];
-		let step = way.extend(point, (&chance, &self.certs), now);
+		let step = way.extend(point, (&chance, &mut self.certs), now);
 		(way.purpose, way.tag) = (purpose, tag);
 		self.carried(step, now)
 	}
@@ -744,7 +763,7 @@ impl Routed {
 		let mut moved = Vec::new();
 		self.relayed.prune(now);
 		self.suspect.retain(|_, until| *until > now);
-		self.certs.retain(|_, cert| cert.holds(now / 1000));
+		self.certs.prune(now / 1000);
 		self.waiting
 			.retain(|waits| now.saturating_sub(waits.3) < WAITS);
 		self.coming
@@ -941,8 +960,8 @@ impl Routed {
 			return Vec::new();
 		}
 		let circuit = self.number();
-		let (mut way, step) = Way::begin(circuit, path, purpose, (&chance, &self.certs), now);
-		(way.tag, way.defers) = (tag, self.beside);
+		let (mut way, step) = Way::begin(circuit, path, purpose, (&chance, &mut self.certs), now);
+		way.tag = tag;
 		self.ways.push(way);
 		self.carried(Some(step), now)
 	}

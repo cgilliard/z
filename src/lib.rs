@@ -6,6 +6,13 @@
 // asked, and to an instruction that not every processor has, for the
 // speed of whoever makes proofs. Each says so where it is.
 #![deny(unsafe_code)]
+// A lint of the newest toolchains would have every `chunks_exact` of a
+// length known as the node is built written as `as_chunks`: seventy of
+// them, through all that makes and checks proofs, for the look of it
+// alone. They are left as they are. (And an older toolchain, which does
+// not know the lint, is not to say so.)
+#![allow(unknown_lints)]
+#![allow(clippy::chunks_exact_to_as_chunks)]
 
 pub mod address;
 pub mod aead;

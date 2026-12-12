@@ -14,6 +14,7 @@ use crate::header::Header;
 use crate::kept::{self, Kept};
 use crate::logger::{self, Config, Logger};
 use crate::message::{self, Check, Cookie, Id, Message, Run};
+use crate::mlkem;
 use crate::name::{Name, Op};
 use crate::names::Names;
 use crate::onion::{self, Handshakes};
@@ -445,8 +446,16 @@ pub(crate) enum Aside {
 	Came((Object, Digest, Vec<u8>, SocketAddr)),
 }
 
-/// What was put by, and the signatures to be checked for it.
-pub(crate) type Waits = (Aside, Vec<slhdsa::Check>);
+/// What is to be done for something that was put by, with the chain
+/// let go of: a signature checked, or something of the agreeing of
+/// keys made ([`crate::onion::Bench`]).
+pub(crate) enum Todo {
+	Check(slhdsa::Check),
+	Make(onion::Work),
+}
+
+/// What was put by, and what is to be done for it.
+pub(crate) type Waits = (Aside, Vec<Todo>);
 
 /// What the wallet online and the relay say is to be done, `outs` and
 /// `acts`, and what came along ways, `moved`: done, and all that comes
@@ -526,7 +535,8 @@ fn said(
 		};
 		let unchecked = announced.map_or_else(Vec::new, subname::unchecked);
 		if !unchecked.is_empty() {
-			aside.push((Aside::Moved(moved), unchecked));
+			let checks = unchecked.into_iter().map(Todo::Check).collect();
+			aside.push((Aside::Moved(moved), checks));
 			continue;
 		}
 		match moved {
@@ -559,13 +569,15 @@ fn said(
 	// certificate.
 	if let Some(online) = online.as_mut() {
 		let put_by = online.take_unchecked().into_iter();
-		aside.extend(
-			put_by.map(|(from, id, bytes, check)| (Aside::Sealed(from, id, bytes), vec![check])),
-		);
+		aside.extend(put_by.map(|(from, id, bytes, check)| {
+			(Aside::Sealed(from, id, bytes), vec![Todo::Check(check)])
+		}));
 	}
 	let put_by = routed.take_again().into_iter();
 	aside.extend(
-		put_by.map(|(from, step, bytes, check)| (Aside::Step(from, step, bytes), vec![check])),
+		put_by.map(|(from, step, bytes, work)| {
+			(Aside::Step(from, step, bytes), vec![Todo::Make(work)])
+		}),
 	);
 	(send, events)
 }
@@ -766,11 +778,26 @@ impl Signer {
 				return;
 			};
 			let now = time::now();
-			let mut random = chance;
+			// Keys, made with nothing held: one for the wallet to seal to,
+			// when another is due, and as many as the ways that the node
+			// opens are to have ready.
+			let (renews, wanted) = {
+				let guard = chained(&shared);
+				let renews = (guard.online.as_ref()).is_some_and(|online| online.renews(now));
+				(renews, guard.routed.keys_wanted())
+			};
+			let key = || {
+				random::bytes::<64>()
+					.ok()
+					.map(|chance| mlkem::keygen(&chance))
+			};
+			let sealed_to = renews.then(key).flatten();
+			let ready: Vec<mlkem::SecretKey> = (0..wanted).filter_map(|_| key()).collect();
 			let (jobs, due) = {
 				let mut guard = chained(&shared);
+				guard.routed.stock(ready);
 				let due = (guard.handshakes.as_ref()).is_some_and(|held| held.due(now / 1000));
-				let jobs = (guard.online.as_mut()).map(|online| online.jobs(now, &mut random));
+				let jobs = (guard.online.as_mut()).map(|online| online.jobs(now, sealed_to));
 				(jobs.unwrap_or_default(), due)
 			};
 			for job in jobs {
@@ -1886,7 +1913,7 @@ fn filled(
 			operations: sweeps.iter().map(sweep).collect(),
 			..Transaction::default()
 		};
-		(given, Some(reward).filter(|_| given > 0))
+		(given, (given > 0).then_some(reward))
 	};
 	// Of those, as many as leave the proof of no more leaves than it
 	// is to have: if whoever proves can say.
@@ -2613,6 +2640,8 @@ impl Server {
 		(sync.fetches_at_once, sync.pass_over) =
 			(Some(self.config.block_fetches), Some(self.config.pass_over));
 		sync.sync_peers = Some(self.config.sync_peers);
+		// (A block that has come whole is read with the chain let go of.)
+		sync.beside = true;
 		// What proofs are made and checked by is made ready beside, as
 		// the node starts: so that the first block does not wait for
 		// it.
@@ -3436,7 +3465,7 @@ impl Listener {
 			let done = self.work(&shared, &from, &message);
 			#[cfg(any(test, feature = "dev"))]
 			let (was, began) = (self.height_now(), Instant::now());
-			let (mut outcome, begun, unverified, tip, (wallets, events)) = {
+			let (outcome, begun, unverified, tip, (wallets, events)) = {
 				let mut guard = chained(&shared);
 				let relays = guard.onion_relays();
 				let Chained {
@@ -3489,7 +3518,8 @@ impl Listener {
 						_ => Vec::new(),
 					};
 					if !unchecked.is_empty() {
-						aside.push((Aside::Came(came), unchecked));
+						let checks = unchecked.into_iter().map(Todo::Check).collect();
+						aside.push((Aside::Came(came), checks));
 						continue;
 					}
 					let values =
@@ -3528,8 +3558,17 @@ impl Listener {
 				// block as it is copied out here.
 				let tip = Some(()).filter(|()| !outcome.loose.is_empty());
 				let tip = tip.map(|()| chain.tip());
-				(outcome, begun, chain.unverified(), tip, (said, events))
+				let gathered = sync.take_wholes();
+				(
+					(outcome, gathered),
+					begun,
+					chain.unverified(),
+					tip,
+					(said, events),
+				)
 			};
+			let (mut outcome, gathered) = outcome;
+			let mut unverified = unverified;
 			#[cfg(any(test, feature = "dev"))]
 			self.told_applied(&outcome, (was, begun), began);
 			self.tell_begun(begun);
@@ -3539,6 +3578,27 @@ impl Listener {
 			self.wallet_events(&shared, &reachable, events);
 			let loose = std::mem::take(&mut outcome.loose);
 			request.whole = outcome.whole.take();
+			// A block whose last part came: put together, held to its
+			// hash and read with the chain let go, which is long of a
+			// full block, and taken then.
+			for gathered in gathered {
+				let read = gathered.read();
+				let (mut taken, begun) = {
+					let mut guard = chained(&shared);
+					let Chained { chain, sync, .. } = &mut *guard;
+					self.rebase(chain);
+					self.staged(sync);
+					let mut taken = sync.whole(chain, &reachable, read, now);
+					let begun = self.keep(&mut taken);
+					unverified.extend(chain.unverified());
+					(taken, begun)
+				};
+				#[cfg(any(test, feature = "dev"))]
+				self.told_applied(&taken, (was, begun), began);
+				self.tell_begun(begun);
+				request.whole = taken.whole.take();
+				self.follow(None, taken, &reachable, now);
+			}
 			self.follow(Some(request), outcome, &reachable, now);
 			for (transaction, peer) in loose {
 				let Some(tip) = &tip else {
@@ -3630,7 +3690,7 @@ impl Listener {
 		let mut begun = None;
 		for keep in outcome.keep.drain(..) {
 			if let Keep::State(change) = &keep {
-				begun = begun.or(Some(change.to).filter(|_| change.anew));
+				begun = begun.or(change.anew.then_some(change.to));
 			}
 			self.updates.keep(keep);
 		}
@@ -4165,8 +4225,13 @@ impl Listener {
 			if waits.is_empty() {
 				return;
 			}
-			for check in waits.iter().flat_map(|(_, checks)| checks) {
-				check.run();
+			let mut waits = waits;
+			let mut made = Vec::new();
+			for todo in waits.iter_mut().flat_map(|(_, todo)| todo.drain(..)) {
+				match todo {
+					Todo::Check(check) => drop(check.run()),
+					Todo::Make(work) => made.push(work.made()),
+				}
 			}
 			let (send, events) = {
 				let mut guard = chained(shared);
@@ -4185,6 +4250,7 @@ impl Listener {
 				let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 				let (mut outs, mut acts, mut moved, mut events) =
 					(Vec::new(), Vec::new(), Vec::new(), Vec::new());
+				routed.made(made, now);
 				for (put_by, _) in waits {
 					match put_by {
 						Aside::Moved(put_by) => moved.push(put_by),
@@ -5428,7 +5494,7 @@ impl Listener {
 				// finds is made sure of without it. Without the
 				// table, or for a block that it has not the items
 				// for, each item is made.
-				let by_table = Some(&table).filter(|_| !wrong);
+				let by_table = (!wrong).then_some(&table);
 				let header = &mut block.header;
 				let tried = by_table
 					.and_then(|table| table.search(&work, &target, header, number, TRIES_BY_TABLE));

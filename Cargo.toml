@@ -26,3 +26,8 @@ lto = true
 # optimized a little.
 [profile.dev]
 opt-level = 1
+
+# (A build that counts what the tests run is told so: `cargo llvm-cov`
+# sets this.)
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(coverage)'] }

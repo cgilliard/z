@@ -2099,7 +2099,7 @@ impl Chain {
 		// headers that are of no chain any more: they are forgotten,
 		// with all after them.
 		if floor < self.under() {
-			let was = Some(self.below[0]).filter(|_| self.floor > 0);
+			let was = (self.floor > 0).then_some(self.below[0]);
 			let over = |(_, height): &(&Digest, &u32)| **height >= floor;
 			let roots: Vec<Digest> = (self.roots.iter().filter(over))
 				.map(|(id, _)| *id)
@@ -2588,6 +2588,21 @@ impl Chain {
 		// that no node takes one of its own making that none other
 		// would.)
 		let body = body.into();
+		let (spends, makes) = body.hashes();
+		self.take_said(id, body, proof, body_of(&spends, &makes))
+	}
+
+	/// The same, of a block that was read already, with the chain let
+	/// go of: `said` is what its transactions come to
+	/// ([`body_of`], of [`Body::hashes`]), which is a hash of every one
+	/// of them, and not made again here.
+	pub fn take_said(
+		&mut self,
+		id: &Digest,
+		body: Body,
+		proof: Vec<u8>,
+		said: Digest,
+	) -> Result<bool, Invalid> {
 		if body.len() > body::MOST {
 			return Err(Invalid::Large);
 		}
@@ -2598,8 +2613,7 @@ impl Chain {
 		// That it spends and makes what its header says is seen now,
 		// and not when its turn to be applied comes: one that does not
 		// is not kept in the place of the block until then.
-		let (spends, makes) = body.hashes();
-		if body_of(&spends, &makes) != known.header.body {
+		if said != known.header.body {
 			return Err(Invalid::Body);
 		}
 		(known.body, known.proof) = (Some(body), proof);
@@ -3625,7 +3639,7 @@ pub(crate) mod test {
 			let room = self.room.load(Ordering::Relaxed);
 			let asked = (pooled.len(), last.is_some(), most);
 			self.asked.lock().unwrap().push(asked);
-			Some(room.min(pooled.len())).filter(|_| room > 0)
+			(room > 0).then_some(room.min(pooled.len()))
 		}
 
 		/// One leaf: and a second, of another size, if the block
@@ -4859,10 +4873,7 @@ pub(crate) mod test {
 		for (height, id) in ids.iter().enumerate() {
 			assert_eq!(chain.at(height as u32), Some(*id));
 			let had = chain.snapshot_at(id);
-			assert_eq!(
-				had.as_ref(),
-				Some(&snapshots[height]).filter(|_| height >= 4)
-			);
+			assert_eq!(had.as_ref(), (height >= 4).then_some(&snapshots[height]));
 			assert!(chain.body(id).is_some() && !chain.fresh());
 		}
 		blocks.push(grow(&mut chain, 7));
