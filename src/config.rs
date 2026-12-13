@@ -134,7 +134,6 @@ pub enum Usage {
 	/// Two flags that cannot both be given.
 	Clash(&'static str, &'static str),
 	/// A flag that is not to be given without what the second says.
-	#[cfg(any(test, feature = "dev"))]
 	Needs(&'static str, &'static str),
 	/// A file of configuration that could not be read, and why.
 	ConfigFile(PathBuf, std::io::Error),
@@ -170,7 +169,6 @@ impl fmt::Display for Usage {
 				}
 			}
 			Usage::Clash(one, other) => write!(f, "{} and {} cannot both be given", one, other),
-			#[cfg(any(test, feature = "dev"))]
 			Usage::Needs(flag, needed) => write!(f, "{} needs {}", flag, needed),
 			Usage::TooMany(flag, value, most_flag, most) => write!(
 				f,
@@ -298,6 +296,12 @@ pub struct NodeConfig {
 	pub main_log: Option<PathBuf>,
 	pub stat_log: Option<PathBuf>,
 	pub request_log: Option<PathBuf>,
+	/// Whether there is a log of requests at all: there is none unless
+	/// it is asked for. It is a line to each request, which is for
+	/// finding faults, and grows for as long as the node runs. Where it
+	/// is written is as of the other logs: where `request_log` says, or
+	/// in the directory of the logs.
+	pub request_logs_enabled: bool,
 	/// Milliseconds a log may be written to before it is rotated; 0 is never.
 	pub main_log_max_age: u64,
 	pub stat_log_max_age: u64,
@@ -501,6 +505,7 @@ impl Default for NodeConfig {
 			main_log: None,
 			stat_log: None,
 			request_log: None,
+			request_logs_enabled: false,
 			main_log_max_age: DEFAULT_LOG_MAX_AGE,
 			stat_log_max_age: DEFAULT_LOG_MAX_AGE,
 			request_log_max_age: DEFAULT_LOG_MAX_AGE,
@@ -947,6 +952,7 @@ impl NodeConfig {
 				}
 				Some("--data-path") => config.data_path = Some(path(a, "--data-path")?),
 				Some("--verbose-request-log") => config.verbose_request_log = true,
+				Some("--request-logs-enabled") => config.request_logs_enabled = true,
 				Some("--no-mine") => config.no_mine = true,
 				Some("--pow-table") => config.pow_table = Some(path(a, "--pow-table")?),
 				Some("--no-proofs") => config.no_proofs = true,
@@ -1110,13 +1116,11 @@ impl NodeConfig {
 		log_path(&self.request_log, logs_path, "request.log")
 	}
 
-	/// Whether there is a log of requests at all. There is none unless
-	/// the command line asks for one, by saying where it is to be
-	/// written or that it is to have the bytes of each datagram: it is
-	/// a line to each request, which is for finding faults, and grows
-	/// for as long as the node runs.
+	/// Whether there is a log of requests at all: which is whether one
+	/// is asked for (`--request-logs-enabled`), and goes by nothing
+	/// else that is said of it.
 	pub fn logs_requests(&self) -> bool {
-		self.request_log.is_some() || self.verbose_request_log
+		self.request_logs_enabled
 	}
 }
 
@@ -1188,6 +1192,14 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	check_log("--main-log", &config.main_log)?;
 	check_log("--stat-log", &config.stat_log)?;
 	check_log("--request-log", &config.request_log)?;
+	// What the log of requests is to have in it is said of a log that
+	// there is.
+	if config.verbose_request_log && !config.request_logs_enabled {
+		return Err(Usage::Needs(
+			"--verbose-request-log",
+			"--request-logs-enabled",
+		));
+	}
 	// The table of the work is made if it is not there, as a log is:
 	// in a directory that is.
 	check_log("--pow-table", &config.pow_table)?;
@@ -1370,7 +1382,8 @@ Logging options:
   --stat-log <file>               Statistics log file [default: stat.log in the logs directory]
   --stat-log-max-age <time>       Rotate it at this age; 0 for never [default: {age}]
   --stat-log-max-size <size>      Rotate it at this size; 0 for never [default: {size}]
-  --request-log <file>            Write a request log, to this file [default: none is written]
+  --request-logs-enabled          Write a request log: a line to each request [default: none]
+  --request-log <file>            Request log file [default: request.log in the logs directory]
   --request-log-max-age <time>    Rotate it at this age; 0 for never [default: {age}]
   --request-log-max-size <size>   Rotate it at this size; 0 for never [default: {size}]
   --request-log-queue <n>         Requests that may wait to be logged [default: {queue}]
@@ -1412,7 +1425,7 @@ Pool and fee options:
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
-  --verbose-request-log           Write a request log of every datagram, with its bytes
+  --verbose-request-log           Log every datagram in the request log, with its bytes
 {dev}
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
@@ -2213,10 +2226,10 @@ mod test {
 		);
 		assert!(
 			has(
-				"  --verbose-request-log           Write a request log of every datagram, with its bytes"
+				"  --verbose-request-log           Log every datagram in the request log, with its bytes"
 			),
 			"{}",
-			"  --verbose-request-log           Write a request log of every datagram, with its bytes"
+			"  --verbose-request-log           Log every datagram in the request log, with its bytes"
 		);
 		assert!(has(""), "{}", "");
 		assert!(
@@ -2378,7 +2391,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 100 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 101 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2523,7 +2536,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 82 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 83 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -2731,6 +2744,24 @@ mod test {
 		let c = parse(&["--verbose-request-log"]).unwrap();
 		assert!(c.verbose_request_log);
 		assert!(!c.debug);
+		// It is of a log of requests that there is: which there is where
+		// one is asked for, and not for this, nor for being told where
+		// it is to be written.
+		assert!(!c.logs_requests());
+		let needs = check_config(&c).unwrap_err();
+		assert_eq!(
+			needs.to_string(),
+			"--verbose-request-log needs --request-logs-enabled"
+		);
+		let c = parse(&["--request-log", "/tmp/r.log"]).unwrap();
+		assert!(!c.logs_requests() && check_config(&c).is_ok());
+		let c = parse(&["--request-logs-enabled"]).unwrap();
+		assert!(c.logs_requests() && c.request_log.is_none() && check_config(&c).is_ok());
+		let logs = std::path::Path::new("/var/log/tab");
+		assert_eq!(c.request_log_path(logs), logs.join("request.log"));
+		assert_eq!(c.stat_log_path(logs), logs.join("stat.log"));
+		let c = parse(&["--request-logs-enabled", "--verbose-request-log"]).unwrap();
+		assert!(c.logs_requests() && c.verbose_request_log && check_config(&c).is_ok());
 	}
 
 	#[test]

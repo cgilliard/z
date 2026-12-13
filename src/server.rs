@@ -3226,6 +3226,7 @@ impl Server {
 			("way_idle", display::age(c.way_limits.idle)),
 			("way_rate", display::size(c.way_limits.rate)),
 			("way_burst", display::size(c.way_limits.burst)),
+			("request_logs_enabled", c.request_logs_enabled.to_string()),
 		]
 	}
 
@@ -6546,7 +6547,7 @@ mod test {
 		config.peers = seeds.to_vec();
 		// (With a log of requests, which a node has only where it is
 		// asked for: tests read it.)
-		config.request_log = Some(dir.join("request.log"));
+		config.request_logs_enabled = true;
 		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
 		let opened = server.open().unwrap();
 		let addr = opened.listener.local_addr().unwrap();
@@ -6600,7 +6601,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 82);
+		assert_eq!(lines.len(), 83);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -6625,7 +6626,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[81], "-".repeat(100));
+		assert_eq!(lines[82], "-".repeat(100));
 		assert!(
 			lines[65].ends_with("] no_password:             false"),
 			"{}",
@@ -6745,6 +6746,7 @@ mod test {
 		let mut config = local();
 		config.main_log = Some(dir.join("mine.log"));
 		config.request_log = Some(dir.join("elsewhere").join("request.log"));
+		config.request_logs_enabled = true;
 		let mut server = Server::new(config, logs.clone(), dir.clone());
 		server.open().unwrap();
 
@@ -7385,7 +7387,7 @@ mod test {
 		config.debug = true;
 		let server = Server::new(config.clone(), dir.clone(), dir.clone());
 		assert_eq!(server.warnings(), [warning("--debug")]);
-		config.verbose_request_log = true;
+		(config.request_logs_enabled, config.verbose_request_log) = (true, true);
 		let server = Server::new(config.clone(), dir.clone(), dir.clone());
 		let both = [warning("--debug"), warning("--verbose-request-log")];
 		assert_eq!(server.warnings(), both);
@@ -7446,7 +7448,7 @@ mod test {
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[81..84], all);
+		assert_eq!(lines[82..85], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -7466,7 +7468,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[84], "-".repeat(100));
+		assert_eq!(lines[85], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -7478,7 +7480,7 @@ mod test {
 		let dir = fresh("server_verbose_request_log");
 		fs::create_dir_all(&dir).unwrap();
 		let mut config = local();
-		config.verbose_request_log = true;
+		(config.request_logs_enabled, config.verbose_request_log) = (true, true);
 		let mut server = Server::new(config, dir.clone(), dir.clone());
 		let opened = server.open().unwrap();
 		let addr = opened.listener.local_addr().unwrap();
@@ -7656,6 +7658,7 @@ mod test {
 		let dir = fresh("server_request_log_fails");
 		let mut config = local();
 		config.request_log = Some(dir.join("nowhere").join("request.log"));
+		config.request_logs_enabled = true;
 		let mut server = Server::new(config, dir.clone(), dir.clone());
 		let opened = server.open().unwrap();
 		let addr = opened.listener.local_addr().unwrap();
@@ -8255,7 +8258,7 @@ mod test {
 		fs::create_dir_all(dir).unwrap();
 		let mut config = local();
 		config.peers = seeds.to_vec();
-		config.request_log = Some(dir.join("request.log"));
+		config.request_logs_enabled = true;
 		config.no_mine = !mine;
 		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
 		server.network = Some(network);
@@ -8274,6 +8277,22 @@ mod test {
 		let id = || chained(&shared).online.as_ref().map(|online| online.id());
 		assert!(wait_long(|| id().is_some()));
 		id().unwrap()
+	}
+
+	/// Has the miner of the node whose chain is `shared` make blocks
+	/// until the chain is `height` high, and none after: and waits
+	/// until it is. However long whoever waits is in seeing that it
+	/// is, the chain is no higher: so nothing that is looked at after
+	/// goes by how fast blocks are made, or how slow the machine is.
+	fn mine_to(shared: &super::Shared, height: u32) {
+		{
+			let mut guard = chained(shared);
+			(guard.mine_until, guard.mining) = (Some(height), true);
+		}
+		assert!(wait_long(|| chained(shared).chain.height() >= height));
+		let mut guard = chained(shared);
+		assert_eq!(guard.chain.height(), height);
+		guard.mining = false;
 	}
 
 	fn wait_long(done: impl Fn() -> bool) -> bool {
@@ -8687,7 +8706,13 @@ mod test {
 	/// gives it, and has it mine again: the block it then makes is begun
 	/// with the transaction in the pool, whenever it comes.
 	pub(super) fn mining(server: &Server, on: bool) {
-		chained(&server.chain().unwrap()).mining = on;
+		{
+			// (On, it goes on until it is told to stop: whatever height
+			// it was held to before.)
+			let shared = server.chain().unwrap();
+			let mut guard = chained(&shared);
+			(guard.mining, guard.mine_until) = (on, None);
+		}
 		let looked = || on || chained(&server.chain().unwrap()).idle;
 		assert!(wait_long(looked), "the miner did not stop");
 	}
@@ -9426,10 +9451,8 @@ mod test {
 		};
 		assert_eq!(give(&miner, &spend), Ok(id));
 		let before = height(&miner);
-		chained(&mining).mining = true;
-		assert!(wait_long(|| height(&miner) > before));
-		chained(&mining).mining = false;
-		assert!(wait_long(|| height(&follower) == height(&miner)));
+		mine_to(&mining, before + 1);
+		assert!(wait_long(|| height(&follower) == before + 1));
 		let block = block_at(&follower, before + 1).unwrap();
 		let body = chained(&following).chain.body(&block).unwrap();
 		assert!(begins(&body, &spend, 1), "{:?}", body);
@@ -9544,10 +9567,8 @@ mod test {
 		);
 		// And is mined, and the follower has the block.
 		let before = height(&miner);
-		chained(&mining).mining = true;
-		assert!(wait_long(|| height(&miner) > before));
-		chained(&mining).mining = false;
-		assert!(wait_long(|| height(&follower) == height(&miner)));
+		mine_to(&mining, before + 1);
+		assert!(wait_long(|| height(&follower) == before + 1));
 		let block = block_at(&follower, before + 1).unwrap();
 		let body = chained(&following).chain.body(&block).unwrap();
 		assert!(begins(&body, &spend, 1), "{:?}", body);
@@ -9678,9 +9699,7 @@ mod test {
 		// The next block has it, and pays the miner what a block is
 		// given and the five besides.
 		let before = height(&server);
-		chained(&shared).mining = true;
-		assert!(wait_long(|| height(&server) > before));
-		chained(&shared).mining = false;
+		mine_to(&shared, before + 1);
 		let guard = chained(&shared);
 		let block = guard.chain.at(before + 1).unwrap();
 		let body = guard.chain.body(&block).unwrap();
@@ -9900,9 +9919,7 @@ mod test {
 			assert_eq!(give(&server, transaction), Ok(transaction.id()));
 			assert_eq!(chained(&shared).pool.len(), 1);
 			let before = height(&server);
-			chained(&shared).mining = true;
-			assert!(wait_long(|| height(&server) > before));
-			chained(&shared).mining = false;
+			mine_to(&shared, before + 1);
 			assert!(wait_long(|| chained(&shared).pool.is_empty()));
 		};
 		// The policy: the key signs, and the output is a block old.
@@ -10040,9 +10057,7 @@ mod test {
 		proofs.room.store(1, Ordering::Relaxed);
 		proofs.asked.lock().unwrap().clear();
 		let before = height(&server);
-		chained(&shared).mining = true;
-		assert!(wait_long(|| height(&server) >= before + 2));
-		chained(&shared).mining = false;
+		mine_to(&shared, before + 2);
 		// It was asked of both, with the transaction that pays the
 		// miner after them, for the leaves that the node was told.
 		let asked = proofs.asked.lock().unwrap().clone();
@@ -10245,9 +10260,7 @@ mod test {
 			assert_eq!(give(&server, transaction), Ok(transaction.id()));
 			assert_eq!(chained(&shared).pool.len(), 1);
 			let before = height(&server);
-			chained(&shared).mining = true;
-			assert!(wait_long(|| height(&server) > before));
-			chained(&shared).mining = false;
+			mine_to(&shared, before + 1);
 			assert!(wait_long(|| chained(&shared).pool.is_empty()));
 			before + 1
 		};
@@ -10296,9 +10309,7 @@ mod test {
 		// (As many blocks on as a name may be revealed after its
 		// commitment.)
 		let committed = height(&server);
-		mining(&server, true);
-		assert!(wait_long(|| height(&server) + 1 >= committed + REVEAL_FROM));
-		mining(&server, false);
+		mine_to(&shared, committed + REVEAL_FROM - 1);
 		let at = mined(&naming(2, reveal));
 		let guard = chained(&shared);
 		assert_eq!(guard.chain.names().record(&alice.name), Some(alice));
@@ -10405,13 +10416,8 @@ mod test {
 		// mine until this node was seen to have two, it might by then be
 		// many blocks on, where the machine is slow: and this node, far
 		// behind again, would rightly begin again from a later proof.)
-		{
-			let shared = miner.chain().unwrap();
-			let mut guard = chained(&shared);
-			(guard.mine_until, guard.mining) = (Some(from + 2), true);
-		}
+		mine_to(&miner.chain().unwrap(), from + 2);
 		assert!(wait_long(|| height(&follower) == from + 2));
-		assert_eq!(height(&miner), from + 2);
 		let last = height(&miner);
 		assert_eq!(block_at(&follower, last), block_at(&miner, last));
 		let began = base(&follower);
@@ -10522,9 +10528,7 @@ mod test {
 			assert_eq!(give(&miner, &transaction), Ok(id));
 			assert_eq!(chained(&shared).pool.len(), 1);
 			let before = height(&miner);
-			chained(&shared).mining = true;
-			assert!(wait_long(|| height(&miner) > before));
-			chained(&shared).mining = false;
+			mine_to(&shared, before + 1);
 			assert!(wait_long(|| chained(&shared).pool.is_empty()));
 		};
 		let commit = Op::Commit {
@@ -10545,9 +10549,7 @@ mod test {
 		// (As many blocks on as a name may be revealed after its
 		// commitment.)
 		let committed = height(&miner);
-		mining(&miner, true);
-		assert!(wait_long(|| height(&miner) + 1 >= committed + REVEAL_FROM));
-		mining(&miner, false);
+		mine_to(&shared, committed + REVEAL_FROM - 1);
 		mined(2, reveal);
 		let registered = height(&miner);
 		assert_eq!(
@@ -10556,9 +10558,7 @@ mod test {
 		);
 		// On, until the block that a node would begin from is after
 		// the one that registered the name.
-		chained(&shared).mining = true;
-		assert!(wait_long(|| height(&miner) >= registered + 4));
-		chained(&shared).mining = false;
+		mine_to(&shared, registered + 4);
 		let from = height(&miner);
 		let (follower, _following, _) = node("follower", &[addr], false);
 		let base = |server: &Server| chained(&server.chain().unwrap()).chain.base();
@@ -10608,9 +10608,10 @@ mod test {
 		};
 		let ours = (from, from - 2, named(&miner).0, Some(alice));
 		assert!(wait_long(|| read() == Some(ours)), "{:?}", read());
-		// And it goes on with the miner.
-		chained(&shared).mining = true;
-		assert!(wait_long(|| height(&follower) >= from + 2));
+		// And it goes on with the miner: which makes two blocks more,
+		// and no more than this node is to take without beginning again.
+		mine_to(&shared, from + 2);
+		assert!(wait_long(|| height(&follower) == from + 2));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -11020,7 +11021,7 @@ mod test {
 			(config.peers, config.no_mine) = (seeds.to_vec(), !mine);
 			config.mine_to = Some(key.hash());
 			// (With a log of requests, which is read below.)
-			config.request_log = Some(dir.join("request.log"));
+			config.request_logs_enabled = true;
 			// As a node runs: with the threads that it has by
 			// itself, and room for the peers that try it.
 			config.threads = NodeConfig::default().threads;
