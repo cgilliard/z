@@ -690,11 +690,25 @@ impl Consensus {
 		let current = Current::decide(&self.decided, WINDOW, |hash| self.file(chain, hash));
 		let lacking = current.undecided(&self.decided, WINDOW);
 		let was_lacking = self.lacking.is_some();
-		if let Some((files, missing)) = lacking.as_ref().filter(|_| lacking != self.lacking) {
+		// Told once, when it comes not to be known, and not again as
+		// what is wanted comes in: a node that began from a proof has
+		// none of the blocks before it, and is a while asking for their
+		// votes.
+		if let Some((files, missing)) = lacking.as_ref().filter(|_| !was_lacking) {
+			let mut wanted = Vec::new();
+			if *missing > 0 {
+				wanted.push(format!("the votes of {} earlier blocks", missing));
+			}
+			if !files.is_empty() {
+				let files = match files.len() {
+					1 => String::from("1 consensus file"),
+					many => format!("{} consensus files", many),
+				};
+				wanted.push(files);
+			}
 			looked.said.push(format!(
-				"Consensus not known: {} files and the votes of {} blocks are wanted",
-				files.len(),
-				missing
+				"Consensus not known yet: asking peers for {}",
+				wanted.join(" and ")
 			));
 		}
 		self.lacking = lacking;
@@ -1192,7 +1206,7 @@ mod test {
 		let looked = consensus.look(&chain, &followed);
 		assert_eq!(
 			looked.said,
-			["Consensus not known: 0 files and the votes of 80 blocks are wanted"]
+			["Consensus not known yet: asking peers for the votes of 80 earlier blocks"]
 		);
 		assert_eq!(consensus.current().0.winner, None);
 		let (_, decided, lacking) = consensus.votes();
@@ -1206,7 +1220,7 @@ mod test {
 		// Not known again, and then known again, as it was: each is told.
 		let looked = consensus.look(&chain, &followed);
 		assert_eq!(looked.said.len(), 1);
-		assert!(looked.said[0].starts_with("Consensus not known: "));
+		assert!(looked.said[0].starts_with("Consensus not known yet: "));
 		let looked = consensus.look(&chain, &aux);
 		assert_eq!(looked.said.len(), 1);
 		let again = format!("Consensus known again at block {}: ", EPOCH);

@@ -248,6 +248,10 @@ pub const DRAIN: u64 = 4_000;
 pub const PACE: u64 = 10;
 /// How often a peer is told of the last header, though it is not new.
 pub const TELL_EVERY: u64 = 30_000;
+/// How often, at the most, a peer that told of a header behind this
+/// node's chain is told of the chain's last in answer
+/// ([`Sync::tell_back`]): in milliseconds.
+pub const TELL_BACK: u64 = 1_000;
 /// How many blocks are asked for at once.
 pub const FETCHES: usize = 4;
 /// How many times a block is asked for again of a peer that does not
@@ -1842,6 +1846,9 @@ pub struct Sync {
 	tags: u64,
 	/// When each peer was last told of the last header.
 	told: HashMap<SocketAddr, u64>,
+	/// When each peer was last told of it in answer to a header behind
+	/// it ([`Sync::tell_back`]).
+	told_back: HashMap<SocketAddr, u64>,
 	/// Whether a block whose parts have all come is put by, to be read
 	/// by whoever has let go of the chain ([`Sync::take_wholes`]): and
 	/// those put by.
@@ -3857,6 +3864,7 @@ impl Sync {
 				// are asked for.
 				let taken = self.take(chain, &header, (from, true), now, &mut outcome);
 				self.weigh_again(from, peers, now, &mut outcome);
+				self.tell_back(chain, &header, from, peers, now, &mut outcome);
 				// (Nor is one that could be no header: as one that claims
 				// to be higher than a chain can be by its time. Whoever
 				// tells of it is not asked for its chain, and its height
@@ -4922,6 +4930,46 @@ impl Sync {
 		}
 		self.climb_on(peers, now, outcome);
 		true
+	}
+
+	/// The peer `from` told of `header`, which is known and is behind
+	/// this node's chain: it is told of the chain's last header in
+	/// answer, at once, and no oftener than [`TELL_BACK`]. A node that
+	/// starts behind tells its peers where it is when it comes to them:
+	/// and a peer that knew it already, as one that was stopped and
+	/// started again, does not greet it ([`Sync::greet`]), so that it
+	/// would wait to be told at that peer's next turn
+	/// ([`TELL_EVERY`]), not knowing meanwhile that it is behind.
+	///
+	/// It is one message for one that came, of the same size: and the
+	/// peer does not answer it in turn, the header being ahead of its
+	/// own.
+	fn tell_back(
+		&mut self,
+		chain: &Chain,
+		header: &Header,
+		from: SocketAddr,
+		peers: &[(SocketAddr, Cookie)],
+		now: u64,
+		outcome: &mut Outcome,
+	) {
+		let Some(echo) = echo(peers, &from) else {
+			return;
+		};
+		let behind = match (chain.work(&header.id()), chain.work(&chain.best())) {
+			(Some(theirs), Some(ours)) => theirs < ours,
+			_ => false,
+		};
+		let of_late = |at: &u64| now.saturating_sub(*at) < TELL_BACK;
+		if !behind || self.told_back.get(&from).is_some_and(of_late) {
+			return;
+		}
+		self.told_back
+			.retain(|peer, at| *peer != from && of_late(at));
+		self.told_back.insert(from, now);
+		outcome
+			.send
+			.extend(self.announce(chain, &[(from, echo)], now));
 	}
 
 	/// The messages that tell each of `peers` of the last header of
@@ -6714,6 +6762,39 @@ mod test {
 		let node = &mut net.nodes[0];
 		let greeted = node.sync.greet(&node.chain, &node.pool, peer, net.now);
 		assert!(greeted.iter().any(|(_, message)| message.name() == "HAVE"));
+	}
+
+	#[test]
+	fn sync_tells_back() {
+		// A node that is behind tells a peer where it is, and the peer,
+		// which is ahead and told it nothing, tells it of its chain in
+		// answer: at once, so that the node comes to it then, and not
+		// when the peer next tells all. Not again within a while; and a
+		// node that is not ahead answers nothing.
+		let mut net = Net::new(2);
+		for memo in 1..=3 {
+			net.grow(0, vec![reward(memo)]);
+		}
+		// (With no tick between: nothing is told but in answer.)
+		net.announce(1);
+		net.deliver();
+		assert_eq!(net.nodes[1].chain.height(), 3);
+		// (It is behind again, by a block that it was not told of.)
+		net.grow(0, vec![reward(4)]);
+		net.names.clear();
+		net.announce(1);
+		net.deliver();
+		assert_eq!(sent(&net, "TIP"), 1);
+		assert_eq!(net.nodes[1].chain.height(), 3);
+		net.now += super::TELL_BACK;
+		net.announce(1);
+		net.deliver();
+		assert_eq!(net.nodes[1].chain.height(), 4);
+		net.names.clear();
+		net.announce(0);
+		net.announce(1);
+		net.deliver();
+		assert_eq!(sent(&net, "TIP"), 2);
 	}
 
 	#[test]

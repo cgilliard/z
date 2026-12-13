@@ -3659,8 +3659,9 @@ is any: **pending**, what its transactions pay back to it;
 whoever began a slate may never pay, so that it is told of and not
 counted on; and **locked**, what its transactions spend. When a block
 has a transaction of the wallet's, or pays a key that it answered
-with, that is told (`Sent 3: transaction … is in block 12`, `Received
-3 to this wallet: in block 12`). A slate answered and not paid in
+with, that is told (`Sent 3: transaction … is in block 12`, in the
+main log alone; `Received 3 to this wallet: in block 12`, at the
+prompt too). A slate answered and not paid in
 1,008 blocks is no longer told of as coming. All of it is in the
 wallet's store, with each transaction as it was signed and the list.
 
@@ -4658,8 +4659,10 @@ first boundary nothing is decided.
 
 A node that lacks a file that could be in force, or the votes of
 blocks that could change the count, does not decide: it keeps to what
-it went by, asks for what it lacks, and says so in its main log
-("Consensus not known: ..."), and says so again when it has them
+it went by, asks for what it lacks, and says so once in its main log
+("Consensus not known yet: asking peers for the votes of 137 earlier
+blocks"), as a node does that began from a proof and has none of the
+blocks before it; and says so again when it has them
 ("Consensus known again at block 720: ..."), if what is in force is as
 it was. Deciding without them would have it go by another file than the
 rest do, or none, for as long as a peer cared to keep them back. The

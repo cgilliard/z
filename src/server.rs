@@ -4927,8 +4927,15 @@ impl Listener {
 			self.main_log
 				.log(&format!("Cannot write the wallet: {}", err));
 		}
-		// What the blocks settled of the wallet's is told of.
+		// What the blocks settled of the wallet's is told of: what it
+		// was paid, to whoever is at the prompt too, and what it sent, in
+		// the main log alone, whoever sent it having been told that it
+		// was sent.
 		for settled in settled {
+			let quiet = matches!(
+				settled,
+				wallet::Settled::Sent(..) | wallet::Settled::SentBy(..)
+			);
 			let told = match settled {
 				wallet::Settled::Received(amount, height) => format!(
 					"Received {} to this wallet: in block {}",
@@ -4963,7 +4970,10 @@ impl Listener {
 					position
 				),
 			};
-			self.tell(&told);
+			match quiet {
+				true => self.main_log.log(&told),
+				false => self.tell(&told),
+			}
 		}
 	}
 
