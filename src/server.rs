@@ -7790,8 +7790,12 @@ mod test {
 	}
 
 	/// A network for the tests, which began at `began`: its work is
-	/// quick, and each block is twice the work of the one before, so
-	/// that a node that mines is soon slow to find another.
+	/// quick, and every eight blocks are twice the work of the eight
+	/// before, so that a node that mines is slow to find another in the
+	/// end. (Not each block twice the one before: a test whose wallets
+	/// take seconds to have their keys would begin, some fifteen blocks
+	/// on, with each block that it waits for twice as long in coming as
+	/// the last.)
 	pub(super) fn network(began: u64) -> Network {
 		let first = Target::of_zeros(4);
 		Network {
@@ -7801,7 +7805,7 @@ mod test {
 			nonce: [0; 32],
 			schedule: Schedule {
 				spacing: 600,
-				half_life: 600,
+				half_life: 4800,
 				first,
 				most: first,
 			},
