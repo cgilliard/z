@@ -10270,7 +10270,13 @@ mod test {
 		assert!(wait_long(|| height(&follower) == height(&miner)));
 		let last = height(&miner);
 		assert_eq!(block_at(&follower, last), block_at(&miner, last));
-		assert_eq!((base(&follower), root(&follower)), (from - 2, root(&miner)));
+		// (Where it begins from is as it was: unless the miner, which
+		// makes a block in no time, got more than a few blocks ahead
+		// while it was let mine, as it may on a machine that is slow.
+		// The node then began again from a later proof, as it is to.)
+		let began = base(&follower);
+		assert!(began >= from - 2, "{} {}", began, from);
+		assert_eq!(root(&follower), root(&miner));
 		// What it began from is in its store: a node that starts with
 		// that store is where this one is, with no proof checked
 		// again. (A copy of the store is read, as this node has its
@@ -10288,12 +10294,7 @@ mod test {
 				loaded.chain.outputs().root(),
 			))
 		};
-		let ours = (
-			last,
-			from - 2,
-			block_at(&miner, last).unwrap(),
-			root(&miner),
-		);
+		let ours = (last, began, block_at(&miner, last).unwrap(), root(&miner));
 		assert!(wait_long(|| read() == Some(ours)), "{:?}", read());
 		// The outputs that it began from came piece by piece and were
 		// kept as they came: none of them is in mind, nor anything
