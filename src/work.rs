@@ -365,14 +365,6 @@ pub fn ended(mix: &[u32; MIX], seed: &[u32; 8]) -> Worked {
 	Worked { mix, result }
 }
 
-/// The id of the header whose work was done on `on` with the nonce
-/// `nonce`, and mixed to `mix` ([`crate::header`]): its own mix is the
-/// hash of that.
-pub fn ended_id(on: &Digest, nonce: &Digest, mix: &[u32; MIX]) -> Digest {
-	let mixed = hash_in(Domain::WorkMix, &[&bytes(mix)]);
-	hash_in(Domain::Header, &[on, nonce, &mixed])
-}
-
 /// The result that the work of a header would have, if the mix that
 /// the header holds, `mix`, were what its work came to: two hashes,
 /// and no work. A header whose result by this does not meet its

@@ -101,13 +101,6 @@ pub enum Refused {
 	/// A block that does not make what it spends and is given: no more
 	/// of it, and no less.
 	Amounts,
-	/// A proof that states other than the hashes of the registers that
-	/// it is held to.
-	Stated,
-	/// A thread that does not begin as a block's does.
-	Begun,
-	/// What the logic asked of a tree is not what was done to it.
-	NotDone,
 	/// An operation on names, with outputs still to come.
 	OutputsLeft,
 	/// A commit, in a block that has as many as a block may: or a

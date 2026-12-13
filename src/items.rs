@@ -68,7 +68,7 @@ use crate::circuit::{Circuit, Concrete, Ctx, Source, Sum, Symbolic};
 use crate::climb::Ways;
 use crate::compression::Compressions;
 use crate::field::F;
-use crate::hash::{Digest, Domain, hash_in};
+use crate::hash::{Digest, Domain};
 use crate::header::Header;
 use crate::logic::{PUT, Refused, Registers, TAKEN, WORDS};
 use crate::name::{
@@ -294,13 +294,6 @@ pub enum Kind {
 	/// A thing done to the tree of outputs: which is of another
 	/// thread than the three before it.
 	Done,
-	/// The two ends of the logic's thread, and of the thread of what
-	/// is done to the tree of outputs.
-	LogicEnds,
-	OutputsEnds,
-	/// The work of the header before a block's: what it was mixed to,
-	/// and so the header's id.
-	Worked,
 	/// The root of a block's proof, for work of this kind: or of the
 	/// first part of it.
 	Root(Params),
@@ -1325,117 +1318,6 @@ fn named<C: Ctx>(n: &mut Named<C>) {
 	n.left(NAMES, &taken, parts);
 }
 
-/// The names of what each block of a thread's first registers is
-/// hashed to, and of its last: the last of each is the hash.
-const BEGIN: [&str; 6] = [
-	"begin 0", "begin 1", "begin 2", "begin 3", "begin 4", "begin 5",
-];
-const END: [&str; 6] = ["end 0", "end 1", "end 2", "end 3", "end 4", "end 5"];
-
-/// The hash of the registers `words`, the number with them, as a
-/// thread's end is stated ([`Registers::hash`]): a compression for
-/// each sixteen words, which are asked for under `names`.
-fn stated<C: Ctx>(n: &mut Named<C>, names: &[&'static str; 6], words: &[C::V]) -> Vec<C::V> {
-	let blocks: Vec<&[C::V]> = words.chunks(16).collect();
-	let mut from = n.domain(Domain::Thread);
-	let mut given = Vec::new();
-	for (at, block) in blocks.iter().enumerate() {
-		let mut flags = KEYED_HASH;
-		if at == 0 {
-			flags |= CHUNK_START;
-		}
-		if at + 1 == blocks.len() {
-			flags |= CHUNK_END | ROOT;
-		}
-		let mut parts = block.chunks(4).map(|four| four.to_vec());
-		let parts = std::array::from_fn(|_| parts.next().unwrap_or_default());
-		given = n.hash(names[at], 4 * block.len() as u32, flags, from, parts);
-		from = halves(&given);
-	}
-	given
-}
-
-/// The two ends of a thread, in one row: the registers that the first
-/// item receives, which the row sends, and those that the last item
-/// sends, which it receives. Each is hashed, and the table states the
-/// two hashes: it is asked for them by itself, once, as its public
-/// values. Nothing is said here of what the registers are to be at
-/// either end: that is for whoever takes the proof to hold the two
-/// hashes to.
-fn ends<C: Ctx>(n: &mut Named<C>, thread: u32, count: usize) {
-	let whole = |kind: C::V, words: &[C::V]| -> Vec<Part<C::V>> {
-		let head = vec![kind, words[0].clone()];
-		let rest = words[1..].chunks(4).map(|four| four.to_vec());
-		std::iter::once(head).chain(rest).collect()
-	};
-	let kind = n.gated(thread);
-	let first = n.free("first", count);
-	n.lists.sends.push(whole(kind, &first));
-	let kind = n.gated(thread);
-	let last = n.free("last", count);
-	n.lists.receives.push(whole(kind, &last));
-	let begin = stated(n, &BEGIN, &first);
-	let end = stated(n, &END, &last);
-	let head = vec![n.gated(STATED), n.gated(thread)];
-	let hashes = halves(&begin).into_iter().chain(halves(&end));
-	n.lists
-		.receives
-		.push(std::iter::once(head).chain(hashes).collect());
-}
-
-/// The work of a header ([`crate::work`]), in one row: from what the
-/// work was done on and the nonce, the seed; what was mixed from that
-/// seed, which the mixing's table says ([`crate::worked`]); the hash
-/// of that, which is the mix that a header holds; and so the header's
-/// id. The table states the id, and which pairs of items the work
-/// picked among: it is asked for them by itself, once, as its public
-/// values. So a header of that id was worked as the work is done, if
-/// those are the pairs that a header of its height picks among: which
-/// is for whoever takes the proof to see, as whether the work meets
-/// its target is.
-fn work<C: Ctx>(n: &mut Named<C>) {
-	let four = |words: &[C::V]| -> [Part<C::V>; 4] {
-		std::array::from_fn(|at| words[4 * at..][..4].to_vec())
-	};
-	let on = n.free("work", 8);
-	let nonce = n.free("nonce", 8);
-	let block = four(&[on, nonce].concat());
-	let from = n.domain(Domain::WorkSeed);
-	let seed = n.hash("seed", 64, WHOLE, from, block.clone());
-	// What was mixed from that seed, among which pairs.
-	let kind = n.gated(MIXED);
-	let mask = n.free("mask", 1).swap_remove(0);
-	let mix = n.free("mix", 32);
-	let rest = halves(&seed)
-		.into_iter()
-		.chain(mix.chunks(4).map(|part| part.to_vec()));
-	n.lists
-		.receives
-		.push([vec![kind, mask.clone()]].into_iter().chain(rest).collect());
-	// The mix that the header holds, and the header's id.
-	let from = n.domain(Domain::WorkMix);
-	let half = n.hash("mixed half", 64, FIRST, from, four(&mix[..16]));
-	let mixed = n.hash("mixed", 64, LAST, halves(&half), four(&mix[16..]));
-	let from = n.domain(Domain::Header);
-	let half = n.hash("id half", 64, FIRST, from, block);
-	let [low, high] = halves(&mixed);
-	let id = n.hash(
-		"id",
-		32,
-		LAST,
-		halves(&half),
-		[low, high, Vec::new(), Vec::new()],
-	);
-	let head = vec![n.gated(STATED), n.gated(MIXED)];
-	n.lists.receives.push(
-		[head]
-			.into_iter()
-			.chain(halves(&id))
-			.chain([vec![mask]])
-			.collect(),
-	);
-}
-
 /// Masks, one for each of `ranges`: of which, in a row that is in use,
 /// the one is set whose range `value` is within, and no other. Each
 /// range is its least and its greatest, and they and `value` are less
@@ -2443,9 +2325,6 @@ fn written<C: Ctx>(kind: Kind, n: &mut Named<C>) {
 		Kind::Input => input(n),
 		Kind::Output => output(n),
 		Kind::Done => done(n),
-		Kind::LogicEnds => ends(n, LOGIC, WORDS),
-		Kind::OutputsEnds => ends(n, OUTPUTS, outputs::WORDS),
-		Kind::Worked => work(n),
 		Kind::Root(params) => root(n, &params),
 		Kind::Part => part(n),
 		Kind::Commit => commit(n),
@@ -2475,35 +2354,11 @@ impl Item {
 		written(kind, &mut named);
 		let (order, lists) = (named.order, named.lists);
 		lists.put(&mut symbolic);
-		// The ends of a thread state their two hashes: the table asks
-		// its own row for them.
-		let thread = match kind {
-			Kind::LogicEnds => Some(LOGIC),
-			Kind::OutputsEnds => Some(OUTPUTS),
-			_ => None,
-		};
 		let mut public = 0;
-		if kind == Kind::Worked {
-			// The work states a header's id, and the pairs.
-			let head = Sum::constant(F(u128::from(STATED) | u128::from(MIXED) << 32));
-			let id = [0, 4].map(|at| Sum::of(Source::Public, at, 4));
-			let list = [head]
-				.into_iter()
-				.chain(id)
-				.chain([Sum::of(Source::Public, 8, 1)]);
-			symbolic.send_public(list.collect());
-			public = 9;
-		}
 		if matches!(kind, Kind::Root(_) | Kind::Part) {
 			// The root states how far the chain had come, and has:
 			// and a part, how far the block had, and has.
 			let head = Sum::constant(F(u128::from(STATED) | u128::from(REACH) << 32));
-			let hashes = (0..4).map(|at| Sum::of(Source::Public, 4 * at, 4));
-			symbolic.send_public(std::iter::once(head).chain(hashes).collect());
-			public = 16;
-		}
-		if let Some(thread) = thread {
-			let head = Sum::constant(F(u128::from(STATED) | u128::from(thread) << 32));
 			let hashes = (0..4).map(|at| Sum::of(Source::Public, 4 * at, 4));
 			symbolic.send_public(std::iter::once(head).chain(hashes).collect());
 			public = 16;
@@ -3373,39 +3228,6 @@ impl Naming {
 	}
 }
 
-/// The row of the work that was done on `work` with the nonce `nonce`
-/// among the pairs that `mask` leaves, and was mixed to `mix`: and what
-/// the table then states, as its public values, which is the id of the
-/// header whose work that is, and the mask. The compressions that the
-/// row asks for are put with `asked`.
-pub fn worked(
-	work: &Digest,
-	nonce: &Digest,
-	mask: u32,
-	mix: &[u32],
-	asked: &mut Compressions,
-) -> (Values, Vec<u32>) {
-	let mut values = Values::new();
-	values.insert("on", vec![!0]);
-	values.insert("work", words(work));
-	values.insert("nonce", words(nonce));
-	values.insert("mask", vec![mask]);
-	values.insert("mix", mix.to_vec());
-	let seed = asked.hash(Domain::WorkSeed, &[&work[..], nonce].concat());
-	values.insert("seed", words(&seed));
-	let bytes: Vec<u8> = mix.iter().flat_map(|word| word.to_le_bytes()).collect();
-	let from = asked.len();
-	let mixed = asked.hash(Domain::WorkMix, &bytes);
-	values.insert("mixed half", asked.given(from).to_vec());
-	values.insert("mixed", words(&mixed));
-	let from = asked.len();
-	let id = asked.hash(Domain::Header, &[&work[..], nonce, &mixed].concat());
-	values.insert("id half", asked.given(from).to_vec());
-	values.insert("id", words(&id));
-	let public = words(&id).into_iter().chain([mask]).collect();
-	(values, public)
-}
-
 /// What the root's row is made from.
 pub struct Rooted<'a> {
 	/// How far the chain had come before the block.
@@ -3692,31 +3514,6 @@ pub fn rooted(of: &Rooted, work: &Params, asked: &mut Compressions) -> (Values, 
 	(values, public)
 }
 
-/// The row of the ends of a thread that runs from the registers whose
-/// words are `first` to those whose words are `last`, and what the
-/// table then states: the hashes of the two, as its public values. The
-/// compressions that the hashes are made of are put with `asked`.
-pub fn ended(first: &[u32], last: &[u32], asked: &mut Compressions) -> (Values, Vec<u32>) {
-	let mut values = Values::new();
-	values.insert("on", vec![!0]);
-	let mut public = Vec::with_capacity(16);
-	for (name, names, registers) in [("first", &BEGIN, first), ("last", &END, last)] {
-		values.insert(name, registers.to_vec());
-		let bytes: Vec<u8> = registers
-			.iter()
-			.flat_map(|word| word.to_le_bytes())
-			.collect();
-		let from = asked.len();
-		let hash = asked.hash(Domain::Thread, &bytes);
-		debug_assert!(hash == hash_in(Domain::Thread, &[&bytes]));
-		for (at, name) in names.iter().enumerate().take(asked.len() - from) {
-			values.insert(name, asked.given(from + at).to_vec());
-		}
-		public.extend(words(&hash));
-	}
-	(values, public)
-}
-
 /// What a block does to the tree of outputs, as it is gathered for a
 /// proof: each thing a row, with the work that the rows ask for put
 /// with the tables that do it.
@@ -3792,8 +3589,7 @@ mod test {
 	use crate::hash::{Digest, Domain};
 	use crate::header::Header;
 	use crate::items::{
-		Doing, Item, Kind, Logic, Naming, Parted, Rooted, SIGNED, Values, ended, parted, rooted,
-		words,
+		Doing, Item, Kind, Logic, Naming, Parted, Rooted, SIGNED, Values, parted, rooted, words,
 	};
 	use crate::logic::{PUT, Refused, Registers, TAKEN, WORDS};
 	use crate::name::{Name, Op, Record};
@@ -4345,121 +4141,6 @@ mod test {
 		assert_eq!(doing.kept.tree, logic.registers.tree);
 		assert_eq!(doing.kept.root, tree.root());
 		assert_eq!(begun.next + 3, logic.registers.next);
-	}
-
-	#[test]
-	fn items_ends() {
-		// The ends of each thread, as tables: the thread runs from the
-		// one to the other, and the table states the hashes of the
-		// registers at each.
-		let (logic, begun) = gathered(&block());
-		let (doing, kept) = doing();
-		let (items, [climbs, compressions, changes]) = shared();
-		let made = [Kind::LogicEnds, Kind::OutputsEnds].map(Item::new);
-		// The registers out and in, and what states their hashes: with
-		// six compressions for each hash of the logic's, and two of
-		// the tree's.
-		let sizes = [(9, 1 + 2 * 6), (7, 1 + 2 * 2)];
-		for (item, (log_cols, sends)) in made.iter().zip(sizes) {
-			let circuit = &item.circuit;
-			assert_eq!(circuit.log_cols, log_cols);
-			assert_eq!((circuit.public_words, circuit.public_sends.len()), (16, 1));
-			assert_eq!((circuit.sends.len(), circuit.receives.len()), (sends, 2));
-		}
-
-		// The logic's.
-		let mut asked = logic.asked.clone();
-		let (values, public) = ended(&begun.words(), &logic.registers.words(), &mut asked);
-		let stated: Vec<u32> = [begun.hash(), logic.registers.hash()]
-			.iter()
-			.flat_map(|hash| words(hash))
-			.collect();
-		assert_eq!(public, stated);
-		let mut all: Vec<Vec<u32>> = items[..3]
-			.iter()
-			.zip(&logic.rows)
-			.map(|(item, rows)| item.rows(rows, 0))
-			.collect();
-		all.extend([
-			logic.climbs.rows(climbs),
-			asked.rows(compressions),
-			made[0].rows(&[values], 0),
-		]);
-		let circuits: Vec<&Circuit> = items[..3]
-			.iter()
-			.map(|item| &item.circuit)
-			.chain([climbs, compressions, &made[0].circuit])
-			.collect();
-		let checked = |public: &[u32]| {
-			let mut tables: Vec<Table> = circuits
-				.iter()
-				.zip(&all)
-				.map(|(circuit, rows)| table(circuit, rows))
-				.collect();
-			tables[5].public = public;
-			tables.iter().all(|table| table.broken().is_none()) && balanced(&tables)
-		};
-		assert!(checked(&public));
-		// It states those two hashes, and no others: not the two the
-		// other way about.
-		for word in [0, 7, 8, 15] {
-			let mut other = public.clone();
-			other[word] ^= 1;
-			assert!(!checked(&other), "word {}", word);
-		}
-		let swapped: Vec<u32> = public[8..].iter().chain(&public[..8]).copied().collect();
-		assert!(!checked(&swapped));
-		// No word of the row can be other than it is.
-		let used = made[0].used();
-		for word in 0..used {
-			let mut altered = all.clone();
-			altered[5][word] ^= 1;
-			let mut tables: Vec<Table> = circuits
-				.iter()
-				.zip(&altered)
-				.map(|(circuit, rows)| table(circuit, rows))
-				.collect();
-			tables[5].public = &public;
-			let still = tables[5].broken().is_none() && balanced(&tables);
-			assert!(!still, "word {}", word);
-		}
-
-		// And the tree's.
-		let mut asked = doing.asked.clone();
-		let (values, public) = ended(&kept.words(), &doing.kept.words(), &mut asked);
-		let stated: Vec<u32> = [kept.hash(), doing.kept.hash()]
-			.iter()
-			.flat_map(|hash| words(hash))
-			.collect();
-		assert_eq!(public, stated);
-		let all = [
-			items[3].rows(&doing.rows, 0),
-			doing.changes.rows(changes),
-			asked.rows(compressions),
-			made[1].rows(&[values], 0),
-		];
-		let circuits = [&items[3].circuit, changes, compressions, &made[1].circuit];
-		let checked = |public: &[u32]| {
-			let mut tables: Vec<Table> = circuits
-				.iter()
-				.zip(&all)
-				.map(|(circuit, rows)| table(circuit, rows))
-				.collect();
-			tables[3].public = public;
-			tables.iter().all(|table| table.broken().is_none()) && balanced(&tables)
-		};
-		assert!(checked(&public));
-		let mut other = public.clone();
-		other[9] ^= 1;
-		assert!(!checked(&other));
-		// The logic's ends are not the tree's: what the one states,
-		// the other does not.
-		let (_, logic_public) = ended(
-			&begun.words(),
-			&logic.registers.words(),
-			&mut Compressions::new(),
-		);
-		assert!(!checked(&logic_public));
 	}
 
 	/// Work that is quick, for the root's tests.

@@ -16,6 +16,10 @@
 //!
 //! # What is logged
 //!
+//! Nothing, unless the node is asked for a log of requests
+//! ([`crate::config::NodeConfig::logs_requests`]): it is for finding
+//! faults, and grows for as long as the node runs. Where there is one:
+//!
 //! Not every datagram: only one that the node has reason to hear
 //! ([`Request::heard`]), which is one from an address that has shown
 //! itself to be there, by a cookie that the node sent it, or that the

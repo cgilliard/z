@@ -334,6 +334,27 @@ pub const ANSWERED_FOR: u32 = UNDO as u32;
 /// its memo, makes the salt again when it is told the name.
 const SALT_LABEL: &[u8] = b"tabminer: the salt of a name";
 
+/// What a wallet's seed is made from, with the seed of its phrase and
+/// what its network is known by ([`seed_of`]).
+const SEED_LABEL: &[u8] = b"tabminer: the seed of a wallet";
+
+/// The seed of the wallet of the phrase of `entropy`, in the network
+/// that is known by `network` ([`crate::chain::Network::identity`]).
+///
+/// Every key is made from it, and so is the tag of every memo: so the
+/// wallets of one phrase in two networks have no key in common, and
+/// neither takes what is paid to a key of the other's for its own.
+/// Nothing in a transaction says which network it is of, and one that
+/// is signed in one network would hold in another where the same key
+/// had the same amount at the same position: which whoever runs a
+/// network of their own can bring about, of a key that they have seen.
+/// With keys of its own in each network, the wallet never signs in one
+/// for a key that it has in the other.
+fn seed_of(entropy: &Entropy, network: &Digest) -> [u8; 32] {
+	let of = [SEED_LABEL, &phrase::seed(entropy)[..], &network[..]].concat();
+	blake3::hash(&of)
+}
+
 /// What a key that is paid to is made from, with the seed and the key's
 /// nonce ([`Key`]).
 const KEY_LABEL: &[u8] = b"tabminer: a key of the wallet";
@@ -856,6 +877,10 @@ pub struct Wallet {
 	/// as it is. What is written is the secret ([`seal_secret`]).
 	seed: [u8; 32],
 	secret: Vec<u8>,
+	/// What the network that it is of is known by: which its seed is
+	/// made with ([`seed_of`]), and which is kept with it, so that it is
+	/// not opened by a node of another network.
+	network: Digest,
 	/// Whether it was made again from its phrase: it then reads all that
 	/// the chain has when it first follows it.
 	restored: bool,
@@ -1155,12 +1180,19 @@ fn chance(seed: &[u8; 32]) -> Rng {
 
 impl Wallet {
 	/// A wallet of a phrase's `entropy`, with no password: with one key,
-	/// that has gone through no block, and is kept nowhere.
+	/// that has gone through no block, and is kept nowhere. It is of no
+	/// network that there is: as the wallets of tests are.
 	pub fn new(entropy: Entropy) -> Self {
-		let seed = phrase::seed(&entropy);
+		Self::new_in(entropy, &[0; 32])
+	}
+
+	/// The same, of the network that is known by `network`.
+	pub fn new_in(entropy: Entropy, network: &Digest) -> Self {
+		let seed = seed_of(&entropy, network);
 		let mut wallet = Self {
 			seed,
 			secret: [&[0][..], &entropy].concat(),
+			network: *network,
 			restored: false,
 			keys: Vec::new(),
 			by_hash: HashMap::new(),
@@ -1197,7 +1229,12 @@ impl Wallet {
 	/// `password` (none, if that is empty): with one key, that has gone
 	/// through no block, and is kept nowhere.
 	pub fn of_phrase(entropy: &Entropy, password: &str) -> Result<Self, Error> {
-		let mut wallet = Self::new(*entropy);
+		Self::of_phrase_in(entropy, &[0; 32], password)
+	}
+
+	/// The same, of the network that is known by `network`.
+	fn of_phrase_in(entropy: &Entropy, network: &Digest, password: &str) -> Result<Self, Error> {
+		let mut wallet = Self::new_in(*entropy, network);
 		wallet.secret = seal_secret(entropy, password)?;
 		Ok(wallet)
 	}
@@ -1205,7 +1242,7 @@ impl Wallet {
 	/// The wallet that the file `path` is, with no password: or, if there
 	/// is no such file, a new one ([`Wallet::open_with`]).
 	pub fn open(path: &Path) -> Result<Self, Error> {
-		Self::open_with(path, &mut |_| Ok(String::new())).map(|(wallet, _)| wallet)
+		Self::open_with(path, &[0; 32], &mut |_| Ok(String::new())).map(|(wallet, _)| wallet)
 	}
 
 	/// The wallet that the file `path` is: its password asked of `ask`,
@@ -1213,25 +1250,34 @@ impl Wallet {
 	/// phrase of entropy that the system gives, under the password that
 	/// `ask` gives for it: which is written there, and its phrase given
 	/// back, to be shown once.
+	///
+	/// `network` is what the node's network is known by: a new wallet
+	/// is of it, and one that is of another is not opened.
 	pub fn open_with(
 		path: &Path,
+		network: &Digest,
 		ask: &mut dyn FnMut(Ask) -> Result<String, Error>,
 	) -> Result<(Self, Option<String>), Error> {
 		if path.exists() {
 			let mut wallet = Self::read(path)?;
+			if wallet.network != *network {
+				return Err(Code::WalletNetwork.into());
+			}
 			if wallet.locked() {
 				wallet.unlock(&ask(Ask::Unlock)?)?;
 			}
 			return Ok((wallet, None));
 		}
 		let entropy: [u8; phrase::ENTROPY_BYTES] = random::bytes()?;
-		let mut wallet = Self::of_phrase(&entropy, &ask(Ask::New)?)?;
+		let mut wallet = Self::of_phrase_in(&entropy, network, &ask(Ask::New)?)?;
 		wallet.keep_in(path)?;
 		Ok((wallet, Some(phrase::phrase(&entropy))))
 	}
 
 	/// A wallet made again from the `entropy` of its phrase, under
-	/// `password`, and kept in the file `path`, where there is none yet.
+	/// `password`, and kept in the file `path`, where there is none yet:
+	/// of the network that is known by `network`, whose keys are the
+	/// ones that it finds again.
 	///
 	/// It has come to no block, and reads what the chain has when it
 	/// first follows it ([`Wallet::scan`]): the outputs, the names and
@@ -1241,20 +1287,21 @@ impl Wallet {
 	/// half ([`Wallet::leaf`]), and are not given out again.
 	pub fn restore(
 		path: &Path,
+		network: &Digest,
 		entropy: &[u8; phrase::ENTROPY_BYTES],
 		password: &str,
 	) -> Result<Self, Error> {
 		if path.exists() {
 			return Err(Code::WalletExists.into());
 		}
-		let mut wallet = Self::made_again(entropy, password)?;
+		let mut wallet = Self::made_again(entropy, network, password)?;
 		wallet.keep_in(path)?;
 		Ok(wallet)
 	}
 
 	/// The same, kept nowhere.
-	fn made_again(entropy: &Entropy, password: &str) -> Result<Self, Error> {
-		let mut wallet = Self::of_phrase(entropy, password)?;
+	fn made_again(entropy: &Entropy, network: &Digest, password: &str) -> Result<Self, Error> {
+		let mut wallet = Self::of_phrase_in(entropy, network, password)?;
 		wallet.keys.clear();
 		wallet.by_hash.clear();
 		wallet.nonces.clear();
@@ -1271,7 +1318,7 @@ impl Wallet {
 	/// Opens the wallet's secret with `password`: its keys can then be
 	/// made, and sign.
 	fn unlock(&mut self, password: &str) -> Result<(), Error> {
-		self.seed = phrase::seed(&open_secret(&self.secret, password)?);
+		self.seed = seed_of(&open_secret(&self.secret, password)?, &self.network);
 		Ok(())
 	}
 
@@ -3722,6 +3769,7 @@ impl Wallet {
 			records.insert((table, key.to_vec()), value);
 		};
 		put(ONE, b"secret", self.secret.clone());
+		put(ONE, b"network", self.network.to_vec());
 		put(ONE, b"height", self.height.to_le_bytes().to_vec());
 		put(ONE, b"restored", vec![u8::from(self.restored)]);
 		for (number, key) in self.keys.iter().enumerate() {
@@ -3829,11 +3877,13 @@ impl Wallet {
 		let one = |key: &[u8]| records.get(&(ONE, key.to_vec()));
 		let number = |bytes: &[u8]| Some(u32::from_le_bytes(bytes.try_into().ok()?));
 		let secret = one(b"secret")?.clone();
+		let network: Digest = one(b"network")?.as_slice().try_into().ok()?;
 		let seed = match locked(&secret) {
 			true => [0; 32],
-			false => phrase::seed(&open_secret(&secret, "").ok()?),
+			false => seed_of(&open_secret(&secret, "").ok()?, &network),
 		};
 		let mut wallet = Self::new_kept(seed, secret);
+		wallet.network = network;
 		wallet.height = number(one(b"height")?)?;
 		wallet.restored = match one(b"restored")?.as_slice() {
 			[0] => false,
@@ -4041,6 +4091,7 @@ impl Wallet {
 		Self {
 			seed,
 			secret,
+			network: [0; 32],
 			restored: false,
 			keys: Vec::new(),
 			by_hash: HashMap::new(),
@@ -5574,12 +5625,12 @@ mod test {
 			asked.push(what);
 			Ok(String::from("correct horse"))
 		};
-		let (wallet, made) = Wallet::open_with(&path, &mut ask).unwrap();
+		let (wallet, made) = Wallet::open_with(&path, &[0; 32], &mut ask).unwrap();
 		assert_eq!(asked, [Ask::New]);
 		let words = made.unwrap();
 		let entropy = phrase::entropy(&words).unwrap();
 		assert!(wallet.locked());
-		assert_eq!(wallet.seed, phrase::seed(&entropy));
+		assert_eq!(wallet.seed, super::seed_of(&entropy, &[0; 32]));
 		// (The store is read with the wallet let go: where the system
 		// holds a lock on a file to all, as Windows does, it is not read
 		// while the wallet has it.)
@@ -5590,7 +5641,7 @@ mod test {
 			assert!(!bytes.windows(secret.len()).any(|window| window == secret));
 		}
 		// Opened again: with the password, and not with another or none.
-		let wrong = Wallet::open_with(&path, &mut |_| Ok(String::from("wrong")));
+		let wrong = Wallet::open_with(&path, &[0; 32], &mut |_| Ok(String::from("wrong")));
 		assert_eq!(
 			wrong.err().map(|err| err.code()),
 			Some(Code::WalletPassword)
@@ -5602,7 +5653,7 @@ mod test {
 			asked.push(what);
 			Ok(String::from("correct horse"))
 		};
-		let (read, made) = Wallet::open_with(&path, &mut ask).unwrap();
+		let (read, made) = Wallet::open_with(&path, &[0; 32], &mut ask).unwrap();
 		assert_eq!((asked, made), (vec![Ask::Unlock], None));
 		assert_eq!((read.seed, read.keys.clone()), (seed, keys));
 		// The phrase, with the password.
@@ -5618,7 +5669,8 @@ mod test {
 		assert_eq!(changed, Some(Code::WalletPassword));
 		read.set_password("correct horse", "new").unwrap();
 		drop(read);
-		let (mut read, _) = Wallet::open_with(&path, &mut |_| Ok(String::from("new"))).unwrap();
+		let (mut read, _) =
+			Wallet::open_with(&path, &[0; 32], &mut |_| Ok(String::from("new"))).unwrap();
 		read.set_password("new", "").unwrap();
 		assert!(!read.locked());
 		drop(read);
@@ -5722,15 +5774,34 @@ mod test {
 		// Made again: where there is a wallet already, not.
 		let path = dir.join("wallet");
 		fs::write(&path, b"there").unwrap();
-		let there = Wallet::restore(&path, &entropy, "")
+		let there = Wallet::restore(&path, &[0; 32], &entropy, "")
 			.err()
 			.map(|err| err.code());
 		assert_eq!(there, Some(Code::WalletExists));
 		fs::remove_file(&path).unwrap();
-		let mut again = Wallet::restore(&path, &entropy, "pass").unwrap();
+		let mut again = Wallet::restore(&path, &[0; 32], &entropy, "pass").unwrap();
 		assert!(again.locked() && again.restored);
 		again.follow(&chain);
 		assert_eq!(again.balance(), had);
+		// Of another network, the wallet of the phrase has other keys,
+		// and none of what the chain has is its own: nor is its file
+		// opened by a node of this network, or this one's by a node of
+		// that.
+		let elsewhere = dir.join("elsewhere");
+		let mut other = Wallet::restore(&elsewhere, &[9; 32], &entropy, "pass").unwrap();
+		other.follow(&chain);
+		assert_eq!(other.balance().outputs, 0);
+		assert_ne!(other.seed, again.seed);
+		drop(other);
+		let mut pass = |_| Ok(String::from("pass"));
+		let opened = Wallet::open_with(&elsewhere, &[0; 32], &mut pass);
+		assert_eq!(
+			opened.err().map(|err| err.code()),
+			Some(Code::WalletNetwork)
+		);
+		let (other, _) = Wallet::open_with(&elsewhere, &[9; 32], &mut pass).unwrap();
+		assert_eq!(other.balance().outputs, 0);
+		drop(other);
 		let found = |wallet: &Wallet, owned: &super::Owned| wallet.keys[owned.key as usize].found;
 		assert!(
 			again
@@ -5749,7 +5820,7 @@ mod test {
 		again.save().unwrap();
 		let kept = (again.restored, again.keys.clone());
 		drop(again);
-		let mut again = Wallet::open_with(&path, &mut |_| Ok(String::from("pass")))
+		let mut again = Wallet::open_with(&path, &[0; 32], &mut |_| Ok(String::from("pass")))
 			.unwrap()
 			.0;
 		assert_eq!((again.restored, again.keys.clone()), kept);
@@ -6029,7 +6100,7 @@ mod test {
 		assert_eq!(wallet.names().copied().collect::<Vec<_>>(), followed);
 		// A wallet made again from a phrase finds the names that are
 		// its own by their records' memos.
-		let mut scanned = Wallet::made_again(&[2; 16], "").unwrap();
+		let mut scanned = Wallet::made_again(&[2; 16], &[0; 32], "").unwrap();
 		scanned.scan(&chain);
 		let names: Vec<Name> = scanned.names().map(|named| named.name).collect();
 		assert_eq!(names, [alice]);
@@ -6039,7 +6110,7 @@ mod test {
 		for _ in 1..REVEAL_FROM {
 			grow(&mut chain, &[8; 32], 0, Vec::new());
 		}
-		let mut again = Wallet::made_again(&[1; 16], "").unwrap();
+		let mut again = Wallet::made_again(&[1; 16], &[0; 32], "").unwrap();
 		again.scan(&chain);
 		assert_eq!((again.names().count(), again.unnamed.len()), (0, 1));
 		let carol = Name::new("carol").unwrap();

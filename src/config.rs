@@ -1036,6 +1036,15 @@ impl NodeConfig {
 	pub fn request_log_path(&self, logs_path: &Path) -> PathBuf {
 		log_path(&self.request_log, logs_path, "request.log")
 	}
+
+	/// Whether there is a log of requests at all. There is none unless
+	/// the command line asks for one, by saying where it is to be
+	/// written or that it is to have the bytes of each datagram: it is
+	/// a line to each request, which is for finding faults, and grows
+	/// for as long as the node runs.
+	pub fn logs_requests(&self) -> bool {
+		self.request_log.is_some() || self.verbose_request_log
+	}
 }
 
 /// `line` of a file of configuration, without its comment: what follows a
@@ -1273,7 +1282,7 @@ Logging options:
   --stat-log <file>               Statistics log file [default: stat.log in the logs directory]
   --stat-log-max-age <time>       Rotate it at this age; 0 for never [default: {age}]
   --stat-log-max-size <size>      Rotate it at this size; 0 for never [default: {size}]
-  --request-log <file>            Request log file [default: request.log in the logs directory]
+  --request-log <file>            Write a request log, to this file [default: none is written]
   --request-log-max-age <time>    Rotate it at this age; 0 for never [default: {age}]
   --request-log-max-size <size>   Rotate it at this size; 0 for never [default: {size}]
   --request-log-queue <n>         Requests that may wait to be logged [default: {queue}]
@@ -1315,7 +1324,7 @@ Pool and fee options:
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
-  --verbose-request-log           Log every datagram in the request log, with its bytes
+  --verbose-request-log           Write a request log of every datagram, with its bytes
 {dev}
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
@@ -2101,10 +2110,10 @@ mod test {
 		);
 		assert!(
 			has(
-				"  --verbose-request-log           Log every datagram in the request log, with its bytes"
+				"  --verbose-request-log           Write a request log of every datagram, with its bytes"
 			),
 			"{}",
-			"  --verbose-request-log           Log every datagram in the request log, with its bytes"
+			"  --verbose-request-log           Write a request log of every datagram, with its bytes"
 		);
 		assert!(has(""), "{}", "");
 		assert!(

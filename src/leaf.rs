@@ -516,7 +516,7 @@ fn rooted_leaf<'a>(
 		last: &last,
 		kept: &kept,
 		named: &named,
-		signed: of.said().signed,
+		signed: of.signed(),
 		more,
 	};
 	let (row, said) = rooted(&rooted_of, &circuits.work, &mut asked);
@@ -588,7 +588,7 @@ fn part_leaf<'a>(
 		last: &last,
 		kept: &kept,
 		named: &named[1],
-		signed: of.said().signed,
+		signed: of.signed(),
 		more,
 	};
 	let (row, said) = parted(&parted_of, &mut asked);

@@ -3517,6 +3517,19 @@ what another wallet of the phrase is paid while it runs, by the
 memos, as found again; and the keys that it makes are of nonces of
 its own, which no other wallet of the phrase makes.
 
+**A wallet's keys are of its network.** The seed that every key and
+every memo's tag is made from is of the phrase and of what the network
+is known by (a hash of what the work of its first header is done on):
+so the wallets of one phrase in two networks have no key in common,
+and neither takes what is paid to a key of the other's for its own.
+Nothing in a transaction says which network it is of, and one signed
+in one network would hold in another where the same key had the same
+amount at the same position, which whoever runs a network of their
+own can bring about of a key that they have seen. With keys of its
+own in each, the wallet never signs in one network for a key that it
+has in the other. A wallet's file says which network it is of, and a
+node of another does not open it.
+
 **A wallet's file is not put back from a copy.** Which one-time keys
 have signed is in the file alone, and a copy of it from before knows
 of none that signed after: put back, and run, it would sign another

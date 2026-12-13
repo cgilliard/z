@@ -661,9 +661,6 @@ fn condemns_transaction(refused: &crate::logic::Refused) -> bool {
 			| Why::OutputsLeft
 			| Why::Policies
 			| Why::NoLeaf
-			| Why::Stated
-			| Why::Begun
-			| Why::NotDone
 	)
 }
 
@@ -1671,6 +1668,11 @@ struct Waiting {
 	/// over this, and lets go of what it had in mind that they now
 	/// have.
 	stored: Option<Written>,
+	/// The store as it was last written, if it has been since this was
+	/// last asked, with nothing of the chain's: the chain reads the
+	/// store by this from then on, and what it read it by is let go
+	/// ([`Chain::reread`]).
+	restored: Option<Arc<Stored>>,
 	/// The store and the state as they were last written.
 	written: Option<(Arc<Stored>, Arc<Snapshot<FileBackend>>)>,
 	/// A state that came whole, to be begun from, if one has; and how
@@ -1750,6 +1752,12 @@ impl Updates {
 	/// change to the state that they have.
 	fn stored(&self) -> Option<Written> {
 		self.0.waiting().stored.take()
+	}
+
+	/// The store as it was last written, if it has been written since
+	/// this was last asked with nothing of the chain's.
+	fn restored(&self) -> Option<Arc<Stored>> {
+		self.0.waiting().restored.take()
 	}
 
 	/// The store and the state as they were last written, if they have
@@ -1894,8 +1902,30 @@ impl Queue {
 		let mut waiting = self.0.waiting();
 		waiting.written = Some((Arc::clone(&written.0), Arc::clone(&written.1)));
 		waiting.stored = Some(written);
+		waiting.restored = None;
 		waiting.coming = Some(coming);
 		waiting.pasts.clear();
+	}
+
+	/// Tells whoever has the chain of the store as it is now written,
+	/// `stored`, where what was written was nothing of the chain's: the
+	/// peers. The state is as it was, and what was made of it is kept.
+	///
+	/// Nothing of the chain's is new by it. It is told so that nothing
+	/// goes on reading the store as an earlier commit left it: the store
+	/// keeps what each commit gives up for as long as anything does, so
+	/// that a node to which no block came for hours, and whose peers
+	/// were written each minute, would have its store grow with each of
+	/// those commits, and each be longer in the writing than the last.
+	fn wrote_store(&self, stored: Arc<Stored>) {
+		let mut waiting = self.0.waiting();
+		if let Some(written) = &mut waiting.written {
+			written.0 = Arc::clone(&stored);
+		}
+		match &mut waiting.stored {
+			Some(written) => written.0 = stored,
+			None => waiting.restored = Some(stored),
+		}
 	}
 
 	/// What waits now, in the order of the addresses, without waiting
@@ -2486,7 +2516,8 @@ impl Server {
 		// in all.
 		let mut tries = 0;
 		let (wallet, phrase) = loop {
-			match Wallet::open_with(&path, &mut |asked| self.password(asked)) {
+			let network = self.network().identity();
+			match Wallet::open_with(&path, &network, &mut |asked| self.password(asked)) {
 				Err(err)
 					if err.code() == Code::WalletPassword
 						&& self.at_terminal()
@@ -2588,7 +2619,7 @@ impl Server {
 			}
 		};
 		let password = self.password(Ask::New)?;
-		Wallet::restore(path, &entropy, &password)
+		Wallet::restore(path, &self.network().identity(), &entropy, &password)
 	}
 
 	/// Sets the threads of the server to work: one that writes to the
@@ -2840,12 +2871,16 @@ impl Server {
 			// The one thread writes to it.
 			sync: false,
 		});
-		// What it cannot write, it tells of in the main log.
-		let mut main_log = log()?;
-		start_until_quit("request-log", &stopped, log()?, move || {
-			queue.write(request_log, |told| main_log.log(&told));
-			Ok(())
-		})?;
+		// What it cannot write, it tells of in the main log. Where no
+		// log of requests is asked for, none is written: what the
+		// threads that listen hand over goes nowhere.
+		if self.config.logs_requests() {
+			let mut main_log = log()?;
+			start_until_quit("request-log", &stopped, log()?, move || {
+				queue.write(request_log, |told| main_log.log(&told));
+				Ok(())
+			})?;
+		}
 		// And the log of statistics a third's, which wakes to write a
 		// line of what the others have counted.
 		let counted = Arc::new(Stats::default());
@@ -3003,7 +3038,13 @@ impl Server {
 			("stat_log", quoted(&c.stat_log_path(dir))),
 			("stat_log_max_age", max_age(c.stat_log_max_age)),
 			("stat_log_max_size", max_size(c.stat_log_max_size)),
-			("request_log", quoted(&c.request_log_path(dir))),
+			(
+				"request_log",
+				match c.logs_requests() {
+					true => quoted(&c.request_log_path(dir)),
+					false => String::from("none"),
+				},
+			),
 			("request_log_max_age", max_age(c.request_log_max_age)),
 			("request_log_max_size", max_size(c.request_log_max_size)),
 			(
@@ -3305,9 +3346,14 @@ fn write(
 		}
 		// Whoever has the chain is told that the store and the state have
 		// it: what it had in mind of that, it reads from there now.
-		if any {
-			let written = (Stored::of(&store), kept.snapshot(), seq);
-			updates.wrote(written, kept.coming());
+		// And where nothing of the chain was written, of the store alone:
+		// so that nothing reads it as an earlier commit left it.
+		match any {
+			true => {
+				let written = (Stored::of(&store), kept.snapshot(), seq);
+				updates.wrote(written, kept.coming());
+			}
+			false => updates.wrote_store(Stored::of(&store)),
 		}
 		from = Instant::now() + every;
 	}
@@ -3711,6 +3757,9 @@ impl Listener {
 	fn rebase(&self, chain: &mut Chain) {
 		if let Some((stored, state, seq)) = self.updates.stored() {
 			chain.rebase((state.clone(), state), stored, seq);
+		}
+		if let Some(stored) = self.updates.restored() {
+			chain.reread(stored);
 		}
 	}
 
@@ -6360,6 +6409,9 @@ mod test {
 		fs::create_dir_all(dir).unwrap();
 		let mut config = local();
 		config.peers = seeds.to_vec();
+		// (With a log of requests, which a node has only where it is
+		// asked for: tests read it.)
+		config.request_log = Some(dir.join("request.log"));
 		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
 		let opened = server.open().unwrap();
 		let addr = opened.listener.local_addr().unwrap();
@@ -6484,10 +6536,9 @@ mod test {
 			"] stat_log:                '{}'",
 			dir.join("stat.log").display()
 		)));
-		assert!(has(format!(
-			"] request_log:             '{}'",
-			dir.join("request.log").display()
-		)));
+		// (No log of requests is written unless one is asked for.)
+		assert!(has(String::from("] request_log:             none")));
+		assert!(!dir.join("request.log").exists());
 		assert!(has(format!(
 			"] data_path:               '{}'",
 			data.display()
@@ -6940,6 +6991,62 @@ mod test {
 	}
 
 	#[test]
+	fn server_writes_unpinned() {
+		// Whoever has the chain reads the store as a commit left it, and
+		// the store keeps all that later commits give up for as long as
+		// it does. So it is told of the store whenever that is written,
+		// though nothing of the chain was: or a node to which no block
+		// comes, and whose peers are written time after time, would have
+		// its store grow with each writing, and each take longer.
+		let dir = fresh("server_writes_unpinned");
+		let path = dir.join("store");
+		let store = Store::open(&path).unwrap();
+		let (updates, queue) = updates(1000);
+		let kept = state_in(&dir, [0; 32]);
+		// As a node that begins does: the chain is set over the store as
+		// it is.
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let (stored, _, _) = updates.stored().unwrap();
+		let mut read_by = Some(stored);
+		let writer = thread::spawn(move || {
+			write((store, kept), queue, (Duration::ZERO, 0), |told| {
+				panic!("{}", told)
+			})
+		});
+		let addr = |n: u16| -> SocketAddr { format!("10.0.0.1:{}", n).parse().unwrap() };
+		let mut sizes = Vec::new();
+		for n in 0..400u16 {
+			let peer = Peer {
+				id: [n as u8; 32],
+				last_seen: u64::from(n),
+				sought: false,
+			};
+			updates.send(Update::Peer(addr(n % 5), peer));
+			// It is told of the store as that left it, and of nothing of
+			// the state: and reads the store by that from then on.
+			let restored = std::cell::RefCell::new(None);
+			assert!(wait(|| {
+				let mut restored = restored.borrow_mut();
+				*restored = restored.take().or_else(|| updates.restored());
+				restored.is_some()
+			}));
+			assert!(updates.stored().is_none());
+			read_by = restored.into_inner();
+			sizes.push(fs::metadata(&path).unwrap().len());
+		}
+		drop(read_by);
+		drop(updates);
+		writer.join().unwrap().unwrap();
+		// The store is no larger for the last three hundred writings
+		// than it was after the first hundred.
+		assert_eq!(sizes[399], sizes[99], "{:?}", &sizes[..8]);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn server_updates() {
 		// What waits to be put in the store is the last thing asked for
 		// each address, however many times it is asked: so no more wait
@@ -7037,6 +7144,9 @@ mod test {
 		drop(updates);
 		writer.join().unwrap().unwrap();
 		assert!(started.elapsed() < Duration::from_secs(60));
+		// (What was told of the store as it was written reads it still,
+		// until it is let go.)
+		drop(pending);
 		let store = Store::open(&path).unwrap();
 		assert_eq!(peers::load(&store).unwrap().len(), 5);
 		let _ = fs::remove_dir_all(&dir);
@@ -8008,6 +8118,7 @@ mod test {
 		fs::create_dir_all(dir).unwrap();
 		let mut config = local();
 		config.peers = seeds.to_vec();
+		config.request_log = Some(dir.join("request.log"));
 		config.no_mine = !mine;
 		let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
 		server.network = Some(network);

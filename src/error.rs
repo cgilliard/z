@@ -55,6 +55,8 @@ pub enum Code {
 	WalletPassword,
 	/// A wallet that is there already, where one is to be made.
 	WalletExists,
+	/// A wallet whose keys are of another network than the node's.
+	WalletNetwork,
 	/// What is to be typed at a terminal, where there is none.
 	NoTerminal,
 }
@@ -82,6 +84,10 @@ impl fmt::Display for Code {
 			Code::WalletCorrupt => write!(f, "not a wallet, or not whole"),
 			Code::WalletPassword => write!(f, "that is not the wallet's password"),
 			Code::WalletExists => write!(f, "there is a wallet there already"),
+			Code::WalletNetwork => write!(
+				f,
+				"that wallet is of another network: its keys are no keys of this one"
+			),
 			Code::NoTerminal => write!(
 				f,
 				"it is to be typed at a terminal, and there is none (a password may be given with --password-file)"

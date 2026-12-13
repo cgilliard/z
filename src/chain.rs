@@ -1013,6 +1013,15 @@ impl Network {
 		key.chain(params).collect()
 	}
 
+	/// What the network is known by, where one is to be told from
+	/// another: a hash of all that the work of its first header is done
+	/// on, and of which kind the work is. A wallet's keys are made with
+	/// it ([`crate::wallet`]), so that those of one network are no keys
+	/// of another.
+	pub fn identity(&self) -> Digest {
+		crate::blake3::hash(&self.first_key())
+	}
+
 	/// Notes what the work of the first header comes to, `mix`, where
 	/// that is known already, as from a store that has it
 	/// ([`first_kept`]): so that the work, which takes the making of
@@ -1933,6 +1942,22 @@ impl Chain {
 			self.over = Some((state.0, state.1, seq));
 			self.rebased += 1;
 		}
+		self.reread(blocks);
+	}
+
+	/// Sets the chain over the store as it is by now, `blocks`, where
+	/// nothing of the state is other than it was: the blocks that the
+	/// chain had in mind and the store now has are let go, and what the
+	/// chain read the store by before is let go with them.
+	///
+	/// That last is why it is done whenever the store is written, though
+	/// it was of nothing of the chain's: the store keeps all that a
+	/// commit gives up for as long as anything reads the store as it
+	/// was before that commit ([`crate::store::Reader::snapshot`]), and
+	/// a chain that read it as its last block left it, with no block
+	/// since, would have it keep what every commit gave up after: of
+	/// the peers, each minute, for as long as no block came.
+	pub fn reread(&mut self, blocks: Arc<dyn Blocks>) {
 		let kept: Vec<Digest> = self
 			.held
 			.iter()
