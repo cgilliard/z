@@ -323,6 +323,13 @@ fn id_seq(rest: &[u8]) -> Option<(Digest, u64)> {
 }
 
 impl Routed {
+	/// The same, holding the ways of others through this node to
+	/// `limits`: what a node sets ([`crate::config`]).
+	pub fn with_limits(mut self, limits: Limits) -> Self {
+		self.relayed = Relayed::new(limits);
+		self
+	}
+
 	/// With ways numbered from `start`, which is to be at random.
 	pub fn new(start: u64) -> Self {
 		Self {

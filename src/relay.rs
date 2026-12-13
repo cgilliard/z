@@ -109,6 +109,56 @@ pub const EACH_WAY: usize = 1 + 3 * subname::DEFAULT_MAX_NAMES;
 /// long before that ([`crate::online::RENEW`]), so one that holds longer
 /// is not held here.
 pub const MOST_LASTS: u64 = 2 * LASTS / 1000;
+/// How much a relay holds at the most, of each thing that it holds for
+/// others: which a node sets ([`crate::config`]), and which are what
+/// the constants here say unless it does.
+///
+/// Each has a number for all, and a share of it for one that asks: a
+/// host, a way, a giver. A way is all that a relay knows whoever is at
+/// the end of it by, and ways cost little: so the shares do not keep
+/// one that has many ways from having many shares. What they do is
+/// keep any one of them small. And where the whole is taken, there is
+/// room all the same for one that has less than the one that has the
+/// most, of which the oldest is let go ([`Relay::room`],
+/// [`Relay::room_held`]): so a relay that is full goes on serving
+/// those that have little, and whoever took the most loses first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Limits {
+	/// Sessions: in all, of one host, and at the end of one way.
+	pub sessions: usize,
+	pub sessions_each_host: usize,
+	pub sessions_each_way: usize,
+	/// Sealed messages kept: in all, of one giver, and for one wallet
+	/// or in answer to one message.
+	pub held: usize,
+	pub held_each_giver: usize,
+	pub held_each_for: usize,
+	/// Messages remembered for their answers to go back: in all, and of
+	/// one giver.
+	pub routes: usize,
+	pub routes_each: usize,
+	/// Announcements being asked for: in all, and of one host.
+	pub asked: usize,
+	pub asked_each: usize,
+}
+
+impl Default for Limits {
+	fn default() -> Self {
+		Self {
+			sessions: DEFAULT_MOST,
+			sessions_each_host: EACH_HOST,
+			sessions_each_way: EACH_WAY,
+			held: MOST_HELD,
+			held_each_giver: EACH_GIVER,
+			held_each_for: EACH_FOR,
+			routes: MOST_ROUTES,
+			routes_each: ROUTES_EACH,
+			asked: MOST_ASKED,
+			asked_each: ASKED_EACH,
+		}
+	}
+}
+
 /// The most sessions, by default.
 pub const DEFAULT_MOST: usize = 10_000;
 
@@ -305,7 +355,7 @@ pub enum Heard {
 /// What a relay holds.
 #[derive(Debug)]
 pub struct Relay {
-	most: usize,
+	limits: Limits,
 	sessions: HashMap<Digest, Session>,
 	asked: HashMap<Digest, Asked>,
 	/// How many announcements are being asked for of each host.
@@ -323,10 +373,19 @@ pub struct Relay {
 }
 
 impl Relay {
-	/// A relay that holds no more than `most` sessions.
+	/// A relay that holds no more than `most` sessions, and of all else
+	/// what a relay does unless it is set.
 	pub fn new(most: usize) -> Self {
+		Self::with(Limits {
+			sessions: most,
+			..Limits::default()
+		})
+	}
+
+	/// A relay that holds no more than `limits` say.
+	pub fn with(limits: Limits) -> Self {
 		Self {
-			most,
+			limits,
 			sessions: HashMap::new(),
 			asked: HashMap::new(),
 			asking: HashMap::new(),
@@ -372,24 +431,87 @@ impl Relay {
 	/// host.)
 	fn crowded(&self, at: &Where) -> bool {
 		match at {
-			Where::Addr(_) => self.of_host(&at.host()) >= EACH_HOST,
-			Where::Way(..) => self.of_way(at) >= EACH_WAY,
+			Where::Addr(_) => self.of_host(&at.host()) >= self.limits.sessions_each_host,
+			Where::Way(..) => self.of_way(at) >= self.limits.sessions_each_way,
 		}
 	}
 
-	/// Whether there is no room for a session of a wallet that has none,
-	/// at `at`: so many in all, and so many of one host or one way.
-	fn full(&self, at: &Where) -> bool {
-		self.sessions.len() >= self.most || self.crowded(at)
+	/// Whether there is room for a session of a wallet that has none,
+	/// at `at`: none, if there are as many of its host or its way as
+	/// may be. With as many sessions held in all as may be, there is
+	/// room if another host or way has more than this one would then
+	/// have: the session of the one that has the most that it is
+	/// longest since it was seen is what is to be let go for it, and is
+	/// given.
+	fn room(&self, at: &Where) -> Option<Option<Digest>> {
+		if self.crowded(at) {
+			return None;
+		}
+		if self.sessions.len() < self.limits.sessions {
+			return Some(None);
+		}
+		let mut holders: HashMap<Where, (usize, u64, Digest)> = HashMap::new();
+		for (id, session) in &self.sessions {
+			let first = (0, u64::MAX, *id);
+			let holder = holders.entry(session.at.giver()).or_insert(first);
+			holder.0 += 1;
+			if (session.seen, *id) < (holder.1, holder.2) {
+				(holder.1, holder.2) = (session.seen, *id);
+			}
+		}
+		let own = holders.get(&at.giver()).map_or(0, |holder| holder.0);
+		let most = holders
+			.values()
+			.max_by_key(|(count, seen, id)| (*count, std::cmp::Reverse((*seen, *id))))?;
+		(most.0 > own + 1).then_some(Some(most.2))
 	}
 
-	/// Whether there is no room to keep a message given by `from` for
-	/// `to`: so many in all, of one giver, and for one wallet or message.
-	fn no_room(&self, from: &Where, to: &Digest) -> bool {
+	/// Whether there is room to keep a message given by `from` for
+	/// `to`: none, if there are as many of that giver, or for that
+	/// wallet or message, as may be. With as many kept in all as may
+	/// be, there is room if another giver has more than this one would
+	/// then have: the oldest message of the giver that has the most is
+	/// what is to be let go for it, and is given.
+	fn room_held(&self, from: &Where, to: &Digest) -> Option<Option<Digest>> {
 		let of = |count: Option<&usize>| count.copied().unwrap_or(0);
-		self.held.len() >= MOST_HELD
-			|| of(self.gave.get(&from.giver())) >= EACH_GIVER
-			|| of(self.held_for.get(to)) >= EACH_FOR
+		let own = of(self.gave.get(&from.giver()));
+		if own >= self.limits.held_each_giver
+			|| of(self.held_for.get(to)) >= self.limits.held_each_for
+		{
+			return None;
+		}
+		if self.held.len() < self.limits.held {
+			return Some(None);
+		}
+		let (giver, count) = self.gave.iter().max_by_key(|(giver, count)| {
+			let order = match giver {
+				Where::Addr(addr) => (0, *addr, 0),
+				Where::Way(addr, circuit) => (1, *addr, *circuit),
+			};
+			(**count, order)
+		})?;
+		if *count <= own + 1 {
+			return None;
+		}
+		let of_giver = self
+			.held
+			.iter()
+			.filter(|(_, held)| held.from.giver() == *giver);
+		let oldest = of_giver.min_by_key(|(id, held)| (held.at, **id))?;
+		Some(Some(*oldest.0))
+	}
+
+	/// Keeps the message `id`, for which there is room
+	/// ([`Relay::room_held`]): with `gone` let go for it first, if one
+	/// is to be. (Nothing is said to whoever gave that one: it is as if
+	/// it had not come, and whoever sent it sends it again, or gives it
+	/// up, as when a datagram is lost.)
+	fn keep_for(&mut self, gone: Option<Digest>, id: Digest, held: Held) {
+		if let Some(gone) = gone {
+			self.let_go(&gone);
+			self.unroute(&gone);
+		}
+		self.keep(id, held);
 	}
 
 	/// Keeps the message `id`: counted to whoever gave it, and to whom it
@@ -416,12 +538,12 @@ impl Relay {
 		self.routes.insert(id, (from, now));
 		let ids = self.routed.entry(from.giver()).or_default();
 		ids.push_back(id);
-		if ids.len() > ROUTES_EACH
+		if ids.len() > self.limits.routes_each
 			&& let Some(oldest) = ids.pop_front()
 		{
 			self.routes.remove(&oldest);
 		}
-		if self.routes.len() > MOST_ROUTES {
+		if self.routes.len() > self.limits.routes {
 			// (The oldest of all is the oldest of some giver.)
 			let first = |ids: &VecDeque<Digest>| ids.front().copied();
 			let when = |id: &Digest| self.routes.get(id).map_or(0, |route| route.1);
@@ -474,7 +596,7 @@ impl Relay {
 			return (session.seq, None);
 		}
 		// A later announcement: asked for, if there is room for it.
-		if held_seq == 0 && self.full(&at) {
+		if held_seq == 0 && self.room(&at).is_none() {
 			return (0, None);
 		}
 		// One that is asked for already is not asked for again: of the
@@ -490,7 +612,7 @@ impl Relay {
 		// host. What is not asked for now is when it is said again.)
 		let host = from.ip();
 		let of_host = self.asking.get(&host).copied().unwrap_or(0);
-		if self.asked.len() >= MOST_ASKED || of_host >= ASKED_EACH {
+		if self.asked.len() >= self.limits.asked || of_host >= self.limits.asked_each {
 			return (held_seq, None);
 		}
 		let asked = Asked {
@@ -553,8 +675,17 @@ impl Relay {
 		{
 			return Heard::Ignored;
 		}
+		// And with room for it, if the wallet has no session: for which
+		// another's may be let go ([`Relay::room`]).
+		let at = Where::Addr(from);
+		if !self.sessions.contains_key(&asked.id) {
+			match self.room(&at) {
+				Some(gone) => drop(gone.and_then(|gone| self.sessions.remove(&gone))),
+				None => return Heard::Ignored,
+			}
+		}
 		let session = Session {
-			at: Where::Addr(from),
+			at,
 			seq: asked.seq,
 			announce: Arc::new(bytes),
 			hash: *hash,
@@ -592,9 +723,12 @@ impl Relay {
 		let later = held.is_none_or(|held| held.order() <= order);
 		// (One that is held elsewhere takes no more room in all, and takes
 		// room here.)
-		let room = match held {
-			Some(held) => held.at == at || !self.crowded(&at),
-			None => !self.full(&at),
+		let (room, gone) = match held {
+			Some(held) => (held.at == at || !self.crowded(&at), None),
+			None => match self.room(&at) {
+				Some(gone) => (true, gone),
+				None => (false, None),
+			},
 		};
 		let lasts = read.expires() <= now / 1000 + MOST_LASTS;
 		if bound && later && room && lasts {
@@ -606,6 +740,9 @@ impl Relay {
 				seen: now,
 				cert,
 			};
+			if let Some(gone) = gone {
+				self.sessions.remove(&gone);
+			}
 			self.sessions.insert(id, session);
 		}
 		// (Said again, as when the answer to the first was lost: what is
@@ -690,9 +827,10 @@ impl Relay {
 		}
 		// (Of no length that a sealed message is of.)
 		let wrong = len as usize > MAX_SEALED || (len as usize) < OVERHEAD;
-		if wrong || self.no_room(&Where::Addr(from), &to) {
+		let room = self.room_held(&Where::Addr(from), &to);
+		let Some(gone) = room.filter(|_| !wrong) else {
 			return Some(Act::Notice(from, id, Notice::Refused));
-		}
+		};
 		let held = Held {
 			from: Where::Addr(from),
 			to,
@@ -702,7 +840,7 @@ impl Relay {
 			at: now,
 			offered: now,
 		};
-		self.keep(id, held);
+		self.keep_for(gone, id, held);
 		Some(Act::Fetch(from, Object::Sealed, id))
 	}
 
@@ -753,9 +891,9 @@ impl Relay {
 			};
 			return vec![notice(from, id, why)];
 		};
-		if self.no_room(&from, &to) {
+		let Some(gone) = self.room_held(&from, &to) else {
 			return vec![notice(from, id, Notice::Refused)];
-		}
+		};
 		// A message for a wallet is remembered of whom it came: an answer
 		// to it goes back there.
 		if sent_to.is_some() {
@@ -784,7 +922,7 @@ impl Relay {
 					at: now,
 					offered: now,
 				};
-				self.keep(*id, held);
+				self.keep_for(gone, *id, held);
 				vec![Act::Say((before, circuit), made(way::TAKE, &[&bytes]))]
 			}
 			// To an address: offered there, to be asked for.
@@ -798,7 +936,7 @@ impl Relay {
 					at: now,
 					offered: now,
 				};
-				self.keep(*id, held);
+				self.keep_for(gone, *id, held);
 				vec![Act::Offer(addr, to, *id, len)]
 			}
 		}
@@ -1553,5 +1691,85 @@ mod test {
 		assert_eq!(heard, Heard::Ignored);
 		let heard = relay.announced(other, &digest(5, 2), Vec::new(), &none, late);
 		assert_eq!(heard, Heard::Forged);
+	}
+
+	#[test]
+	fn relay_room_made() {
+		// A relay that keeps as many messages as it may has room all
+		// the same for a giver that has fewer than the giver that has the
+		// most: whose oldest is let go for it. And so of sessions.
+		let limits = super::Limits {
+			held: 6,
+			..super::Limits::default()
+		};
+		let mut relay = Relay::with(limits);
+		let session = |host: u8, seen: u64| super::Session {
+			at: Where::Addr(addr(host, 1)),
+			seq: 1,
+			announce: Default::default(),
+			hash: [0; 32],
+			seen,
+			cert: None,
+		};
+		// (They are for a wallet that is there.)
+		relay.sessions.insert([9; 32], session(9, 0));
+		let digest = |count: u32, of: u8| {
+			let mut digest = [of; 32];
+			digest[..4].copy_from_slice(&count.to_le_bytes());
+			digest
+		};
+		let len = crate::sealed::OVERHEAD as u32;
+		let offered = |relay: &mut Relay, host: u8, count: u32, now: u64| {
+			let of = ([9; 32], digest(count, 1), len);
+			let offered = relay.offered(addr(host, 1), of, now);
+			matches!(offered, Some(Act::Fetch(..)))
+		};
+		for count in 0..4 {
+			assert!(offered(&mut relay, 1, count, 100 + u64::from(count)));
+		}
+		assert!(offered(&mut relay, 2, 10, 200) && offered(&mut relay, 2, 11, 201));
+		assert_eq!(relay.held(), 6);
+		// A third giver: the oldest of the giver with four is let go.
+		assert!(offered(&mut relay, 3, 20, 300));
+		assert_eq!(relay.held(), 6);
+		assert!(!relay.held.contains_key(&digest(0, 1)));
+		assert!(relay.held.contains_key(&digest(1, 1)));
+		assert_eq!(relay.gave.values().sum::<usize>(), 6);
+		// The giver with two is not made room for by the one with
+		// three, nor is that one by itself.
+		assert!(!offered(&mut relay, 2, 12, 301));
+		assert!(!offered(&mut relay, 1, 4, 302));
+		assert!(offered(&mut relay, 3, 21, 303));
+		assert!(!relay.held.contains_key(&digest(1, 1)));
+		// With all at two, a giver that has none has room: and one that
+		// has two has none.
+		assert!(offered(&mut relay, 4, 30, 304));
+		assert_eq!(relay.held(), 6);
+		assert_eq!(relay.gave.values().sum::<usize>(), 6);
+		assert_eq!(relay.gave.values().max(), Some(&2));
+		let two = *relay.gave.iter().find(|(_, count)| **count == 2).unwrap().0;
+		let Where::Addr(two) = two else {
+			panic!("a way");
+		};
+		let of = ([9; 32], digest(99, 1), len);
+		let refused = relay.offered(SocketAddr::new(two.ip(), 1), of, 305);
+		assert!(matches!(refused, Some(Act::Notice(_, _, Notice::Refused))));
+
+		// Sessions: of two hosts, one with two and one with one, when
+		// three are held in all. A third host has room, and the session
+		// of the host with two that it is longest since it was seen is
+		// let go: a host that has as many as any has none.
+		let mut relay = Relay::with(super::Limits {
+			sessions: 3,
+			..super::Limits::default()
+		});
+		relay.sessions.insert([1; 32], session(1, 50));
+		relay.sessions.insert([2; 32], session(1, 40));
+		relay.sessions.insert([3; 32], session(2, 10));
+		assert_eq!(relay.room(&Where::Addr(addr(3, 1))), Some(Some([2; 32])));
+		assert_eq!(relay.room(&Where::Addr(addr(2, 1))), None);
+		assert_eq!(relay.room(&Where::Addr(addr(1, 1))), None);
+		relay.sessions.remove(&[2; 32]);
+		assert_eq!(relay.room(&Where::Addr(addr(3, 1))), Some(None));
 	}
 }

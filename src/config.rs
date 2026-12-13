@@ -230,6 +230,18 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--keep-blocks"
 		| "--max-block-leaves"
 		| "--max-sessions"
+		| "--max-sessions-per-host"
+		| "--max-sessions-per-way"
+		| "--max-held"
+		| "--max-held-per-giver"
+		| "--max-held-per-recipient"
+		| "--max-routes"
+		| "--max-routes-per-giver"
+		| "--max-asked"
+		| "--max-asked-per-host"
+		| "--max-ways"
+		| "--max-ways-per-host"
+		| "--way-opens-per-second"
 		| "--max-names"
 		| "--ban-strikes"
 		| "--serve-chunks-per-second"
@@ -248,7 +260,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 		"--reserve" => "a whole number from 0 to 100",
 		"--block-fetches" | "--sync-peers" => "a whole number from 1 to 64",
 		"--ban-seconds" | "--fee-half-life" | "--pool-expiry" | "--ping-after" | "--peer-drop"
-		| "--pass-over" => "a time of a second at the least, as 90, 90s, 60m, 12h or 14d",
+		| "--pass-over" | "--way-idle" => "a time of a second at the least, as 90, 90s, 60m, 12h or 14d",
 		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
 			"a time, as 0, 90, 90s, 60m, 12h or 14d"
 		}
@@ -438,6 +450,14 @@ pub struct NodeConfig {
 	/// most.
 	pub relay: bool,
 	pub max_sessions: usize,
+	/// How much else a relay holds for others at the most, of each thing
+	/// that it holds ([`relay::Limits`]): but the sessions in all, which
+	/// is `max_sessions`.
+	pub relay_limits: relay::Limits,
+	/// How many ways of others the node holds through it, how many of
+	/// one host, how long one that is not used is held, and how many a
+	/// host opens in a second ([`crate::way::Limits`]).
+	pub way_limits: crate::way::Limits,
 	/// How many names under names the wallet is reached by, at the most
 	/// ([`crate::subname`]).
 	pub max_names: usize,
@@ -531,6 +551,8 @@ impl Default for NodeConfig {
 			sync_peers: DEFAULT_SYNC_PEERS,
 			relay: false,
 			max_sessions: relay::DEFAULT_MOST,
+			relay_limits: relay::Limits::default(),
+			way_limits: crate::way::Limits::default(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			restore: false,
 			password_file: None,
@@ -987,6 +1009,48 @@ impl NodeConfig {
 					config.max_sessions = count(a, "--max-sessions", 1, MAX_COUNT)?
 				}
 				Some("--max-names") => config.max_names = count(a, "--max-names", 1, MAX_COUNT)?,
+				Some("--max-sessions-per-host") => {
+					config.relay_limits.sessions_each_host =
+						count(a, "--max-sessions-per-host", 1, MAX_COUNT)?
+				}
+				Some("--max-sessions-per-way") => {
+					config.relay_limits.sessions_each_way =
+						count(a, "--max-sessions-per-way", 1, MAX_COUNT)?
+				}
+				Some("--max-held") => {
+					config.relay_limits.held = count(a, "--max-held", 1, MAX_COUNT)?
+				}
+				Some("--max-held-per-giver") => {
+					config.relay_limits.held_each_giver =
+						count(a, "--max-held-per-giver", 1, MAX_COUNT)?
+				}
+				Some("--max-held-per-recipient") => {
+					config.relay_limits.held_each_for =
+						count(a, "--max-held-per-recipient", 1, MAX_COUNT)?
+				}
+				Some("--max-routes") => {
+					config.relay_limits.routes = count(a, "--max-routes", 1, MAX_COUNT)?
+				}
+				Some("--max-routes-per-giver") => {
+					config.relay_limits.routes_each =
+						count(a, "--max-routes-per-giver", 1, MAX_COUNT)?
+				}
+				Some("--max-asked") => {
+					config.relay_limits.asked = count(a, "--max-asked", 1, MAX_COUNT)?
+				}
+				Some("--max-asked-per-host") => {
+					config.relay_limits.asked_each = count(a, "--max-asked-per-host", 1, MAX_COUNT)?
+				}
+				Some("--max-ways") => {
+					config.way_limits.most = count(a, "--max-ways", 1, MAX_COUNT)?
+				}
+				Some("--max-ways-per-host") => {
+					config.way_limits.each_host = count(a, "--max-ways-per-host", 1, MAX_COUNT)?
+				}
+				Some("--way-opens-per-second") => {
+					config.way_limits.opens = count(a, "--way-opens-per-second", 1, MAX_COUNT)?
+				}
+				Some("--way-idle") => config.way_limits.idle = time(a, "--way-idle", 1000)?,
 				Some("--debug") => config.debug = true,
 				#[cfg(any(test, feature = "dev"))]
 				Some(flag) if crate::dev::FLAGS.contains(&flag) => dev_flag(&mut config.dev, flag, a)?,
@@ -1248,6 +1312,19 @@ pub fn help() -> String {
 	let pass = display::age(crate::sync::SPURN_FOR);
 	let sessions = display::commas(relay::DEFAULT_MOST as u64);
 	let names = crate::subname::DEFAULT_MAX_NAMES;
+	let l0 = display::commas(relay::EACH_HOST as u64);
+	let l1 = display::commas(relay::EACH_WAY as u64);
+	let l2 = display::commas(relay::MOST_HELD as u64);
+	let l3 = display::commas(relay::EACH_GIVER as u64);
+	let l4 = display::commas(relay::EACH_FOR as u64);
+	let l5 = display::commas(relay::MOST_ROUTES as u64);
+	let l6 = display::commas(relay::ROUTES_EACH as u64);
+	let l7 = display::commas(relay::MOST_ASKED as u64);
+	let l8 = display::commas(relay::ASKED_EACH as u64);
+	let l9 = display::commas(crate::way::DEFAULT_MOST as u64);
+	let l10 = display::commas(crate::way::DEFAULT_EACH_HOST as u64);
+	let l11 = display::commas(crate::way::DEFAULT_OPENS as u64);
+	let lidle = display::age(crate::way::DEFAULT_IDLE);
 	let strikes = crate::peers::BAN_STRIKES;
 	let ban = display::age(crate::peers::BAN_FOR);
 	let serve_rate = display::commas(crate::serve::DEFAULT_RATE as u64);
@@ -1348,6 +1425,19 @@ General node configuration options:
   --relay                         Stand between wallets: hold their sessions, pass on what they seal
   --max-sessions <n>              With --relay: most wallets held a session for [default: {sessions}]
   --max-names <n>                 Most names under names the wallet is reached by [default: {names}]
+  --max-sessions-per-host <n>     With --relay: most sessions held of one host [default: {l0}]
+  --max-sessions-per-way <n>      With --relay: most sessions held at the end of a way [default: {l1}]
+  --max-held <n>                  With --relay: most sealed messages kept to pass [default: {l2}]
+  --max-held-per-giver <n>        With --relay: most of them kept of one giver [default: {l3}]
+  --max-held-per-recipient <n>    With --relay: most of them kept for one wallet [default: {l4}]
+  --max-routes <n>                With --relay: most messages kept track of [default: {l5}]
+  --max-routes-per-giver <n>      With --relay: most of those kept of one giver [default: {l6}]
+  --max-asked <n>                 With --relay: most announcements asked for [default: {l7}]
+  --max-asked-per-host <n>        With --relay: most of them asked for of one host [default: {l8}]
+  --max-ways <n>                  Most ways of others held through this node [default: {l9}]
+  --max-ways-per-host <n>         Most of them held of one host that is no relay [default: {l10}]
+  --way-opens-per-second <n>      Most ways such a host opens here in a second [default: {l11}]
+  --way-idle <time>               Let go of a way idle for this long [default: {lidle}]
   --help, -h                      Print this message and exit
   --version, -V                   Print the version and exit
 "
@@ -2275,7 +2365,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 85 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 98 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2420,7 +2510,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 67 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 80 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');

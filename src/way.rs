@@ -298,28 +298,41 @@ impl Through {
 /// How many ways a relay holds at the most, how many of them of one
 /// host, and how long a way that nothing passes along is held (in
 /// milliseconds): one that is used has something pass every half a
-/// minute.
+/// minute. And how many ways a host that is not a relay of the list
+/// opens through the relay in a second, at the most: each opening has
+/// the relay make keys with whoever opens, and keep a way.
+///
+/// They are a node's to set ([`crate::config`]). A host is held to its
+/// number by the relay that it opens a way at, which is the only one
+/// that knows it: the relays after that one see the relay before them,
+/// through which the ways of everybody come. So whoever opens ways at
+/// many relays, all on to one, is held by none of these: what that one
+/// does, when it has as many ways as it holds, is let go of one of the
+/// relay's before it that has the most ([`Relayed::open`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
 	pub most: usize,
 	pub each_host: usize,
 	pub idle: u64,
+	pub opens: usize,
 }
+
+/// What those are unless a node sets them.
+pub const DEFAULT_MOST: usize = 50_000;
+pub const DEFAULT_EACH_HOST: usize = 256;
+pub const DEFAULT_IDLE: u64 = 150_000;
+pub const DEFAULT_OPENS: usize = 8;
 
 impl Default for Limits {
 	fn default() -> Self {
 		Self {
-			most: 50_000,
-			each_host: 256,
-			idle: 150_000,
+			most: DEFAULT_MOST,
+			each_host: DEFAULT_EACH_HOST,
+			idle: DEFAULT_IDLE,
+			opens: DEFAULT_OPENS,
 		}
 	}
 }
-
-/// How many ways a host that is not a relay of the list opens through a
-/// relay in a second, at the most: each opening is answered with a
-/// signature.
-const OPENS_EACH: usize = 8;
 
 /// What came of something going out through a relay.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -364,6 +377,26 @@ impl Relayed {
 		self.through.is_empty()
 	}
 
+	/// The way that is let go to make room for one of a host that has
+	/// `own` ways: of the host that has the most, the one that it is
+	/// longest since anything passed along. None, if no host has more
+	/// than that host would then have.
+	fn most_held(&self, own: usize) -> Option<(SocketAddr, u64)> {
+		let mut hosts: HashMap<IpAddr, (usize, u64, (SocketAddr, u64))> = HashMap::new();
+		for through in &self.through {
+			let first = (0, u64::MAX, through.before);
+			let host = hosts.entry(through.before.0.ip()).or_insert(first);
+			host.0 += 1;
+			if (through.seen, through.before) < (host.1, host.2) {
+				(host.1, host.2) = (through.seen, through.before);
+			}
+		}
+		let most = hosts
+			.values()
+			.max_by_key(|(count, seen, way)| (*count, std::cmp::Reverse((*seen, *way))))?;
+		(most.0 > own + 1).then_some(most.2)
+	}
+
 	fn of_before(&mut self, from: SocketAddr, circuit: u64) -> Option<&mut Through> {
 		self.through
 			.iter_mut()
@@ -378,6 +411,14 @@ impl Relayed {
 	/// open already, or there is no room: or if the answer is to be made
 	/// beside first (`bench`), with nothing changed, for this to be asked
 	/// again once it is.
+	///
+	/// Whether there is room is seen before anything is made, so that a
+	/// relay that has none is at no cost to say so. With as many ways
+	/// held as may be, there is room all the same for a host that has
+	/// fewer than the host that has the most: the way of that host's
+	/// that it is longest since anything passed along is let go. So a
+	/// relay whose ways are all taken goes on serving those that have
+	/// few, and whoever took the most loses them first.
 	#[allow(clippy::too_many_arguments)]
 	pub fn open(
 		&mut self,
@@ -395,11 +436,15 @@ impl Relayed {
 			.iter()
 			.filter(|through| through.before.0.ip() == from.ip())
 			.count();
-		let room =
-			self.through.len() < self.limits.most && (listed || of_host < self.limits.each_host);
+		let room = listed || of_host < self.limits.each_host;
 		if !room || self.of_before(from, circuit).is_some() {
 			return None;
 		}
+		let full = self.through.len() >= self.limits.most;
+		let makes_room = match full {
+			true => Some(self.most_held(of_host)?),
+			false => None,
+		};
 		while self
 			.opened
 			.front()
@@ -412,10 +457,13 @@ impl Relayed {
 			.iter()
 			.filter(|opened| opened.0 == from.ip())
 			.count();
-		if !listed && lately >= OPENS_EACH {
+		if !listed && lately >= self.limits.opens {
 			return None;
 		}
 		let (pending, answer) = bench.answer(handshakes, hello, chance)??;
+		if let Some(gone) = makes_room {
+			self.through.retain(|through| through.before != gone);
+		}
 		self.opened.push_back((from.ip(), now));
 		self.through.push(Through {
 			before: (from, circuit),
@@ -1562,6 +1610,7 @@ mod test {
 			most: 100,
 			each_host: 10,
 			idle: 60_000,
+			opens: 8,
 		});
 		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
 		let opens = (0..9u8).filter(|n| {
@@ -1643,5 +1692,58 @@ mod test {
 				)
 				.is_none()
 		);
+	}
+
+	#[test]
+	fn way_room_made() {
+		// A relay that holds as many ways as it may has room all the
+		// same for a host that has fewer than the host that has the
+		// most: the way of that host's that it is longest since anything
+		// passed along is let go for it. A host that has as many as any
+		// is not made room for.
+		let key = relay_of(1, 0).1;
+		let mut relay = Relayed::new(Limits {
+			most: 6,
+			each_host: 10,
+			idle: 60_000,
+			opens: 100,
+		});
+		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
+		let open = |relay: &mut Relayed, host: u8, circuit: u8, now: u64| {
+			let from = (&key, &mut Bench::new());
+			let hello = hello(circuit);
+			let opened = relay.open(from, at(host), circuit.into(), &hello, &[0; 32], false, now);
+			opened.is_some()
+		};
+		// Four of one host, the first of them the oldest, and two of
+		// another.
+		for circuit in 0..4 {
+			assert!(open(&mut relay, 5, circuit, 10 + u64::from(circuit)));
+		}
+		assert!(open(&mut relay, 6, 10, 20) && open(&mut relay, 6, 11, 21));
+		assert_eq!(relay.len(), 6);
+		let has = |relay: &mut Relayed, host: u8, circuit: u64| {
+			relay.of_before(at(host), circuit).is_some()
+		};
+		// A third host: the oldest way of the host with four makes room.
+		assert!(open(&mut relay, 7, 20, 30));
+		assert_eq!(relay.len(), 6);
+		assert!(!has(&mut relay, 5, 0) && has(&mut relay, 5, 1) && has(&mut relay, 7, 20));
+		// The host with two: of the host with three, which has more than
+		// it would then have? It would have three: no more than that
+		// one, so it is not made room for. Nor is the host that has the
+		// most itself.
+		assert!(!open(&mut relay, 6, 12, 31));
+		assert!(!open(&mut relay, 5, 4, 32));
+		// The third host again, which would then have two.
+		assert!(open(&mut relay, 7, 21, 33));
+		assert!(!has(&mut relay, 5, 1) && has(&mut relay, 5, 2));
+		assert_eq!(relay.len(), 6);
+		// With all at two, a host that has none has room, of the host
+		// whose way is the oldest: and one that has two has none.
+		assert!(open(&mut relay, 8, 30, 34));
+		assert!(!has(&mut relay, 5, 2) && has(&mut relay, 5, 3));
+		assert_eq!(relay.len(), 6);
+		assert!(!open(&mut relay, 6, 12, 35));
 	}
 }

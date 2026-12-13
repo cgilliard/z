@@ -2719,10 +2719,12 @@ impl Server {
 		}
 		// The node holds sessions for wallets, if it is a relay. (Its
 		// wallet is online a little later: see below.)
-		let relay = self
-			.config
-			.relay
-			.then(|| Relay::new(self.config.max_sessions));
+		let relay = self.config.relay.then(|| {
+			Relay::with(crate::relay::Limits {
+				sessions: self.config.max_sessions,
+				..self.config.relay_limits
+			})
+		});
 		let numbered = chance().map_or(0, |bytes| {
 			u64::from_le_bytes(bytes[..8].try_into().expect("eight bytes"))
 		});
@@ -2739,7 +2741,7 @@ impl Server {
 			online: None,
 			seeds: vec![None; names.len()],
 			routed: {
-				let mut routed = Routed::new(numbered);
+				let mut routed = Routed::new(numbered).with_limits(self.config.way_limits);
 				routed.beside();
 				routed
 			},
@@ -3134,6 +3136,45 @@ impl Server {
 					.map_or(String::from("none"), quoted),
 			),
 			("no_password", c.no_password.to_string()),
+			// How much is held for others: by a relay, and of the ways
+			// through the node.
+			(
+				"max_sessions_per_host",
+				display::commas(c.relay_limits.sessions_each_host as u64),
+			),
+			(
+				"max_sessions_per_way",
+				display::commas(c.relay_limits.sessions_each_way as u64),
+			),
+			("max_held", display::commas(c.relay_limits.held as u64)),
+			(
+				"max_held_per_giver",
+				display::commas(c.relay_limits.held_each_giver as u64),
+			),
+			(
+				"max_held_per_recipient",
+				display::commas(c.relay_limits.held_each_for as u64),
+			),
+			("max_routes", display::commas(c.relay_limits.routes as u64)),
+			(
+				"max_routes_per_giver",
+				display::commas(c.relay_limits.routes_each as u64),
+			),
+			("max_asked", display::commas(c.relay_limits.asked as u64)),
+			(
+				"max_asked_per_host",
+				display::commas(c.relay_limits.asked_each as u64),
+			),
+			("max_ways", display::commas(c.way_limits.most as u64)),
+			(
+				"max_ways_per_host",
+				display::commas(c.way_limits.each_host as u64),
+			),
+			(
+				"way_opens_per_second",
+				display::commas(c.way_limits.opens as u64),
+			),
+			("way_idle", display::age(c.way_limits.idle)),
 		]
 	}
 
@@ -6465,7 +6506,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 67);
+		assert_eq!(lines.len(), 80);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -6490,7 +6531,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[66], "-".repeat(100));
+		assert_eq!(lines[79], "-".repeat(100));
 		assert!(
 			lines[65].ends_with("] no_password:             false"),
 			"{}",
@@ -7311,7 +7352,7 @@ mod test {
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[66..69], all);
+		assert_eq!(lines[79..82], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -7331,7 +7372,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[69], "-".repeat(100));
+		assert_eq!(lines[82], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
