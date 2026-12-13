@@ -1936,7 +1936,7 @@ impl Queue {
 	/// keeps what each commit gives up for as long as anything does, so
 	/// that a node to which no block came for hours, and whose peers
 	/// were written each minute, would have its store grow with each of
-	/// those commits, and each be longer in the writing than the last.
+	/// those commits, by what the commit gave up.
 	fn wrote_store(&self, stored: Arc<Stored>) {
 		let mut waiting = self.0.waiting();
 		if let Some(written) = &mut waiting.written {

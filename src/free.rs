@@ -39,6 +39,43 @@
 //! rest of the store is. What is in a cell that is free does not matter:
 //! nothing of the lists is kept in the free cells themselves, which may
 //! be written over before the commit that takes them is made.
+//!
+//! # What is kept back
+//!
+//! A run that a commit gives up is free from then on, but may not be
+//! taken while anything reads the store as an earlier commit left it
+//! ([`crate::store::Reader::snapshot`]): that reader has it still. Such
+//! runs are in no list. They are in a chain of blocks of their own,
+//! which the head block has the first of: each commit that gives up
+//! runs that are to be kept back puts them in the first block, written
+//! anew, and in new blocks before the others when that one is full, and
+//! writes nothing of the others anew. So what a commit
+//! writes is by what it gives up, and not by how much is kept back:
+//! however long a reader keeps to an old commit, each commit after
+//! costs what it would, and the file grows by what is given up and no
+//! more.
+//!
+//! When runs are let go of, there being no reader of that age any
+//! longer, they are in mind as runs of their lists, and the next commit
+//! that has anything to do with the lists writes those lists with them,
+//! and the chain anew with what is kept back still: once, for however
+//! many there are. A store that is opened has no reader, and all that
+//! was kept back when it was last written is let go of so.
+//!
+//! ```text
+//!   a block of what is kept back
+//!   0  kind (5)        1
+//!   1  (zeros)         1
+//!   2  runs            2
+//!   4  (zeros)         4
+//!   8  next block      8
+//!  16  the runs        8 each: the list (1), the first cell (7)
+//!      checksum       32
+//! ```
+//!
+//! (The head block has the cell of the first of them in the seven bytes
+//! after its kind: which are zeros in a store with nothing kept back, as
+//! they were in every store before there was such a chain.)
 
 use crate::blake3;
 use crate::error::Error;
@@ -65,6 +102,7 @@ pub(crate) const MOST_CELLS: u64 = 1 << (5 + DOUBLINGS);
 
 const HEAD_KIND: u8 = 3;
 const CHUNK_KIND: u8 = 4;
+const BACK_KIND: u8 = 5;
 /// Where the cells of the first blocks begin in the head block.
 const HEADS_AT: usize = 24;
 /// Where the runs begin in a block of a list.
@@ -155,14 +193,67 @@ fn read_chunk(file: &File, end: u64, list: usize, cell: u64) -> Result<(Vec<Run>
 	Ok((runs, next))
 }
 
+/// The block of what is kept back that has `runs`, and after which the
+/// block at `next` comes.
+fn encode_back(runs: &[Run], next: u64) -> Vec<u8> {
+	let mut bytes = Vec::with_capacity(BLOCK_LEN);
+	bytes.extend_from_slice(&[BACK_KIND, 0]);
+	bytes.extend_from_slice(&(runs.len() as u16).to_be_bytes());
+	bytes.extend_from_slice(&[0; 4]);
+	bytes.extend_from_slice(&next.to_be_bytes());
+	for &(cell, cells) in runs {
+		let entry = (list_of(cells) as u64) << 56 | cell;
+		bytes.extend_from_slice(&entry.to_be_bytes());
+	}
+	let checksum = blake3::keyed_hash(CHECKSUM_KEY, &bytes);
+	bytes.extend_from_slice(&checksum);
+	bytes.resize(BLOCK_LEN, 0);
+	bytes
+}
+
+/// The runs of the block of what is kept back that is at `cell`, and
+/// the cell of the block after it. `end` is the cell after the last of
+/// the store.
+fn read_back(file: &File, end: u64, cell: u64) -> Result<(Vec<Run>, u64), Error> {
+	let mut bytes = vec![0; BLOCK_LEN];
+	read_cells(file, end, cell, &mut bytes)?;
+	let count = u16::from_be_bytes([bytes[2], bytes[3]]) as usize;
+	if bytes[0] != BACK_KIND || count > ROOM {
+		return Err(corrupt());
+	}
+	let runs_end = RUNS_AT + count * 8;
+	let checksum = blake3::keyed_hash(CHECKSUM_KEY, &bytes[..runs_end]);
+	if bytes[runs_end..runs_end + blake3::OUT_LEN] != checksum {
+		return Err(corrupt());
+	}
+	let u64_at = |at: usize| u64::from_be_bytes(bytes[at..at + 8].try_into().unwrap());
+	let next = u64_at(8);
+	let mut runs = Vec::with_capacity(count);
+	for at in (RUNS_AT..runs_end).step_by(8) {
+		let entry = u64_at(at);
+		let (list, first) = ((entry >> 56) as usize, entry & (u64::MAX >> 8));
+		if list >= LISTS {
+			return Err(corrupt());
+		}
+		let cells = cells_of(list);
+		let within = first >= FIRST_CELL && first.checked_add(cells).is_some_and(|to| to <= end);
+		if !within {
+			return Err(corrupt());
+		}
+		runs.push((first, cells));
+	}
+	Ok((runs, next))
+}
+
 /// What is known of one list.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct List {
 	/// The runs that are had in mind, and may be taken.
 	loaded: Vec<Run>,
-	/// The blocks that the store has those runs in, with the runs of
-	/// this list that are kept for snapshots: the first blocks of the
-	/// chain.
+	/// The blocks that the store has those runs in: the first blocks
+	/// of the chain. (But for runs that were kept back and are let go
+	/// of, which the store has in no list until the list is next
+	/// written: [`Lists::release`].)
 	blocks: Vec<u64>,
 	/// The block of the chain after those, of which no more is known
 	/// until it is read: 0 with none.
@@ -184,8 +275,22 @@ pub(crate) struct Lists {
 	lists: Vec<List>,
 	/// How many cells are free.
 	pub free_cells: u64,
-	/// How many cells the blocks of the lists are, with the head block.
+	/// How many cells the blocks of the lists are, with the head block
+	/// and the blocks of what is kept back.
 	pub list_cells: u64,
+	/// The blocks of what is kept back, as the store has them: the
+	/// first of the chain first. And how many runs the first has, which
+	/// are those that were last kept back: the rest are full.
+	back: Vec<u64>,
+	back_first: usize,
+	/// Whether any of what those blocks have is kept back no longer:
+	/// the chain is then written anew, with what is still, when the
+	/// lists are next written.
+	stale: bool,
+	/// The lists that have runs in mind that the store has in none: let
+	/// go of since those lists were written, and written with them
+	/// next.
+	unlisted: BTreeSet<usize>,
 }
 
 impl Lists {
@@ -196,11 +301,18 @@ impl Lists {
 			lists: vec![List::default(); LISTS],
 			free_cells: 0,
 			list_cells: 0,
+			back: Vec::new(),
+			back_first: 0,
+			stale: false,
+			unlisted: BTreeSet::new(),
 		}
 	}
 
 	/// The lists that the head block at `head` has, in a store that ends
-	/// at the cell `end`. No more than the head block is read.
+	/// at the cell `end`. No more than the head block is read: and the
+	/// blocks of what was kept back when the store was last written, if
+	/// anything was, which nothing keeps back now. Its runs are had in
+	/// mind as runs of their lists, to be written with them.
 	pub fn open(file: &File, head: u64, end: u64) -> Result<Lists, Error> {
 		let mut lists = Lists::none();
 		if head == 0 {
@@ -220,13 +332,28 @@ impl Lists {
 		for (n, list) in lists.lists.iter_mut().enumerate() {
 			list.next = u64_at(HEADS_AT + 8 * n);
 		}
+		let mut next = u64_at(0) & (u64::MAX >> 8);
+		while next != 0 {
+			// A chain that comes round to itself has no end.
+			if lists.back.len() as u64 > end || lists.back.contains(&next) {
+				return Err(corrupt());
+			}
+			lists.back.push(next);
+			let (runs, after) = read_back(file, end, next)?;
+			for (cell, cells) in runs {
+				lists.release(cell, cells);
+			}
+			next = after;
+		}
 		Ok(lists)
 	}
 
 	/// The head block of these lists.
 	fn encode(&self) -> Vec<u8> {
 		let mut bytes = Vec::with_capacity(BLOCK_LEN);
-		bytes.extend_from_slice(&[HEAD_KIND, 0, 0, 0, 0, 0, 0, 0]);
+		let back = self.back.first().copied().unwrap_or(0);
+		bytes.push(HEAD_KIND);
+		bytes.extend_from_slice(&back.to_be_bytes()[1..]);
 		bytes.extend_from_slice(&self.free_cells.to_be_bytes());
 		bytes.extend_from_slice(&self.list_cells.to_be_bytes());
 		for list in &self.lists {
@@ -246,9 +373,14 @@ impl Lists {
 
 	/// Makes the run of `cells` cells that begins at `cell` one that may
 	/// be taken: it was kept for a snapshot, which is no more. The store
-	/// has it in its list already.
+	/// has it among what is kept back, and in no list: it is in mind as
+	/// a run of its list, which is written with it when the lists are
+	/// next written, as what is kept back is without it.
 	pub fn release(&mut self, cell: u64, cells: u64) {
-		self.lists[list_of(cells)].loaded.push((cell, cells));
+		let list = list_of(cells);
+		self.lists[list].loaded.push((cell, cells));
+		self.unlisted.insert(list);
+		self.stale = true;
 	}
 
 	/// Every run that is free, and the cell of every block of the lists,
@@ -273,6 +405,11 @@ impl Lists {
 				runs.extend(more);
 				next = after;
 			}
+		}
+		// And what is kept back, which is free none the less.
+		for block in &lists.back {
+			blocks.push(*block);
+			runs.extend(read_back(file, end, *block)?.0);
 		}
 		Ok((runs, blocks))
 	}
@@ -438,6 +575,14 @@ impl Changes {
 	/// are put after it. With `alone` there is nothing that reads the
 	/// store but the thread that writes it, and what the transaction
 	/// gave up may be taken as soon as it is committed.
+	///
+	/// What is kept back is in blocks of its own, and in no list: what
+	/// the transaction gave up, where it is not alone, goes in the first
+	/// of them, written anew, and in new blocks before the rest where
+	/// that one is full: nothing of the rest is written anew. They are
+	/// all written anew, with what is kept back still, only when some
+	/// of what they have is let go of ([`Lists::release`]). `held` is in
+	/// the order that it was kept back in, the last last.
 	pub fn flush(
 		mut self,
 		of: &Lists,
@@ -449,10 +594,15 @@ impl Changes {
 	) -> Result<Flushed, Error> {
 		let blocks = list_of(BLOCK_CELLS);
 		// The lists that are written anew: those that the transaction
-		// changed, those that what it gave up goes in, and the list
-		// that blocks are in, as blocks are given up in doing it.
+		// changed, those that have runs let go of that the store has in
+		// none, those that what it gave up goes in, where that may be
+		// taken at once, and the list that blocks are in, as blocks are
+		// given up in doing it.
 		let mut anew = self.changed.clone();
-		anew.extend(self.freed.iter().map(|&(_, cells)| list_of(cells)));
+		anew.extend(of.unlisted.iter().copied());
+		if alone {
+			anew.extend(self.freed.iter().map(|&(_, cells)| list_of(cells)));
+		}
 		anew.insert(blocks);
 		let was = (self.freed.len(), of.head != 0);
 		if of.head != 0 {
@@ -468,11 +618,26 @@ impl Changes {
 			}
 			self.give_up_blocks(of, n);
 		}
+		// What is kept back is written anew where some of it is let go
+		// of, or none of it is kept back any longer: and its blocks are
+		// then given up.
+		// (Otherwise its first block alone is, which has what was kept
+		// back last, and room for more: what is kept back now goes in
+		// with that.)
+		let again = of.stale || alone;
+		let anew_back = match again {
+			true => of.back.len(),
+			false => of.back.len().min(1),
+		};
+		for block in &of.back[..anew_back] {
+			self.free(*block, BLOCK_CELLS);
+		}
 		// With nothing free, there are no lists.
 		let nothing = self.freed.is_empty()
 			&& self.lists.values().all(|list| list.loaded.is_empty())
 			&& of.lists.iter().all(|list| list.first() == 0)
-			&& held.is_empty();
+			&& held.is_empty()
+			&& of.back.is_empty();
 		if nothing {
 			return Ok(Flushed {
 				writes: Vec::new(),
@@ -480,24 +645,35 @@ impl Changes {
 				held: Vec::new(),
 			});
 		}
-		debug_assert!(was.1 || was.0 > 0 || !self.changed.is_empty());
+		debug_assert!(was.1 || was.0 > 0 || !self.changed.is_empty() || !of.unlisted.is_empty());
 
-		// The runs of the list `n` that are not to be taken yet.
-		let kept = |changes: &Changes, n: usize| -> Vec<Run> {
-			let held = held.iter().map(|&(_, cell, cells)| (cell, cells));
-			let freed = changes.freed.iter().copied();
-			held.chain(freed)
-				.filter(|&(_, cells)| list_of(cells) == n)
-				.collect()
+		// The runs of the list `n` that the transaction gave up, which
+		// go in the list where they may be taken at once.
+		let given_up = |changes: &Changes, n: usize| -> Vec<Run> {
+			let of_list = |run: &&Run| alone && list_of(run.1) == n;
+			changes.freed.iter().filter(of_list).copied().collect()
 		};
 		// How many blocks the list `n` is to be written in.
 		let needs = |changes: &mut Changes, n: usize| -> usize {
-			let runs = changes.list(of, n).loaded.len() + kept(changes, n).len();
+			let runs = changes.list(of, n).loaded.len() + given_up(changes, n).len();
 			runs.div_ceil(ROOM)
 		};
+		// How many blocks what is kept back is to be written in: what
+		// the transaction gave up, and with it, where the blocks are
+		// written anew, what was kept back before and is still.
+		let before = match again {
+			true => held.len(),
+			false => of.back_first.min(held.len()),
+		};
+		let back_needs = |changes: &Changes| -> usize {
+			let given_up = if alone { 0 } else { changes.freed.len() };
+			(before + given_up).div_ceil(ROOM)
+		};
 		// The cells for the blocks: of the head block, of each list but
-		// the one that blocks are in, and then of that one, which has
-		// fewer runs with each block that is taken from it.
+		// the one that blocks are in, and then of what is kept back and
+		// of that list, which has fewer runs with each block that is
+		// taken from it: as what is kept back has more, with each block
+		// of that list that is read for it and given up.
 		let head = self.block(of, file, committed, end)?;
 		let mut cells: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
 		for &n in anew.iter().filter(|&&n| n != blocks) {
@@ -506,29 +682,27 @@ impl Changes {
 				cells.entry(n).or_default().push(block);
 			}
 		}
-		let mut own = Vec::new();
-		while own.len() < needs(&mut self, blocks) {
-			own.push(self.block(of, file, committed, end)?);
+		let (mut own, mut back) = (Vec::new(), Vec::new());
+		loop {
+			if back.len() < back_needs(&self) {
+				back.push(self.block(of, file, committed, end)?);
+			} else if own.len() < needs(&mut self, blocks) {
+				own.push(self.block(of, file, committed, end)?);
+			} else {
+				break;
+			}
 		}
 		cells.insert(blocks, own);
 
 		let mut lists = of.clone();
 		let mut writes = Vec::new();
-		let mut written = 0;
+		let mut written = back.len() as u64;
 		for &n in &anew {
 			let list = self.list(of, n).clone();
-			let kept = kept(&self, n);
+			let mut loaded = list.loaded;
+			loaded.extend(given_up(&self, n));
 			let cells = cells.remove(&n).unwrap_or_default();
 			written += cells.len() as u64;
-			// With nothing that reads the store but this thread, what was
-			// kept back may be taken with the rest.
-			let (mut loaded, kept) = match alone {
-				true => (
-					list.loaded.iter().chain(&kept).copied().collect(),
-					Vec::new(),
-				),
-				false => (list.loaded, kept),
-			};
 			// How many runs each block has. The first block has what does
 			// not fill a block, and the rest are full: it is the first
 			// that is added to, and taken from, when the list is next
@@ -536,7 +710,7 @@ impl Changes {
 			// than its runs fill, as each block that is taken for it is a
 			// run the fewer in it: the first block then has few runs, or
 			// none.
-			let mut left = loaded.len() + kept.len();
+			let mut left = loaded.len();
 			let first = left.saturating_sub(ROOM * cells.len().saturating_sub(1));
 			let mut lens = Vec::with_capacity(cells.len());
 			for i in 0..cells.len() {
@@ -545,21 +719,13 @@ impl Changes {
 				left -= len;
 			}
 			assert_eq!(left, 0, "runs that are in no block");
-			// No more of the list is had in mind than its first block,
-			// and the blocks after it that it takes to have all the runs
-			// that are kept back: the blocks those are in are known, so
-			// that they are written with the list when it is next
-			// written, and are taken when they may be. The runs that may
-			// be taken and are not in those blocks are in the blocks
-			// after them, and are not had in mind until those are read.
-			let mut known = cells.len().min(1);
-			let mut within = lens.first().copied().unwrap_or(0);
-			while within < kept.len() {
-				within += lens[known];
-				known += 1;
-			}
-			let rest = loaded.split_off(within - kept.len());
-			let runs: Vec<Run> = loaded.iter().chain(&kept).chain(&rest).copied().collect();
+			// No more of the list is had in mind than its first block:
+			// the runs that are not in it are in the blocks after, and
+			// are not had in mind until those are read.
+			let known = cells.len().min(1);
+			let within = lens.first().copied().unwrap_or(0);
+			let rest = loaded.split_off(within);
+			let runs: Vec<Run> = loaded.iter().chain(&rest).copied().collect();
 			let mut at = 0;
 			for (i, &cell) in cells.iter().enumerate() {
 				let next = cells.get(i + 1).copied().unwrap_or(list.next);
@@ -572,6 +738,38 @@ impl Changes {
 				blocks: cells[..known].to_vec(),
 			};
 		}
+		// What is kept back: the first block has what does not fill a
+		// block, which is what was kept back last, and the blocks after
+		// it are full. They are before the blocks that there are and
+		// are not written anew, or in the place of them all.
+		let kept_back: Vec<Run> = {
+			let before = held[held.len() - before..].iter();
+			let before = before.map(|&(_, cell, cells)| (cell, cells));
+			let given_up = self.freed.iter().filter(|_| !alone).copied();
+			before.chain(given_up).collect()
+		};
+		assert!(
+			kept_back.len().div_ceil(ROOM) == back.len(),
+			"runs kept back that are in no block"
+		);
+		let after = of.back.get(anew_back).copied();
+		// (How many of them are in the blocks that are full.)
+		let full = match kept_back.len() {
+			0 => 0,
+			runs => (runs - 1) / ROOM * ROOM,
+		};
+		for (i, &cell) in back.iter().enumerate() {
+			let next = back.get(i + 1).copied().or(after).unwrap_or(0);
+			let runs = match i {
+				0 => &kept_back[full..],
+				i => &kept_back[(i - 1) * ROOM..i * ROOM],
+			};
+			writes.push((cell, encode_back(runs, next)));
+		}
+		lists.back_first = kept_back.len() - full;
+		back.extend(&of.back[anew_back..]);
+		(lists.back, lists.stale) = (back, false);
+		lists.unlisted.clear();
 		let given_up: u64 = self.freed.iter().map(|&(_, cells)| cells).sum();
 		let old = self.freed.len() - was.0;
 		lists.head = head;

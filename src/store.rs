@@ -382,7 +382,8 @@ impl Reader {
 	/// The store as the last commit left it, to be read for as long as
 	/// the snapshot is kept, whatever is committed meanwhile. It is not
 	/// to be kept longer than it is read: what later commits give up is
-	/// not used again while it is, and the file grows.
+	/// not used again while it is, and the file grows, by what each
+	/// gives up and no more ([`crate::free`]).
 	pub fn snapshot(&self) -> Snapshot {
 		let mut published = self.shared.published();
 		let meta = published.meta.clone();
@@ -2317,8 +2318,25 @@ mod test {
 			snapshot_has(&later, 100, &[11; 40]);
 			assert_eq!(accounted(&store), 100);
 		}
-		// What the first kept is used again, and goes a long way.
-		assert!(after[3] <= grown, "{:?} after {}", after, grown);
+		// What the first kept is used again, and goes a long way: a
+		// round takes new cells for no more than the blocks of the lists
+		// that it writes, which the later snapshot keeps back in their
+		// turn, where it took new cells for all that it wrote.
+		let each = sizes[10] - sizes[9];
+		assert!(
+			(after[0] - grown) * 3 <= each * 2,
+			"{:?} after {}",
+			after,
+			grown
+		);
+		assert!(
+			after
+				.windows(2)
+				.all(|pair| (pair[1] - pair[0]) * 3 <= each * 2),
+			"{:?} after {:?}",
+			after,
+			sizes
+		);
 		drop(later);
 		for value in 22..30 {
 			round(&mut store, value);
@@ -2338,6 +2356,79 @@ mod test {
 			store.table(T).unwrap().get(&key(7)).unwrap(),
 			Some(vec![29; 40])
 		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn store_snapshot_kept_long() {
+		// A snapshot kept through very many commits, each of which
+		// changes little: as a node's chain reads the store by the
+		// commit of its last block, while the peers are written minute
+		// after minute. What each commit gives up is kept back, and is
+		// in blocks of its own, of which a commit writes none anew: so
+		// each commit takes as many new cells as the one before, and no
+		// more for all that is kept back by then. (Were what is kept
+		// back written anew with each commit, as it once was, each
+		// would take more than the last, without end.)
+		let (dir, path) = fresh("store_snapshot_kept_long");
+		let mut store = Store::open(&path).unwrap();
+		store.unsynced = true;
+		let reader = store.reader();
+		let mut txn = store.begin();
+		for n in 0..200 {
+			txn.put(T, &key(n), &[1; 40]).unwrap();
+		}
+		txn.commit().unwrap();
+		let kept = reader.snapshot();
+		let put = |store: &mut Store, n: u32| {
+			let mut txn = store.begin();
+			txn.put(T, &key(u64::from(n % 7)), &n.to_be_bytes().repeat(10))
+				.unwrap();
+			txn.commit().unwrap();
+			store.meta().cells
+		};
+		let cells: Vec<u64> = (0..3000).map(|n| put(&mut store, n)).collect();
+		let grew = |from: usize, to: usize| cells[to] - cells[from];
+		// As many in the last thousand as in the thousand before, to
+		// within a little: and few in each.
+		assert!(
+			grew(1999, 2999) <= grew(999, 1999) + 64,
+			"{} then {}",
+			grew(999, 1999),
+			grew(1999, 2999)
+		);
+		assert!(grew(999, 2999) / 2000 <= 8 * super::BLOCK_CELLS);
+		snapshot_has(&kept, 200, &[1; 40]);
+		assert_eq!(accounted(&store), 200);
+		let held = store.held.len();
+		assert!(held > 3000);
+		// When the snapshot is dropped, all of it is let go of, at the
+		// next commit: and the store grows no more, taking what was kept
+		// back for a long while after.
+		drop(kept);
+		let after = put(&mut store, 5000);
+		// (What is kept back then is the blocks that it was in, for the
+		// one commit: there is a reader still.)
+		assert!(store.held.len() < held / 16, "{}", store.held.len());
+		assert_eq!(accounted(&store), 200);
+		let later: Vec<u64> = (5001..5500).map(|n| put(&mut store, n)).collect();
+		assert!(later.iter().all(|cells| *cells <= after + 64), "{}", after);
+		assert_eq!(accounted(&store), 200);
+		// And it is whole when it is opened again: as it is if it is
+		// stopped with much kept back, which is all free then.
+		let kept = reader.snapshot();
+		for n in 6000..6300 {
+			put(&mut store, n);
+		}
+		let usage = store.usage();
+		drop((kept, store, reader));
+		let mut store = Store::open(&path).unwrap();
+		assert_eq!(store.usage(), usage);
+		assert_eq!(accounted(&store), 200);
+		let reopened = store.meta().cells;
+		let later: Vec<u64> = (7000..7300).map(|n| put(&mut store, n)).collect();
+		assert!(later.iter().all(|cells| *cells <= reopened + 64));
+		assert_eq!(accounted(&store), 200);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
