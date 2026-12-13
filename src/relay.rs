@@ -356,6 +356,9 @@ pub enum Heard {
 #[derive(Debug)]
 pub struct Relay {
 	limits: Limits,
+	/// How many sessions and messages were let go to make room for
+	/// another.
+	evicted: u64,
 	sessions: HashMap<Digest, Session>,
 	asked: HashMap<Digest, Asked>,
 	/// How many announcements are being asked for of each host.
@@ -386,6 +389,7 @@ impl Relay {
 	pub fn with(limits: Limits) -> Self {
 		Self {
 			limits,
+			evicted: 0,
 			sessions: HashMap::new(),
 			asked: HashMap::new(),
 			asking: HashMap::new(),
@@ -405,6 +409,12 @@ impl Relay {
 	/// How many sealed messages are kept.
 	pub fn held(&self) -> usize {
 		self.held.len()
+	}
+
+	/// How many sessions and messages were let go to make room for
+	/// another, since the relay began.
+	pub fn evicted(&self) -> u64 {
+		self.evicted
 	}
 
 	/// The session of the wallet `id`, if one is held.
@@ -510,6 +520,7 @@ impl Relay {
 		if let Some(gone) = gone {
 			self.let_go(&gone);
 			self.unroute(&gone);
+			self.evicted += 1;
 		}
 		self.keep(id, held);
 	}
@@ -680,7 +691,12 @@ impl Relay {
 		let at = Where::Addr(from);
 		if !self.sessions.contains_key(&asked.id) {
 			match self.room(&at) {
-				Some(gone) => drop(gone.and_then(|gone| self.sessions.remove(&gone))),
+				Some(gone) => {
+					if let Some(gone) = gone {
+						self.sessions.remove(&gone);
+						self.evicted += 1;
+					}
+				}
 				None => return Heard::Ignored,
 			}
 		}
@@ -742,6 +758,7 @@ impl Relay {
 			};
 			if let Some(gone) = gone {
 				self.sessions.remove(&gone);
+				self.evicted += 1;
 			}
 			self.sessions.insert(id, session);
 		}

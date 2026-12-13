@@ -27,7 +27,7 @@
 
 use crate::hash::Digest;
 use crate::onion::{self, Bench, Cert, Handshakes, Hop, Opening, Pending};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 
 /// The kinds of steps. OPEN begins a way at a relay, and OPENED is its
@@ -236,6 +236,50 @@ fn serial_held(certs: &Certs, relay: &Digest, now: u64) -> u64 {
 	held.map_or(0, |cert| cert.serial)
 }
 
+/// How many bytes may yet pass along a way, one way: as many as may at
+/// once ([`Limits::burst`]) when nothing has passed for a while, fewer
+/// by what passes, and more again with time ([`Limits::rate`]).
+///
+/// Whoever opens a way may send along it as fast as it likes, and each
+/// byte of it is carried by every relay of the way: so a relay passes on
+/// no more than this, and lets the rest fall, as what is lost falls.
+/// What a wallet sends is far under it.
+#[derive(Clone, Copy, Debug)]
+struct Allowance {
+	left: u64,
+	/// When it was last added to, in milliseconds.
+	at: u64,
+}
+
+impl Allowance {
+	/// One with all that may pass at once, at the time `now`.
+	fn full(limits: &Limits, now: u64) -> Self {
+		Self {
+			left: limits.burst,
+			at: now,
+		}
+	}
+
+	/// Whether `bytes` more may pass at the time `now`: and if they
+	/// may, they have.
+	fn passes(&mut self, limits: &Limits, bytes: usize, now: u64) -> bool {
+		let since = now.saturating_sub(self.at);
+		let more = since.saturating_mul(limits.rate) / 1000;
+		// (Time that is too short to add a byte is not let go of.)
+		if more > 0 {
+			self.left = self.left.saturating_add(more).min(limits.burst);
+			self.at = now;
+		}
+		match self.left.checked_sub(bytes as u64) {
+			Some(left) => {
+				self.left = left;
+				true
+			}
+			None => false,
+		}
+	}
+}
+
 /// A way through this relay: who is before it, who after, its keys.
 struct Through {
 	before: (SocketAddr, u64),
@@ -257,6 +301,10 @@ struct Through {
 	/// How many things this relay itself has said back.
 	said: u64,
 	seen: u64,
+	/// How many bytes may yet pass along it: going out, and coming
+	/// back.
+	out_left: Allowance,
+	back_left: Allowance,
 }
 
 impl Through {
@@ -315,13 +363,26 @@ pub struct Limits {
 	pub each_host: usize,
 	pub idle: u64,
 	pub opens: usize,
+	/// How many bytes pass along one way in a second, each way, at the
+	/// most, over a while: and how many at once, having passed none for
+	/// a while ([`Allowance`]). At once, no fewer than the longest step
+	/// is ([`MAX_STEP`]).
+	pub rate: u64,
+	pub burst: u64,
 }
 
 /// What those are unless a node sets them.
-pub const DEFAULT_MOST: usize = 50_000;
+pub const DEFAULT_MOST: usize = 200_000;
 pub const DEFAULT_EACH_HOST: usize = 256;
 pub const DEFAULT_IDLE: u64 = 150_000;
 pub const DEFAULT_OPENS: usize = 8;
+/// (What a wallet sends along a way is little: that it is there, every
+/// half a minute, in twelve thousand bytes; now and then what it pays
+/// with, or is paid with, in eighty thousand at the most; and a
+/// transaction, in some two hundred and sixty thousand. Sixty-four
+/// thousand a second, and half a million at once, is many times that.)
+pub const DEFAULT_RATE: u64 = 64 << 10;
+pub const DEFAULT_BURST: u64 = 512 << 10;
 
 impl Default for Limits {
 	fn default() -> Self {
@@ -330,6 +391,8 @@ impl Default for Limits {
 			each_host: DEFAULT_EACH_HOST,
 			idle: DEFAULT_IDLE,
 			opens: DEFAULT_OPENS,
+			rate: DEFAULT_RATE,
+			burst: DEFAULT_BURST,
 		}
 	}
 }
@@ -353,20 +416,75 @@ pub enum Out {
 }
 
 /// The ways through a relay.
+///
+/// Each is found by who is before the relay on it, as whatever goes
+/// out along it is, and by who is after, as whatever comes back is:
+/// without going through the others, of which there may be very many,
+/// and all of them one party's that would have the relay spend its
+/// time looking.
 pub struct Relayed {
 	limits: Limits,
-	through: Vec<Through>,
-	/// Who opened a way of late, and when (in milliseconds).
-	opened: VecDeque<(IpAddr, u64)>,
+	/// The ways, by who is before the relay on each.
+	through: HashMap<(SocketAddr, u64), Through>,
+	/// Who is before the relay on the way that goes on to each.
+	onward: HashMap<(SocketAddr, u64), (SocketAddr, u64)>,
+	/// The ways of each host that is before the relay.
+	of_host: HashMap<IpAddr, HashSet<(SocketAddr, u64)>>,
+	/// How many ways each host opened in the second of this number.
+	opened: (u64, HashMap<IpAddr, usize>),
+	/// When the ways that nothing passes along were last looked for.
+	pruned: u64,
+	/// How many ways were let go to make room for another.
+	evicted: u64,
 }
 
 impl Relayed {
 	pub fn new(limits: Limits) -> Self {
 		Self {
 			limits,
-			through: Vec::new(),
-			opened: VecDeque::new(),
+			through: HashMap::new(),
+			onward: HashMap::new(),
+			of_host: HashMap::new(),
+			opened: (0, HashMap::new()),
+			pruned: 0,
+			evicted: 0,
 		}
+	}
+
+	/// Holds the way `through`.
+	fn hold(&mut self, through: Through) {
+		let before = through.before;
+		self.of_host
+			.entry(before.0.ip())
+			.or_default()
+			.insert(before);
+		if let Some(after) = through.after {
+			self.onward.insert(after, before);
+		}
+		self.through.insert(before, through);
+	}
+
+	/// Holds the way known by who is `before` the relay on it no more:
+	/// what it was.
+	fn let_go(&mut self, before: &(SocketAddr, u64)) -> Option<Through> {
+		let through = self.through.remove(before)?;
+		if let Some(after) = through.after {
+			self.onward.remove(&after);
+		}
+		let host = before.0.ip();
+		if let Some(ways) = self.of_host.get_mut(&host) {
+			ways.remove(before);
+			if ways.is_empty() {
+				self.of_host.remove(&host);
+			}
+		}
+		Some(through)
+	}
+
+	/// The way that goes on to who is `after` the relay on it.
+	fn of_after(&mut self, after: &(SocketAddr, u64)) -> Option<&mut Through> {
+		let before = self.onward.get(after)?;
+		self.through.get_mut(before)
 	}
 
 	pub fn len(&self) -> usize {
@@ -377,30 +495,30 @@ impl Relayed {
 		self.through.is_empty()
 	}
 
+	/// How many ways were let go to make room for another, since the
+	/// relay began.
+	pub fn evicted(&self) -> u64 {
+		self.evicted
+	}
+
 	/// The way that is let go to make room for one of a host that has
 	/// `own` ways: of the host that has the most, the one that it is
 	/// longest since anything passed along. None, if no host has more
 	/// than that host would then have.
 	fn most_held(&self, own: usize) -> Option<(SocketAddr, u64)> {
-		let mut hosts: HashMap<IpAddr, (usize, u64, (SocketAddr, u64))> = HashMap::new();
-		for through in &self.through {
-			let first = (0, u64::MAX, through.before);
-			let host = hosts.entry(through.before.0.ip()).or_insert(first);
-			host.0 += 1;
-			if (through.seen, through.before) < (host.1, host.2) {
-				(host.1, host.2) = (through.seen, through.before);
-			}
+		let (_, ways) = self
+			.of_host
+			.iter()
+			.max_by_key(|(host, ways)| (ways.len(), **host))?;
+		if ways.len() <= own + 1 {
+			return None;
 		}
-		let most = hosts
-			.values()
-			.max_by_key(|(count, seen, way)| (*count, std::cmp::Reverse((*seen, *way))))?;
-		(most.0 > own + 1).then_some(most.2)
+		let seen = |way: &&(SocketAddr, u64)| (self.through.get(*way).map(|way| way.seen), **way);
+		ways.iter().min_by_key(seen).copied()
 	}
 
 	fn of_before(&mut self, from: SocketAddr, circuit: u64) -> Option<&mut Through> {
-		self.through
-			.iter_mut()
-			.find(|through| through.before == (from, circuit))
+		self.through.get_mut(&(from, circuit))
 	}
 
 	/// Whoever is at `from` opens a way through this relay, known between
@@ -430,12 +548,12 @@ impl Relayed {
 		listed: bool,
 		now: u64,
 	) -> Option<Step> {
-		self.prune(now);
-		let of_host = self
-			.through
-			.iter()
-			.filter(|through| through.before.0.ip() == from.ip())
-			.count();
+		// (Once a second, and not for each opening: it is to go through
+		// all the ways.)
+		if now.saturating_sub(self.pruned) >= 1000 {
+			self.prune(now);
+		}
+		let of_host = self.of_host.get(&from.ip()).map_or(0, HashSet::len);
 		let room = listed || of_host < self.limits.each_host;
 		if !room || self.of_before(from, circuit).is_some() {
 			return None;
@@ -445,27 +563,20 @@ impl Relayed {
 			true => Some(self.most_held(of_host)?),
 			false => None,
 		};
-		while self
-			.opened
-			.front()
-			.is_some_and(|opened| now.saturating_sub(opened.1) >= 1000)
-		{
-			self.opened.pop_front();
+		if self.opened.0 != now / 1000 {
+			self.opened = (now / 1000, HashMap::new());
 		}
-		let lately = self
-			.opened
-			.iter()
-			.filter(|opened| opened.0 == from.ip())
-			.count();
+		let lately = self.opened.1.get(&from.ip()).copied().unwrap_or(0);
 		if !listed && lately >= self.limits.opens {
 			return None;
 		}
 		let (pending, answer) = bench.answer(handshakes, hello, chance)??;
 		if let Some(gone) = makes_room {
-			self.through.retain(|through| through.before != gone);
+			self.let_go(&gone);
+			self.evicted += 1;
 		}
-		self.opened.push_back((from.ip(), now));
-		self.through.push(Through {
+		*self.opened.1.entry(from.ip()).or_default() += 1;
+		self.hold(Through {
 			before: (from, circuit),
 			after: None,
 			hop: pending.first.clone(),
@@ -475,6 +586,8 @@ impl Relayed {
 			passed: VecDeque::new(),
 			said: base(hello),
 			seen: now,
+			out_left: Allowance::full(&self.limits, now),
+			back_left: Allowance::full(&self.limits, now),
 		});
 		Some(Step {
 			to: from,
@@ -505,9 +618,14 @@ impl Relayed {
 		fresh: u64,
 		now: u64,
 	) -> Out {
-		let Some(way) = self.of_before(from, circuit) else {
+		let Some(way) = self.through.get_mut(&(from, circuit)) else {
 			return Out::Nothing;
 		};
+		// No more of it than may pass along one way: the rest falls,
+		// before anything is done with it.
+		if !way.out_left.passes(&self.limits, bytes.len(), now) {
+			return Out::Nothing;
+		}
 		if let Some((to, circuit)) = way.after {
 			if !way.passes(count) {
 				return Out::Nothing;
@@ -577,6 +695,7 @@ impl Relayed {
 					return Out::Nothing;
 				}
 				way.after = Some((to, fresh));
+				self.onward.insert((to, fresh), (from, circuit));
 				Out::Step(Step {
 					to,
 					circuit: fresh,
@@ -602,10 +721,7 @@ impl Relayed {
 		answer: &[u8],
 		now: u64,
 	) -> Option<Step> {
-		let way = self
-			.through
-			.iter_mut()
-			.find(|through| through.after == Some((from, circuit)))?;
+		let way = self.of_after(&(from, circuit))?;
 		let mut said = Vec::with_capacity(1 + answer.len());
 		said.push(SAID_EXTENDED);
 		said.extend_from_slice(answer);
@@ -631,10 +747,11 @@ impl Relayed {
 		mut bytes: Vec<u8>,
 		now: u64,
 	) -> Option<Step> {
-		let way = self
-			.through
-			.iter_mut()
-			.find(|through| through.after == Some((from, circuit)))?;
+		let limits = self.limits;
+		let way = self.of_after(&(from, circuit))?;
+		if !way.back_left.passes(&limits, bytes.len(), now) {
+			return None;
+		}
 		way.seen = now;
 		let count = way.hop.turn(count);
 		way.hop.cover(count, &mut bytes);
@@ -670,32 +787,29 @@ impl Relayed {
 
 	/// Whether the way known by who is before this relay on it is here.
 	pub fn holds(&self, way: &(SocketAddr, u64)) -> bool {
-		self.through.iter().any(|through| through.before == *way)
+		self.through.contains_key(way)
 	}
 
 	/// The number that the way known by who is before this relay on it
 	/// is bound by ([`Hop::bind`]): once it has its keys.
 	pub fn bind_of(&self, way: &(SocketAddr, u64)) -> Option<u64> {
-		let of = |through: &&Through| through.before == *way && through.pending.is_none();
-		Some(self.through.iter().find(of)?.hop.bind())
+		let through = self
+			.through
+			.get(way)
+			.filter(|through| through.pending.is_none());
+		Some(through?.hop.bind())
 	}
 
 	/// Whether a way through here goes on to `after`, known between the
 	/// two by that number.
 	pub fn goes_on_to(&self, after: &(SocketAddr, u64)) -> bool {
-		self.through
-			.iter()
-			.any(|through| through.after == Some(*after))
+		self.onward.contains_key(after)
 	}
 
 	/// Whoever is before this relay on a way says that it is no more: it
 	/// is forgotten, and the relay after told the same.
 	pub fn close(&mut self, from: SocketAddr, circuit: u64) -> Option<Step> {
-		let at = self
-			.through
-			.iter()
-			.position(|through| through.before == (from, circuit))?;
-		let (to, circuit) = self.through.swap_remove(at).after?;
+		let (to, circuit) = self.let_go(&(from, circuit))?.after?;
 		Some(Step {
 			to,
 			circuit,
@@ -708,8 +822,14 @@ impl Relayed {
 	/// Forgets the ways that nothing has passed along for too long.
 	pub fn prune(&mut self, now: u64) {
 		let idle = self.limits.idle;
-		self.through
-			.retain(|through| now.saturating_sub(through.seen) < idle);
+		let idle = |through: &&Through| now.saturating_sub(through.seen) >= idle;
+		let gone: Vec<(SocketAddr, u64)> = (self.through.values().filter(idle))
+			.map(|through| through.before)
+			.collect();
+		for before in gone {
+			self.let_go(&before);
+		}
+		self.pruned = now;
 	}
 }
 
@@ -1329,6 +1449,11 @@ mod test {
 		// wallet is there, and asking after one are of one length, both
 		// ways.
 		let mut world = World::new();
+		// (More is said here, at one moment, than may pass along a way
+		// at once: which is not what this is of.)
+		for relay in &mut world.relays {
+			relay.limits.burst = u64::MAX;
+		}
 		let path = world.path();
 		let mut way = world.open(7, path);
 		let seal = onion::SEAL;
@@ -1611,6 +1736,7 @@ mod test {
 			each_host: 10,
 			idle: 60_000,
 			opens: 8,
+			..Limits::default()
 		});
 		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
 		let opens = (0..9u8).filter(|n| {
@@ -1707,6 +1833,7 @@ mod test {
 			each_host: 10,
 			idle: 60_000,
 			opens: 100,
+			..Limits::default()
 		});
 		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
 		let open = |relay: &mut Relayed, host: u8, circuit: u8, now: u64| {
@@ -1739,11 +1866,69 @@ mod test {
 		assert!(open(&mut relay, 7, 21, 33));
 		assert!(!has(&mut relay, 5, 1) && has(&mut relay, 5, 2));
 		assert_eq!(relay.len(), 6);
-		// With all at two, a host that has none has room, of the host
-		// whose way is the oldest: and one that has two has none.
+		// With all at two, a host that has none has room, of one of
+		// them, whose older way is let go: and one that has two has
+		// none.
 		assert!(open(&mut relay, 8, 30, 34));
-		assert!(!has(&mut relay, 5, 2) && has(&mut relay, 5, 3));
+		assert!(!has(&mut relay, 7, 20) && has(&mut relay, 7, 21));
 		assert_eq!(relay.len(), 6);
 		assert!(!open(&mut relay, 6, 12, 35));
+		// What is let go, for want of use or because whoever is before
+		// says so, is found by nothing after.
+		assert!(relay.close(at(6), 10).is_none());
+		assert!(!has(&mut relay, 6, 10) && relay.len() == 5);
+		assert_eq!(relay.of_host[&at(6).ip()].len(), 1);
+		relay.prune(60_040);
+		assert!(relay.is_empty() && relay.of_host.is_empty() && relay.onward.is_empty());
+	}
+
+	#[test]
+	fn way_allowance() {
+		// No more passes along a way than may: so much at once, and so
+		// much more with time, each way by itself. What is over falls.
+		let limits = Limits {
+			rate: 1000,
+			burst: 5000,
+			..Limits::default()
+		};
+		let mut allowance = super::Allowance::full(&limits, 10_000);
+		assert!(allowance.passes(&limits, 3000, 10_000));
+		assert!(!allowance.passes(&limits, 3000, 10_000));
+		assert!(allowance.passes(&limits, 2000, 10_000));
+		assert!(!allowance.passes(&limits, 1, 10_000));
+		// A thousand bytes a second: and never more than at once.
+		assert!(!allowance.passes(&limits, 501, 10_500));
+		assert!(allowance.passes(&limits, 500, 10_500));
+		assert!(!allowance.passes(&limits, 5001, 100_000));
+		assert!(allowance.passes(&limits, 5000, 100_000));
+		// (Time too short to add a byte is not lost.)
+		let slow = Limits { rate: 1, ..limits };
+		let mut allowance = super::Allowance { left: 0, at: 0 };
+		assert!(!allowance.passes(&slow, 1, 999));
+		assert!(allowance.passes(&slow, 1, 1000));
+
+		// Along a way: what is said passes its first relay until what
+		// may pass at once is spent, and no longer; and what comes back
+		// passes still.
+		let mut world = World::new();
+		let path = world.path();
+		let mut way = world.open(7, path);
+		let step = way.say(b"first").unwrap();
+		let (known_by, _) = world.carry(at(ME), step).1.unwrap();
+		let length = way.say(b"so long").unwrap().bytes.len() as u64;
+		let most = super::DEFAULT_BURST / length;
+		let mut passed = 0;
+		for _ in 0..most + 10 {
+			let step = way.say(b"again").unwrap();
+			passed += u64::from(world.carry(at(ME), step).1.is_some());
+		}
+		assert!(passed < most && passed > most - 64, "{} {}", passed, most);
+		let step = way.say(b"no more").unwrap();
+		assert!(world.carry(at(ME), step).1.is_none());
+		let step = world.relays[2].say(known_by, b"back", 0).unwrap();
+		let came = world.carry(at(3), step).0.unwrap();
+		assert_eq!(world.back(&mut way, &came), Came::Said(b"back".to_vec()));
+		// The relays after the first were given none of what fell.
+		assert!(world.given[1].len() as u64 <= passed + 8);
 	}
 }

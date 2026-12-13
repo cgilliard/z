@@ -2720,6 +2720,8 @@ mod test {
 			naming: std::collections::HashMap::new(),
 			pool_file: None,
 			pool_kept: (0, (0, 0, 0)),
+			told: (0, [0; 32]),
+			mine_until: None,
 		};
 		Console {
 			chain: Arc::new(Mutex::new(chained)),

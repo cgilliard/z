@@ -7,11 +7,11 @@
 //! since the node began:
 //!
 //! ```text
-//! 10s ending 15:08:11:      3          3          76.0           3     3         0
-//! 10s ending 15:08:21:      0          0          -              3     3         0
-//! Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
-//! [2026-11-24 15:08:21:658] 14,709     14,755     257.1          3     3         0
-//! -----------------------------------------------------------------------------------------
+//! 10s ending 15:08:11:      3          3          76.0           3     3         0          0       0        0      0
+//! 10s ending 15:08:21:      0          0          -              3     3         0          0       0        0      0
+//! Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors_Ways____Sessions_Held___Evicted
+//! [2026-11-24 15:08:21:658] 14,709     14,755     257.1          3     3         0          0       0        0      0
+//! -------------------------------------------------------------------------------------------------------------------------
 //! ```
 //!
 //! The counts are apart from the request log, which may leave requests
@@ -33,13 +33,17 @@ pub const INTERVALS: u32 = 6;
 /// The width of what a line begins with: the time, or what it is of.
 const LABEL_WIDTH: usize = 26;
 /// The columns: the name of each, and its width with the space after it.
-const COLUMNS: [(&str, usize); 6] = [
+const COLUMNS: [(&str, usize); 10] = [
 	("Requests", 11),
 	("Packets", 11),
 	("AvgLatency(us)", 15),
 	("Peers", 6),
 	("PeersLive", 10),
 	("SendErrors", 11),
+	("Ways", 8),
+	("Sessions", 9),
+	("Held", 7),
+	("Evicted", 8),
 ];
 
 /// What the threads that listen count.
@@ -116,11 +120,24 @@ pub struct Gauges {
 	/// peers now: the ones that answer.
 	pub peers: u64,
 	pub peers_live: u64,
+	/// What the node holds for others, as a relay: the ways of others
+	/// through it, the sessions of wallets, and the sealed messages kept
+	/// to be passed on.
+	pub ways: u64,
+	pub sessions: u64,
+	pub held: u64,
+	/// How many of those were let go to make room for another, there
+	/// being as many as may be held ([`crate::relay::Limits`],
+	/// [`crate::way::Limits`]), since the node began: all told, and not
+	/// in the time that a line is of. A relay that is never full lets
+	/// go of none: one whose number goes up is full, and may be set to
+	/// hold more.
+	pub evicted: u64,
 }
 
 /// The values of a line, a column each: of what was counted in some
 /// time, and of how things stood at the end of it.
-fn values(counts: &Counts, gauges: &Gauges) -> [String; 6] {
+fn values(counts: &Counts, gauges: &Gauges) -> [String; 10] {
 	// To a tenth of a microsecond; and with no requests, no latency.
 	let latency = match counts.requests {
 		0 => String::from("-"),
@@ -136,13 +153,17 @@ fn values(counts: &Counts, gauges: &Gauges) -> [String; 6] {
 		display::commas(gauges.peers),
 		display::commas(gauges.peers_live),
 		display::commas(counts.send_errors),
+		display::commas(gauges.ways),
+		display::commas(gauges.sessions),
+		display::commas(gauges.held),
+		display::commas(gauges.evicted),
 	]
 }
 
 /// A line of `cells`, a column each, after `label`. Each is as wide as
 /// its column, made up with `fill`, but for the last, which ends the
 /// line.
-fn row(label: &str, cells: &[&str; 6], fill: char) -> String {
+fn row(label: &str, cells: &[&str; 10], fill: char) -> String {
 	let mut line = format!("{:<LABEL_WIDTH$}", label);
 	for (i, (cell, (_, width))) in cells.iter().zip(COLUMNS).enumerate() {
 		line.push_str(cell);
@@ -372,6 +393,7 @@ mod test {
 		Gauges {
 			peers: 3,
 			peers_live: 2,
+			..Gauges::default()
 		}
 	}
 
@@ -400,11 +422,11 @@ mod test {
 			names_line(Duration::from_secs(4 * 3600 + 2 * 60)),
 		];
 		let expected = "\
-[2026-11-24 15:07:21:658] 14,693     14,739     257.4          3     2         0
------------------------------------------------------------------------------------------
-10s ending 15:07:31:      5          6          5.4            3     2         0
-10s ending 15:07:41:      0          0          -              3     2         0
-Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors";
+[2026-11-24 15:07:21:658] 14,693     14,739     257.4          3     2         0          0       0        0      0
+-------------------------------------------------------------------------------------------------------------------------
+10s ending 15:07:31:      5          6          5.4            3     2         0          0       0        0      0
+10s ending 15:07:41:      0          0          -              3     2         0          0       0        0      0
+Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors_Ways____Sessions_Held___Evicted";
 		assert_eq!(lines.join("\n"), expected);
 		// The dashes are as wide as the widest of the lines.
 		assert_eq!(spacer().len(), lines[4].len());
@@ -434,9 +456,10 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 		let peers = Gauges {
 			peers: 1_000,
 			peers_live: 0,
+			..Gauges::default()
 		};
 		let found = line(&counts(1, 1), &peers);
-		assert_eq!(found[3..], ["1,000", "0", "0"]);
+		assert_eq!(found[3..6], ["1,000", "0", "0"]);
 		// And the datagrams that could not be sent.
 		let failed = Counts {
 			send_errors: 1_234,
@@ -544,27 +567,27 @@ Uptime: 4:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 			})
 			.collect();
 		let expected = "\
-Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
-[time] 0          0          -              3     2         0
------------------------------------------------------------------------------------------
-10s ending 15:07:31:      5          6          10.0           3     2         0
-10s ending 15:07:41:      0          0          -              3     2         0
-10s ending 15:07:51:      5          6          10.0           3     2         0
-10s ending 15:08:01:      0          0          -              3     2         0
-10s ending 15:08:11:      5          6          10.0           3     2         0
-10s ending 15:08:21:      0          0          -              3     2         0
-Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
-[time] 15         18         10.0           3     2         0
------------------------------------------------------------------------------------------
-10s ending 15:08:31:      5          6          10.0           3     2         0
-10s ending 15:08:41:      0          0          -              3     2         0
-10s ending 15:08:51:      5          6          10.0           3     2         0
-10s ending 15:09:01:      0          0          -              3     2         0
-10s ending 15:09:11:      5          6          10.0           3     2         0
-10s ending 15:09:21:      0          0          -              3     2         0
-Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors
-[time] 30         36         10.0           3     2         0
------------------------------------------------------------------------------------------";
+Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors_Ways____Sessions_Held___Evicted
+[time] 0          0          -              3     2         0          0       0        0      0
+-------------------------------------------------------------------------------------------------------------------------
+10s ending 15:07:31:      5          6          10.0           3     2         0          0       0        0      0
+10s ending 15:07:41:      0          0          -              3     2         0          0       0        0      0
+10s ending 15:07:51:      5          6          10.0           3     2         0          0       0        0      0
+10s ending 15:08:01:      0          0          -              3     2         0          0       0        0      0
+10s ending 15:08:11:      5          6          10.0           3     2         0          0       0        0      0
+10s ending 15:08:21:      0          0          -              3     2         0          0       0        0      0
+Uptime: 0:01:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors_Ways____Sessions_Held___Evicted
+[time] 15         18         10.0           3     2         0          0       0        0      0
+-------------------------------------------------------------------------------------------------------------------------
+10s ending 15:08:31:      5          6          10.0           3     2         0          0       0        0      0
+10s ending 15:08:41:      0          0          -              3     2         0          0       0        0      0
+10s ending 15:08:51:      5          6          10.0           3     2         0          0       0        0      0
+10s ending 15:09:01:      0          0          -              3     2         0          0       0        0      0
+10s ending 15:09:11:      5          6          10.0           3     2         0          0       0        0      0
+10s ending 15:09:21:      0          0          -              3     2         0          0       0        0      0
+Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors_Ways____Sessions_Held___Evicted
+[time] 30         36         10.0           3     2         0          0       0        0      0
+-------------------------------------------------------------------------------------------------------------------------";
 		assert_eq!(lines.join("\n"), expected);
 
 		// A line that comes late, an interval having been missed, is
@@ -579,7 +602,7 @@ Uptime: 0:02:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_S
 		let s = fs::read_to_string(&path).unwrap();
 		assert_eq!(
 			s.lines().last().unwrap(),
-			"35s ending 15:09:56:      7          0          0.0            3     2         0"
+			"35s ending 15:09:56:      7          0          0.0            3     2         0          0       0        0      0"
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}

@@ -19,6 +19,7 @@ use std::fs;
 use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -89,7 +90,7 @@ fn started_at(
 	let opened = loop {
 		match server.open() {
 			Ok(opened) => break opened,
-			Err(err) if begun.elapsed() < Duration::from_secs(10) => {
+			Err(err) if begun.elapsed() < LONG => {
 				let _ = err;
 				sleep(Duration::from_millis(100));
 			}
@@ -113,8 +114,21 @@ fn stop(server: Server, running: Running) {
 		.unwrap();
 	let ended = running.stopped.recv_timeout(LONG);
 	assert!(matches!(ended, Ok(Ok(()))), "the node did not stop");
-	while running.stopped.recv_timeout(Duration::from_secs(2)).is_ok() {}
+	// Its threads end when each next looks, and until the last has, the
+	// chain is held, and with it the store as the chain reads it. That
+	// is waited for, and not a time that it is likely to be done by:
+	// which a machine that is slow, or a build that counts what runs,
+	// is not done by.
+	let chain = server.chain().map(|shared| Arc::downgrade(&shared));
 	drop(server);
+	let begun = Instant::now();
+	while chain.as_ref().is_some_and(|chain| chain.strong_count() > 0) {
+		assert!(
+			begun.elapsed() < LONG,
+			"the threads of the node did not end"
+		);
+		sleep(Duration::from_millis(20));
+	}
 }
 
 /// What the prompt of `server` says to `line`.

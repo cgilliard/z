@@ -253,6 +253,8 @@ fn expected(flag: &str) -> Option<&'static str> {
 		}
 		"--sync-point" | "--sync-behind" => "a whole number from 1 to 1,048,576",
 		"--max-tx-size" => "a size from 1 byte to 72m, as 262144, 256k or 1m",
+		"--way-rate" => "a size of a byte at the least, as 65536, 64k or 1m",
+		"--way-burst" => "a size of 272k at the least, as 524288, 512k or 1m",
 		"--pool-size" => "a size from 8m to 64g, as 64m or 1g",
 		"--min-fee" => "a whole number from 1 to 1,048,576",
 		"--weight-input" | "--weight-output" | "--weight-commit" | "--weight-reveal"
@@ -1051,6 +1053,13 @@ impl NodeConfig {
 					config.way_limits.opens = count(a, "--way-opens-per-second", 1, MAX_COUNT)?
 				}
 				Some("--way-idle") => config.way_limits.idle = time(a, "--way-idle", 1000)?,
+				Some("--way-rate") => config.way_limits.rate = size(a, "--way-rate", 1)?,
+				Some("--way-burst") => {
+					// (No less than the longest thing that goes along a
+					// way, or that would never pass.)
+					let least = (crate::way::MAX_STEP as u64).div_ceil(16 << 10) * (16 << 10);
+					config.way_limits.burst = size(a, "--way-burst", least)?
+				}
 				Some("--debug") => config.debug = true,
 				#[cfg(any(test, feature = "dev"))]
 				Some(flag) if crate::dev::FLAGS.contains(&flag) => dev_flag(&mut config.dev, flag, a)?,
@@ -1325,6 +1334,8 @@ pub fn help() -> String {
 	let l10 = display::commas(crate::way::DEFAULT_EACH_HOST as u64);
 	let l11 = display::commas(crate::way::DEFAULT_OPENS as u64);
 	let lidle = display::age(crate::way::DEFAULT_IDLE);
+	let lrate = display::size(crate::way::DEFAULT_RATE);
+	let lburst = display::size(crate::way::DEFAULT_BURST);
 	let strikes = crate::peers::BAN_STRIKES;
 	let ban = display::age(crate::peers::BAN_FOR);
 	let serve_rate = display::commas(crate::serve::DEFAULT_RATE as u64);
@@ -1438,6 +1449,8 @@ General node configuration options:
   --max-ways-per-host <n>         Most of them held of one host that is no relay [default: {l10}]
   --way-opens-per-second <n>      Most ways such a host opens here in a second [default: {l11}]
   --way-idle <time>               Let go of a way idle for this long [default: {lidle}]
+  --way-rate <size>               Most bytes a second passed along a way, each way [default: {lrate}]
+  --way-burst <size>              Most of them at once, after a pause [default: {lburst}]
   --help, -h                      Print this message and exit
   --version, -V                   Print the version and exit
 "
@@ -2365,7 +2378,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 98 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 100 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2510,7 +2523,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 80 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 82 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -2520,6 +2533,7 @@ mod test {
 				"<hex>" => parse(&[name, &"0".repeat(64)]),
 				"<name>" => parse(&[name, "dev"]),
 				"<size>" if name == "--pool-size" => parse(&[name, "8m"]),
+				"<size>" if name == "--way-burst" => parse(&[name, "1m"]),
 				value if value.starts_with('<') => parse(&[name, "1"]),
 				_ => parse(&[name]),
 			};
@@ -2783,6 +2797,18 @@ mod test {
 		let told = check_config(&both).unwrap_err().to_string();
 		assert_eq!(told, "--relay and --no-wallet cannot both be given");
 		assert!(parse(&["--max-sessions", "0"]).is_err());
+		// What a relay holds for others, and passes along a way, is
+		// set: and no less may pass at once than the longest thing that
+		// goes along one.
+		let c = parse(&["--max-ways", "7", "--max-held", "8", "--way-rate", "1k"]).unwrap();
+		assert_eq!((c.way_limits.most, c.relay_limits.held), (7, 8));
+		assert_eq!(c.way_limits.rate, 1024);
+		assert_eq!(
+			parse(&["--way-burst", "1m"]).unwrap().way_limits.burst,
+			1 << 20
+		);
+		assert!(parse(&["--way-burst", "256k"]).is_err());
+		assert!(parse(&["--way-rate", "0"]).is_err() && parse(&["--max-ways", "0"]).is_err());
 	}
 
 	#[test]

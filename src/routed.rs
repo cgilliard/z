@@ -407,6 +407,12 @@ impl Routed {
 		(self.relayed.len(), self.ways.len())
 	}
 
+	/// How many ways through this node were let go to make room for
+	/// another, since it began.
+	pub fn evicted(&self) -> u64 {
+		self.relayed.evicted()
+	}
+
 	/// Whether a way through this node ends here, known by who is before
 	/// it on it.
 	pub fn holds(&self, way: &(SocketAddr, u64)) -> bool {

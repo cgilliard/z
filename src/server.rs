@@ -154,6 +154,13 @@ pub(crate) struct Chained {
 	pub(crate) pool: Pool,
 	/// Whether the miner is to go on.
 	pub(crate) mining: bool,
+	/// The height that the miner goes on to and no further, if it is
+	/// held to one: at which it stops as if it were told to, and makes
+	/// no block after. Nothing in a node sets it: a test does, that is
+	/// to have so many blocks and no more, however fast they are made,
+	/// so that what it then looks at does not go by how long the
+	/// looking took.
+	pub(crate) mine_until: Option<u32>,
 	/// Whether the miner, told to stop, has looked and stopped: so that
 	/// the next block it makes is begun after whatever comes now. (True,
 	/// of a node that has no miner.)
@@ -206,6 +213,10 @@ pub(crate) struct Chained {
 	/// when it was last written, and what it was then ([`Pool::mark`]).
 	pub(crate) pool_file: Option<PathBuf>,
 	pub(crate) pool_kept: (u64, (usize, usize, u64)),
+	/// The last block of the chain that was told of in the main log, by
+	/// its height and its id: so that when the chain comes to be more
+	/// than a block on at once, the blocks between are told of too.
+	pub(crate) told: (u32, Digest),
 }
 
 /// A transaction of the wallet's, given along a way to a relay to be
@@ -233,6 +244,15 @@ const PUBLISH_TRIES: u32 = 3;
 const PUBLISH_MOST: usize = way::SIZES[way::SIZES.len() - 1] - 6;
 
 impl Chained {
+	/// Whether the miner is to go on now: it is told to, and the chain
+	/// is under the height that it is held to, if it is held to one.
+	pub(crate) fn mines(&self) -> bool {
+		self.mining
+			&& self
+				.mine_until
+				.is_none_or(|until| self.chain.height() < until)
+	}
+
 	/// The relays of `file`, where it is of onion mode, that are known
 	/// where they are: an address as it is written, or a name as it was
 	/// looked up.
@@ -2048,6 +2068,15 @@ fn filled(
 	(body, pays)
 }
 
+/// How many blocks before the chain's last are told of with it, at the
+/// most, where the chain came on by more than a block at once.
+const TOLD_MOST: u32 = 16;
+
+/// A block before the chain's last that is to be told of: its height
+/// and id, where it is to be had from, what the names had where it put
+/// records, and the next position after it.
+type Earlier = (u32, Digest, Held, Named, u64);
+
 /// What is told of the inputs under policies and of the operations
 /// on names of the chain's last block: a line for each. A commit is told of with where its output lies,
 /// which whoever reveals the name is to say.
@@ -2755,6 +2784,8 @@ impl Server {
 			naming: HashMap::new(),
 			pool_file: Some(self.data_path.join(POOL_FILE)),
 			pool_kept: (time::now(), (0, 0, 0)),
+			told: (0, [0; 32]),
+			mine_until: None,
 		}));
 		// The wallet is online, with a key that signs of its seed, and is
 		// reached by the names under names that it holds, too. A node that
@@ -2893,11 +2924,29 @@ impl Server {
 			sync: false,
 		});
 		let (stat_stats, stat_peers) = (Arc::clone(&counted), Arc::clone(&peers));
+		// (What the node holds for others is the chain's to say: which
+		// is held for no longer than it takes to read four numbers, and
+		// not kept from being let go of when the node stops.)
+		let stat_chain = Arc::downgrade(&chain);
 		let mut main_log = log()?;
 		start("stat-log", &stopped, log()?, move || {
-			let gauges = || Gauges {
-				peers: stat_peers.known_len() as u64,
-				peers_live: stat_peers.len() as u64,
+			let gauges = || {
+				let held = stat_chain.upgrade().map(|shared| {
+					let guard = chained(&shared);
+					let relay = guard.relay.as_ref();
+					let (sessions, held) = relay.map_or((0, 0), |of| (of.sessions(), of.held()));
+					let evicted = guard.routed.evicted() + relay.map_or(0, Relay::evicted);
+					(guard.routed.counts().0, sessions, held, evicted)
+				});
+				let (ways, sessions, held, evicted) = held.unwrap_or_default();
+				Gauges {
+					peers: stat_peers.known_len() as u64,
+					peers_live: stat_peers.len() as u64,
+					ways: ways as u64,
+					sessions: sessions as u64,
+					held: held as u64,
+					evicted,
+				}
 			};
 			stats::write(stat_log, &stat_stats, gauges, |told| main_log.log(&told));
 			Ok(())
@@ -3175,6 +3224,8 @@ impl Server {
 				display::commas(c.way_limits.opens as u64),
 			),
 			("way_idle", display::age(c.way_limits.idle)),
+			("way_rate", display::size(c.way_limits.rate)),
+			("way_burst", display::size(c.way_limits.burst)),
 		]
 	}
 
@@ -5004,22 +5055,65 @@ impl Listener {
 		// The chain is held for as long as it takes to copy out what
 		// is wanted of it: the block is read, and the pool gone
 		// through, with it let go.
-		let (send, tip, last, (pooled, shelved), before) = {
+		let (send, tip, last, (pooled, shelved), before, earlier) = {
 			let mut guard = chained(&shared);
 			let Chained {
-				chain, sync, pool, ..
+				chain,
+				sync,
+				pool,
+				told,
+				..
 			} = &mut *guard;
 			let send = sync.announce(chain, reachable, now);
 			let before = chain.named_before(&chain.best()).cloned();
 			let last = chain.held(&chain.best());
+			// The blocks between the last that was told of and this
+			// one, where the chain came on by more than one at once, as
+			// when two came together: each is told of, and what it did
+			// to the names, which is told of nowhere else. (Not of very
+			// many, as when a node catches up: nor where the chain is
+			// another than the one that was told of.)
+			let (height, best) = (chain.height(), chain.best());
+			let on = chain.at(told.0) == Some(told.1) && told.0 < height;
+			let from = match on {
+				true => (told.0 + 1).max(height.saturating_sub(TOLD_MOST)),
+				false => height,
+			};
+			let earlier: Vec<Earlier> = (from..height)
+				.filter_map(|height| {
+					let id = chain.at(height)?;
+					let before = chain.named_before(&id).cloned().unwrap_or_default();
+					let next = chain.next_before(height + 1)?;
+					Some((height, id, chain.held(&id)?, before, next))
+				})
+				.collect();
+			*told = (height, best);
 			(
 				send,
 				chain.tip(),
 				last,
 				(pool.all(), pool.shelved()),
 				before.unwrap_or_default(),
+				earlier,
 			)
 		};
+		for (height, id, held, before, next) in earlier {
+			let bytes = match held {
+				Held::Bytes(bytes) => Some(bytes),
+				Held::Kept(blocks) => blocks.block(&id),
+			};
+			let body = bytes.and_then(|bytes| body::unpack(&bytes));
+			let body = body.map(|(body, _)| body).unwrap_or_default();
+			let told = format!(
+				"Chain is at height {}: block {}",
+				display::commas(u64::from(height)),
+				display::hex(&id[..8])
+			);
+			self.main_log.log(&told);
+			for told in names_lines(&body, next, &before) {
+				self.main_log.log(&told);
+			}
+		}
 		for (to, message) in &send {
 			self.send(*to, message);
 		}
@@ -5571,10 +5665,10 @@ impl Listener {
 			// mine, it waits, and says that it does.
 			let (behind, own) = {
 				let mut guard = chained(&shared);
-				guard.idle = !guard.mining;
+				guard.idle = !guard.mines();
 				// (As seldom as a second: it is told to mine by whoever
 				// is at the prompt, who does not wait on it.)
-				if !guard.mining {
+				if !guard.mines() {
 					drop(guard);
 					thread::sleep(Duration::from_secs(1));
 					continue;
@@ -5736,7 +5830,7 @@ impl Listener {
 					(wrong, found) = (true, false);
 				}
 				let guard = chained(&shared);
-				let on = guard.mining && guard.chain.best() == block.header.before;
+				let on = guard.mines() && guard.chain.best() == block.header.before;
 				if found || !on {
 					break found && on;
 				}
@@ -5796,7 +5890,7 @@ impl Listener {
 				// A block found once the node was told to mine no more is
 				// let go: from then on, the chain has nothing more of this
 				// miner's.
-				if !guard.mining {
+				if !guard.mines() {
 					continue;
 				}
 				let Chained { chain, aux, .. } = &mut *guard;
@@ -6506,7 +6600,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 80);
+		assert_eq!(lines.len(), 82);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -6531,7 +6625,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[79], "-".repeat(100));
+		assert_eq!(lines[81], "-".repeat(100));
 		assert!(
 			lines[65].ends_with("] no_password:             false"),
 			"{}",
@@ -7352,7 +7446,7 @@ mod test {
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[79..82], all);
+		assert_eq!(lines[81..84], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -7372,7 +7466,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[82], "-".repeat(100));
+		assert_eq!(lines[84], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -7629,17 +7723,19 @@ mod test {
 		let lines = lines();
 		assert_eq!(
 			lines[0],
-			"Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors"
+			"Uptime: 0:00:00           Requests___Packets____AvgLatency(us)_Peers_PeersLive_SendErrors_Ways____Sessions_Held___Evicted"
 		);
 		// Nothing has come in.
 		assert!(lines[1].starts_with('['));
 		let values: Vec<&str> = lines[1][26..].split_whitespace().collect();
-		assert_eq!(values.len(), 6);
+		assert_eq!(values.len(), 10);
 		assert_eq!(values[..3], ["0", "0", "-"]);
 		// The one it was told of is known of, and has not answered; and
-		// nothing has failed to be sent.
-		assert_eq!(values[3..], ["1", "0", "0"]);
-		assert_eq!(lines[2], "-".repeat(89));
+		// nothing has failed to be sent. Nor is anything held for
+		// others, or let go to make room.
+		assert_eq!(values[3..6], ["1", "0", "0"]);
+		assert_eq!(values[6..], ["0", "0", "0", "0"]);
+		assert_eq!(lines[2], "-".repeat(121));
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -10304,20 +10400,22 @@ mod test {
 		let told = || fs::read_to_string(dir.join("follower").join("main.log")).unwrap();
 		let begun = || told().contains("] Chain begun from the proof of block ");
 		assert!(wait_long(begun), "{}", told());
-		// And it goes on with the miner.
-		chained(&miner.chain().unwrap()).mining = true;
-		assert!(wait_long(|| height(&follower) >= from + 2));
-		chained(&miner.chain().unwrap()).mining = false;
-		assert!(wait_long(|| height(&follower) == height(&miner)));
+		// And it goes on with the miner: which makes two blocks more and
+		// stops, however long this node is in taking them. (Were it let
+		// mine until this node was seen to have two, it might by then be
+		// many blocks on, where the machine is slow: and this node, far
+		// behind again, would rightly begin again from a later proof.)
+		{
+			let shared = miner.chain().unwrap();
+			let mut guard = chained(&shared);
+			(guard.mine_until, guard.mining) = (Some(from + 2), true);
+		}
+		assert!(wait_long(|| height(&follower) == from + 2));
+		assert_eq!(height(&miner), from + 2);
 		let last = height(&miner);
 		assert_eq!(block_at(&follower, last), block_at(&miner, last));
-		// (Where it begins from is as it was: unless the miner, which
-		// makes a block in no time, got more than a few blocks ahead
-		// while it was let mine, as it may on a machine that is slow.
-		// The node then began again from a later proof, as it is to.)
 		let began = base(&follower);
-		assert!(began >= from - 2, "{} {}", began, from);
-		assert_eq!(root(&follower), root(&miner));
+		assert_eq!((began, root(&follower)), (from - 2, root(&miner)));
 		// What it began from is in its store: a node that starts with
 		// that store is where this one is, with no proof checked
 		// again. (A copy of the store is read, as this node has its
@@ -10633,6 +10731,8 @@ mod test {
 			naming: std::collections::HashMap::new(),
 			pool_file: None,
 			pool_kept: (0, (0, 0, 0)),
+			told: (0, [0; 32]),
+			mine_until: None,
 		}));
 		let (updates, queue) = updates(100);
 		let (requests, _requests_queue) = request::channel(100);
@@ -10919,6 +11019,8 @@ mod test {
 			let mut config = local();
 			(config.peers, config.no_mine) = (seeds.to_vec(), !mine);
 			config.mine_to = Some(key.hash());
+			// (With a log of requests, which is read below.)
+			config.request_log = Some(dir.join("request.log"));
 			// As a node runs: with the threads that it has by
 			// itself, and room for the peers that try it.
 			config.threads = NodeConfig::default().threads;
