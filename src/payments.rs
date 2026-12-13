@@ -476,11 +476,12 @@ impl<'a> Going<'a> {
 					let operation = &self.transactions[number].operations[operation];
 					if let Op::Update {
 						record,
+						was,
 						key,
 						signature,
 					} = operation
 					{
-						signatures.push(&key.seed, key.height, &record.to_sign(), signature);
+						signatures.push(&key.seed, key.height, &record.to_sign(was), signature);
 					}
 				}
 				_ => {}
@@ -591,9 +592,17 @@ impl<'a> Going<'a> {
 							self.names.put(*record);
 						}
 						Op::Update {
-							record, signature, ..
+							record,
+							was,
+							signature,
+							..
 						} => {
 							let old = self.names.updated(record)?;
+							// (What the key signed is of the record that the
+							// name has, and of no other.)
+							if *was != old.hash() {
+								return Err(Refused::NotOwner);
+							}
 							let beside = signatures.set().beside(place);
 							logic.update(record, &old, signature.leaf, place, &beside)?;
 							place += 1;

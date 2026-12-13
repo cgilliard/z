@@ -18,7 +18,7 @@
 //! ([`DirLock`]), whose errors are the node's own.
 
 use crate::error::{Code, Error};
-use crate::platform::FileExt;
+use crate::platform::{self, FileExt};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::Path;
@@ -28,6 +28,19 @@ use std::path::Path;
 /// [`crate::platform::sync_dir`], which does nothing on Windows: there a
 /// directory cannot be opened to be synced, and need not be.
 pub use crate::platform::sync_dir;
+
+/// Opens the file at `path` to be read and written, and makes it,
+/// empty, if it is not there: for its owner alone to read and write, as
+/// [`crate::platform::private`] makes one, since what a node keeps is
+/// its own. A file that is there is left as whoever made it had it.
+pub(crate) fn open_private(path: &Path) -> io::Result<File> {
+	match platform::private(path) {
+		Ok(_) => {}
+		Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+		Err(err) => return Err(err),
+	}
+	OpenOptions::new().read(true).write(true).open(path)
+}
 
 /// One read of a batch: `buf.len()` bytes at `offset`.
 pub struct ReadReq<'a> {
@@ -89,14 +102,9 @@ pub struct FileBackend {
 
 impl FileBackend {
 	/// Opens the file at `path` to be read and written, and makes it,
-	/// empty, if it is not there.
+	/// empty, if it is not there, for its owner alone ([`open_private`]).
 	pub fn open(path: &Path) -> io::Result<Self> {
-		let file = OpenOptions::new()
-			.read(true)
-			.write(true)
-			.create(true)
-			.truncate(false)
-			.open(path)?;
+		let file = open_private(path)?;
 		Ok(Self { file })
 	}
 }
@@ -205,6 +213,18 @@ mod test {
 		let path = dir.join("f");
 		let f = FileBackend::open(&path).unwrap();
 		assert!(f.is_empty().unwrap());
+		// It is its owner's alone, and is the same file when it is
+		// opened again.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode = fs::metadata(&path).unwrap().permissions().mode();
+			assert_eq!(mode & 0o777, 0o600);
+		}
+		f.write_at(0, b"kept").unwrap();
+		drop(f);
+		let f = FileBackend::open(&path).unwrap();
+		assert_eq!(f.len().unwrap(), 4);
 		// Written out of order, and past the end.
 		f.write_at(5000, b"later").unwrap();
 		f.write_at(0, b"first").unwrap();

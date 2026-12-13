@@ -90,6 +90,7 @@ pub mod recursion;
 pub mod relay;
 pub mod request;
 pub mod routed;
+pub mod scrypt;
 pub mod sealed;
 pub mod serve;
 pub mod server;

@@ -187,6 +187,9 @@ pub(crate) struct Chained {
 	/// What came and was put by until its signatures are checked, with
 	/// the chain let go of ([`Aside`]).
 	pub(crate) aside: Vec<Waits>,
+	/// When each of the slates that came to the wallet of late was
+	/// answered: no more are in a minute than so many ([`ASKED_A_MINUTE`]).
+	pub(crate) asked: VecDeque<u64>,
 	/// What the names of relays that are no addresses were looked up as:
 	/// none, of one that could not be.
 	pub(crate) resolved: HashMap<String, Option<SocketAddr>>,
@@ -1578,6 +1581,20 @@ fn progress_lines(progress: &sync::Progress) -> Vec<String> {
 	lines
 }
 
+/// How many slates that come to the wallet are answered in a minute, at
+/// the most: the rest are not, and whoever sent one sends it again.
+const ASKED_A_MINUTE: usize = 30;
+
+/// In how long a node makes no more views of the state as it was after
+/// a block than it keeps ([`sync::VIEWS`]): each is long to make, of a
+/// state of many outputs, and is made for whoever asks.
+const VIEWS_EVERY: Duration = Duration::from_secs(8);
+
+/// The tag that the headers a peer is sent wait their turn under
+/// ([`crate::serve`]): no asking's, which are numbers that the peers
+/// make up.
+const HEADERS_TAG: u64 = u64::MAX;
+
 /// How many of the parts that peers asked for are sent at once, their
 /// turn having come, before the thread that sends them looks to what
 /// else it does.
@@ -1666,6 +1683,9 @@ struct Waiting {
 	/// is long to make: one thread makes it, and another that is asked
 	/// meanwhile gives no answer, to be asked again.)
 	pasts: VecDeque<(Digest, Option<Then>)>,
+	/// Since when those were made that were made of late, and how many:
+	/// no more are made in a while than are kept ([`VIEWS_EVERY`]).
+	made: Option<(Instant, usize)>,
 }
 
 /// The store and the state as they were written, and the number of the
@@ -1762,6 +1782,23 @@ impl Updates {
 				return past.clone();
 			}
 			let (_, state) = waiting.written.clone()?;
+			// (No more of them in a while than are kept: a peer that
+			// asks about one block after another, each a datagram, has
+			// the node make one for each no oftener. What is not made is
+			// not answered, and is asked for again.)
+			let made = match waiting.made {
+				Some((since, made)) if since.elapsed() < VIEWS_EVERY => made,
+				_ => {
+					waiting.made = Some((Instant::now(), 0));
+					0
+				}
+			};
+			if made >= sync::VIEWS {
+				return None;
+			}
+			if let Some((_, made)) = waiting.made.as_mut() {
+				*made += 1;
+			}
 			waiting.pasts.truncate(sync::VIEWS - 1);
 			waiting.pasts.push_front((*block, None));
 			state
@@ -2678,6 +2715,7 @@ impl Server {
 			relay_key: None,
 			handshakes: None,
 			aside: Vec::new(),
+			asked: VecDeque::new(),
 			resolved: HashMap::new(),
 			publishing: HashMap::new(),
 			max_names: self.config.max_names,
@@ -3060,7 +3098,8 @@ impl Server {
 
 	/// What is told, after the configuration, of each option that is
 	/// set and is for finding faults only. One that is not set is not
-	/// told of.
+	/// told of. And of a file that the wallet's password is read from,
+	/// if others than its owner may read it.
 	fn warnings(&self) -> Vec<String> {
 		let set = [
 			("--debug", self.config.debug),
@@ -3085,7 +3124,19 @@ impl Server {
 			)
 		};
 		let set = set.iter().filter(|(_, set)| *set);
-		set.map(|(flag, _)| warning(flag)).collect()
+		let mut warnings: Vec<String> = set.map(|(flag, _)| warning(flag)).collect();
+		// And a file with the wallet's password in it that others on
+		// the machine may read.
+		let file = self.config.password_file.as_ref();
+		if let Some(file) = file.filter(|file| crate::platform::read_by_others(file)) {
+			warnings.push(format!(
+				"{}: the password file '{}' can be read by other users: \
+				 it should be its owner's alone (mode 600).",
+				WARNING,
+				file.display()
+			));
+		}
+		warnings
 	}
 
 	/// Writes the configuration to `log` and to the standard error, a
@@ -3408,6 +3459,7 @@ impl Listener {
 				self.log_debug(|| format!("{} from {} not heard", message.name(), from));
 				return;
 			};
+			request.heard = true;
 			// A part, heard, is of what the node is fetching, or of what
 			// it was and is no longer.
 			request.part = matches!(message, Message::Part { .. });
@@ -3640,6 +3692,7 @@ impl Listener {
 			self.verify(&shared, unverified, &reachable, now);
 			return;
 		}
+		request.heard = self.peers.expects(&from, &message, now);
 		let outcome = self.peers.handle(from, message, now);
 		self.act(request, outcome);
 	}
@@ -3725,7 +3778,7 @@ impl Listener {
 			let expected = asked.is_some_and(|first| guard.sync.expects(peer, first));
 			// Each header's work is done once, by whichever thread has
 			// it first, however many peers send it.
-			let worth = guard.chain.unworked(headers, expected);
+			let worth = guard.chain.unworked(headers, expected, time::now() / 1000);
 			let worth = guard.sync.claim(worth);
 			(worth, guard.chain.network().work)
 		};
@@ -3849,9 +3902,12 @@ impl Listener {
 	/// Sends the peer at `to`, whose echo is `echo`, the parts of
 	/// `bytes` that `runs` ask for, each a PART of the tag `tag` and
 	/// the check `check`. Each is written into the one buffer, from
-	/// the bytes as they are, and sent from there: a block is hundreds
-	/// of them, and none is made a message first. What is sent is
-	/// noted on `request`.
+	/// the bytes as they are: a block is hundreds of them, and none is
+	/// made a message first. They are sent at the node's pace, each in
+	/// its turn ([`crate::serve`]), where the node has one: a peer may
+	/// ask in a datagram for what is thousands of times as long, and as
+	/// often as it likes. What is sent, or waits to be, is noted on
+	/// `request`.
 	fn send_parts(
 		&mut self,
 		(to, echo): (SocketAddr, Cookie),
@@ -3871,6 +3927,23 @@ impl Listener {
 				let at = usize::from(index) * message::PART_LEN;
 				let of = &bytes[at..at + part];
 				Message::part_into(&mut datagram, &echo, (tag, &check), (length, index), of);
+				// Each waits its turn ([`crate::serve`]), as any part does
+				// that a peer asked for: or is not sent, if too much waits,
+				// and then none of the rest is either.
+				if let Some(serving) = &self.serving {
+					let taken = serving
+						.serve
+						.lock()
+						.unwrap_or_else(PoisonError::into_inner)
+						.offer(to, tag, datagram.clone());
+					if !taken {
+						self.log_debug(|| format!("PART to {} not sent: too much waits", to));
+						self.timer.waits();
+						return;
+					}
+					request.replied("PART", datagram.len());
+					continue;
+				}
 				match self.socket.send_to(&datagram, to) {
 					Ok(sent) => {
 						self.log_debug(|| format!("PART to {}", to));
@@ -3882,6 +3955,9 @@ impl Listener {
 					}
 				}
 			}
+		}
+		if self.serving.is_some() {
+			self.timer.waits();
 		}
 	}
 
@@ -3907,7 +3983,14 @@ impl Listener {
 		let (check, bytes) = match self.served.get(&id) {
 			Some(served) => served,
 			None => {
-				let height = chained(shared).chain.header(block)?.height;
+				// (Of a block of the chain that is kept to, and of no other
+				// header that is known: none is made of the state after a
+				// block that the state was never after.)
+				let height = {
+					let guard = chained(shared);
+					let height = guard.chain.header(block)?.height;
+					(guard.chain.at(height) == Some(*block)).then_some(height)?
+				};
 				// Of the state as it was after that block, if it is the
 				// block of that height that the state was after.
 				let then = |state: &Arc<Snapshot<FileBackend>>| {
@@ -4330,6 +4413,37 @@ impl Listener {
 			};
 			match event {
 				Event::Asked(asked) => {
+					// A slate that the wallet has answered is not answered
+					// again, of whoever sends it again: nor are more in a
+					// minute than so many. Each is two signatures, a key and
+					// a writing of the wallet's file, for whoever knows the
+					// wallet's address and cares to send one.
+					if purse(&wallet).answered_slate(&asked.slate.id) {
+						self.log_debug(|| String::from("A slate that was answered came again"));
+						continue;
+					}
+					let room = {
+						let mut guard = chained(shared);
+						let of_late = |at: &u64| now.saturating_sub(*at) < 60_000;
+						while guard.asked.front().is_some_and(|at| !of_late(at)) {
+							guard.asked.pop_front();
+						}
+						let room = guard.asked.len() < ASKED_A_MINUTE;
+						if room {
+							guard.asked.push_back(now);
+						}
+						room
+					};
+					if !room {
+						let told = format!(
+							"Payment {} of {} came, and was not answered: more than {} came in a minute",
+							payment(&asked.slate),
+							console::coins(asked.slate.amount),
+							ASKED_A_MINUTE
+						);
+						self.main_log.log(&told);
+						continue;
+					}
 					// (What it signs, it signs with neither the wallet nor
 					// the chain held.)
 					let answered = answer_slate(&wallet, shared, &asked.slate, now / 1000);
@@ -5052,6 +5166,10 @@ impl Listener {
 						tries: 1,
 					};
 					publishing.insert(whole, publishing_it);
+					// Told of by this node to nobody from now, and not from
+					// the next tick: a peer that comes meanwhile is told what
+					// the pool has ([`Sync::greet`]).
+					sync.withheld.insert(whole);
 					(Vec::new(), moved)
 				}
 				(Ok(id), None) => (sync.have(&[*id], &reachable, None), Vec::new()),
@@ -5361,7 +5479,7 @@ impl Listener {
 		while !self.quit.load(Ordering::Relaxed) {
 			// A thread of the node does not end: while it is not to
 			// mine, it waits, and says that it does.
-			let behind = {
+			let (behind, own) = {
 				let mut guard = chained(&shared);
 				guard.idle = !guard.mining;
 				// (As seldom as a second: it is told to mine by whoever
@@ -5377,7 +5495,10 @@ impl Listener {
 					thread::sleep(Duration::from_millis(100));
 					continue;
 				}
-				guard.sync.behind(&guard.chain, time::now())
+				(
+					guard.sync.behind(&guard.chain, time::now()),
+					guard.chain.height(),
+				)
 			};
 			// Nor while the outputs it is to begin from are coming; nor,
 			// for a while, while the blocks of a chain ahead of its own
@@ -5390,7 +5511,7 @@ impl Listener {
 				sync::Behind::Blocks { best, height } => Some((best, height)),
 				sync::Behind::No => None,
 			};
-			let asked = hold_off.ask(ahead.map(|(best, _)| best), time::now());
+			let asked = hold_off.ask(ahead.is_some(), own, time::now());
 			match (asked, ahead) {
 				(sync::Now::Wait { first }, Some((best, height))) => {
 					if first {
@@ -5729,9 +5850,18 @@ impl Listener {
 	/// were sent. That it cannot be sent there is no error of this node:
 	/// it is logged, where `debug` is set, and nothing is returned.
 	fn send(&mut self, to: SocketAddr, message: &Message) -> Option<usize> {
-		// A part of what a peer asked for waits its turn: or is not sent,
-		// if too much waits ([`crate::serve`]).
-		if let (Message::Part { tag, .. }, Some(serving)) = (message, &self.serving) {
+		// A part of what a peer asked for, and the headers that it asked
+		// for, wait their turn: or are not sent, if too much waits
+		// ([`crate::serve`]).
+		let paced = match message {
+			Message::Part { tag, .. } => Some(*tag),
+			// (All the headers that a peer is sent are one job of its
+			// line: a peer asks in a few bytes for many datagrams of them.)
+			Message::Headers { .. } => Some(HEADERS_TAG),
+			_ => None,
+		};
+		if let (Some(tag), Some(serving)) = (paced, &self.serving) {
+			let tag = &tag;
 			let bytes = message.encode();
 			let length = bytes.len();
 			let taken = serving
@@ -6130,7 +6260,7 @@ mod test {
 	use crate::kept::{self, Kept};
 	use crate::logger::Config;
 	use crate::message::{self, Message};
-	use crate::name::{Name, Op, Record};
+	use crate::name::{Name, Op, REVEAL_FROM, Record};
 	use crate::names::Names;
 	use crate::outputs::Outputs;
 	use crate::payment::{Input, MEMO, Output, Transaction, commitment};
@@ -7138,8 +7268,9 @@ mod test {
 
 	#[test]
 	fn server_request_log() {
-		// Every datagram that comes in is a line of the request log,
-		// whether it is a message or not, and with no `debug`.
+		// A datagram that the node has reason to hear is a line of the
+		// request log, with no `debug`: and one that it has none to is
+		// counted there.
 		let dir = fresh("server_request_log");
 		let (_server, running, addr) = node(&dir, &[]);
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -7147,8 +7278,10 @@ mod test {
 		let from = sender.local_addr().unwrap();
 		let mut datagram = [0u8; 100];
 
+		// What is no message, and a HELLO from an address that the node
+		// knows nothing of, are not heard: anyone may send as many as
+		// it likes, and neither is a line.
 		sender.send_to(b"hello", addr).unwrap();
-		assert!(wait(|| requests(&dir).len() == 1));
 		let hello = Message::Hello {
 			id: [9; 32],
 			cookie: [8; 16],
@@ -7158,23 +7291,36 @@ mod test {
 		let Message::HelloAck { cookie, .. } = Message::decode(&datagram[..len]).unwrap() else {
 			panic!("not a HELLO_ACK");
 		};
-		assert!(wait(|| requests(&dir).len() == 2));
+		assert!(requests(&dir).is_empty());
 		let get = Message::GetPeers {
 			id: [9; 32],
 			echo: cookie,
 			cookie: [0; 16],
 		};
 		// One at a time: two threads listen, and the lines are in the
-		// order that the requests were done with.
+		// order that the requests were done with. When one is logged,
+		// there is a line for those that were not heard, if it is the
+		// first for a while.
+		let unheard = |line: &String| line.ends_with(" not heard, and not logged");
+		let heard = || -> Vec<String> {
+			let lines = requests(&dir).into_iter();
+			lines.filter(|line| !unheard(line)).collect()
+		};
 		sender.send_to(&get.encode(), addr).unwrap();
-		assert!(wait(|| requests(&dir).len() == 3));
+		assert!(wait(|| heard().len() == 1));
 		sender.send_to(&get.encode(), addr).unwrap();
-		assert!(wait(|| requests(&dir).len() == 4));
+		assert!(wait(|| heard().len() == 2));
 		assert_eq!(running.peers.len(), 1);
+		// And a HELLO from a peer is heard.
+		sender.send_to(&hello.encode(), addr).unwrap();
+		assert!(wait(|| heard().len() == 3));
+		let lines = heard();
+		let counted: Vec<String> = requests(&dir).into_iter().filter(unheard).collect();
+		assert_eq!(counted, ["2 datagrams not heard, and not logged"]);
 
 		// `127.0.0.1:40000 HELLO 70 -> HELLO_ACK 70 12us thread=0`, but
 		// for the time it took and the thread that took it.
-		let lines: Vec<String> = requests(&dir)
+		let lines: Vec<String> = lines
 			.iter()
 			.map(|line| {
 				let (before, after) = line.split_once("us thread=").unwrap();
@@ -7188,10 +7334,9 @@ mod test {
 		assert_eq!(
 			lines,
 			[
-				format!("{} invalid(too short) 5 -> none", from),
-				format!("{} HELLO 70 -> HELLO_ACK 70", from),
 				format!("{} GET_PEERS 70 -> PEERS 23 peer=new", from),
 				format!("{} GET_PEERS 70 -> PEERS 23 peer=seen", from),
+				format!("{} HELLO 70 -> HELLO_ACK 70", from),
 			]
 		);
 		// None of it is in the main log.
@@ -7277,14 +7422,23 @@ mod test {
 			cookie: [8; 16],
 		};
 		let mut datagram = [0u8; 100];
+		let mut cookie = [0; 16];
 		for _ in 0..5 {
 			sender.send_to(&hello.encode(), addr).unwrap();
 			let (len, _) = sender.recv_from(&mut datagram).unwrap();
-			assert_eq!(
-				Message::decode(&datagram[..len]).unwrap().name(),
-				"HELLO_ACK"
-			);
+			let Message::HelloAck { cookie: given, .. } =
+				Message::decode(&datagram[..len]).unwrap()
+			else {
+				panic!("not a HELLO_ACK");
+			};
+			cookie = given;
 		}
+		// What is logged is what comes from a peer.
+		let get = Message::GetPeers {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [0; 16],
+		};
 		let told = |text: &str| {
 			let s = fs::read_to_string(dir.join("main.log")).unwrap();
 			s.lines().filter(|line| line.contains(text)).count()
@@ -7301,7 +7455,7 @@ mod test {
 		// were not logged is as it happened to be: the thread that
 		// writes the log is not waited for.
 		assert!(wait(|| {
-			sender.send_to(&hello.encode(), addr).unwrap();
+			sender.send_to(&get.encode(), addr).unwrap();
 			told("] Request log is written again") == 1
 		}));
 		assert_eq!(told("] Request log cannot be written: "), 1);
@@ -8274,7 +8428,7 @@ mod test {
 				.header(&guard.chain.at(proof.at).unwrap())
 				.unwrap()
 		};
-		assert_eq!(proof.check(&header.state), Ok(()));
+		assert_eq!(proof.check(&header.before, &header.statement), Ok(()));
 		assert!(said(&bob, "txs").contains(", for \"deposit 7\""));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -8587,6 +8741,21 @@ mod test {
 		{
 			let mut again = Server::new(config.clone(), dir.clone(), dir.clone());
 			assert!(again.open().unwrap().wallet.unwrap().locked());
+		}
+		// A file that others may read is warned of, and one that is its
+		// owner's alone is not.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let warned = |mode: u32| {
+				fs::set_permissions(&file, fs::Permissions::from_mode(mode)).unwrap();
+				let server = Server::new(config.clone(), dir.clone(), dir.clone());
+				let warnings = server.warnings();
+				warnings
+					.iter()
+					.any(|told| told.contains("the password file"))
+			};
+			assert!(warned(0o644) && warned(0o640) && !warned(0o600));
 		}
 		fs::write(&file, "wrong\n").unwrap();
 		let mut wrong = Server::new(config.clone(), dir.clone(), dir.clone());
@@ -9876,6 +10045,12 @@ mod test {
 			salt,
 			position,
 		};
+		// (As many blocks on as a name may be revealed after its
+		// commitment.)
+		let committed = height(&server);
+		mining(&server, true);
+		assert!(wait_long(|| height(&server) + 1 >= committed + REVEAL_FROM));
+		mining(&server, false);
 		let at = mined(&naming(2, reveal));
 		let guard = chained(&shared);
 		assert_eq!(guard.chain.names().record(&alice.name), Some(alice));
@@ -10116,6 +10291,12 @@ mod test {
 			salt: [8; 32],
 			position,
 		};
+		// (As many blocks on as a name may be revealed after its
+		// commitment.)
+		let committed = height(&miner);
+		mining(&miner, true);
+		assert!(wait_long(|| height(&miner) + 1 >= committed + REVEAL_FROM));
+		mining(&miner, false);
 		mined(2, reveal);
 		let registered = height(&miner);
 		assert_eq!(
@@ -10292,6 +10473,7 @@ mod test {
 			relay_key: None,
 			handshakes: None,
 			aside: Vec::new(),
+			asked: std::collections::VecDeque::new(),
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,

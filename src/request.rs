@@ -13,6 +13,19 @@
 //! for the disk. They do not wait for that thread either: no more than a
 //! set number of requests wait to be logged, and one that comes when as
 //! many are waiting is not logged, but counted, and the count is logged.
+//!
+//! # What is logged
+//!
+//! Not every datagram: only one that the node has reason to hear
+//! ([`Request::heard`]), which is one from an address that has shown
+//! itself to be there, by a cookie that the node sent it, or that the
+//! node has itself tried. Anyone can send a datagram, from an address
+//! that is its own or made up, and as many as it likes: were each a
+//! line, whoever wished could fill the disk. Those are counted, and the
+//! count is a line of the log, no more than once a minute. (A log that
+//! is to have the bytes of each datagram has a line for each of them
+//! too, which is what it is asked for: to see what comes that is no
+//! message.)
 
 use crate::display;
 use crate::error::Error;
@@ -71,6 +84,11 @@ pub struct Request {
 	pub sent: [Sent; 2],
 	/// Whether it showed the node that sent it to be at its address.
 	pub proved: Option<Proved>,
+	/// Whether the node has reason to hear it: it is a message, and
+	/// came with a cookie that the node sent to that address, or from an
+	/// address that the node has itself tried. One that is not heard is
+	/// counted, and has no line of the log.
+	pub heard: bool,
 	/// Whether it is a part of something that the node is fetching, and
 	/// what came whole by it, if anything did.
 	pub part: bool,
@@ -95,6 +113,7 @@ impl Request {
 			kind: Err(Invalid::Short),
 			sent: [Sent::default(); 2],
 			proved: None,
+			heard: false,
 			part: false,
 			whole: None,
 			started: Instant::now(),
@@ -207,6 +226,9 @@ pub struct Requests {
 	/// How many requests were not logged, there being no room, since
 	/// that was last written to the log.
 	dropped: Arc<AtomicU64>,
+	/// How many were not logged, being of datagrams that were not heard
+	/// ([`Request::heard`]), since that was last written to the log.
+	unheard: Arc<AtomicU64>,
 	/// Whether the log is to have the bytes of each datagram.
 	verbose: bool,
 }
@@ -215,6 +237,7 @@ pub struct Requests {
 pub struct Queue {
 	queue: Receiver<Request>,
 	dropped: Arc<AtomicU64>,
+	unheard: Arc<AtomicU64>,
 }
 
 /// A way for requests to be logged, on which no more than `size` wait:
@@ -222,14 +245,17 @@ pub struct Queue {
 pub fn channel(size: usize) -> (Requests, Queue) {
 	let (sender, receiver) = mpsc::sync_channel(size);
 	let dropped = Arc::new(AtomicU64::new(0));
+	let unheard = Arc::new(AtomicU64::new(0));
 	let requests = Requests {
 		queue: sender,
 		dropped: Arc::clone(&dropped),
+		unheard: Arc::clone(&unheard),
 		verbose: false,
 	};
 	let queue = Queue {
 		queue: receiver,
 		dropped,
+		unheard,
 	};
 	(requests, queue)
 }
@@ -249,8 +275,15 @@ impl Requests {
 	}
 
 	/// Hands `request` over to be logged, without waiting: if as many
-	/// wait already as may, it is counted and not logged.
+	/// wait already as may, it is counted and not logged. Nor is one of
+	/// a datagram that was not heard, which is counted by itself:
+	/// unless the log is to have the bytes of each datagram, and so a
+	/// line for each.
 	pub fn log(&self, request: Request) {
+		if !request.heard && !self.verbose {
+			self.unheard.fetch_add(1, Ordering::Relaxed);
+			return;
+		}
 		match self.queue.try_send(request) {
 			Ok(()) => {}
 			Err(TrySendError::Full(_)) => {
@@ -266,7 +299,10 @@ impl Queue {
 	/// What the thread that writes the request log does: writes a line to
 	/// `log` for each request that is handed over, for as long as there
 	/// are threads to hand them over, and a line for those that there
-	/// was no room for, when there are any.
+	/// was no room for, when there are any. And a line for the
+	/// datagrams that were not heard, when there are any, no more than
+	/// once in a while ([`UNHEARD_INTERVAL`]): it is written when a
+	/// request is, and when the node stops.
 	///
 	/// `tell` is told of what goes wrong. That there was no room for
 	/// requests, and for how many, it is told when that happens, and
@@ -282,12 +318,17 @@ impl Queue {
 			tried: None,
 			lost: 0,
 			full: Full::default(),
+			unheard: Unheard::default(),
 		};
 		writer.open(&mut tell);
 		while let Ok(request) = self.queue.recv() {
 			let dropped = self.dropped.swap(0, Ordering::Relaxed);
-			writer.write(&request, dropped, Instant::now(), &mut tell);
+			let now = Instant::now();
+			writer.write(&request, dropped, now, &mut tell);
+			let unheard = self.unheard.swap(0, Ordering::Relaxed);
+			writer.unheard(unheard, Some(now));
 		}
+		writer.unheard(self.unheard.swap(0, Ordering::Relaxed), None);
 		let dropped = self.dropped.swap(0, Ordering::Relaxed);
 		if dropped > 0 {
 			let _ = writer.log.log(&not_logged(dropped));
@@ -313,6 +354,15 @@ struct Writer {
 	/// How many requests have not been logged since a line could be.
 	lost: u64,
 	full: Full,
+	unheard: Unheard,
+}
+
+/// The datagrams that were not heard and that the log has no line for
+/// yet, and when it last had one.
+#[derive(Default)]
+struct Unheard {
+	count: u64,
+	told: Option<Instant>,
 }
 
 impl Writer {
@@ -383,6 +433,25 @@ impl Writer {
 		}
 	}
 
+	/// Notes that `count` more datagrams were not heard, and writes the
+	/// line for all that have no line yet, if there are any: at the
+	/// time `now`, unless one was written too lately, and with no time
+	/// given, whenever one was. A line that cannot be written is tried
+	/// again with the next.
+	fn unheard(&mut self, count: u64, now: Option<Instant>) {
+		let of = &mut self.unheard;
+		of.count += count;
+		let lately = |told: Instant| {
+			now.is_some_and(|now| now.saturating_duration_since(told) < UNHEARD_INTERVAL)
+		};
+		if of.count == 0 || self.failing || of.told.is_some_and(lately) {
+			return;
+		}
+		if self.log.log(&not_heard(of.count)).is_ok() {
+			(of.count, of.told) = (0, now.or(of.told));
+		}
+	}
+
 	/// Tells of a log that could not be put aside when a line was
 	/// written, `written` being what came of writing it: the line was
 	/// written all the same, and is one that was.
@@ -400,6 +469,10 @@ impl Writer {
 
 /// How often, at the most, a log that cannot be written is tried.
 const RETRY_INTERVAL: Duration = Duration::from_secs(1);
+
+/// How often, at the most, the log has a line for the datagrams that
+/// were not heard.
+const UNHEARD_INTERVAL: Duration = Duration::from_secs(60);
 
 /// How often, at the most, it is told that there was no room for
 /// requests to wait to be logged.
@@ -435,6 +508,17 @@ fn full_line(count: u64) -> String {
 	format!("Request log queue was full: {}", not_logged(count))
 }
 
+/// The line that tells of `count` datagrams that were not heard.
+fn not_heard(count: u64) -> String {
+	match count {
+		1 => String::from("1 datagram not heard, and not logged"),
+		count => format!(
+			"{} datagrams not heard, and not logged",
+			display::commas(count)
+		),
+	}
+}
+
 /// The line that tells of `count` requests that were not logged.
 fn not_logged(count: u64) -> String {
 	match count {
@@ -447,7 +531,7 @@ fn not_logged(count: u64) -> String {
 mod test {
 	use crate::logger::{Config, Logger};
 	use crate::message::Invalid;
-	use crate::request::{Full, Proved, Request, Whole, Writer, channel};
+	use crate::request::{Full, Proved, Request, Unheard, Whole, Writer, channel};
 	use std::net::SocketAddr;
 	use std::path::Path;
 	use std::time::{Duration, Instant};
@@ -462,6 +546,7 @@ mod test {
 		let from: SocketAddr = "10.0.0.7:3737".parse().unwrap();
 		let mut request = Request::new(thread, from, 70);
 		request.kind = Ok("HELLO");
+		request.heard = true;
 		request
 	}
 
@@ -666,6 +751,81 @@ mod test {
 	}
 
 	#[test]
+	fn request_unheard() {
+		// A request of a datagram that was not heard has no line: it is
+		// counted, and the count is a line when a request is next
+		// logged.
+		let dir = crate::testing::scratch("request_unheard");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("request.log");
+		let unheard = || Request {
+			heard: false,
+			..request(5)
+		};
+		let (requests, queue) = channel(10);
+		requests.log(request(0));
+		for _ in 0..3 {
+			requests.log(unheard());
+		}
+		requests.log(request(1));
+		drop(requests);
+		queue.write(logger(&path), |told| panic!("{}", told));
+		let found = lines(&path);
+		assert_eq!(found.len(), 3);
+		assert!(found[0].ends_with(" thread=0"));
+		assert_eq!(found[1], "3 datagrams not heard, and not logged");
+		assert!(found[2].ends_with(" thread=1"));
+
+		// With none logged after them, it is a line when the node stops.
+		let path = dir.join("last.log");
+		let (requests, queue) = channel(10);
+		requests.log(unheard());
+		drop(requests);
+		queue.write(logger(&path), |told| panic!("{}", told));
+		assert_eq!(lines(&path), ["1 datagram not heard, and not logged"]);
+
+		// A log that is to have the bytes of each datagram has a line
+		// for each.
+		let path = dir.join("verbose.log");
+		let (requests, queue) = channel(10);
+		let requests = requests.verbose(true);
+		requests.log(unheard());
+		drop(requests);
+		queue.write(logger(&path), |told| panic!("{}", told));
+		assert_eq!(lines(&path).len(), 1);
+		assert!(lines(&path)[0].ends_with(" thread=5"));
+
+		// The line is written no more than once a minute, however many
+		// come: those that come between wait for the next.
+		let path = dir.join("often.log");
+		let mut writer = Writer {
+			log: logger(&path),
+			failing: false,
+			tried: None,
+			lost: 0,
+			full: Full::default(),
+			unheard: Unheard::default(),
+		};
+		let now = Instant::now();
+		writer.unheard(0, Some(now));
+		writer.unheard(1, Some(now));
+		writer.unheard(2, Some(now + Duration::from_secs(1)));
+		writer.unheard(3, Some(now + Duration::from_secs(59)));
+		assert_eq!(lines(&path), ["1 datagram not heard, and not logged"]);
+		writer.unheard(0, Some(now + Duration::from_secs(60)));
+		writer.unheard(7, None);
+		assert_eq!(
+			lines(&path)[1..],
+			[
+				"5 datagrams not heard, and not logged",
+				"7 datagrams not heard, and not logged"
+			]
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn request_verbose() {
 		// With the bytes of the datagram, the line ends with them.
 		let mut hello = request(0);
@@ -713,6 +873,7 @@ mod test {
 			tried: None,
 			lost: 0,
 			full: Full::default(),
+			unheard: Unheard::default(),
 		};
 		writer.open(&mut into(&mut told));
 		assert_eq!(told.len(), 1);
@@ -746,6 +907,7 @@ mod test {
 			tried: None,
 			lost: 0,
 			full: Full::default(),
+			unheard: Unheard::default(),
 		};
 		let mut told = Vec::new();
 		let now = Instant::now();
@@ -809,6 +971,7 @@ mod test {
 			tried: None,
 			lost: 0,
 			full: Full::default(),
+			unheard: Unheard::default(),
 		};
 		let mut told = Vec::new();
 		let now = Instant::now();

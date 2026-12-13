@@ -48,12 +48,27 @@
 //! at the sealing, when every page of the root at the opening has been
 //! marked and the map is whole.
 //!
+//! No page that the root reaches lies past the end of the file as it was
+//! opened: one that is said to is refused when it is marked, before the
+//! map is made long enough to hold it.
+//!
+//! # The root before
+//!
+//! The slot that the last root record is not in holds the one before it,
+//! until the next commit writes over it. If the last record is found
+//! damaged at an opening, that one is the root: so its pages are kept as
+//! they are for as long as it is there. The pages that a commit frees
+//! are given back only once the commit after it is durable; and a file
+//! that was opened gives out no space that is free until its first
+//! commit is, since what the root before the opening reaches is not
+//! known.
+//!
 //! # Readers
 //!
 //! A [`Pin`] is a root record held: the pages that it reaches are not
 //! used again while it is held, however many transactions commit in the
 //! meantime. A page that a transaction frees goes back to the map once
-//! the commit is durable and no pin is older than it.
+//! the commit after its own is durable and no pin is older than its own.
 //!
 //! # Errors
 //!
@@ -294,8 +309,15 @@ struct State {
 	/// Until it is, the unit that the next new page takes: past the end
 	/// of the file as it was opened.
 	append: u64,
+	/// One past the last unit of the file as it was opened: no page that
+	/// the root at the opening reaches lies past it.
+	limit: u64,
+	/// Whether space that is free may be given out: not in a file that
+	/// was opened until its first commit is durable, as the root before
+	/// the one at the opening may reach what the map has as free.
+	reuse: bool,
 	/// The pages freed by the commit of each sequence number, oldest
-	/// first, that a pin may still reach.
+	/// first, that a pin may still reach, or the root before the last.
 	pending: VecDeque<(u64, Vec<Extent>)>,
 	/// How many pins hold each sequence number.
 	pins: BTreeMap<u64, usize>,
@@ -305,15 +327,21 @@ struct State {
 }
 
 impl State {
-	/// Gives back the pages that no pin can reach any more: those freed
-	/// by a commit no later than the oldest pin's root.
+	/// Gives back the pages that no pin can reach any more, nor the root
+	/// before the last: those freed by a commit that is no later than
+	/// the oldest pin's root, and is before the last commit.
 	fn release(&mut self) {
 		// Not before the map is whole: a page freed may not be marked
 		// yet, and would be marked after.
 		if !self.sealed {
 			return;
 		}
-		let oldest = self.pins.keys().next().copied().unwrap_or(u64::MAX);
+		// What the last commit freed, the root before it reaches: and
+		// that root is the one a file is opened at whose last root
+		// record is found damaged.
+		let before = self.root.seq.saturating_sub(1);
+		let pinned = self.pins.keys().next().copied().unwrap_or(u64::MAX);
+		let oldest = pinned.min(before);
 		while let Some((seq, _)) = self.pending.front()
 			&& *seq <= oldest
 		{
@@ -322,6 +350,20 @@ impl State {
 				self.map.release(e.start, e.units as u64);
 			}
 		}
+	}
+
+	/// How many units are kept for the root before the last and for
+	/// nothing else: what the last commit freed, where the map is whole
+	/// and no pin is older than that commit.
+	fn kept_back(&self) -> u64 {
+		let pinned = self.pins.keys().next().copied().unwrap_or(u64::MAX);
+		if !self.sealed || pinned < self.root.seq {
+			return 0;
+		}
+		let last = self.pending.iter().filter(|(seq, _)| *seq == self.root.seq);
+		last.flat_map(|(_, freed)| freed)
+			.map(|e| e.units as u64)
+			.sum()
 	}
 }
 
@@ -415,6 +457,8 @@ impl<B: Backend> PageFile<B> {
 			map: FreeMap::new(HEADER_UNITS),
 			sealed,
 			append: end.max(HEADER_UNITS),
+			limit: end,
+			reuse: sealed,
 			pending: VecDeque::new(),
 			pins: BTreeMap::new(),
 			poisoned: false,
@@ -444,22 +488,28 @@ impl<B: Backend> PageFile<B> {
 	}
 
 	/// How many units of the file are in use, and one past the last of
-	/// them.
+	/// them. Those that are kept only for the root before the last,
+	/// which nothing reads while the file is open, are not counted as in
+	/// use, though no page is written to them.
 	pub fn space(&self) -> (u64, u64) {
 		let s = self.state();
-		(s.map.used(), s.map.end())
+		(s.map.used() - s.kept_back(), s.map.end())
 	}
 
 	/// Marks a page that the root reaches, while the map is being made.
 	/// It is [`Code::StoreCorrupt`] if it runs into the header or into a
-	/// page marked already: the file's pages contradict each other.
+	/// page marked already, or past the end of the file as it was opened:
+	/// the file's pages contradict each other, or are not all there.
 	pub fn mark(&self, e: Extent) -> Result<(), Error> {
 		if self.stop.load(Ordering::Relaxed) {
 			return Err(Code::Io(io::ErrorKind::Interrupted).into());
 		}
 		let mut s = self.state();
 		assert!(!s.sealed, "the map is sealed");
-		if e.units == 0 || e.units > MAX_UNITS || !s.map.mark(e.start, e.units as u64) {
+		// Looked at before the map is made as long as the page is far.
+		let end = e.start.checked_add(e.units as u64);
+		let within = e.units > 0 && e.units <= MAX_UNITS && end.is_some_and(|end| end <= s.limit);
+		if !within || !s.map.mark(e.start, e.units as u64) {
 			return Err(corrupt());
 		}
 		Ok(())
@@ -492,17 +542,20 @@ impl<B: Backend> PageFile<B> {
 	}
 
 	/// Takes `units` units for a new page: from the map once it is
-	/// whole, and until then past the end.
-	fn alloc(&self, units: u32) -> u64 {
+	/// whole and space that is free may be given out, and until then
+	/// past the end. Nothing is past the end: it is
+	/// [`Code::StoreCorrupt`] if the map has something there.
+	fn alloc(&self, units: u32) -> Result<u64, Error> {
 		let mut s = self.state();
-		if s.sealed {
-			return s.map.alloc(units);
+		if s.sealed && s.reuse {
+			return Ok(s.map.alloc(units));
 		}
 		let start = s.append;
+		if !s.map.mark(start, units as u64) {
+			return Err(corrupt());
+		}
 		s.append += units as u64;
-		let fresh = s.map.mark(start, units as u64);
-		debug_assert!(fresh, "nothing is past the end");
-		start
+		Ok(start)
 	}
 
 	/// Reads the page at `e` into `buf`, which is at least
@@ -736,7 +789,7 @@ impl<B: Backend> Txn<'_, B> {
 			payload.len()
 		);
 		let e = Extent {
-			start: self.file.alloc(units),
+			start: self.file.alloc(units)?,
 			units,
 		};
 		// Encoded with no lock held: the lock is for placing it.
@@ -772,7 +825,7 @@ impl<B: Backend> Txn<'_, B> {
 
 	/// Names a page of the state before this transaction that the state
 	/// after it does not reach. It is not touched, and is not used again
-	/// until the commit is durable and no pin reaches it.
+	/// until the commit after this one is durable and no pin reaches it.
 	pub fn free(&self, e: Extent) {
 		debug_assert!(
 			{
@@ -904,6 +957,8 @@ impl<B: Backend> Txn<'_, B> {
 			return Err(err.into());
 		}
 		s.root = root;
+		// The root before the one at the opening is written over now.
+		s.reuse = true;
 		s.pending.push_back((root.seq, freed));
 		s.release();
 		Ok(root.seq)
@@ -1139,8 +1194,8 @@ mod test {
 	}
 
 	/// A transaction that is dropped gives back what it took; one that
-	/// commits keeps the pages it replaced until the commit, and then
-	/// gives them back.
+	/// commits keeps the pages it replaced until the commit after its
+	/// own, and then gives them back.
 	#[test]
 	fn pagefile_space_comes_back() {
 		let file = PageFile::create(MemBackend::new()).unwrap();
@@ -1162,7 +1217,8 @@ mod test {
 		assert_eq!(page_of(&file, old[3]).unwrap(), vec![3; 1000]);
 
 		// Committed: the replaced pages are not written over before the
-		// commit (the new ones lie elsewhere), and are free after it.
+		// commit (the new ones lie elsewhere), nor before the one after
+		// it, while the root before reaches them; and are free then.
 		let txn = file.begin().unwrap();
 		for e in &old[..5] {
 			txn.free(*e);
@@ -1174,11 +1230,17 @@ mod test {
 		assert!(new.iter().all(|n| old.iter().all(|o| apart(n, o))));
 		txn.commit(b"two").unwrap();
 		assert_eq!(file.space().0, used);
-		// The next transaction writes where they were.
+		assert_eq!(file.state().map.used(), used + 10, "kept, and not in use");
+		let txn = file.begin().unwrap();
+		let elsewhere = txn.write(&[0; 4000]).unwrap();
+		assert!(elsewhere.start >= old[9].start + 2);
+		txn.commit(b"three").unwrap();
+		assert_eq!(file.space().0, used + 8);
+		// The transaction after that writes where they were.
 		let txn = file.begin().unwrap();
 		let reused = txn.write(&[0; 4000]).unwrap();
 		assert_eq!(reused.start, old[0].start);
-		txn.commit(b"three").unwrap();
+		txn.commit(b"four").unwrap();
 	}
 
 	/// A pin goes on reading the state that it began with while
@@ -1229,6 +1291,7 @@ mod test {
 		txn.write(b"x").unwrap();
 		txn.commit(b"").unwrap();
 		assert_eq!(now.root().payload(), &[10u8][..]);
+		assert_eq!(file.space().0, HEADER_UNITS + 16 + 1);
 	}
 
 	/// More pages than the write buffer holds: the early ones are read
@@ -1312,6 +1375,40 @@ mod test {
 		again.stop_marking();
 		let stopped = again.mark(a).err().map(|err| err.code());
 		assert_eq!(stopped, Some(Code::Io(io::ErrorKind::Interrupted)));
+	}
+
+	/// A page that is said to lie past the end of the file is refused
+	/// when it is marked, and the map is not made long enough to hold it.
+	#[test]
+	fn pagefile_mark_past_the_end() {
+		let file = PageFile::create(MemBackend::new()).unwrap();
+		let txn = file.begin().unwrap();
+		let a = txn.write(&[5u8; 700]).unwrap();
+		txn.commit(b"").unwrap();
+		let again =
+			PageFile::open(MemBackend::from_image(file.backend().image(Lost::All))).unwrap();
+		let end = a.start + a.units as u64;
+		let past = [
+			(end, 1),
+			(end - 1, 2),
+			((1 << 40) - 200, 1),
+			(u64::MAX - 1, 1),
+			(u64::MAX, 2),
+		];
+		for (start, units) in past {
+			let marked = again.mark(Extent { start, units });
+			assert_eq!(
+				marked.err().map(|err| err.code()),
+				Some(Code::StoreCorrupt),
+				"{units} from {start}"
+			);
+		}
+		assert!(again.state().map.memory() < 1024);
+		assert_eq!(again.space(), (HEADER_UNITS, HEADER_UNITS));
+		// The page that is there is marked as it was before.
+		again.mark(a).unwrap();
+		again.seal();
+		assert_eq!(again.space(), (end, end));
 	}
 
 	// A small state on the pages, to lose power under.
@@ -1556,6 +1653,51 @@ mod test {
 	fn pagefile_crash_anywhere_long() {
 		let outcomes = crash_anywhere(60, 3);
 		assert!(outcomes[0] > 300 && outcomes[1] > 60, "{outcomes:?}");
+	}
+
+	/// The last root record is found damaged at an opening, after a
+	/// transaction that did not commit had written its pages: the root
+	/// before it is the root, and its state is whole. The pages that the
+	/// last commit freed were not given to that transaction; nor, in a
+	/// file opened between the two, was any space that was free.
+	#[test]
+	fn pagefile_root_before_is_whole() {
+		// Pages of one unit, more than the write buffer holds: so that
+		// they are in the file, and in every gap of it that may be taken.
+		let unfinished = |file: &PageFile<MemBackend>| {
+			let txn = file.begin().unwrap();
+			while txn.written() < 2 * WRITE_BUFFER as u64 {
+				txn.write(&[0xee; 100]).unwrap();
+			}
+			assert!(file.backend().ops() > 0);
+		};
+		for opened_between in [false, true] {
+			let mut file = PageFile::create(MemBackend::new()).unwrap();
+			let (mut toy, mut rng) = (Toy::default(), Rng::new(0xbef0));
+			let mut states = vec![toy.contents()];
+			for v in 1..=30 {
+				toy.step(&file, &mut rng, v).unwrap();
+				states.push(toy.contents());
+			}
+			assert_ne!(states[29], states[30]);
+			if opened_between {
+				let image = MemBackend::from_image(file.backend().image(Lost::All));
+				file = PageFile::open(image).unwrap();
+				assert_eq!(Toy::load(&file, true).unwrap(), toy);
+				file.seal();
+			}
+			unfinished(&file);
+			let mut image = file.backend().image(Lost::None);
+			image[Root::slot(30) as usize + 30] ^= 1;
+			let before = PageFile::open(MemBackend::from_image(image)).unwrap();
+			assert_eq!(before.root().seq, 29);
+			let mut toy = Toy::load(&before, true).unwrap();
+			assert_eq!(toy.contents(), states[29]);
+			// And it is gone on from, as any state is.
+			before.seal();
+			toy.step(&before, &mut rng, 31).unwrap();
+			assert_eq!(Toy::load(&before, false).unwrap(), toy);
+		}
 	}
 
 	/// Transactions before the map is sealed: their pages lie past the

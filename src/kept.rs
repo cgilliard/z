@@ -150,7 +150,15 @@ pub fn open(dir: &Path, first: Digest, keep: usize) -> Result<Kept<FileBackend>,
 	let files = Dir::new(dir);
 	let state = match pagestate::open(FileBackend::open(&files.state())?, keep)? {
 		Opened::State(state) => state,
-		Opened::Empty(file) => State::make(*file, keep, 0, first)?,
+		Opened::Empty(file) => {
+			let state = State::make(*file, keep, 0, first)?;
+			// The file was not there, or was just made: its name is kept
+			// in the directory, which is synced for it, as the store's
+			// is. Else a state that the store has gone on from may be
+			// gone after a crash.
+			sync_dir(dir)?;
+			state
+		}
 		// The state's file holds a state, and never one that comes.
 		Opened::Receiving(_) => return Err(Code::StoreCorrupt.into()),
 	};

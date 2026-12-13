@@ -2016,32 +2016,32 @@ mod test {
 		let state = (&outputs, &names);
 		let mut pool = empty();
 		let first = naming(0, vec![reveal(0)]);
-		assert_eq!(pool.take(first.clone(), state, 9, 0), Ok(first.id()));
+		assert_eq!(pool.take(first.clone(), state, 14, 0), Ok(first.id()));
 		// Not the other commitment to that name, which would not hold
 		// after the first: nor the same commitment again.
 		let other = naming(1, vec![reveal(1)]);
-		assert_eq!(pool.take(other, state, 9, 0), Err(Unwanted::Named));
+		assert_eq!(pool.take(other, state, 14, 0), Err(Unwanted::Named));
 		let again = naming(1, vec![reveal(0)]);
 		let min = 10 + pool::REPLACEMENT_FEE_PER_UNIT * 8;
 		assert_eq!(
-			pool.take(again, state, 9, 0),
+			pool.take(again, state, 14, 0),
 			Err(Unwanted::Replacement { min })
 		);
 		// One that the names refuse is refused: a reveal in the block
 		// of its commitment, here, and a commitment that is not there.
 		let early = naming(1, vec![reveal(6)]);
 		let refused = Unwanted::Refused(Refused::Window);
-		assert_eq!(pool.take(early, state, 8, 0), Err(refused));
+		assert_eq!(pool.take(early, state, 13, 0), Err(refused));
 		let mut none = reveal(2);
 		if let Op::Reveal { position, .. } = &mut none {
 			*position = 4;
 		}
 		let refused = Unwanted::Refused(Refused::NoCommitment);
-		assert_eq!(pool.take(naming(1, vec![none]), state, 9, 0), Err(refused));
+		assert_eq!(pool.take(naming(1, vec![none]), state, 14, 0), Err(refused));
 		// Two commits in one transaction are more than a block has.
 		let two = naming(1, vec![commit(&bob, 8), commit(&bob, 9)]);
 		let refused = Unwanted::Refused(Refused::Commits);
-		assert_eq!(pool.take(two, state, 9, 0), Err(refused));
+		assert_eq!(pool.take(two, state, 14, 0), Err(refused));
 		// Two transactions with a commit each are both taken: and a
 		// block has the first, and a payment that came after both.
 		let commits = [
@@ -2050,12 +2050,12 @@ mod test {
 		];
 		for transaction in &commits {
 			assert_eq!(
-				pool.take(transaction.clone(), state, 9, 0),
+				pool.take(transaction.clone(), state, 14, 0),
 				Ok(transaction.id())
 			);
 		}
 		let payment = naming(3, Vec::new());
-		pool.take(payment.clone(), state, 9, 0).unwrap();
+		pool.take(payment.clone(), state, 14, 0).unwrap();
 		// (By what each pays for its weight: the payment weighs least.)
 		let chosen = pool.chosen(8, body::MOST);
 		assert_eq!(chosen, [payment.clone(), commits[0].clone(), first.clone()]);
@@ -2067,7 +2067,9 @@ mod test {
 			..Transaction::default()
 		});
 		let (mut after, mut named) = (outputs.clone(), names.clone());
-		after.apply_with(&mut named, 9, 0, [0; 32], &block).unwrap();
+		after
+			.apply_with(&mut named, 14, 0, [0; 32], &block)
+			.unwrap();
 		// After that block, the pool has what was left: the other
 		// commit, which the next block has.
 		assert_eq!(pool.settle((&after, &named), 10).len(), 3);
@@ -2092,7 +2094,7 @@ mod test {
 			..Transaction::default()
 		};
 		outputs
-			.apply_with(&mut names, 9, 400, [0; 32], &[more])
+			.apply_with(&mut names, 14, 400, [0; 32], &[more])
 			.unwrap();
 		let mut pool = empty();
 		let reveals: Vec<Transaction> = [(0, 0), (1, 2), (2, 3), (3, 4), (19, 5), (20, 6)]
@@ -2100,7 +2102,7 @@ mod test {
 			.map(|(spent, at)| naming(*spent, vec![reveal(*at)]))
 			.collect();
 		for transaction in &reveals {
-			let taken = pool.take(transaction.clone(), (&outputs, &names), 10, 0);
+			let taken = pool.take(transaction.clone(), (&outputs, &names), 15, 0);
 			assert_eq!(taken, Ok(transaction.id()));
 		}
 		assert_eq!(pool.chosen(8, body::MOST), reveals[..5]);

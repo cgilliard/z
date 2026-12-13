@@ -14,6 +14,12 @@
 //! told of and asked for, and told of again now and then until it is
 //! asked for ([`TELL_AGAIN`], [`KEPT`]).
 //!
+//! What is kept for neighbours, and of them, is bounded in all and for
+//! each: the steps told of to one neighbour, and along one way; the
+//! steps that one neighbour told of; and the steps of one neighbour
+//! that are being put together. So a neighbour that sends what comes to
+//! nothing has a share of the room, and not all of it.
+//!
 //! # The wallet's ways
 //!
 //! While a consensus file of onion mode is in force, the nodes that a
@@ -77,6 +83,11 @@ const _: () = assert!(PUSHED >= way::SIZES[2] + crate::onion::SEAL);
 const GATHERING: usize = 256;
 const GATHERED: u64 = 5_000;
 const HAD: usize = 1024;
+/// How many steps of one neighbour are being put together at the most:
+/// a share of the whole, so that a neighbour that sends first parts and
+/// no more does not keep the steps of the others from being put
+/// together.
+const GATHERING_EACH: usize = GATHERING / 8;
 
 /// How long a way that the wallet sends by is kept with nothing coming
 /// back along it; and how long one that it is reached by, with nothing
@@ -101,6 +112,26 @@ const SUSPECT_FOR: u64 = 60_000;
 const LEAVING: usize = 4096;
 const COMING: usize = 4096;
 const LEAVING_BYTES: usize = 64 << 20;
+/// How many things are told of to one neighbour and kept for it, and
+/// how many bytes of them, at the most; and how many things one
+/// neighbour told of are being asked for: a share of the whole each, so
+/// that what goes to one neighbour, or comes of one, does not take the
+/// room of what goes to the others.
+const LEAVING_EACH: usize = LEAVING / 8;
+const LEAVING_BYTES_EACH: usize = LEAVING_BYTES / 8;
+const COMING_EACH: usize = COMING / 16;
+/// How many things are told of and kept along one way at the most: more
+/// than a wallet says at once along the way that it is reached by, of
+/// itself and of its names ([`crate::relay::EACH_WAY`]). Whoever opens
+/// a way through this node fills what is kept for that way, and not for
+/// the others.
+const LEAVING_WAY: usize = 32;
+/// How long a step that went at once is kept after it is told of, with
+/// the neighbour not asking for it (in milliseconds): the neighbour has
+/// it, or was not told, and it is told of no more. One that is asked
+/// for is asked for at once, and again within a few seconds if what was
+/// asked is lost: this is longer than that, twice over.
+const PUSHED_KEPT: u64 = 10_000;
 
 /// How long what is to be said along a way that is not open yet waits
 /// for it.
@@ -151,6 +182,9 @@ struct Leaving {
 	/// Whether it went at once, in parts: it is told of once, should a
 	/// part have been lost, and no more.
 	pushed: bool,
+	/// Whether the neighbour has asked for it: so that it is kept while
+	/// it may be asked for again.
+	wanted: bool,
 }
 
 /// A step that is being put together of its parts.
@@ -211,9 +245,17 @@ pub struct Routed {
 	/// The handshake keys of the relays that its ways went through.
 	certs: Certs,
 	leaving: HashMap<Digest, Leaving>,
-	/// The bytes of what is told of and kept ([`LEAVING_BYTES`]).
+	/// The bytes of what is told of and kept ([`LEAVING_BYTES`]); how
+	/// many things, and bytes, are kept for each neighbour
+	/// ([`LEAVING_EACH`], [`LEAVING_BYTES_EACH`]); and how many along each
+	/// way, known by the neighbour and its number ([`LEAVING_WAY`]).
 	leaving_bytes: usize,
+	leaving_of: HashMap<SocketAddr, (usize, usize)>,
+	leaving_way: HashMap<(SocketAddr, u64), usize>,
 	coming: HashMap<Digest, Coming>,
+	/// How many things each neighbour told of are being asked for
+	/// ([`COMING_EACH`]).
+	coming_of: HashMap<SocketAddr, usize>,
 	/// The steps that are being put together of their parts; and the
 	/// hashes of those that came whole of late, the oldest first.
 	gathering: HashMap<Parted, Gathering>,
@@ -289,7 +331,10 @@ impl Routed {
 			certs: Certs::new(),
 			leaving: HashMap::new(),
 			leaving_bytes: 0,
+			leaving_of: HashMap::new(),
+			leaving_way: HashMap::new(),
 			coming: HashMap::new(),
+			coming_of: HashMap::new(),
 			gathering: HashMap::new(),
 			had: std::collections::VecDeque::new(),
 			waiting: Vec::new(),
@@ -385,13 +430,18 @@ impl Routed {
 	/// How `step` goes to its neighbour, at `now`: whole, if it is short;
 	/// in parts, at once, if it is of a few datagrams, and kept to be told
 	/// of once should a part be lost; or told of, and kept to be asked
-	/// for. Nothing, if there is no room to keep it.
+	/// for. Nothing, if there is no room to keep it: in all, for that
+	/// neighbour, or along that way.
 	pub fn carry(&mut self, step: Step, now: u64) -> Vec<Sent> {
 		if step.bytes.len() <= way::STEPPED {
 			return vec![Sent::Whole(step)];
 		}
-		let over = self.leaving_bytes + step.bytes.len() > LEAVING_BYTES;
-		if self.leaving.len() >= LEAVING || over {
+		let (to, along, len) = (step.to, (step.to, step.circuit), step.bytes.len());
+		let (of, bytes_of) = self.leaving_of.get(&to).copied().unwrap_or((0, 0));
+		let of_way = self.leaving_way.get(&along).copied().unwrap_or(0);
+		let over = self.leaving_bytes + len > LEAVING_BYTES || bytes_of + len > LEAVING_BYTES_EACH;
+		let most = self.leaving.len() >= LEAVING || of >= LEAVING_EACH || of_way >= LEAVING_WAY;
+		if most || over {
 			return Vec::new();
 		}
 		let hash = blake3::hash(&step.bytes);
@@ -427,12 +477,32 @@ impl Routed {
 			asked: false,
 			since: now,
 			pushed,
+			wanted: false,
 		};
-		self.leaving_bytes += leaving.bytes.len();
-		if let Some(was) = self.leaving.insert(hash, leaving) {
-			self.leaving_bytes -= was.bytes.len();
+		self.leaving_bytes += len;
+		let kept = self.leaving_of.entry(to).or_default();
+		*kept = (kept.0 + 1, kept.1 + len);
+		*self.leaving_way.entry(along).or_default() += 1;
+		// (The same step again, which is kept once: counted anew.)
+		if self.leaving.insert(hash, leaving).is_some() {
+			self.tally();
 		}
 		sent
+	}
+
+	/// Counts anew what is told of and kept: its bytes, and how much of
+	/// it is for each neighbour, and along each way.
+	fn tally(&mut self) {
+		self.leaving_bytes = 0;
+		self.leaving_of.clear();
+		self.leaving_way.clear();
+		for leaving in self.leaving.values() {
+			let (step, len) = (&leaving.step, leaving.bytes.len());
+			self.leaving_bytes += len;
+			let kept = self.leaving_of.entry(step.to).or_default();
+			*kept = (kept.0 + 1, kept.1 + len);
+			*self.leaving_way.entry((step.to, step.circuit)).or_default() += 1;
+		}
 	}
 
 	/// What `step` is carried as, if there is one: to be sent.
@@ -455,8 +525,42 @@ impl Routed {
 		true
 	}
 
+	/// Whether a step of the kind `kind` that comes from `from`, along
+	/// the way that the two know as `circuit`, is of a way that is here:
+	/// one through this node, or one of its own. (An opening is of none
+	/// yet.)
+	fn known(&self, from: SocketAddr, circuit: u64, kind: u8) -> bool {
+		let own = |way: &Way| way.first() == from && way.circuit() == circuit;
+		match kind {
+			way::FORWARD => self.relayed.holds(&(from, circuit)),
+			way::BACK | way::OPENED => {
+				self.ways.iter().any(own) || self.relayed.goes_on_to(&(from, circuit))
+			}
+			_ => true,
+		}
+	}
+
+	/// Whether the step that `bytes`, which came from `from`, is a part
+	/// of is being put together already.
+	fn gathers(
+		&self,
+		from: SocketAddr,
+		(circuit, kind, count): (u64, u8, u64),
+		bytes: &[u8],
+	) -> bool {
+		let check: Option<[u8; CHECK]> = bytes
+			.get(2..PART_HEAD)
+			.and_then(|check| check.try_into().ok());
+		check.is_some_and(|check| {
+			self.gathering
+				.contains_key(&(from, circuit, kind, count, check))
+		})
+	}
+
 	/// A part of a step has come from `from`, at `now`: the step, if that
 	/// was the last of its parts to come, and it is what its parts said.
+	/// The first part of a step to come is kept if there is room: in all,
+	/// and of that neighbour.
 	fn gathered(
 		&mut self,
 		from: SocketAddr,
@@ -473,8 +577,12 @@ impl Routed {
 			return None;
 		}
 		let key = (from, circuit, kind, count, check);
-		if !self.gathering.contains_key(&key) && self.gathering.len() >= GATHERING {
-			return None;
+		if !self.gathering.contains_key(&key) {
+			let of = |key: &&Parted| key.0 == from;
+			let of = self.gathering.keys().filter(of).count();
+			if self.gathering.len() >= GATHERING || of >= GATHERING_EACH {
+				return None;
+			}
 		}
 		let new = || Gathering {
 			parts: vec![None; total],
@@ -501,11 +609,14 @@ impl Routed {
 			.get_mut(hash)
 			.filter(|leaving| leaving.step.to == *from)?;
 		leaving.asked = true;
+		leaving.wanted = true;
 		Some(Arc::clone(&leaving.bytes))
 	}
 
 	/// The neighbour at `from` tells of a step of `length` bytes, of the
-	/// hash `hash`, at `now`: whether it is to be asked for.
+	/// hash `hash`, at `now`: whether it is to be asked for. It is not,
+	/// if as many are being asked for as may be, in all or of that
+	/// neighbour.
 	pub fn told(
 		&mut self,
 		from: SocketAddr,
@@ -521,7 +632,9 @@ impl Routed {
 		let fits = length as usize <= most && length > 0;
 		// (What came whole already, in its parts, is not asked for.)
 		let had = self.had.contains(&(from, hash));
-		if !fits || had || self.coming.contains_key(&hash) || self.coming.len() >= COMING {
+		let of = self.coming_of.get(&from).copied().unwrap_or(0);
+		let full = self.coming.len() >= COMING || of >= COMING_EACH;
+		if !fits || had || self.coming.contains_key(&hash) || full {
 			return false;
 		}
 		let coming = Coming {
@@ -532,6 +645,7 @@ impl Routed {
 			at: now,
 		};
 		self.coming.insert(hash, coming);
+		*self.coming_of.entry(from).or_default() += 1;
 		true
 	}
 
@@ -546,6 +660,12 @@ impl Routed {
 		let coming = self.coming.get(hash).filter(|coming| coming.from == from)?;
 		let step = (coming.circuit, coming.kind, coming.count);
 		self.coming.remove(hash);
+		if let Some(of) = self.coming_of.get_mut(&from) {
+			*of = of.saturating_sub(1);
+			if *of == 0 {
+				self.coming_of.remove(&from);
+			}
+		}
 		(blake3::hash(bytes) == *hash && self.first(from, *hash)).then_some(step)
 	}
 
@@ -562,13 +682,20 @@ impl Routed {
 	) -> Vec<Moved> {
 		let mut moved = Vec::new();
 		// A part of a longer step: which is nothing until all of it has
-		// come.
+		// come. Nothing is kept of a step of a way that is not here: which
+		// is looked to when the first of its parts comes.
 		let (kind, bytes) = match kind & PART {
 			0 => (kind, bytes),
-			_ => match self.gathered(from, (circuit, kind & !PART, count), &bytes, now) {
-				Some(whole) => (kind & !PART, whole),
-				None => return moved,
-			},
+			_ => {
+				let of = (circuit, kind & !PART, count);
+				if !self.gathers(from, of, &bytes) && !self.known(from, circuit, of.1) {
+					return moved;
+				}
+				match self.gathered(from, of, &bytes, now) {
+					Some(whole) => (of.1, whole),
+					None => return moved,
+				}
+			}
 		};
 		let own = |ways: &[Way]| {
 			ways.iter()
@@ -768,13 +895,22 @@ impl Routed {
 			.retain(|waits| now.saturating_sub(waits.3) < WAITS);
 		self.coming
 			.retain(|_, coming| now.saturating_sub(coming.at) < KEPT);
+		self.coming_of.clear();
+		for coming in self.coming.values() {
+			*self.coming_of.entry(coming.from).or_default() += 1;
+		}
 		self.gathering
 			.retain(|_, gathering| now.saturating_sub(gathering.at) < GATHERED);
+		// (What went at once, was told of, and is not asked for a while
+		// after, is asked for no more: the neighbour has it, or was not
+		// told.)
+		let done = |leaving: &Leaving| {
+			let told = leaving.pushed && leaving.asked && !leaving.wanted;
+			told && now.saturating_sub(leaving.told) >= PUSHED_KEPT
+		};
 		self.leaving
-			.retain(|_, leaving| now.saturating_sub(leaving.since) < KEPT);
-		self.leaving_bytes = (self.leaving.values())
-			.map(|leaving| leaving.bytes.len())
-			.sum();
+			.retain(|_, leaving| now.saturating_sub(leaving.since) < KEPT && !done(leaving));
+		self.tally();
 		// Ways that go nowhere, or are for nothing.
 		let sessions: Vec<SocketAddr> = plan.sessions.iter().map(|point| point.1).collect();
 		let wanted: Vec<(Purpose, SocketAddr, Digest)> = self
@@ -1476,9 +1612,11 @@ mod test {
 		// they come to the bound, and then no more, until what is kept
 		// is old and let go.
 		let mut routed = Routed::new(1 << 32);
+		// (To many neighbours, each along a way of its own: so that it is
+		// the whole that is come to, and no share of it.)
 		let step = |count: u64| Step {
-			to: at(2),
-			circuit: 7,
+			to: at(1 + (count % 16) as u8),
+			circuit: count,
 			kind: way::FORWARD,
 			count,
 			bytes: vec![count as u8; way::MAX_STEP],
@@ -2034,5 +2172,203 @@ mod test {
 				.at,
 			held_at
 		);
+	}
+
+	/// The node of `routed` looks to its ways at `now`, having none, and
+	/// none to open.
+	fn kept(routed: &mut Routed, now: u64) -> Vec<Moved> {
+		let plan = Plan {
+			relays: &[],
+			sessions: &[],
+			peers: &[],
+			own: None,
+			spares: false,
+		};
+		let listed = |_: &SocketAddr| false;
+		let mut random = chance();
+		let mut ctx = Ctx {
+			handshakes: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		routed.keep(&plan, &mut ctx, now)
+	}
+
+	#[test]
+	fn routed_gathering_each() {
+		// No more steps of one neighbour are being put together than a
+		// share of the whole: one that sends first parts and no more is
+		// kept no more of, and another is. And nothing is kept of a step
+		// of a way that is not here.
+		let mut routed = Routed::new(1);
+		// The first part, of two, of a step of the count `count`.
+		let part = |count: u64| {
+			let mut bytes = vec![0; super::PART_HEAD + super::PART_LEN];
+			bytes[1] = 2;
+			bytes[2..super::PART_HEAD].copy_from_slice(&count.to_le_bytes());
+			bytes
+		};
+		let each = super::GATHERING_EACH;
+		for count in 0..each as u64 {
+			let of = (7, way::OPEN, count);
+			assert_eq!(routed.gathered(at(1), of, &part(count), T), None);
+		}
+		assert_eq!(routed.gathering.len(), each);
+		assert_eq!(
+			routed.gathered(at(1), (7, way::OPEN, 999), &part(999), T),
+			None
+		);
+		assert_eq!(routed.gathering.len(), each);
+		assert_eq!(
+			routed.gathered(at(2), (7, way::OPEN, 999), &part(999), T),
+			None
+		);
+		assert_eq!(routed.gathering.len(), each + 1);
+		// Of no way: nothing is kept, of a step that goes on, comes back,
+		// or answers an opening. Of an opening, which is of no way yet,
+		// it is.
+		let listed = |_: &SocketAddr| false;
+		let mut random = chance();
+		let mut ctx = Ctx {
+			handshakes: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		for kind in [way::FORWARD, way::BACK, way::OPENED] {
+			let step = (7, kind | super::PART, 1);
+			assert!(routed.step(&mut ctx, at(3), step, part(1), T).is_empty());
+			assert_eq!(routed.gathering.len(), each + 1, "{}", kind);
+		}
+		let step = (7, way::OPEN | super::PART, 1);
+		assert!(routed.step(&mut ctx, at(3), step, part(1), T).is_empty());
+		assert_eq!(routed.gathering.len(), each + 2);
+		// What was begun and never ended is let go: and there is room.
+		kept(&mut routed, T + super::GATHERED);
+		assert!(routed.gathering.is_empty());
+		assert_eq!(
+			routed.gathered(at(1), (7, way::OPEN, 999), &part(999), T),
+			None
+		);
+		assert_eq!(routed.gathering.len(), 1);
+	}
+
+	#[test]
+	fn routed_coming_each() {
+		// No more steps that one neighbour told of are being asked for
+		// than a share of the whole: one that tells of what never comes is
+		// asked for no more, and another is.
+		let mut routed = Routed::new(1);
+		let hash = |count: u64| crate::blake3::hash(&count.to_le_bytes());
+		let told = |routed: &mut Routed, from: u8, count: u64| {
+			routed.told(at(from), (7, way::FORWARD, count), (hash(count), 2000), T)
+		};
+		let each = super::COMING_EACH as u64;
+		for count in 0..each {
+			assert!(told(&mut routed, 1, count), "{}", count);
+		}
+		assert!(!told(&mut routed, 1, each));
+		assert!(told(&mut routed, 2, each));
+		// One that comes, though it is not what was told of, is asked for
+		// no more: and there is room for another.
+		assert_eq!(routed.fetched(at(1), &hash(0), b"other"), None);
+		assert!(told(&mut routed, 1, each + 1));
+		assert!(!told(&mut routed, 1, each + 2));
+		// What did not come is let go: and there is room.
+		kept(&mut routed, T + super::KEPT);
+		assert!(routed.coming.is_empty() && routed.coming_of.is_empty());
+		assert!(told(&mut routed, 1, each + 2));
+	}
+
+	#[test]
+	fn routed_leaving_each() {
+		// No more is told of and kept for one neighbour, nor along one
+		// way, than a share of the whole: in number, and in bytes. What
+		// goes to another neighbour, or along another way, is kept.
+		let mut routed = Routed::new(1);
+		let step = |to: u8, circuit: u64, count: u64, len: usize| {
+			let mut bytes = vec![to; len];
+			bytes[..8].copy_from_slice(&circuit.to_le_bytes());
+			bytes[8..16].copy_from_slice(&count.to_le_bytes());
+			Step {
+				to: at(to),
+				circuit,
+				kind: way::FORWARD,
+				count,
+				bytes,
+			}
+		};
+		let short = way::STEPPED + 1;
+		for count in 0..super::LEAVING_WAY as u64 {
+			assert!(!routed.carry(step(2, 7, count, short), T).is_empty());
+		}
+		assert!(routed.carry(step(2, 7, 999, short), T).is_empty());
+		assert!(!routed.carry(step(2, 8, 999, short), T).is_empty());
+		// Along other ways to that neighbour, until as many are kept for
+		// it as may be.
+		let kept_of = |routed: &Routed, to: u8| routed.leaving_of.get(&at(to)).map(|of| of.0);
+		for circuit in 100..200 {
+			for count in 0..super::LEAVING_WAY as u64 {
+				routed.carry(step(2, circuit, count, short), T);
+			}
+		}
+		assert_eq!(kept_of(&routed, 2), Some(super::LEAVING_EACH));
+		assert!(routed.carry(step(2, 999, 0, short), T).is_empty());
+		assert!(!routed.carry(step(3, 999, 0, short), T).is_empty());
+		// In bytes: the longest steps, each along a way of its own.
+		let fits = super::LEAVING_BYTES_EACH / way::MAX_STEP;
+		assert!(fits < super::LEAVING_EACH);
+		for circuit in 0..fits as u64 {
+			let long = step(4, circuit, 0, way::MAX_STEP);
+			assert!(!routed.carry(long, T).is_empty(), "{}", circuit);
+		}
+		assert!(routed.carry(step(4, 999, 0, way::MAX_STEP), T).is_empty());
+		assert!(!routed.carry(step(5, 999, 0, way::MAX_STEP), T).is_empty());
+		// Old, all is let go, and nothing is counted of it.
+		kept(&mut routed, T + super::KEPT);
+		assert!(routed.leaving.is_empty());
+		assert!(routed.leaving_of.is_empty() && routed.leaving_way.is_empty());
+		assert!(
+			!routed
+				.carry(step(2, 7, 999, short), T + super::KEPT)
+				.is_empty()
+		);
+	}
+
+	#[test]
+	fn routed_leaving_released() {
+		// A step that went at once is kept until a while after it is told
+		// of, and no longer, if the neighbour does not ask for it: one
+		// that it asks for, and one that did not go at once, are kept as
+		// long as anything is.
+		let mut routed = Routed::new(1);
+		let step = |count: u64, len: usize| Step {
+			to: at(2),
+			circuit: 7,
+			kind: way::FORWARD,
+			count,
+			bytes: vec![count as u8; len],
+		};
+		let (had, lost, long) = (step(1, 5000), step(2, 5000), step(3, super::PUSHED + 1));
+		let lost_hash = crate::blake3::hash(&lost.bytes);
+		for step in [had, lost, long] {
+			assert!(!routed.carry(step, T).is_empty());
+		}
+		// Told of, all three: and the second is asked for.
+		let told = T + super::TELL_AGAIN;
+		assert_eq!(kept(&mut routed, told).len(), 3);
+		assert!(routed.object(&at(2), &lost_hash).is_some());
+		kept(&mut routed, told + super::PUSHED_KEPT - 1);
+		assert_eq!(routed.leaving.len(), 3);
+		kept(&mut routed, told + super::PUSHED_KEPT);
+		assert_eq!(routed.leaving.len(), 2);
+		assert!(routed.object(&at(2), &lost_hash).is_some());
+		let bytes = 5000 + super::PUSHED + 1;
+		assert_eq!(routed.leaving_bytes, bytes);
+		assert_eq!(routed.leaving_of.get(&at(2)), Some(&(2, bytes)));
+		assert_eq!(routed.leaving_way.get(&(at(2), 7)), Some(&2));
+		kept(&mut routed, T + super::KEPT - 1);
+		assert_eq!(routed.leaving.len(), 2);
+		kept(&mut routed, T + super::KEPT);
+		assert!(routed.leaving.is_empty());
 	}
 }

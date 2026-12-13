@@ -18,15 +18,32 @@ if ! cargo llvm-cov --version >/dev/null 2>&1; then
 	exit 1
 fi
 
+# The tests, and then those of the slow ones that an instrumented build
+# is not too long at: what the nodes do of each other's chains and
+# states, and what the stores do when the power is lost. (Some five
+# minutes more. The rest of the slow ones prove blocks, which is hours
+# of it so built, or measure how long things take, which is nothing
+# to go by here.) What both ran is told together.
+slow="sync::test:: server::scenarios:: pagefile::test:: pagetrie::test::"
+run() {
+	cargo llvm-cov clean --workspace
+	cargo llvm-cov --no-report
+	# shellcheck disable=SC2086
+	cargo llvm-cov --no-report -- --ignored $slow
+}
+
 case "${1:-}" in
 "")
-	cargo llvm-cov
+	run
+	cargo llvm-cov report
 	;;
 --lines)
-	cargo llvm-cov --show-missing-lines
+	run
+	cargo llvm-cov report --show-missing-lines
 	;;
 --html)
-	cargo llvm-cov --html
+	run
+	cargo llvm-cov report --html
 	echo "The report is in target/llvm-cov/html/index.html"
 	;;
 *)

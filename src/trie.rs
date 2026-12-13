@@ -351,7 +351,11 @@ impl Node {
 				let (cell, len) = far;
 				let cells_of = len.div_ceil(CELL_LEN as u64);
 				let within = cell >= FIRST_CELL && cell.saturating_add(cells_of) <= cells.end();
-				if !within || len > MAX_VALUE_LEN as u64 {
+				// A value that is not in its leaf is a long one: a short
+				// one, or one of no bytes, has no cells of its own to be
+				// given up with the leaf.
+				let long = len > MAX_NEAR_LEN as u64 && len <= MAX_VALUE_LEN as u64;
+				if !within || !long {
 					return Err(corrupt());
 				}
 				let mut hash = [0; blake3::OUT_LEN];
@@ -1609,6 +1613,35 @@ mod test {
 		file.write_all_at(&[3], at).unwrap();
 		assert_eq!(table.get(b"key").unwrap(), Some(value));
 		assert_eq!(store.verify().unwrap().keys, 1);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A leaf that says its value is kept apart, and is too short to be,
+	/// is refused when it is read: so it is never taken out, with a run
+	/// of no cells to give up.
+	#[test]
+	fn trie_far_leaf_of_a_short_value() {
+		let (dir, mut store) = fresh("trie_far_leaf_of_a_short_value");
+		let mut txn = store.begin();
+		txn.put(T, b"key", &vec![3; 5000]).unwrap();
+		txn.commit().unwrap();
+		// The one leaf is the root of the table. Its length is the eight
+		// bytes from the sixteenth.
+		let root = store.table(T).unwrap().root();
+		let at = root.cell * CELL_LEN as u64 + 16;
+		assert!(Node::parse(&store, root.cell, 0).is_ok());
+		let corrupt = |err: &Error| err.code() == Code::StoreCorrupt;
+		for len in [0, 1, MAX_NEAR_LEN as u64] {
+			store.file().write_all_at(&len.to_be_bytes(), at).unwrap();
+			let parsed = Node::parse(&store, root.cell, 0);
+			assert!(matches!(parsed, Err(ref err) if corrupt(err)), "{len}");
+			let mut txn = store.begin();
+			let deleted = txn.delete(T, b"key");
+			assert!(matches!(deleted, Err(ref err) if corrupt(err)), "{len}");
+		}
+		let long = MAX_NEAR_LEN as u64 + 1;
+		store.file().write_all_at(&long.to_be_bytes(), at).unwrap();
+		assert!(Node::parse(&store, root.cell, 0).is_ok());
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

@@ -327,7 +327,7 @@ pub trait Blocks: Send + Sync {
 /// Whoever makes the proofs of blocks, and checks them: each for the
 /// block of `body` at the height `height`, after the header `before`,
 /// when the outputs before it are `outputs`. A proof is bytes to the
-/// chain, and what they are is for this to say ([`crate::proven`]).
+/// chain, and what they are is for this to say ([`crate::chained`]).
 pub trait Proofs: Send + Sync {
 	/// The proof of the block of `body` after the header `before`,
 	/// when the outputs and the names before it are `outputs` and
@@ -1256,15 +1256,24 @@ impl Chain {
 	/// With `expected` set, they are headers that were asked for, of
 	/// a peer, and are on their way one message behind another: one
 	/// whose header before is not known is then worth it too, that
-	/// header being in a message that has not been taken yet.
-	pub fn unworked(&self, headers: &[Header], expected: bool) -> Vec<Header> {
+	/// header being in a message that has not been taken yet. `now` is
+	/// the time, in seconds.
+	pub fn unworked(&self, headers: &[Header], expected: bool, now: u64) -> Vec<Header> {
 		let mut worth: Vec<Header> = Vec::new();
 		for header in headers {
 			if self.knows(header) {
 				continue;
 			}
+			// (If it could be a header at all: what it claims of its work
+			// is to meet the target of a header of its height and about
+			// its time, as of one that is told of with none before it
+			// known ([`Chain::plausible`]). Else whoever is asked for
+			// headers has the work of any bytes done, some milliseconds
+			// each, for the sending of them.)
 			if expected && !self.known.contains_key(&header.before) {
-				worth.push(*header);
+				if self.plausible(header, now) {
+					worth.push(*header);
+				}
 				continue;
 			}
 			let among = worth.iter().rev();
@@ -2682,6 +2691,10 @@ impl Chain {
 				}
 				let known = self.known.get_mut(id).expect("a header that is known");
 				(known.body, known.proof, known.kept) = (None, Vec::new(), false);
+				// (Nor is its proof one that was checked: another body
+				// that came for the header would be taken on the word of
+				// that.)
+				known.checked = false;
 				self.held.remove(id);
 				self.forgotten.push(*id);
 				return Err(invalid);
@@ -5382,6 +5395,13 @@ pub(crate) mod test {
 				commit: alice.commit(&salt),
 				memo,
 			}],
+			// (As many blocks between them as a name may be revealed
+			// after its commitment.)
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
 			vec![Op::Reveal {
 				record: alice,
 				salt,
@@ -5389,8 +5409,9 @@ pub(crate) mod test {
 			}],
 			vec![Op::Update {
 				record: later,
+				was: alice.hash(),
 				key: owner,
-				signature: key().sign(0, &later.to_sign()),
+				signature: key().sign(0, &later.to_sign(&alice.hash())),
 			}],
 		];
 		let mut chain = Chain::new(network());
@@ -5404,29 +5425,29 @@ pub(crate) mod test {
 			assert_eq!(block.header.state, state);
 			let reach = super::reached(&block.header, chain.outputs(), &chain.names().root());
 			assert_eq!(block.header.statement, reach.hash());
-			assert_eq!(chain.names().root() == none, at == 0);
+			assert_eq!(chain.names().root() == none, at < 6);
 			blocks.push(block);
 		}
 		assert_eq!(chain.names().record(&alice.name), Some(later));
 		assert_eq!(
 			(chain.outputs().record(1), chain.outputs().next()),
-			(None, 4)
+			(None, 9)
 		);
 		// What became of the state, a block at a time: the names that
 		// are other than they were, and what the names had before, to
 		// take the block back.
 		let changes = chain.changes();
 		let place = alice.name.place();
-		assert_eq!(changes.len(), 3);
-		assert!(changes[0].named.is_empty());
-		assert_eq!(changes[1].named, [(place, Some(alice))]);
-		assert_eq!(changes[2].named, [(place, Some(later))]);
+		assert_eq!(changes.len(), 8);
+		assert!(changes[..6].iter().all(|change| change.named.is_empty()));
+		assert_eq!(changes[6].named, [(place, Some(alice))]);
+		assert_eq!(changes[7].named, [(place, Some(later))]);
 		let had = |change: &super::Change| change.undo.as_ref().map(|undo| undo.2.clone());
 		assert_eq!(had(&changes[0]), Some(Vec::new()));
-		assert_eq!(had(&changes[1]), Some(vec![(place, None)]));
-		assert_eq!(had(&changes[2]), Some(vec![(place, Some(alice))]));
+		assert_eq!(had(&changes[6]), Some(vec![(place, None)]));
+		assert_eq!(had(&changes[7]), Some(vec![(place, Some(alice))]));
 		// The reveal's commitment is among what the block spent.
-		assert_eq!(changes[1].undo.as_ref().unwrap().0.len(), 1);
+		assert_eq!(changes[6].undo.as_ref().unwrap().0.len(), 1);
 
 		// Kept, the chain is over the state, with no name in mind: and
 		// one that is read from the store and the state has them.
@@ -5446,13 +5467,13 @@ pub(crate) mod test {
 		txn.commit().unwrap();
 		// Which outputs are commitments to names is kept with them:
 		// the one that the first block made, until it was revealed.
-		keep_all(&mut kept, changes[..1].to_vec()).unwrap();
+		keep_all(&mut kept, changes[..6].to_vec()).unwrap();
 		assert_eq!(commitments(&*kept.snapshot()), [(1, 1)]);
-		keep_all(&mut kept, changes[1..].to_vec()).unwrap();
+		keep_all(&mut kept, changes[6..].to_vec()).unwrap();
 		assert_eq!(commitments(&*kept.snapshot()), []);
 		let stored = (Stored::of(&store), kept.snapshot());
 		assert!(chain.in_mind().0 > 129);
-		set_over(&mut chain, &stored, 3);
+		set_over(&mut chain, &stored, 8);
 		assert_eq!(chain.in_mind(), (0, 0));
 		assert_eq!(chain.names().record(&alice.name), Some(later));
 		assert_eq!(chain.names().beside(place).len(), 128);
@@ -5513,14 +5534,14 @@ pub(crate) mod test {
 		kept.keep(vec![Keep::Unstage]).unwrap();
 		assert!(kept.coming().0.is_none() && kept.coming().1 == 4);
 		let read = load(&store, kept.state(), network(), None).unwrap();
-		assert_eq!((read.state, read.bad.len()), (Some(3), 0));
+		assert_eq!((read.state, read.bad.len()), (Some(8), 0));
 		let mut read = read.chain;
 		assert_eq!(read.names().root(), chain.names().root());
 		assert_eq!(read.names().record(&alice.name), Some(later));
 		assert_eq!(read.in_mind().0, 0);
 		// The body, as it was kept: with the record that it put.
-		let body = read.body(&blocks[2].header.id()).unwrap();
-		assert_eq!(body, Body::of(&blocks[2].body));
+		let body = read.body(&blocks[7].header.id()).unwrap();
+		assert_eq!(body, Body::of(&blocks[7].body));
 		assert_eq!(body.named.len(), 1);
 
 		// A branch of more work, which parts after the first block and
@@ -5529,13 +5550,13 @@ pub(crate) mod test {
 		let mut other = Chain::new(network());
 		assert_eq!(taken(&mut other, &blocks[0]), Ok(true));
 		let mut branch = Vec::new();
-		for tag in 20..23 {
+		for tag in 20..28 {
 			let block = mined(&other, vec![reward(given, tag)]);
 			assert_eq!(taken(&mut other, &block), Ok(true));
 			branch.push(block);
 		}
 		for (at, block) in branch.iter().enumerate() {
-			assert_eq!(taken(&mut read, block), Ok(at == 2));
+			assert_eq!(taken(&mut read, block), Ok(at == 7));
 		}
 		assert_eq!(read.best(), other.best());
 		assert_eq!(
@@ -5544,10 +5565,10 @@ pub(crate) mod test {
 		);
 		assert_eq!(read.outputs().root(), other.outputs().root());
 		assert!(read.outputs().record(1).is_some());
-		// Kept so: two blocks taken back and three applied, each a
+		// Kept so: seven blocks taken back and eight applied, each a
 		// change, the names with them.
 		let changes = read.changes();
-		assert_eq!(changes.len(), 5);
+		assert_eq!(changes.len(), 15);
 		assert_eq!(changes[0].named, [(place, Some(alice))]);
 		assert_eq!(changes[1].named, [(place, None)]);
 		assert!(changes[2..].iter().all(|change| change.named.is_empty()));
@@ -5578,8 +5599,9 @@ pub(crate) mod test {
 		// were.
 		let update = Op::Update {
 			record: later,
+			was: alice.hash(),
 			key: owner,
-			signature: key().sign(0, &later.to_sign()),
+			signature: key().sign(0, &later.to_sign(&alice.hash())),
 		};
 		let mut wrong = mined(&again, vec![with(vec![update], 31)]);
 		wrong.header.state = state_of(&again.outputs().root(), &none);
@@ -5877,19 +5899,19 @@ pub(crate) mod test {
 		let mut chain = Chain::new(network());
 		// Which are worth it: those that are not known, each after
 		// one that is known or that is before it among them.
-		assert_eq!(chain.unworked(&headers, false), headers);
-		assert_eq!(chain.unworked(&headers[1..], false), []);
+		assert_eq!(chain.unworked(&headers, false, due(9)), headers);
+		assert_eq!(chain.unworked(&headers[1..], false, due(9)), []);
 		assert_eq!(
-			chain.unworked(&[headers[0], headers[2]], false),
+			chain.unworked(&[headers[0], headers[2]], false, due(9)),
 			[headers[0]]
 		);
 		chain.take_header(&headers[0], headers[0].time).unwrap();
-		assert_eq!(chain.unworked(&headers, false), headers[1..]);
+		assert_eq!(chain.unworked(&headers, false, due(9)), headers[1..]);
 		// And not one whose claim does not meet its target: which is
 		// seen without the work.
 		let mut unmet = headers[1];
 		unmet.mix = [0xff; 32];
-		let other = chain.unworked(&[unmet], false);
+		let other = chain.unworked(&[unmet], false, due(9));
 		assert!(other.is_empty() || other[0].worked(&work).is_none());
 		// What the work came to, as it is told, is what is gone by:
 		// that it came to nothing, or to another thing than the
@@ -5921,8 +5943,17 @@ pub(crate) mod test {
 		// Headers that were asked for, and are on their way: those
 		// whose header before is not known yet are worth it too.
 		let chain = Chain::new(network());
-		assert_eq!(chain.unworked(&headers[2..], false), []);
-		assert_eq!(chain.unworked(&headers[2..], true), headers[2..]);
+		assert_eq!(chain.unworked(&headers[2..], false, due(9)), []);
+		assert_eq!(chain.unworked(&headers[2..], true, due(9)), headers[2..]);
+		// But not one that could be no header: whose claim meets no
+		// target that a header of its height may have, or that is from
+		// later than any may be yet.
+		let mut far = headers[3];
+		far.height = 1 << 30;
+		assert_eq!(chain.unworked(&[far], true, due(9)), []);
+		let mut early = headers[3];
+		early.time = due(9) + super::AHEAD + 1;
+		assert_eq!(chain.unworked(&[early], true, due(9)), []);
 	}
 
 	#[test]
@@ -6242,7 +6273,7 @@ pub(crate) mod test {
 		let id = old.header.id();
 		assert!(ours.knows(&old.header) && ours.header(&id).is_none());
 		assert_eq!(ours.take_header(&old.header, due(90)), Ok(id));
-		assert!(ours.unworked(&[old.header], false).is_empty());
+		assert!(ours.unworked(&[old.header], false, due(9)).is_empty());
 		assert_eq!((ours.has(&id), ours.body(&id)), (true, whole.body(&id)));
 		assert_eq!(ours.block(&id), whole.block(&id));
 		let best = ours.best();
@@ -6577,7 +6608,7 @@ pub(crate) mod test {
 		let old = &all[4].header;
 		assert!(ours.knows(old) && ours.header(&old.id()).is_none());
 		assert_eq!(ours.take_header(old, due(250)), Ok(old.id()));
-		assert!(ours.unworked(&[*old], false).is_empty());
+		assert!(ours.unworked(&[*old], false, due(9)).is_empty());
 		// But it is at the first header, and has no block of that
 		// chain: none is wanted by its header, of those that are not
 		// in mind.
@@ -6857,9 +6888,9 @@ pub(crate) mod test {
 		take(&mut ours, 300);
 		assert_eq!(ours.take_header(&late[0], now), Err(Invalid::Light));
 		assert!(ours.header(&late[0].id()).is_none());
-		assert!(ours.unworked(&[late[0]], false).is_empty());
+		assert!(ours.unworked(&[late[0]], false, due(9)).is_empty());
 		// (It is still one that holds, where it is of the most work.)
-		assert!(!lates.unworked(&[late[0]], false).is_empty() || lates.knows(&late[0]));
+		assert!(!lates.unworked(&[late[0]], false, due(9)).is_empty() || lates.knows(&late[0]));
 		// Its chain is gone through, with the work of each header
 		// added up: as it is where the headers are taken.
 		let mut weighed = ours.weighs(&late[0]).unwrap();

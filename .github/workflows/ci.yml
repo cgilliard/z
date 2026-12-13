@@ -88,7 +88,6 @@ jobs:
           - work::test::work_main
           - worked::test::worked_main
           - block::test::block_proven
-          - proven::test::proven_blocks
           - leaf::test::leaf_wrapped
           - chained::test::chained_blocks
           - chained::test::chained_named

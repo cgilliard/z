@@ -650,6 +650,15 @@ fn as_elements(public: &[u32]) -> Vec<F> {
 /// What begins every transcript of the argument: all that a proof is
 /// of, and its commitment. What is given is each table's public
 /// values, a value for each word, and the commitment as a root.
+///
+/// Not taken in: the circuits themselves, and the parameters of the
+/// commitment. Neither is the prover's to choose. Whoever checks a
+/// proof has both from the code, and from nothing that came with the
+/// proof: the circuits of a leaf and of a node are made as the node
+/// starts, and a program that a node checks is known by its name, the
+/// root of its commitment, which is taken in. Were a circuit or a
+/// parameter ever to come from whoever proves, it would have to be
+/// taken in here first, or the challenges would not be held to it.
 fn begin<A: Alg, S: Script<A>>(
 	alg: &mut A,
 	script: &mut S,

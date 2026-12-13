@@ -20,7 +20,7 @@
 
 use std::io;
 
-pub use sys::{home_dir, private, seed, strip_prefix, sync_dir};
+pub use sys::{home_dir, private, read_by_others, seed, strip_prefix, sync_dir};
 
 #[cfg(not(any(unix, windows)))]
 compile_error!("tabminer does not run on this system: platform.rs has nothing for it");
@@ -64,6 +64,13 @@ mod sys {
 	/// crash.
 	pub fn sync_dir(dir: &Path) -> io::Result<()> {
 		File::open(dir)?.sync_all()
+	}
+
+	/// Whether the file `path` is one that others than its owner may
+	/// read, by its mode: not, of a file that is not there.
+	pub fn read_by_others(path: &Path) -> bool {
+		use std::os::unix::fs::PermissionsExt;
+		std::fs::metadata(path).is_ok_and(|file| file.permissions().mode() & 0o044 != 0)
 	}
 
 	/// Makes the file `path`, which is not there, for its owner alone to
@@ -154,6 +161,13 @@ mod sys {
 	/// which is made again if it is not there.
 	pub fn sync_dir(_dir: &Path) -> io::Result<()> {
 		Ok(())
+	}
+
+	/// Whether the file `path` is one that others than its owner may
+	/// read. Here it is not known: who may read a file is as the
+	/// directory that it is in says, and is not looked into.
+	pub fn read_by_others(_path: &Path) -> bool {
+		false
 	}
 
 	/// Makes the file `path`, which is not there. Who may read it is as

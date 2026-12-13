@@ -608,6 +608,7 @@ mod test {
 			},
 			Op::Update {
 				record: later,
+				was: [0; 32],
 				key: crate::signature::Secret::new(&[1; 32], 1).public(),
 				signature: crate::signature::Secret::new(&[1; 32], 1).sign(0, &[0; 32]),
 			},

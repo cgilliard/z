@@ -22,14 +22,15 @@
 //! A name is taken in two steps, so that nobody who sees it being
 //! taken can take it first.
 //!
-//! - **Commit** gives the hash of a name's hash, a salt, and the owner
-//!   that the name is to have ([`commit`]). It is made an output of no
+//! - **Commit** gives the hash of a salt and of the record that the
+//!   name is to have, which is of its name, its owner and what it
+//!   stands for ([`commit`]). It is made an output of no
 //!   amount, at the next position, with twenty bytes as any output
 //!   has. Nobody is paid by it, and nothing but the two operations
 //!   below takes it out.
 //! - **Reveal** gives the record and the salt, and where the
-//!   commitment's output lies. That output was made in an earlier
-//!   block, and no more than [`REVEAL_UNTIL`] blocks ago; it is taken
+//!   commitment's output lies. That output was made [`REVEAL_FROM`]
+//!   blocks ago at the least, and no more than [`REVEAL_UNTIL`]; it is taken
 //!   out of the tree of outputs, and the name is registered, if its
 //!   place has none.
 //! - **Update** puts another record in the place of a registered
@@ -67,7 +68,13 @@ pub const HEIGHT: usize = 128;
 
 /// How many blocks after the block of its commitment a name may be
 /// revealed from, and until: after that, the commitment may be swept.
-pub const REVEAL_FROM: u32 = 1;
+///
+/// Not from the next block: whoever makes blocks sees a reveal that
+/// waits, and could commit to its name in one block and reveal it in
+/// the next, with the reveal that it saw left out of both. With some
+/// blocks between, it is to make every one of them for that, or the
+/// reveal that it saw is in a block before its own may be.
+pub const REVEAL_FROM: u32 = 6;
 pub const REVEAL_UNTIL: u32 = 288;
 
 /// How many commits a block may have, and how many reveals.
@@ -165,10 +172,14 @@ pub fn place(hash: &Digest) -> u128 {
 	u128::from_le_bytes(hash[..16].try_into().expect("sixteen bytes"))
 }
 
-/// The commitment to registering the name whose hash is `name` to the
-/// owner `owner`, with the salt `salt`.
-pub fn commit(name: &Digest, salt: &Digest, owner: &Digest) -> Digest {
-	hash_in(Domain::NameCommit, &[name, salt, owner])
+/// The commitment to registering the record whose hash is `record`,
+/// with the salt `salt`. It is of the whole record: the name, the
+/// owner, and what the name is to stand for. A reveal is signed by
+/// nobody, and whoever sees one waiting could make another of the same
+/// name, owner and salt: were what the name stands for no part of the
+/// commitment, theirs could have it stand for what they liked.
+pub fn commit(record: &Digest, salt: &Digest) -> Digest {
+	hash_in(Domain::NameCommit, &[salt, record])
 }
 
 /// What a name is registered as.
@@ -197,13 +208,17 @@ impl Record {
 	/// The commitment that a reveal of this record with the salt
 	/// `salt` is of.
 	pub fn commit(&self, salt: &Digest) -> Digest {
-		commit(&self.name.hash(), salt, &self.owner)
+		commit(&self.hash(), salt)
 	}
 
 	/// What the key that owns the name signs, for the name's record to
-	/// become this one.
-	pub fn to_sign(&self) -> Digest {
-		hash_in(Domain::NameUpdate, &[&self.hash()])
+	/// become this one: of the hash of the record that it has, `was`,
+	/// and of this one's. So what is signed is that this record takes
+	/// the place of that one, and is nothing to the name once its record
+	/// is another: a key that the name comes back to, having signed for
+	/// it before, has not signed for it to go where it went then.
+	pub fn to_sign(&self, was: &Digest) -> Digest {
+		hash_in(Domain::NameUpdate, &[was, &self.hash()])
 	}
 
 	/// How many bytes a record is, as it is sent and kept.
@@ -251,10 +266,12 @@ pub enum Op {
 		salt: Digest,
 		position: u64,
 	},
-	/// The record that the name is to have, the key that owns the
-	/// name, and its signature of that record ([`Record::to_sign`]).
+	/// The record that the name is to have, the hash of the record
+	/// that it has, the key that owns the name, and its signature of
+	/// the two ([`Record::to_sign`]).
 	Update {
 		record: Record,
+		was: Digest,
 		key: Public,
 		signature: Signature,
 	},
@@ -291,16 +308,19 @@ impl Op {
 	}
 
 	/// Whether the operation is signed as it is to be: an update has
-	/// its key's signature of what the record is to become. Whether
-	/// that key owns the name is for whoever has the names to see. The
+	/// its key's signature of what the record is to become, and of the
+	/// record that it says the name has. Whether that key owns the name,
+	/// and the name has that record, is for whoever has the names to
+	/// see. The
 	/// other kinds have no signature of their own.
 	pub fn signed(&self) -> bool {
 		match self {
 			Op::Update {
 				record,
+				was,
 				key,
 				signature,
-			} => signature.verify(key, &record.to_sign()),
+			} => signature.verify(key, &record.to_sign(was)),
 			_ => true,
 		}
 	}
@@ -376,9 +396,10 @@ mod test {
 		others[1].owner[0] ^= 1;
 		others[2].value[31] ^= 1;
 		others[3].memo[0] ^= 1;
+		let was = [5; 32];
 		for other in others {
 			assert_ne!(other.hash(), alice.hash());
-			assert_ne!(other.to_sign(), alice.to_sign());
+			assert_ne!(other.to_sign(&was), alice.to_sign(&was));
 		}
 		let (name, owner) = (alice.name.hash(), alice.owner);
 		assert_eq!(
@@ -386,23 +407,24 @@ mod test {
 			hash_in(Domain::Record, &[&name, &owner, &[3; 32], &[4; 32]])
 		);
 		assert_eq!(
-			alice.to_sign(),
-			hash_in(Domain::NameUpdate, &[&alice.hash()])
+			alice.to_sign(&was),
+			hash_in(Domain::NameUpdate, &[&was, &alice.hash()])
 		);
-		assert_ne!(alice.to_sign(), alice.hash());
-		// The commitment: of the name, the salt and the owner, and of
-		// nothing else of the record.
+		assert_ne!(alice.to_sign(&was), alice.hash());
+		// And of the record that it takes the place of.
+		assert_ne!(alice.to_sign(&was), alice.to_sign(&[6; 32]));
+		// The commitment: of the salt and the whole record, so that
+		// what the name is to stand for is committed to with it.
 		let made = alice.commit(&[9; 32]);
-		assert_eq!(made, commit(&name, &[9; 32], &owner));
+		assert_eq!(made, commit(&alice.hash(), &[9; 32]));
 		assert_eq!(
 			made,
-			hash_in(Domain::NameCommit, &[&name, &[9; 32], &owner])
+			hash_in(Domain::NameCommit, &[&[9; 32], &alice.hash()])
 		);
 		assert_ne!(made, alice.commit(&[8; 32]));
-		assert_ne!(made, others[0].commit(&[9; 32]));
-		assert_ne!(made, others[1].commit(&[9; 32]));
-		assert_eq!(made, others[2].commit(&[9; 32]));
-		assert_eq!(made, others[3].commit(&[9; 32]));
+		for other in others {
+			assert_ne!(made, other.commit(&[9; 32]));
+		}
 		// As bytes, and back: and bytes that are not a record's, or
 		// whose name is none, are none.
 		let bytes = alice.to_bytes();
@@ -443,8 +465,9 @@ mod test {
 		let secret = Secret::new(&[6; 32], 2);
 		let update = |leaf: u32, of: &Record| Op::Update {
 			record: alice,
+			was: [5; 32],
 			key: secret.public(),
-			signature: secret.sign(leaf, &of.to_sign()),
+			signature: secret.sign(leaf, &of.to_sign(&[5; 32])),
 		};
 		assert_eq!(update(0, &alice).taken_in(), (UPDATE, 0, alice.hash()));
 		assert_eq!(update(0, &alice).taken_in(), update(1, &alice).taken_in());

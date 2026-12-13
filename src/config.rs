@@ -296,7 +296,9 @@ pub struct NodeConfig {
 	/// that comes when as many are waiting is not logged; 1 at the least.
 	pub request_log_queue: usize,
 	/// Whether the request log has the bytes of each datagram that came
-	/// in as well as what it was.
+	/// in as well as what it was: and a line for each datagram that was
+	/// not heard, which are otherwise counted and not logged
+	/// ([`crate::request`]).
 	pub verbose_request_log: bool,
 	/// The UDP address the node listens on: which of the addresses of this
 	/// machine, and the port.
@@ -1313,7 +1315,7 @@ Pool and fee options:
 
 Debugging options:
   --debug                         Log each datagram to the main log and to stderr
-  --verbose-request-log           Log the bytes of each datagram in the request log too
+  --verbose-request-log           Log every datagram in the request log, with its bytes
 {dev}
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
@@ -2099,10 +2101,10 @@ mod test {
 		);
 		assert!(
 			has(
-				"  --verbose-request-log           Log the bytes of each datagram in the request log too"
+				"  --verbose-request-log           Log every datagram in the request log, with its bytes"
 			),
 			"{}",
-			"  --verbose-request-log           Log the bytes of each datagram in the request log too"
+			"  --verbose-request-log           Log every datagram in the request log, with its bytes"
 		);
 		assert!(has(""), "{}", "");
 		assert!(

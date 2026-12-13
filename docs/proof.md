@@ -2015,7 +2015,9 @@ nodes, and a way to make and sign one.
 
 ### The second stage: a block with its proof
 
-Built, outside the node ([`proven`](../src/proven.rs)): a block's
+Built, outside the node (and since taken out of it: the third stage's
+proofs took its place, and [`proven`](../src/proven.rs) now has only
+how a proof is written as bytes): a block's
 proof whole, and what holds it to the block. The tables of the
 payments and of the work of the header before are in one proof, with
 one table that hashes for all. Whoever checks it has the block and
@@ -2775,9 +2777,9 @@ root of the outputs', is the state that a header names.
 
 | | what it has | what it does | held to |
 |---|---|---|---|
-| commit | the hash of a name's hash, a salt and the owner to be; twenty bytes | makes an output of no amount, at the next position | one a block |
-| reveal | the record, the salt, where the commitment's output lies | takes that output out, and puts the record where the name's place has none | the output is of that name, salt and owner; made 1 to 288 blocks before; five a block |
-| update | the record to be, the owner's key, its signature of that record | puts the record in the other's place | the name is registered; the key is its owner's; the record names another owner |
+| commit | the hash of a salt and of the record to be, which is of the name, the owner and what the name stands for; twenty bytes | makes an output of no amount, at the next position | one a block |
+| reveal | the record, the salt, where the commitment's output lies | takes that output out, and puts the record where the name's place has none | the output is of that salt and that record, whole; made 6 to 288 blocks before; five a block |
+| update | the record to be, the hash of the record that the name has, the owner's key, its signature of the two | puts the record in the other's place | the name is registered; the key is its owner's; the record names another owner |
 | sweep | where a commitment's output lies | takes it out | made more than 288 blocks before |
 
 A transaction has its operations after its outputs
@@ -2816,8 +2818,25 @@ one place in the code, and is cheap to have otherwise now.
 - **A name's update must change its owner**: decided in section 7,
   and so here.
 - **Where a reveal's commitment lies is not signed**, nor its salt:
-  as the prototype has it. The commitment is of the name, the salt
-  and the owner, and any output of that commitment does.
+  as the prototype has it. The commitment is of the salt and of the
+  whole record, and any output of that commitment does. (The
+  prototype's is of the name, the salt and the owner: and a reveal
+  being signed by nobody, whoever saw one waiting could make another
+  of the same name, salt and owner, with the name standing for what
+  they liked. So what a name stands for is committed to with it.)
+- **A name is revealed six blocks after its commitment at the
+  soonest**, and not in the next block, as in the prototype. Whoever
+  makes blocks sees a reveal that waits, and could commit to its name
+  in one block and reveal it in the next, leaving the reveal that it
+  saw out of both: with six blocks between, it is to make all of them
+  for that, or the reveal that it saw is in a block first. The wallet
+  waits so long before it reveals (`name-reveal` says how many blocks
+  more).
+- **An update's signature is of the record that the name has, too**,
+  and not only of the one that it is to have: so it is nothing to the
+  name once its record is another, and a key that a name comes back
+  to has not signed for it to go again where it went before. The
+  update says the hash of the record that it takes the place of.
 
 What a name under a name is (`alice@mailhub`, in the prototype) is
 nothing of the chain's, and is not here.
@@ -2843,7 +2862,7 @@ item of the logic's thread, as a head, an input and an output are
   prover says which each byte is, by four masks to a word, and the
   row holds each kind to its bytes, four at once: which is most of
   the row's constraints. The name's hash, the record's, and the commitment
-  from the name, the salt and the owner are made in the row; the
+  from the salt and the record's hash are made in the row; the
   commitment's output is taken out as an input's is, with the height
   that it was made at held to the window.
 - **An update** hashes the record that was and the record to be,
@@ -3337,7 +3356,7 @@ that it does not have is stopped by the system.
 | `subname set LABEL@NAME ADDRESS`, `subname drop LABEL@NAME` | gives a name under a name of the wallet's to the wallet of ADDRESS, or stops giving it, or being reached by it |
 | `names` | each name that the wallet has to do with: its own, with what it stands for; one that it has committed to, with where the commitment lies and until which block it may be revealed; one that is another's now |
 | `name-commit NAME [VALUE [FEE]]` | begins to take a name: a transaction that commits to it. `VALUE` is what the name is to stand for: an address (`tab1…`), sixty-four digits, or `-` (or nothing) for the wallet's address |
-| `name-reveal NAME [FEE]` | takes a name that the wallet committed to, once a block has the commitment |
+| `name-reveal NAME [VALUE] [FEE]` | takes a name that the wallet committed to, once a block has the commitment. `VALUE` is what the name was committed to as standing for, where that is not the wallet's address: a wallet made again from its phrase is to be told it, to find the commitment again |
 | `name-update NAME [VALUE [FEE]]` | has a name of the wallet's stand for `VALUE` (the wallet's address, if nothing is said), under another key of the wallet's |
 | `name-give NAME TO [FEE]` | gives a name of the wallet's to `TO`, a key and its memo: what another wallet's `key` gives. The name stands for what it stood for, till its new owner says otherwise |
 | `sweep POSITION [FEE]` | takes out a commitment to a name that was not revealed in its time; or pays an output of the wallet's that it would not find again from its seed back to itself, under its own memo ("Proofs of payment") |
@@ -3424,8 +3443,14 @@ says that `seed` shows it). `seed` at the prompt shows it again.
 **The password.** The wallet's secret, the entropy of its phrase, is
 kept in its store plain, or
 locked under a password: with ChaCha20-Poly1305 ([`aead`](../src/aead.rs)),
-under a key that is the password and a salt hashed a million times
-with BLAKE3, in a domain of its own (the number is kept with it). The
+under a key that scrypt ([`scrypt`](../src/scrypt.rs), RFC 7914) makes
+of the password and a salt, with 2^17 blocks of eight held: 128 MiB
+for the better part of a second, so that a guess at the password
+costs whoever guesses memory as well as time (the numbers are kept
+with it, and none is taken that says more than a gibibyte). A wallet
+that was locked before, under the password and the salt hashed a
+million times with BLAKE3, is opened still, and is locked so when its
+password is next set. The
 rest of the store is as it was: what all may know of the keys, the
 outputs, and so on. A node asks for a new wallet's password as it
 starts, twice and not seen as it is typed, nothing being none; and for
@@ -3472,8 +3497,10 @@ and whose owner is the key of its nonce, is the wallet's. And a
 commitment to a name whose memo is the seed's is the wallet's: it
 says nothing of the name, so the wallet keeps it, and reveals it when
 it is told the name (`name-reveal NAME`), if the commitment is of that
-name, the key and the salt that the seed makes of them. The name then
-stands for the wallet's address.
+name, the key and the salt that the seed makes of them, with the name
+standing for the wallet's address: or for what the wallet is told with
+the name (`name-reveal NAME VALUE`), as what a name is to stand for is
+committed to with it.
 
 **Its one-time keys, by halves.** What a key has signed is in the
 wallet's store, and in no block: a block has no signatures. So a key
@@ -3489,6 +3516,23 @@ one-time key of a key that both spend. A wallet made again also finds
 what another wallet of the phrase is paid while it runs, by the
 memos, as found again; and the keys that it makes are of nonces of
 its own, which no other wallet of the phrase makes.
+
+**A wallet's file is not put back from a copy.** Which one-time keys
+have signed is in the file alone, and a copy of it from before knows
+of none that signed after: put back, and run, it would sign another
+transaction with a one-time key that has signed one, and two
+signatures by one are enough for whoever has both to make a third.
+Nothing that the node can read says which have signed, a block having
+no signatures. So a wallet whose file is lost, or is older than what
+it has done, is made again from its phrase (`--restore`), which signs
+from the other half of each key's: and a copy of the file is kept
+only for the phrase's sake, or not at all. (Where the wallet can tell,
+it does: when a block spends an output of its own that it was not
+sending, another wallet of the phrase signed for that key, or this one
+did and its file is an older copy. The key then signs with none of its
+first half again, but from the other half, as a key that was found
+again does. That is of what a block already has: what an older copy
+cannot know is what was signed and is in no block yet.)
 
 **Nothing is paid to a key twice**, where the wallet has the choosing.
 A key signs eight times of its own and no more, and two things paid
@@ -4465,10 +4509,10 @@ What this changes elsewhere:
   to, and registered or handed on. It no longer says that an output
   was spent under a policy, by which leaf and with how many signing:
   the block does not say.
-- **The second stage's proofs** ([`proven`](../src/proven.rs)),
-  which are checked against a block's transactions, are no longer a
-  chain's: the chain's are the third stage's, checked against what
-  the header states.
+- **The second stage's proofs**, which are checked against a
+  block's transactions, are no longer a chain's: the chain's are the
+  third stage's, checked against what the header states. (The code
+  that made and checked them is since removed.)
 
 A body of two million bytes, which is the most that one may be, is
 now some 15,800 payments of one input and two outputs, and its proof
@@ -4902,13 +4946,19 @@ receipt, being of the output to the last byte, cannot later be said to
 be of some other payment.
 
 **The proof** is the output, its height and position, the hashes beside
-its way up the tree of outputs, the names' root, and the claim: the
-receipt, the payer's word, the secret, the slate's id, the note, and
-the name with its certificate. It is checked against a header's state
-(`state_of(outputs root, names root)`): the way up from the output's
-leaf, which is of the height that made it, comes to the root that the
-header says, and both signatures hold, the payer's tag being of the
-address whose key signed. The wallet makes it as the block that has the
+its way up the tree of outputs, the names' root, the position that
+the next output was to take, and the claim: the receipt, the payer's
+word, the secret, the slate's id, the note, and the name with its
+certificate. It is checked against what a header states of how far the
+chain has come (its reach: the height, the next position, the outputs'
+root, the names' root, and the header before): the way up from the
+output's leaf, which is of the height that made it, comes to the root
+that the header states, and both signatures hold, the payer's tag being
+of the address whose key signed. (Against the statement, and not the
+state that the header says besides: the statement is what the proof of
+the next block is of, so that it is as the rules have it in every
+header of a chain that is held to its proofs, of the blocks before the
+one that a node began from too, which that node never applied.) The wallet makes it as the block that has the
 output comes; against that block, if the wallet comes to it then, or
 against a later one at which the output is still there. If the output
 was spent before the wallet came to it, the proof is made of the

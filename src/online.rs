@@ -622,8 +622,11 @@ impl Online {
 			.retain(|_, (_, made)| now.saturating_sub(*made) < KEPT);
 		let giving = &self.giving;
 		self.answering.retain(|id, _| giving.contains_key(id));
+		// (For as long as a key holds that a message may be sealed to: one
+		// that came is not taken again of whoever kept it and sends it
+		// later, while it can still be opened.)
 		self.taken
-			.retain(|_, came| now.saturating_sub(*came) < KEPT);
+			.retain(|_, came| now.saturating_sub(*came) < LASTS + RENEW);
 		self.points.retain(|at, _| nodes.contains(at));
 		for (node, id) in nodes {
 			let Some((hash, len)) = self.announced_for(id) else {

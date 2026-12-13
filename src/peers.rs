@@ -236,8 +236,9 @@ pub struct Limits {
 	/// alone.
 	pub unconfirmed: usize,
 	/// The most peers that there are at once at one address, each at a
-	/// port of its own, and the most ports at one address that are tried
-	/// at once on the word of a peer alone.
+	/// port of its own, the most ports at one address that are tried
+	/// at once on the word of a peer alone, and the most of one address
+	/// that the store has at once.
 	pub per_host: usize,
 	/// The most peers that there are at once in one network. Of those
 	/// that the node seeks there is one in a network, whatever is set.
@@ -747,11 +748,18 @@ impl Peers {
 					let teller = from.ip();
 					let (mut heard, mut told) = (0, 0);
 					let mut hosts: HashMap<IpAddr, usize> = HashMap::new();
+					// (And which each host told of, that are heard of and no
+					// more: one of the host's that told of the most makes
+					// room, when there is none.)
+					let mut tellers: HashMap<IpAddr, Vec<SocketAddr>> = HashMap::new();
 					for (addr, tried) in state.tried.iter() {
 						if tried.why == Why::Heard {
 							heard += 1;
 							told += usize::from(tried.told == Some(teller));
 							*hosts.entry(addr.ip()).or_default() += 1;
+							if let Some(by) = tried.told.filter(|by| *by != teller) {
+								tellers.entry(by).or_default().push(*addr);
+							}
 						}
 					}
 					// Nor is one tried now in a network that the node has
@@ -764,8 +772,26 @@ impl Peers {
 						if addr == from || known || !usable(&addr) {
 							continue;
 						}
-						if heard >= self.limits.unconfirmed || told >= MAX_PEERS {
+						if told >= MAX_PEERS {
 							break;
+						}
+						// With room for no more, one that another host told
+						// of makes room, if that host told of more than this
+						// one has: so that the first hosts to tell of many do
+						// not keep what the others tell of from being heard,
+						// and each comes to a like share.
+						if heard >= self.limits.unconfirmed {
+							let most = tellers.values_mut().max_by_key(|of| of.len());
+							let Some(gone) =
+								most.filter(|of| of.len() > told + 1).and_then(Vec::pop)
+							else {
+								break;
+							};
+							state.tried.remove(&gone);
+							if let Some(at_host) = hosts.get_mut(&gone.ip()) {
+								*at_host = at_host.saturating_sub(1);
+							}
+							heard -= 1;
 						}
 						let at_host = hosts.entry(addr.ip()).or_default();
 						if *at_host >= self.limits.per_host {
@@ -857,10 +883,6 @@ impl Peers {
 		outcome
 	}
 
-	/// Whether a message of the chain that came from `from` at the time
-	/// `now`, with the echo `echo`, is to be heard: it is from a peer,
-	/// and the echo is a cookie that this node sent to that address not
-	/// long before.
 	/// The peer at `addr` sent what no honest peer sends, at `now`: a
 	/// wrong answer to what it was asked for, or a block or header that
 	/// is no block's. A strike, of which the last that came within a
@@ -935,6 +957,33 @@ impl Peers {
 			.count()
 	}
 
+	/// Whether a message of the peers' own that came from `from` at the
+	/// time `now` is one that the node has reason to hear: it has a
+	/// cookie that this node sent to that address not long before, or
+	/// it is a HELLO, which has none, from an address that this node
+	/// knows, as a peer or as one that it tries; or a PING from a peer.
+	/// It is what the request log goes by, and nothing else does: what
+	/// is done about a message is [`Peers::handle`]'s to say.
+	pub fn expects(&self, from: &SocketAddr, message: &Message, now: u64) -> bool {
+		let known = |tried: bool| {
+			let state = self.state.lock().unwrap();
+			state.live.contains_key(from) || tried && state.tried.contains_key(from)
+		};
+		match message {
+			Message::Hello { .. } => known(true),
+			Message::HelloAck { echo, .. } => self.kind_ok(SOUGHT, from, echo, now),
+			Message::GetPeers { echo, .. }
+			| Message::Peers { echo, .. }
+			| Message::Pong { echo, .. } => self.cookie_ok(from, echo, now),
+			Message::Ping { echo, .. } => self.cookie_ok(from, echo, now) || known(false),
+			_ => false,
+		}
+	}
+
+	/// Whether a message of the chain that came from `from` at the time
+	/// `now`, with the echo `echo`, is to be heard: it is from a peer,
+	/// and the echo is a cookie that this node sent to that address not
+	/// long before.
 	pub fn hears(&self, from: &SocketAddr, echo: &Cookie, now: u64) -> bool {
 		let peer = self.state.lock().unwrap().live.contains_key(from);
 		peer && self.cookie_ok(from, echo, now)
@@ -1056,35 +1105,51 @@ impl Peers {
 		// One that is not there yet needs room: if there is none, the
 		// address that it is longest since it was seen, of those that do
 		// not answer, is forgotten for it; and if all that are there do
-		// answer, it is not put there.
+		// answer, it is not put there. Nor are there more of one host
+		// there than may be peers at one: so that a host that comes from
+		// one port after another, as any can, has the places of its own
+		// ports and not those of every other host. One of its own that
+		// does not answer makes room for another.
 		let Some((stored, saved)) = state.live.get(&addr).map(|live| (live.stored, live.saved))
 		else {
 			return;
 		};
 		let mut save = new || now.saturating_sub(saved) >= SAVE_EVERY;
 		if save && !stored {
-			let live = state.live.values().filter(|live| live.stored).count();
+			let host = addr.ip();
+			let here = |at: &SocketAddr| at.ip() == host;
+			let live = state.live.iter().filter(|(_, live)| live.stored);
+			let (live, live_here) = (
+				live.clone().count(),
+				live.filter(|(at, _)| here(at)).count(),
+			);
 			let quiet = state
 				.tried
 				.iter()
 				.filter_map(|(addr, tried)| Some((tried.seen?, *addr)));
-			let (quiet, oldest) = (quiet.clone().count(), quiet.min());
-			if live + quiet >= self.limits.stored {
-				match oldest {
-					Some((_, oldest)) => {
-						if state
-							.tried
-							.get(&oldest)
-							.is_some_and(|tried| tried.why == Why::Known)
-						{
-							state.tried.remove(&oldest);
-						} else if let Some(tried) = state.tried.get_mut(&oldest) {
-							tried.seen = None;
-						}
-						outcome.forget = Some(oldest);
+			let quiet_here = quiet.clone().filter(|(_, at)| here(at));
+			let full = live + quiet.clone().count() >= self.limits.stored;
+			let full_here = live_here + quiet_here.clone().count() >= self.limits.per_host;
+			let oldest = match (full_here, full) {
+				(true, _) => Some(quiet_here.min()),
+				(false, true) => Some(quiet.min()),
+				(false, false) => None,
+			};
+			match oldest {
+				Some(Some((_, oldest))) => {
+					if state
+						.tried
+						.get(&oldest)
+						.is_some_and(|tried| tried.why == Why::Known)
+					{
+						state.tried.remove(&oldest);
+					} else if let Some(tried) = state.tried.get_mut(&oldest) {
+						tried.seen = None;
 					}
-					None => save = false,
+					outcome.forget = Some(oldest);
 				}
+				Some(None) => save = false,
+				None => {}
 			}
 		}
 		let Some(live) = state.live.get_mut(&addr) else {
@@ -2040,6 +2105,89 @@ mod test {
 	}
 
 	#[test]
+	fn peers_expects() {
+		// What the node has reason to hear: a message with a cookie that
+		// it sent to that address, a HELLO from an address that it knows,
+		// and a PING from a peer. Not a HELLO from an address it knows
+		// nothing of, nor what has a cookie that is not its own.
+		let (a, b) = (node(1), node(2));
+		let hello = a.hello(&addr(2), NOW);
+		assert!(!b.expects(&addr(1), &hello, NOW));
+		let ack = b.handle(addr(1), hello.clone(), NOW).send.remove(0).1;
+		assert!(a.expects(&addr(2), &ack, NOW));
+		assert!(!a.expects(&addr(9), &ack, NOW));
+		let get = a.handle(addr(2), ack, NOW).send.remove(0).1;
+		assert!(b.expects(&addr(1), &get, NOW));
+		assert!(!b.expects(&addr(9), &get, NOW));
+		let peers = b.handle(addr(1), get, NOW).send.remove(0).1;
+		assert!(a.expects(&addr(2), &peers, NOW));
+		// Each is the other's peer now: and a HELLO from one is heard.
+		assert!(b.expects(&addr(1), &hello, NOW));
+		assert!(!b.expects(&addr(9), &hello, NOW));
+		let forged = Message::Peers {
+			echo: [7; 16],
+			peers: Vec::new(),
+		};
+		assert!(!a.expects(&addr(2), &forged, NOW));
+		let ping = |echo| Message::Ping {
+			cookie: [0; 16],
+			echo,
+		};
+		assert!(b.expects(&addr(1), &ping([7; 16]), NOW));
+		assert!(!b.expects(&addr(9), &ping([7; 16]), NOW));
+		let pong = |echo| Message::Pong {
+			cookie: [0; 16],
+			echo,
+		};
+		assert!(!b.expects(&addr(1), &pong([7; 16]), NOW));
+		assert!(b.expects(&addr(1), &pong(cookie(&b, addr(1))), NOW));
+		// An address that the node tries is one that it knows.
+		a.seed(&[addr(5)]);
+		assert!(a.expects(&addr(5), &hello, NOW));
+		// And a message of the chain is not the peers' to say.
+		let get = Message::GetHeaders {
+			echo: cookie(&b, addr(1)),
+			from: 1,
+			count: 1,
+		};
+		assert!(!b.expects(&addr(1), &get, NOW));
+	}
+
+	#[test]
+	fn peers_heard_shared() {
+		// With room for no more of what peers tell of, what another peer
+		// tells of makes room for itself among what the peer that told
+		// of the most did: until each has told of as many.
+		let (a, b) = (node(1), node(2));
+		let c = node(3).with_limits(Limits {
+			unconfirmed: 4,
+			..Limits::default()
+		});
+		for (peer, at) in [(&a, addr(1)), (&b, addr(2))] {
+			let hello = c.hello(&at, NOW);
+			let ack = peer.handle(addr(3), hello, NOW).send.remove(0).1;
+			c.handle(at, ack, NOW);
+		}
+		let told = |net: u8| -> Vec<SocketAddr> {
+			(0..4u16)
+				.map(|n| format!("10.{}.0.{}:1", net, n).parse().unwrap())
+				.collect()
+		};
+		let of = |net: u8| {
+			let state = c.state.lock().unwrap();
+			let heard = state.tried.keys().filter(|addr| match addr.ip() {
+				std::net::IpAddr::V4(ip) => ip.octets()[1] == net,
+				std::net::IpAddr::V6(_) => false,
+			});
+			heard.count()
+		};
+		c.handle(addr(1), peers_to(&c, addr(1), told(8)), NOW);
+		assert_eq!((of(8), of(9)), (4, 0));
+		c.handle(addr(2), peers_to(&c, addr(2), told(9)), NOW);
+		assert_eq!((of(8), of(9)), (2, 2));
+	}
+
+	#[test]
 	fn peers_heard_usable() {
 		// What a peer tells of is tried only if a node can be at it; and
 		// no more addresses at one host than may be peers there.
@@ -2550,7 +2698,12 @@ mod test {
 				.iter()
 				.any(|(addr, _)| addr.to_string() == "10.7.7.7:1")
 		);
-		assert!(answer("10.7.7.7:5", NOW + 101_000).confirmed.is_some());
+		// And in the store: which has no more of one address than may be
+		// peers there, so that the one that went quiet is forgotten for
+		// the one that comes, and no other address's is.
+		let outcome = answer("10.7.7.7:5", NOW + 101_000);
+		assert!(outcome.confirmed.is_some() && outcome.save);
+		assert_eq!(outcome.forget, Some("10.7.7.7:1".parse().unwrap()));
 		assert_eq!(answer("10.7.7.7:6", NOW + 101_000), Outcome::default());
 
 		// Unless another number is set, it is two.

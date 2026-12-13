@@ -843,9 +843,6 @@ impl Outputs {
 				(ahead, named_ahead) = (reader.next_run(), naming.next_run());
 			}
 			let ahead = (how, &ahead);
-			if !how.signed && !transaction.signed() {
-				return Err(Refused::Unsigned);
-			}
 			let policies = transaction.policies.len();
 			let counts = [
 				(transaction.inputs.len() + policies) as u32,
@@ -936,7 +933,7 @@ impl Outputs {
 						position,
 					} => {
 						// The commitment's output: one of no amount,
-						// of this name, salt and owner.
+						// of this salt and this record.
 						let commit = record.commit(salt);
 						let found = after.record_in(ahead.1, *position);
 						let of = |found: &Record| found.commitment == commit && found.amount == 0;
@@ -951,9 +948,14 @@ impl Outputs {
 						registry.put_in(&named_ahead, *record);
 						logic = next;
 					}
-					Op::Update { record, key, .. } => {
+					Op::Update {
+						record, was, key, ..
+					} => {
 						let old = registry.updated_in(&named_ahead, record)?;
-						if key.hash() != old.owner {
+						// By the key that owns the name: which signed that the
+						// record that the name has becomes this one, and not
+						// that another did, at another time.
+						if key.hash() != old.owner || *was != old.hash() {
 							return Err(Refused::NotOwner);
 						}
 						logic = logic.update(record, &old)?;
@@ -974,6 +976,13 @@ impl Outputs {
 						logic = next;
 					}
 				}
+			}
+			// Its signatures, last: they are the most of what it costs to
+			// see that a transaction holds, and one that spends what is
+			// not there, or does what it may not, is refused before any
+			// is looked at.
+			if !how.signed && !transaction.signed() {
+				return Err(Refused::Unsigned);
 			}
 		}
 		if !logic.whole() {
@@ -1892,14 +1901,19 @@ mod test {
 		// name is registered. Not with another salt, nor from an
 		// output that is not that commitment's, nor too late.
 		let none = Some(Refused::NoCommitment);
-		assert_eq!(refused(&outputs, &names, 2, vec![reveal(1, [9; 32])]), none);
-		assert_eq!(refused(&outputs, &names, 2, vec![reveal(0, salt)]), none);
-		assert_eq!(refused(&outputs, &names, 2, vec![reveal(5, salt)]), none);
+		assert_eq!(refused(&outputs, &names, 7, vec![reveal(1, [9; 32])]), none);
+		assert_eq!(refused(&outputs, &names, 7, vec![reveal(0, salt)]), none);
+		assert_eq!(refused(&outputs, &names, 7, vec![reveal(5, salt)]), none);
 		let late = refused(&outputs, &names, 290, vec![reveal(1, salt)]);
 		assert_eq!(late, Some(Refused::Window));
+		// Nor too soon: not in the blocks next after the commitment's.
+		for soon in [2, 6] {
+			let soon = refused(&outputs, &names, soon, vec![reveal(1, salt)]);
+			assert_eq!(soon, Some(Refused::Window));
+		}
 		let block = [naming(7, vec![reveal(1, salt)])];
 		let applied = outputs
-			.apply_with(&mut names, 2, 7, [0; 32], &block)
+			.apply_with(&mut names, 7, 7, [0; 32], &block)
 			.unwrap();
 		assert_eq!(outputs.record(1), None);
 		assert_eq!(names.record(&alice.name), Some(alice));
@@ -1919,7 +1933,7 @@ mod test {
 		};
 		let block = [naming(7, vec![again])];
 		outputs
-			.apply_with(&mut names, 3, 7, [0; 32], &block)
+			.apply_with(&mut names, 8, 7, [0; 32], &block)
 			.unwrap();
 		let position = outputs.next() - 1;
 		let taken = Op::Reveal {
@@ -1928,7 +1942,7 @@ mod test {
 			position,
 		};
 		assert_eq!(
-			refused(&outputs, &names, 4, vec![taken]),
+			refused(&outputs, &names, 14, vec![taken]),
 			Some(Refused::Taken)
 		);
 
@@ -1939,12 +1953,17 @@ mod test {
 			value: [5; 32],
 			..alice
 		};
-		let update = |record: name::Record, by: &Secret, of: &name::Record| Op::Update {
-			record,
-			key: by.public(),
-			signature: by.sign(1, &of.to_sign()),
+		let update_of =
+			|record: name::Record, by: &Secret, of: &name::Record, was: Digest| Op::Update {
+				record,
+				was,
+				key: by.public(),
+				signature: by.sign(1, &of.to_sign(&was)),
+			};
+		let update = |record: name::Record, by: &Secret, of: &name::Record| {
+			update_of(record, by, of, alice.hash())
 		};
-		let tried = |op: Op| refused(&outputs, &names, 4, vec![op]);
+		let tried = |op: Op| refused(&outputs, &names, 9, vec![op]);
 		assert_eq!(tried(update(later, &next, &later)), Some(Refused::NotOwner));
 		assert_eq!(tried(update(later, key(), &alice)), Some(Refused::Unsigned));
 		assert_eq!(
@@ -1961,35 +1980,39 @@ mod test {
 		);
 		let block = [naming(7, vec![update(later, key(), &later)])];
 		let applied = outputs
-			.apply_with(&mut names, 4, 7, [0; 32], &block)
+			.apply_with(&mut names, 9, 7, [0; 32], &block)
 			.unwrap();
 		assert_eq!(names.record(&alice.name), Some(later));
 		assert_eq!((names.minded().0.len(), applied.named.number), (1, 1));
 		assert_eq!(applied.named.root, names.root());
 		// The key that owned it owns it no longer: the next does.
 		let back = update(alice, key(), &alice);
-		let tried = |op: Op| refused(&outputs, &names, 5, vec![op]);
+		let tried = |op: Op| refused(&outputs, &names, 10, vec![op]);
 		assert_eq!(tried(back), Some(Refused::NotOwner));
-		assert_eq!(tried(update(alice, &next, &alice)), None);
+		assert_eq!(tried(update(alice, &next, &alice)), Some(Refused::NotOwner));
+		// (Nor does what it signed of the record that the name had
+		// before do: it is of the one that the name has now.)
+		let handed = update_of(alice, &next, &alice, later.hash());
+		assert_eq!(tried(handed), None);
 
 		// The sweep: of the commitment that was not revealed, when it
 		// is past its time and not before. And of no output that is
 		// paid to anyone.
 		let sweep = |position: u64| vec![Op::Sweep { position }];
-		let early = refused(&outputs, &names, 3 + 288, sweep(position));
+		let early = refused(&outputs, &names, 8 + 288, sweep(position));
 		assert_eq!(early, Some(Refused::Window));
 		assert_eq!(
-			refused(&outputs, &names, 292, sweep(0)),
+			refused(&outputs, &names, 297, sweep(0)),
 			Some(Refused::NotThere)
 		);
 		assert_eq!(
-			refused(&outputs, &names, 292, sweep(1)),
+			refused(&outputs, &names, 297, sweep(1)),
 			Some(Refused::NotThere)
 		);
 		let block = [naming(7, sweep(position))];
 		let before = outputs.next();
 		outputs
-			.apply_with(&mut names, 3 + 289, 7, [0; 32], &block)
+			.apply_with(&mut names, 8 + 289, 7, [0; 32], &block)
 			.unwrap();
 		assert_eq!(outputs.record(position), None);
 		assert_eq!(outputs.next(), before + 1);

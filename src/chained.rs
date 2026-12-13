@@ -979,6 +979,13 @@ mod test {
 				commit: alice.commit(&salt),
 				memo,
 			}],
+			// (As many blocks between them as a name may be revealed
+			// after its commitment.)
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
+			Vec::new(),
 			vec![Op::Reveal {
 				record: alice,
 				salt,
@@ -986,8 +993,9 @@ mod test {
 			}],
 			vec![Op::Update {
 				record: later,
+				was: alice.hash(),
 				key: owner,
-				signature: key().sign(0, &later.to_sign()),
+				signature: key().sign(0, &later.to_sign(&alice.hash())),
 			}],
 		];
 		let (mut outputs, mut names) = (crate::outputs::Outputs::new(), Names::new());
@@ -1025,12 +1033,14 @@ mod test {
 				names: Names::new().root(),
 				..reach
 			};
-			assert!(at == 0 || !prover.verify(&chained, &other.hash()));
+			assert!(at < 6 || !prover.verify(&chained, &other.hash()));
 			// The last leaf that it took in was a part: the small one,
 			// or for the update, which is signed, the one with room
 			// for a signature.
-			let part = if at == 2 { known[4][2] } else { known[2][2] };
-			assert_eq!(chained.name, part);
+			// (Of the blocks with something done to a name in them: the
+			// blocks between are of nothing but what they are given.)
+			let part = if at == 7 { known[4][2] } else { known[2][2] };
+			assert!((1..6).contains(&at) || chained.name == part);
 			// The header of that block: which states that, and was
 			// worked.
 			let mut header = Header {

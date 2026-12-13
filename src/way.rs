@@ -837,6 +837,13 @@ impl Way {
 			return Came::Bad;
 		};
 		if let Some(cert) = agreed.cert {
+			// An older one than is held is not the relay's last: it is of
+			// a key that the relay has done with, and whoever sends it has
+			// that key and may not be the relay.
+			let older = |held: &Cert| cert.serial < held.serial;
+			if certs.held.get(&relay).is_some_and(older) {
+				return Came::Bad;
+			}
 			certs.held.insert(relay, cert);
 		}
 		self.hops.push(agreed.first);
@@ -985,8 +992,12 @@ impl Way {
 		// nothing else comes.)
 		let before = (self.seen, self.waiting);
 		let unwrapped = onion::unwrap(&self.hops, count, bytes);
+		// (And what does not open is nothing to it, and is passed over:
+		// as an answer of the last relay but one that comes after the way
+		// went on from it, or what somebody on the way to the first
+		// relay made up, who is not to end the way by it.)
 		let Some(said) = unwrapped.as_deref().and_then(emptied).map(<[u8]>::to_vec) else {
-			return Came::Bad;
+			return Came::Late;
 		};
 		let mut mark = [0; 8];
 		let tail = &bytes[bytes.len().saturating_sub(8)..];
@@ -1428,14 +1439,15 @@ mod test {
 		let mut posed = world.opened(10, wrong[..1].to_vec());
 		let step = posed.say(b"to nobody").unwrap();
 		assert_eq!(world.carry(at(ME), step), (None, None));
-		// What comes back that is not of the way.
+		// What comes back that is not of the way: passed over, and the
+		// way is as it was.
 		let mut way = world.open(11, path.clone());
 		let nothing = Step {
 			count: 1,
 			bytes: b"nothing".to_vec(),
 			..way.closing()
 		};
-		assert_eq!(world.back(&mut way, &nothing), Came::Bad);
+		assert_eq!(world.back(&mut way, &nothing), Came::Late);
 		assert_eq!(way.say(b"x").map(|step| step.kind), Some(FORWARD));
 		assert_eq!(way.extend(path[0], (&[80; 96], &mut none), 0), None);
 		// A way of two that goes on to a third.

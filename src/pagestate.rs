@@ -2172,6 +2172,7 @@ pub(crate) mod test {
 			outputs: vec![paid(1_000)],
 			operations: vec![Op::Update {
 				record: handed,
+				was: owned.hash(),
 				key: public,
 				signature: signature.clone(),
 			}],

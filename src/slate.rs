@@ -28,6 +28,7 @@
 //! signed by all yet is, [`crate::terms`].)
 
 use crate::blake3;
+use crate::display;
 use crate::hash::Digest;
 use crate::payment::MEMO;
 use crate::proofs::{MAX_NOTE, MAX_PAID_AS, Receipt};
@@ -179,8 +180,12 @@ impl Slate {
 		let (amount, rest) = rest.split_at_checked(8)?;
 		let (fee, rest) = rest.split_at_checked(8)?;
 		let (tag, rest) = rest.split_at_checked(32)?;
-		let (note, rest) = short(rest).filter(|(note, _)| note.len() <= MAX_NOTE)?;
-		let (name, rest) = short(rest).filter(|(name, _)| name.len() <= MAX_PAID_AS)?;
+		// Neither the note nor the name is taken with anything in it
+		// that would do something to a terminal: they are shown to
+		// whoever is paid.
+		let shown = |bytes: &[u8], most: usize| bytes.len() <= most && display::is_plain(bytes);
+		let (note, rest) = short(rest).filter(|(note, _)| shown(note, MAX_NOTE))?;
+		let (name, rest) = short(rest).filter(|(name, _)| shown(name, MAX_PAID_AS))?;
 		let mut slate = Self::begun(
 			id.try_into().ok()?,
 			(
@@ -354,5 +359,11 @@ mod test {
 		assert!(Slate::from_bytes(&wrong).is_some());
 		wrong[at] = 0;
 		assert_eq!(Slate::from_bytes(&wrong), None);
+		// And a note, or a name, with what would do something to a
+		// terminal in it.
+		for (note, name) in [(&b"\x1b[2J"[..], &b""[..]), (b"", b"a\rb")] {
+			let wrong = Slate::begun([7; 16], (500, 1), [2; 32], note, name);
+			assert_eq!(Slate::from_bytes(&wrong.to_bytes()), None);
+		}
 	}
 }

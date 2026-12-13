@@ -415,8 +415,9 @@ mod test {
 		};
 		let update = |signed: &Record| Op::Update {
 			record,
+			was: [8; 32],
 			key: secret.public(),
-			signature: secret.sign(1, &signed.to_sign()),
+			signature: secret.sign(1, &signed.to_sign(&[8; 32])),
 		};
 		let sweep = Op::Sweep { position: 8 };
 		let outputs = vec![output(1)];

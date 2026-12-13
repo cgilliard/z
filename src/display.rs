@@ -41,6 +41,30 @@ pub fn hex(bytes: &[u8]) -> String {
 	s
 }
 
+/// `bytes` as text that is safe to show: as it reads, where it is
+/// text, with a `?` for each character that would do something to a
+/// terminal and show nothing. Those are the control characters, which
+/// escape sequences are made of, and the marks that turn the direction
+/// of the text after them. What a stranger says of a payment, or calls
+/// itself, is shown to whoever runs the node, and is not to move the
+/// cursor, write over lines that were shown before, or set the window's
+/// title.
+pub fn plain(bytes: &[u8]) -> String {
+	let turns = |c: char| matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+	String::from_utf8_lossy(bytes)
+		.chars()
+		.map(|c| if c.is_control() || turns(c) { '?' } else { c })
+		.collect()
+}
+
+/// Whether `bytes` are shown as they are ([`plain`]): there is nothing
+/// in them that would do something to a terminal. What is to be shown
+/// to another, and is not so, is not taken from whoever sends it, nor
+/// made to be sent.
+pub fn is_plain(bytes: &[u8]) -> bool {
+	plain(bytes) == String::from_utf8_lossy(bytes)
+}
+
 /// A time of `millis` milliseconds in the greatest unit it fills, to two
 /// places at most: `10 ms`, `30 sec`, `30 min`, `1 hr`, `1.12 hr`.
 pub fn age(millis: u64) -> String {
@@ -83,7 +107,25 @@ fn scaled(n: u64, units: &[(&str, u64)]) -> String {
 
 #[cfg(test)]
 mod test {
-	use crate::display::{age, commas, hex, size};
+	use crate::display::{age, commas, hex, is_plain, plain, size};
+
+	#[test]
+	fn display_plain() {
+		assert_eq!(plain(b"for the bread"), "for the bread");
+		assert_eq!(plain("caf\u{e9} \u{4e2d}".as_bytes()), "caf\u{e9} \u{4e2d}");
+		// An escape sequence, a line taken back, a bell and a tab: none
+		// comes to the terminal as it was sent.
+		assert_eq!(plain(b"\x1b[2Jgone\r\n\x07\t\x7f"), "?[2Jgone?????");
+		// The controls above them, and what turns the text about.
+		assert_eq!(plain("a\u{9b}b\u{202e}c\u{2066}d".as_bytes()), "a?b?c?d");
+		// What is no text is shown as none.
+		assert_eq!(plain(&[0xff, b'a']), "\u{fffd}a");
+		// And whether it is shown as it is.
+		assert!(is_plain(b"for the bread") && is_plain(b"") && is_plain(&[0xff, b'a']));
+		assert!(is_plain("caf\u{e9} \u{4e2d}".as_bytes()));
+		assert!(!is_plain(b"\x1b[2J") && !is_plain(b"a\tb") && !is_plain(b"a\nb"));
+		assert!(!is_plain("a\u{202e}b".as_bytes()));
+	}
 
 	#[test]
 	fn display_commas() {

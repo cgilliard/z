@@ -1061,7 +1061,39 @@ mod test {
 
 	fn holds(tables: &[Filled]) -> bool {
 		let tables: Vec<Table> = tables.iter().map(Filled::table).collect();
+		kinds_hold(&tables);
 		tables.iter().all(|table| table.broken().is_none()) && balanced(&tables)
+	}
+
+	/// What the bus of a leaf goes by, and does not itself check: a
+	/// list is one element on it, each of its own under a power of a
+	/// challenge, so that a list and the same list with nothing after it
+	/// are one, and a list of nothing is no list. That is sound where
+	/// the first word of every list that is something is the kind of
+	/// work that it is ([`crate::ask`]), a single bit that is of one
+	/// kind alone, and every list of a kind is as long as every other:
+	/// which is held to here, of every list that the tables send and
+	/// receive.
+	fn kinds_hold(tables: &[Table]) {
+		let mut lengths: std::collections::HashMap<u32, usize> = Default::default();
+		for table in tables {
+			let (sent, received) = table.traffic();
+			for list in sent.iter().chain(&received) {
+				let kind = list[0].0 as u32;
+				assert!(
+					kind.is_power_of_two() && kind <= crate::ask::KEYS,
+					"a list that begins with no kind: {:?}",
+					list
+				);
+				let length = *lengths.entry(kind).or_insert(list.len());
+				assert_eq!(
+					length,
+					list.len(),
+					"lists of the kind {} of two lengths",
+					kind
+				);
+			}
+		}
 	}
 
 	#[test]
@@ -1668,7 +1700,7 @@ mod test {
 			operations: vec![Op::Commit { commit, memo }],
 			..Transaction::default()
 		};
-		for (height, record) in [(1, bob), (299, alice)] {
+		for (height, record) in [(1, bob), (294, alice)] {
 			let block = [given(height, record.commit(&salt))];
 			let subsidy = subsidy(height);
 			outputs
@@ -1690,8 +1722,9 @@ mod test {
 			},
 			Op::Update {
 				record: later,
+				was: carol.hash(),
 				key: key().public(),
-				signature: key().sign(1, &later.to_sign()),
+				signature: key().sign(1, &later.to_sign(&carol.hash())),
 			},
 			Op::Sweep { position: 1 },
 		];

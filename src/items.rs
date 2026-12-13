@@ -71,7 +71,9 @@ use crate::field::F;
 use crate::hash::{Digest, Domain, hash_in};
 use crate::header::Header;
 use crate::logic::{PUT, Refused, Registers, TAKEN, WORDS};
-use crate::name::{self, COMMIT, COMMITS, REVEAL, REVEAL_UNTIL, REVEALS, Record, SWEEP, UPDATE};
+use crate::name::{
+	self, COMMIT, COMMITS, REVEAL, REVEAL_FROM, REVEAL_UNTIL, REVEALS, Record, SWEEP, UPDATE,
+};
 use crate::names::{self, to_names};
 use crate::outputs::{self, Kept};
 use crate::payment::{self, MEMO, Output};
@@ -1050,7 +1052,7 @@ fn commit<C: Ctx>(n: &mut Named<C>) {
 /// A reveal ([`Registers::reveal`]). No input or output is still to
 /// come, and an operation is: which is then one fewer. A block has no
 /// more than it may. The name is a name; its record is hashed, and its
-/// commitment made, from the name's hash, the salt and the owner. The
+/// commitment made, from the salt and the record's hash. The
 /// output of that commitment, of no amount, was made in an earlier
 /// block and no more blocks ago than it may be: its position is taken
 /// into the hash of all that the block spends, and its leaf into the
@@ -1079,38 +1081,32 @@ fn reveal<C: Ctx>(n: &mut Named<C>) {
 		&name,
 		[&owner, &value, &bytes],
 	);
-	// The commitment: of the name, the salt and the owner.
+	// The commitment: of the salt and the record's hash, and so of all
+	// that the record says.
 	let salt = n.free("salt", 8);
 	let from = n.domain(Domain::NameCommit);
-	let ([name_low, name_high], [low, high]) = (halves(&name), halves(&salt));
-	let half = n.hash(
-		"commit half",
-		64,
-		FIRST,
-		from,
-		[name_low, name_high, low, high],
-	);
-	let [low, high] = halves(&owner);
+	let ([low, high], [record_low, record_high]) = (halves(&salt), halves(&hash));
 	let commit = n.hash(
 		"commit",
-		32,
-		LAST,
-		halves(&half),
-		[low, high, Vec::new(), Vec::new()],
+		64,
+		WHOLE,
+		from,
+		[low, high, record_low, record_high],
 	);
-	// Its output: of no amount, made a block before this one at the
-	// least, and no more than so many.
+	// Its output: of no amount, made so many blocks before this one
+	// at the least, and no more than so many.
 	let lain = Lain::free(n);
 	for word in &lain.amount {
 		n.c.zero(word);
 	}
 	let gap = n.free("gap", 1).swap_remove(0);
 	let after = n.c.add(&lain.height, &gap);
-	let after = n.next(&after);
+	let from = n.c.constant(REVEAL_FROM);
+	let after = n.c.add(&after, &from);
 	n.same(&taken.parts[at::MISC][1], &after);
 	let back = n.free("back", 1).swap_remove(0);
 	let all = n.c.add(&gap, &back);
-	let most = n.c.constant(REVEAL_UNTIL - 1);
+	let most = n.c.constant(REVEAL_UNTIL - REVEAL_FROM);
 	n.same(&all, &most);
 	n.small(&lain.height);
 	n.small(&gap);
@@ -1191,14 +1187,8 @@ fn update<C: Ctx>(n: &mut Named<C>) {
 	// What the owner's key signed, and the entry that says so: with
 	// the way up from it to the root of what is known to be signed.
 	let from = n.domain(Domain::NameUpdate);
-	let [low, high] = halves(&hash);
-	let signing = n.hash(
-		"signing",
-		32,
-		WHOLE,
-		from,
-		[low, high, Vec::new(), Vec::new()],
-	);
+	let ([was_low, was_high], [low, high]) = (halves(&was), halves(&hash));
+	let signing = n.hash("signing", 64, WHOLE, from, [was_low, was_high, low, high]);
 	let from = n.domain(Domain::Entry);
 	let ([key_low, key_high], [low, high]) = (halves(&old[0]), halves(&signing));
 	let half = n.hash("half", 64, FIRST, from, [key_low, key_high, low, high]);
@@ -3138,18 +3128,15 @@ impl Logic {
 		values.insert("record half", self.asked.given(from).to_vec());
 		values.insert("record", words(&hash));
 		values.insert("salt", words(salt));
-		let from = self.asked.len();
-		let commit = self
-			.asked
-			.hash(Domain::NameCommit, &[name, *salt, record.owner].concat());
-		values.insert("commit half", self.asked.given(from).to_vec());
+		let commit = self.asked.hash(Domain::NameCommit, &[*salt, hash].concat());
+		debug_assert!(commit == record.commit(salt));
 		values.insert("commit", words(&commit));
 		values.insert("memo", words(memo));
 		values.insert("amount", vec![0, 0]);
 		values.insert("made", vec![made]);
-		let gap = before.height - made - 1;
+		let gap = before.height - made - REVEAL_FROM;
 		values.insert("gap", vec![gap]);
-		values.insert("back", vec![REVEAL_UNTIL - 1 - gap]);
+		values.insert("back", vec![REVEAL_UNTIL - REVEAL_FROM - gap]);
 		let block = [&commit[..], memo, &[0; 8], &made.to_le_bytes()].concat();
 		self.asked.hash(Domain::Output, &block);
 		values.insert("leaf", words(&leaf));
@@ -3244,8 +3231,8 @@ impl Logic {
 		let short = 0u32.wrapping_sub(owners[at] ^ others[at]);
 		values.insert("differs by", vec![short]);
 		// What was signed, and the entry that says so.
-		let signing = self.asked.hash(Domain::NameUpdate, &hash);
-		debug_assert!(signing == record.to_sign());
+		let signing = self.asked.hash(Domain::NameUpdate, &[was, hash].concat());
+		debug_assert!(signing == record.to_sign(&was));
 		values.insert("signing", words(&signing));
 		let first = self.asked.len();
 		let signed = self.asked.hash(
@@ -5295,7 +5282,7 @@ mod test {
 		let mut registered = names::Names::new();
 		registered.put(carol);
 		let mut set = Tree::new(SIGNED, Domain::Signed);
-		set.put(5, entry(&carol.owner, &later.to_sign(), 3));
+		set.put(5, entry(&carol.owner, &later.to_sign(&carol.hash()), 3));
 		let secret = crate::signature::Secret::new(&[6; 32], 2);
 		let transaction = Transaction {
 			inputs: Vec::new(),
@@ -5309,8 +5296,9 @@ mod test {
 				},
 				Op::Update {
 					record: later,
+					was: carol.hash(),
 					key: secret.public(),
-					signature: secret.sign(0, &later.to_sign()),
+					signature: secret.sign(0, &later.to_sign(&carol.hash())),
 				},
 				Op::Sweep { position: 56 },
 			],
@@ -5323,7 +5311,7 @@ mod test {
 			.unwrap();
 		logic.output(&output(1)).unwrap();
 		logic.commit(&commit, &memo).unwrap();
-		logic.reveal(&alice, &salt, &memo, 399, 55).unwrap();
+		logic.reveal(&alice, &salt, &memo, 394, 55).unwrap();
 		logic.update(&later, &carol, 3, 5, &set.beside(5)).unwrap();
 		logic.sweep(&commit, &memo, 111, 56).unwrap();
 		assert!(logic.registers.whole());
@@ -5343,7 +5331,7 @@ mod test {
 
 	/// How many words a row of each of those has, as a power of two,
 	/// and how many constraints.
-	const OPERATIONS: [(usize, usize); 5] = [(8, 62), (9, 337), (9, 108), (8, 43), (7, 15)];
+	const OPERATIONS: [(usize, usize); 5] = [(8, 62), (9, 334), (9, 108), (8, 43), (7, 15)];
 
 	#[test]
 	fn items_operations() {
@@ -5363,10 +5351,10 @@ mod test {
 		assert_eq!((logic.registers.commits, logic.registers.reveals), (1, 1));
 		let counts: Vec<usize> = logic.rows.iter().map(Vec::len).collect();
 		assert_eq!(counts, [1, 0, 1, 1, 1, 1, 1, 0, 0, 0]);
-		// A commit asks for five hashes, a reveal for twelve, an update
+		// A commit asks for five hashes, a reveal for eleven, an update
 		// for eleven and the way up from its entry, and a sweep for
 		// four: each sends its registers on besides.
-		for (item, asks) in made.iter().zip([5, 12, 11 + 1, 4]) {
+		for (item, asks) in made.iter().zip([5, 11, 11 + 1, 4]) {
 			let circuit = &item.circuit;
 			assert_eq!((circuit.program_cols, circuit.public_words), (0, 0));
 			assert_eq!((circuit.receives.len(), circuit.sends.len()), (1, asks + 1));
@@ -5500,8 +5488,8 @@ mod test {
 		assert!(fails(0, &again));
 		assert!(fails(0, &set("room", 0, 1)));
 		assert!(fails(0, &set("block", 1, 1)));
-		// A reveal: of an output of no amount, made a block before at
-		// the least and 288 at the most; and a block has five.
+		// A reveal: of an output of no amount, made six blocks before
+		// at the least and 288 at the most; and a block has five.
 		assert!(fails(1, &set("amount", 0, 1)));
 		let made = |made: u32, gap: u32, back: u32| {
 			move |values: &mut Values| {
@@ -5510,11 +5498,12 @@ mod test {
 				values.insert("back", vec![back]);
 			}
 		};
-		assert!(!fails(1, &made(399, 0, 287)));
-		assert!(!fails(1, &made(112, 287, 0)));
-		assert!(fails(1, &made(111, 288, u32::MAX)));
-		assert!(fails(1, &made(400, u32::MAX, 288)));
-		assert!(fails(1, &made(401, u32::MAX - 1, 289)));
+		assert!(!fails(1, &made(394, 0, 282)));
+		assert!(!fails(1, &made(112, 282, 0)));
+		assert!(fails(1, &made(111, 283, u32::MAX)));
+		assert!(fails(1, &made(395, u32::MAX, 283)));
+		assert!(fails(1, &made(399, u32::MAX - 4, 287)));
+		assert!(fails(1, &made(400, u32::MAX - 5, 288)));
 		let fifth = |had: u32| {
 			move |values: &mut Values| {
 				values.get_mut("taken").unwrap()[BLOCK + 1] = had;

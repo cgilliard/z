@@ -35,9 +35,9 @@
 //!
 //! ```text
 //! transactions how many (4), then each
-//! transaction  how many inputs by keys (2), how many under policies
-//!              (2), how many outputs (2), how many of them are
-//!              covered (2), how many operations on names (2): then
+//! transaction  how many inputs by keys (4), how many under policies
+//!              (4), how many outputs (4), how many of them are
+//!              covered (4), how many operations on names (4): then
 //!              each input, each under a policy, each output, and each
 //!              operation
 //! input        the key, the amount (8), the position (8), the
@@ -357,11 +357,13 @@ pub fn encode(transactions: &[Transaction]) -> Vec<u8> {
 				}
 				Op::Update {
 					record,
+					was,
 					key,
 					signature,
 				} => {
 					bytes.push(UPDATE as u8);
 					bytes.extend(record.to_bytes());
+					bytes.extend(was);
 					key_bytes(&mut bytes, key);
 					signature_bytes(&mut bytes, signature);
 				}
@@ -626,10 +628,12 @@ pub fn decode(bytes: &[u8]) -> Option<Vec<Transaction>> {
 					position: u64::from_le_bytes(reading.take()?),
 				},
 				UPDATE => {
-					let (record, key) = (reading.record()?, reading.key()?);
+					let (record, was) = (reading.record()?, reading.take()?);
+					let key = reading.key()?;
 					let signature = reading.signature(key.height)?;
 					Op::Update {
 						record,
+						was,
 						key,
 						signature,
 					}
@@ -739,6 +743,7 @@ mod test {
 			},
 			Op::Update {
 				record,
+				was: [9; 32],
 				key: signed.key,
 				signature: signed.signature,
 			},
@@ -767,12 +772,18 @@ mod test {
 		assert_eq!((bytes[at], &bytes[at + 1..at + 9]), (2, &b"alice_1\0"[..]));
 		assert_eq!((bytes[at + 33], bytes[at + 129]), (1, 6));
 		assert_eq!(bytes[at + 161..][..8], (1u64 << 34 | 7).to_le_bytes());
-		// An update: the record, the key and the signature.
+		// An update: the record, the hash of the one that it takes the
+		// place of, the key and the signature.
 		let at = at + 169;
-		let signed = 32 + 16 + 1 + 4 + 32 + 32 * CHAINS + 32 * 3;
+		let signed = 32 + 32 + 16 + 1 + 4 + 32 + 32 * CHAINS + 32 * 3;
 		assert_eq!(
-			(bytes[at], bytes[at + 1], bytes[at + 129 + 48]),
-			(3, b'a', 3)
+			(
+				bytes[at],
+				bytes[at + 1],
+				bytes[at + 129],
+				bytes[at + 161 + 48]
+			),
+			(3, b'a', 9, 3)
 		);
 		// A sweep: the position.
 		let at = at + 129 + signed;
@@ -793,7 +804,7 @@ mod test {
 		assert_eq!(other(first, 5), None);
 		assert_eq!(other(first + 53 + 1, b'A'), None);
 		assert_eq!(other(first + 53 + 9, b'x'), None);
-		assert_eq!(other(first + 53 + 169 + 129 + 48, 21), None);
+		assert_eq!(other(first + 53 + 169 + 161 + 48, 21), None);
 		assert!(other(first + 1, 9).is_some());
 	}
 

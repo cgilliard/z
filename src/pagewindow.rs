@@ -154,10 +154,19 @@ impl<'a> Reader<'a> {
 		}
 	}
 
+	/// Room for `n` of something that follow, and for no more of them
+	/// than would take as many bytes in memory as are left to read. One
+	/// of them may be many times as large in memory as in the record, so
+	/// a count that the bytes left could hold is not yet one to make
+	/// room by: what does follow is made room for as it is read.
+	fn room<T>(&self, n: usize) -> Vec<T> {
+		Vec::with_capacity(n.min(self.0.len() / size_of::<T>().max(1)))
+	}
+
 	/// Positions as distances, each from the one before: ascending.
 	fn positions(&mut self) -> Result<Vec<u64>, Error> {
 		let n = self.count(1)?;
-		let mut out = Vec::with_capacity(n);
+		let mut out = self.room(n);
 		let mut at = 0u64;
 		for i in 0..n {
 			let distance = self.varint()?;
@@ -251,12 +260,12 @@ impl Undo {
 		let (outputs_before, names_before) = (r.digest()?, r.digest()?);
 		let spent = r.positions()?;
 		let n = r.count(12)?;
-		let mut commits = Vec::with_capacity(n);
+		let mut commits = r.room(n);
 		for _ in 0..n {
 			commits.push((r.u64()?, r.u32()?));
 		}
 		let n = r.count(17)?;
-		let mut named: Vec<(u128, Option<name::Record>)> = Vec::with_capacity(n);
+		let mut named: Vec<(u128, Option<name::Record>)> = r.room(n);
 		for _ in 0..n {
 			let place = u128::from_le_bytes(r.take(16)?.try_into().unwrap());
 			let record = match r.u8()? {
@@ -272,7 +281,7 @@ impl Undo {
 			named.push((place, record));
 		}
 		let n = r.count(2)?;
-		let mut pieces = Vec::with_capacity(n);
+		let mut pieces = r.room(n);
 		let mut at = 0u64;
 		for i in 0..n {
 			let distance = r.varint()?;
@@ -538,7 +547,7 @@ mod test {
 	use crate::name::{Name, Record};
 	use crate::pagefile::{HEADER_UNITS, PageFile};
 	use crate::pagetest::{Lost, MemBackend, Rng};
-	use crate::pagewindow::{MOST, Undo, Window, get_extent, put_extent};
+	use crate::pagewindow::{MOST, Reader, Undo, Window, get_extent, put_extent};
 
 	fn digest(rng: &mut Rng) -> Digest {
 		let mut d = [0u8; 32];
@@ -609,6 +618,32 @@ mod test {
 			get_extent(&[1, 0, 0, 0, 0, 0]).is_err(),
 			"a page of nothing"
 		);
+	}
+
+	/// A record that says more follow than do is refused, and no more
+	/// room is made for what is said to follow than the bytes left are.
+	#[test]
+	fn pagewindow_room_is_what_the_bytes_hold() {
+		let mut rng = Rng::new(0x3d2);
+		let bytes = undo(&mut rng, 7, 0).to_bytes();
+		assert_eq!(bytes.len(), 140 + 4 * 4);
+		// Each of the four counts in its turn, as many as the bytes after
+		// it could hold at the least that one is, and nothing of them
+		// there but zeros.
+		for (at, least) in [(140, 1), (144, 12), (148, 17), (152, 2)] {
+			let mut long = bytes[..at].to_vec();
+			long.extend_from_slice(&(1u32 << 20).to_le_bytes());
+			long.resize(long.len() + (least << 20) + 12, 0);
+			let read = Undo::from_bytes(&long).err().map(|e| e.code());
+			assert_eq!(read, Some(Code::StoreCorrupt), "the count at {at}");
+		}
+		// A piece is forty-eight bytes in mind, and may be two in the
+		// record: room is made for those that ninety-six bytes are.
+		let r = Reader(&[0u8; 96]);
+		assert_eq!(size_of::<(u64, Option<Digest>)>(), 48);
+		assert_eq!(r.room::<(u64, Option<Digest>)>(48).capacity(), 2);
+		assert_eq!(r.room::<(u64, Option<Digest>)>(1).capacity(), 1);
+		assert_eq!(r.room::<u64>(96).capacity(), 12);
 	}
 
 	/// Records pushed and popped, short and long: the window is read back

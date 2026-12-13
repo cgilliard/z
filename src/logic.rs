@@ -118,7 +118,7 @@ pub enum Refused {
 	/// or a sweep of a commitment whose time is not past.
 	Window,
 	/// A reveal whose commitment is not where it says, or is not of
-	/// that name, salt and owner.
+	/// that salt and that record.
 	NoCommitment,
 	/// A reveal of a name whose place is taken: or an update of a
 	/// name that is another's place's.
@@ -1015,8 +1015,9 @@ mod test {
 				},
 				Op::Update {
 					record: later,
+					was: alice.hash(),
 					key: secret.public(),
-					signature: secret.sign(0, &later.to_sign()),
+					signature: secret.sign(0, &later.to_sign(&alice.hash())),
 				},
 				Op::Sweep { position: 56 },
 			],
@@ -1030,7 +1031,7 @@ mod test {
 		// None of them while an output is still to come.
 		let left = Some(Refused::OutputsLeft);
 		assert_eq!(head.commit(&commit, &memo).err(), left);
-		assert_eq!(head.reveal(&alice, &salt, &memo, 399, 55).err(), left);
+		assert_eq!(head.reveal(&alice, &salt, &memo, 394, 55).err(), left);
 		assert_eq!(head.update(&later, &alice).err(), left);
 		assert_eq!(head.sweep(&commit, &memo, 100, 56).err(), left);
 		let (made, _) = head.output(&output(1)).unwrap();
@@ -1058,8 +1059,8 @@ mod test {
 
 		// A reveal: its commitment's output taken out, and its record
 		// asked of the tree of names, where nothing was.
-		let (revealed, taken) = committed.reveal(&alice, &salt, &memo, 399, 55).unwrap();
-		assert_eq!(taken, payment::leaf(&alice.commit(&salt), &memo, 0, 399));
+		let (revealed, taken) = committed.reveal(&alice, &salt, &memo, 394, 55).unwrap();
+		assert_eq!(taken, payment::leaf(&alice.commit(&salt), &memo, 0, 394));
 		let place = alice.name.place();
 		let to_be = Registers {
 			number: committed.number + 1,
@@ -1073,12 +1074,15 @@ mod test {
 			..committed
 		};
 		assert_eq!(revealed, to_be);
-		// From the block after its commitment, to 288 blocks after:
-		// and not in the commitment's own block, nor before it.
+		// From six blocks after its commitment, to 288 blocks after:
+		// and not sooner, nor in the commitment's own block, nor
+		// before it.
 		for (made, held) in [
-			(399, true),
+			(394, true),
 			(112, true),
 			(111, false),
+			(395, false),
+			(399, false),
 			(400, false),
 			(401, false),
 		] {
@@ -1151,7 +1155,7 @@ mod test {
 		// commit with no position left for its output.
 		let none = Some(Refused::NoneLeft);
 		assert_eq!(swept.commit(&commit, &memo).err(), none);
-		assert_eq!(swept.reveal(&alice, &salt, &memo, 399, 55).err(), none);
+		assert_eq!(swept.reveal(&alice, &salt, &memo, 394, 55).err(), none);
 		assert_eq!(swept.update(&alice, &later).err(), none);
 		assert_eq!(swept.sweep(&commit, &memo, 100, 56).err(), none);
 		let spends = begun.head([1, 0, 0, 1, 0], [9; 32], &EMPTY).unwrap();
@@ -1165,9 +1169,9 @@ mod test {
 		// Five reveals in a block, and no sixth.
 		let mut many = begun.head([0, 0, 0, 6, 0], [9; 32], &EMPTY).unwrap();
 		for _ in 0..5 {
-			many = many.reveal(&alice, &salt, &memo, 399, 55).unwrap().0;
+			many = many.reveal(&alice, &salt, &memo, 394, 55).unwrap().0;
 		}
-		let sixth = many.reveal(&alice, &salt, &memo, 399, 55);
+		let sixth = many.reveal(&alice, &salt, &memo, 394, 55);
 		assert_eq!((many.reveals, sixth.err()), (5, Some(Refused::Reveals)));
 		// The counts are the block's: a head leaves them as they are.
 		let next = swept.head([0, 0, 0, 1, 0], [9; 32], &EMPTY).unwrap();

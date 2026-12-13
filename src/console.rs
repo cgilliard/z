@@ -25,7 +25,7 @@ use crate::chain::COIN;
 use crate::consensus;
 use crate::display;
 use crate::hash::Digest;
-use crate::name::{Name, Op, REVEAL_UNTIL, Record};
+use crate::name::{self, Name, Op, REVEAL_FROM, REVEAL_UNTIL, Record};
 use crate::payment::{MEMO, Transaction};
 use crate::peers::Peers;
 use crate::pool;
@@ -123,8 +123,10 @@ Commands:
                     Begin to take a name: commit to it, which says nothing of what name it is.
                     VALUE is what the name is to stand for: 64 digits, or - for the wallet's
                     address (which it is, if nothing is said)
-  name-reveal NAME [FEE]
-                    Take a name that the wallet committed to, once a block has the commitment
+  name-reveal NAME [VALUE] [FEE]
+                    Take a name that the wallet committed to, once a block has the commitment.
+                    VALUE is what it was committed to as standing for, if not the wallet's
+                    address: for a wallet made again from its phrase, which is to be told
   name-update NAME [VALUE [FEE]]
                     Have a name of the wallet's stand for VALUE (the wallet's address, if
                     nothing is said), under another key of its own
@@ -410,8 +412,14 @@ impl Console {
 			("name-commit", [name]) => self.name_commit(name, None, None),
 			("name-commit", [name, value]) => self.name_commit(name, Some(value), None),
 			("name-commit", [name, value, fee]) => self.name_commit(name, Some(value), Some(fee)),
-			("name-reveal", [name]) => self.name_reveal(name, None),
-			("name-reveal", [name, fee]) => self.name_reveal(name, Some(fee)),
+			("name-reveal", [name]) => self.name_reveal(name, None, None),
+			// (A fee is a sum, and a value is not: so either may come
+			// after the name alone.)
+			("name-reveal", [name, value]) if value_of(Some(value)).is_ok() => {
+				self.name_reveal(name, Some(value), None)
+			}
+			("name-reveal", [name, fee]) => self.name_reveal(name, None, Some(fee)),
+			("name-reveal", [name, value, fee]) => self.name_reveal(name, Some(value), Some(fee)),
 			("name-update", [name]) => self.name_update(name, None, None),
 			("name-update", [name, value]) => self.name_update(name, Some(value), None),
 			("name-update", [name, value, fee]) => self.name_update(name, Some(value), Some(fee)),
@@ -1295,15 +1303,20 @@ impl Console {
 			name, key, line
 		);
 		told += &format!(
-			"  When a block has it, 'name-reveal {}': in a later block, within {} of that one.\n",
-			name, REVEAL_UNTIL
+			"  When a block has it, 'name-reveal {}': from {} blocks after that one, and within {} of it.\n",
+			name, REVEAL_FROM, REVEAL_UNTIL
 		);
 		Ok(told)
 	}
 
-	fn name_reveal(&self, name: &str, fee: Option<&str>) -> Result<String, String> {
+	fn name_reveal(
+		&self,
+		name: &str,
+		value: Option<&str>,
+		fee: Option<&str>,
+	) -> Result<String, String> {
 		let (wallet, submit) = (self.wallet()?, self.submit()?);
-		let (name, fee) = (name_of(name)?, self.fee(fee)?);
+		let (name, value, fee) = (name_of(name)?, value_of(value)?, self.fee(fee)?);
 		let mut wallet = purse(wallet);
 		if let Some(record) = self.record(&name) {
 			return Err(match wallet.key_of(&record.owner) {
@@ -1315,7 +1328,7 @@ impl Console {
 				),
 			});
 		}
-		let transaction = wallet.reveal(&name, fee).map_err(unable)?;
+		let transaction = wallet.reveal_as(&name, value, fee).map_err(unable)?;
 		let position = transaction.operations.iter().find_map(Op::takes);
 		let line = given(submit, &mut wallet, transaction)?;
 		Ok(format!(
@@ -1451,7 +1464,7 @@ impl Console {
 					let at = address::short(&receipt.signer());
 					let whom = match name.is_empty() {
 						true => at,
-						false => format!("{} ({})", String::from_utf8_lossy(name), at),
+						false => format!("{} ({})", display::plain(name), at),
 					};
 					("paid", format!("to {}", whom))
 				}
@@ -1587,7 +1600,7 @@ impl Console {
 			)
 		})?;
 		proof
-			.check(&header.state)
+			.check(&header.before, &header.statement)
 			.map_err(|why| format!("the proof does not hold: {}", why))?;
 		let made = chain.at(proof.made).unwrap_or_default();
 		let block = format!(
@@ -1607,19 +1620,25 @@ impl Console {
 				let said = String::from_utf8_lossy(name);
 				let named = match name.is_empty() {
 					true => String::new(),
-					false if holds_name(&said, bundle, &to, &value, now) => format!(" ({})", said),
-					false => format!(" (paid as {}, which no longer says so)", said),
+					false if holds_name(&said, bundle, &to, &value, now) => {
+						format!(" ({})", display::plain(name))
+					}
+					false => format!(
+						" (paid as {}, which no longer says so)",
+						display::plain(name)
+					),
 				};
 				told += &format!("To: {}{}\n", address::encode(&to), named);
 				told += &format!("Amount: {}\n", coins(proof.output.amount));
 				if !note.is_empty() {
-					told += &format!("Note: {}\n", String::from_utf8_lossy(note));
+					told += &format!("Note: {}\n", display::plain(note));
 				}
 			}
 			Claim::Burn(burn) => {
 				told += &format!("Burned: {}\n", coins(proof.output.amount));
-				told += &format!("For: {}\n", burn.beneficiary.said());
-				told += &format!("Purpose: {}\n", burn.purpose);
+				let whom = burn.beneficiary.said();
+				told += &format!("For: {}\n", display::plain(whom.as_bytes()));
+				told += &format!("Purpose: {}\n", display::plain(burn.purpose.as_bytes()));
 			}
 		}
 		told += &format!("Block: {}\n", block);
@@ -2127,6 +2146,12 @@ pub(crate) fn unable(unable: Unable) -> String {
 				_ => "blocks",
 			}
 		),
+		Unable::Soon(blocks) => format!(
+			"the commitment is too new: a name is revealed from {} blocks after its commitment's, \
+			 which is in {} more",
+			name::REVEAL_FROM,
+			blocks
+		),
 		Unable::Late => String::from(
 			"the wallet's commitment to that name is past its time: 'name-commit' it again",
 		),
@@ -2146,7 +2171,7 @@ pub(crate) fn unable(unable: Unable) -> String {
 			String::from("that payment has no change to pay a higher fee from: 'cancel' it instead")
 		}
 		Unable::Note => format!(
-			"what is said of it is too long: {} bytes at the most",
+			"what is said of it is too long, or has what is not text in it: {} bytes at the most",
 			crate::proofs::MAX_NOTE
 		),
 		Unable::NotOwned => String::from("no unspent output of this wallet's is at that position"),
@@ -2239,7 +2264,7 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 		.to
 		.map_or_else(String::new, |to| format!(", to {}", payee_said(&to)));
 	let to = match note {
-		Some(note) => format!("{}, for \"{}\"", to, String::from_utf8_lossy(note)),
+		Some(note) => format!("{}, for \"{}\"", to, display::plain(note)),
 		None => to,
 	};
 	let mut told = format!(
@@ -2688,6 +2713,7 @@ mod test {
 			relay_key: None,
 			handshakes: None,
 			aside: Vec::new(),
+			asked: std::collections::VecDeque::new(),
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
@@ -3181,6 +3207,11 @@ mod test {
 			..Transaction::default()
 		};
 		spends.policies[0].shown = vec![Shown::Opened([9; 32])];
+		// (As many blocks on as a name may be revealed after its
+		// commitment.)
+		for _ in 1..crate::name::REVEAL_FROM {
+			grow(&console, &key, Vec::new());
+		}
 		grow(&console, &key, vec![spends.clone()]);
 		let told = said(&console, "name alice");
 		assert!(told.starts_with("Name 'alice':\n"), "{}", told);
@@ -4035,8 +4066,8 @@ mod test {
 			"{}",
 			told
 		);
-		let after = "  When a block has it, 'name-reveal alice': in a later block, within 288 of \
-			that one.";
+		let after = "  When a block has it, 'name-reveal alice': from 6 blocks after that one, and \
+			within 288 of it.";
 		assert_eq!((lines[2], lines.len()), (after, 3));
 		assert_eq!(
 			said(&first, "names"),
@@ -4068,6 +4099,15 @@ mod test {
 		);
 		assert_eq!(said(&first, "sweep x"), "'x' is no position\n");
 
+		// Not so soon after its commitment: as many blocks on as a name
+		// may be revealed after.
+		let told = said(&first, "name-reveal alice 0.5");
+		let soon = "the commitment is too new: a name is revealed from 6 blocks after its \
+			commitment's, which is in 5 more\n";
+		assert_eq!(told, soon);
+		for _ in 1..crate::name::REVEAL_FROM {
+			mine(&first, &pays, &both);
+		}
 		// Revealed: the name is the wallet's, and stands for a key
 		// of its own.
 		let told = said(&first, "name-reveal alice 0.5");

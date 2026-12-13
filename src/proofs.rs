@@ -1,10 +1,11 @@
 //! Proofs that a payment was made, or coins burned: for whoever has the
 //! chain's headers, and nothing else of it.
 //!
-//! Every output is a leaf of the tree of outputs, and every header says
-//! the state after its block, which is of that tree's root and the
-//! names' ([`crate::chain::state_of`]). So an output with the hashes
-//! beside its way up the tree, and the names' root, shows that the
+//! Every output is a leaf of the tree of outputs, and every header
+//! states how far the chain has come with its block, which is of that
+//! tree's root, the names' and the next output's position
+//! ([`crate::reach::Reach`]). So an output with the hashes beside its
+//! way up the tree, the names' root and that position shows that the
 //! chain had it after that block: an output of that key, amount and
 //! memo, made at the height its leaf says. It does not show whose the
 //! key is. A key is one that the wallet paid made for that payment
@@ -44,11 +45,12 @@
 //! what became of the output later. It is text, to keep in a file or
 //! to copy, as a slate is ([`Proof::to_text`]).
 
-use crate::chain::state_of;
+use crate::display;
 use crate::hash::{Digest, Domain, hash_in};
 use crate::name::Name;
 use crate::outputs;
 use crate::payment::{MEMO, Output};
+use crate::reach::Reach;
 use crate::sealed;
 use crate::slate;
 use crate::slhdsa;
@@ -273,6 +275,9 @@ impl Burn {
 		let beneficiary = Beneficiary::take(reader)?;
 		let nonce = reader.digest()?;
 		let purpose = String::from_utf8(reader.short()?).ok()?;
+		if !display::is_plain(purpose.as_bytes()) {
+			return None;
+		}
 		Some(Self {
 			beneficiary,
 			nonce,
@@ -357,22 +362,43 @@ pub struct Proof {
 	pub position: u64,
 	pub output: Output,
 	/// The hashes beside the output's way up the tree of outputs, the
-	/// lowest first; and the root of the names, after that block.
+	/// lowest first; and the root of the names, and the position that
+	/// the next output was to take, after that block.
 	pub path: Vec<Digest>,
 	pub names: Digest,
+	pub next: u64,
 	pub claim: Claim,
 }
 
 impl Proof {
-	/// Checks it against `state`, what the header at its height `at`
-	/// says the state is: that the chain had the output then, made at
-	/// the height it says, and that the output is whose the proof says.
-	pub fn check(&self, state: &Digest) -> Result<(), ProofError> {
+	/// Checks it against the header at its height `at`, which goes on
+	/// from the header of the id `before` and states `statement`: that
+	/// the chain had the output then, made at the height it says, and
+	/// that the output is whose the proof says.
+	///
+	/// It is held to how far the header states that the chain has come
+	/// ([`Reach`]), and not to the state that the header says besides:
+	/// the statement is what the proofs of the blocks after it are of,
+	/// and so is as the chain's rules have it wherever the chain is
+	/// held to its proofs, of a block that the node began after too.
+	pub fn check(&self, before: &Digest, statement: &Digest) -> Result<(), ProofError> {
 		let leaf = self.output.leaf(self.made);
+		// (A way of another length than the tree's is none, and is not
+		// gone up: it may be as long as whoever made it liked.)
 		let shaped = self.path.len() == outputs::HEIGHT && self.made <= self.at;
+		if !shaped {
+			return Err(ProofError::NotInBlock);
+		}
 		let place = u128::from(self.position);
 		let root = tree::climb(Domain::Outputs, &leaf, place, &self.path);
-		if !shaped || state_of(&root, &self.names) != *state {
+		let reach = Reach {
+			height: self.at,
+			next: self.next,
+			outputs: root,
+			names: self.names,
+			tip: *before,
+		};
+		if reach.hash() != *statement {
 			return Err(ProofError::NotInBlock);
 		}
 		match &self.claim {
@@ -415,8 +441,9 @@ impl Proof {
 	}
 
 	/// The proof as bytes: what they begin with, its kind, the heights,
-	/// the position, the output, the way up and the names' root; then
-	/// what is claimed. Numbers the lowest byte first.
+	/// the position, the output, the way up, the names' root and the
+	/// next position; then what is claimed. Numbers the lowest byte
+	/// first.
 	pub fn to_bytes(&self) -> Vec<u8> {
 		let mut out = MAGIC.to_vec();
 		out.push(match self.claim {
@@ -431,6 +458,7 @@ impl Proof {
 		out.extend(self.output.memo);
 		self.path.iter().for_each(|beside| out.extend(beside));
 		out.extend(self.names);
+		out.extend(self.next.to_le_bytes());
 		match &self.claim {
 			Claim::Payment {
 				secret,
@@ -473,10 +501,14 @@ impl Proof {
 			.map(|_| reader.digest())
 			.collect::<Option<_>>()?;
 		let names = reader.digest()?;
+		let next = u64::from_le_bytes(reader.array()?);
 		let claim = match kind {
 			KIND_PAYMENT => {
 				let (secret, slate) = (reader.digest()?, reader.array()?);
 				let (note, name) = (reader.short()?, reader.short()?);
+				if !display::is_plain(&note) || !display::is_plain(&name) {
+					return None;
+				}
 				let bundle = u16::from_le_bytes(reader.array()?);
 				let bundle = reader.take(usize::from(bundle))?.to_vec();
 				let receipt = Receipt::from_bytes(reader.take(Receipt::LEN)?)?;
@@ -501,6 +533,7 @@ impl Proof {
 			output,
 			path,
 			names,
+			next,
 			claim,
 		})
 	}
@@ -555,25 +588,38 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod test {
-	use crate::chain::state_of;
 	use crate::hash::{Digest, Domain};
 	use crate::outputs;
 	use crate::payment::Output;
 	use crate::proofs::{
 		BURN_KEY, Beneficiary, Burn, Claim, Paid, Proof, ProofError, Receipt, sender_tag,
 	};
+	use crate::reach::Reach;
 	use crate::sealed;
 	use crate::slhdsa;
 	use crate::tree::Tree;
 
+	/// The id of the header before the header that the tests' proofs
+	/// are checked against.
+	const BEFORE: Digest = [6; 32];
+
 	/// A tree of outputs with `output` at the position 5, made at the
-	/// height 10, and another beside it: the way up, and the state after
-	/// the block at the height 12, with names of the root `names`.
+	/// height 10, and another beside it: the way up, and what the header
+	/// at the height 12 states, which goes on from the header [`BEFORE`],
+	/// with names of the root `names` and the next output to be the
+	/// tenth.
 	fn placed(output: &Output, names: &Digest) -> (Vec<Digest>, Digest) {
 		let mut tree = Tree::new(outputs::HEIGHT, Domain::Outputs);
 		tree.put(5, output.leaf(10));
 		tree.put(9, [3; 32]);
-		(tree.beside(5), state_of(&tree.root(), names))
+		let reach = Reach {
+			height: 12,
+			next: 10,
+			outputs: tree.root(),
+			names: *names,
+			tip: BEFORE,
+		};
+		(tree.beside(5), reach.hash())
 	}
 
 	fn proof(output: Output, claim: Claim) -> (Proof, Digest) {
@@ -586,6 +632,7 @@ mod test {
 			output,
 			path,
 			names,
+			next: 10,
 			claim,
 		};
 		(proof, state)
@@ -629,7 +676,7 @@ mod test {
 		let (payer, payee) = (slhdsa::keygen(&[1; 32]), slhdsa::keygen(&[2; 32]));
 		let (output, claim) = payment(&payer, &payee);
 		let (proof, state) = proof(output, claim);
-		assert_eq!(proof.check(&state), Ok(()));
+		assert_eq!(proof.check(&BEFORE, &state), Ok(()));
 		let parties = (
 			sealed::id_of(payer.public_key()),
 			sealed::id_of(payee.public_key()),
@@ -647,11 +694,11 @@ mod test {
 		assert_eq!(Proof::from_bytes(&[&bytes[..], &[0]].concat()), None);
 		// Against another state; of another height, place, amount or
 		// memo; made after the header it is against.
-		assert_eq!(proof.check(&[0; 32]), Err(ProofError::NotInBlock));
+		assert_eq!(proof.check(&BEFORE, &[0; 32]), Err(ProofError::NotInBlock));
 		let other = |change: &dyn Fn(&mut Proof)| {
 			let mut other = proof.clone();
 			change(&mut other);
-			other.check(&state)
+			other.check(&BEFORE, &state)
 		};
 		assert_eq!(other(&|p| p.made = 11), Err(ProofError::NotInBlock));
 		assert_eq!(other(&|p| p.made = 13), Err(ProofError::NotInBlock));
@@ -666,13 +713,16 @@ mod test {
 		tampered.memo[0] ^= 1;
 		let (claim, _) = (proof.claim.clone(), ());
 		let (other_proof, other_state) = self::proof(tampered, claim);
-		assert_eq!(other_proof.check(&other_state), Err(ProofError::Receipt));
+		assert_eq!(
+			other_proof.check(&BEFORE, &other_state),
+			Err(ProofError::Receipt)
+		);
 		// Another note, secret or name; and the payer's word in the place
 		// of the receipt.
 		let claimed = |change: &dyn Fn(&mut Claim)| {
 			let mut other = proof.clone();
 			change(&mut other.claim);
-			other.check(&state)
+			other.check(&BEFORE, &state)
 		};
 		let set = |claim: &mut Claim, f: &dyn Fn(&mut Vec<u8>, &mut [u8; 32])| {
 			if let Claim::Payment { note, secret, .. } = claim {
@@ -727,7 +777,7 @@ mod test {
 		let output = burn.output(70);
 		assert_eq!(output.key, BURN_KEY);
 		let (proof, state) = proof(output, Claim::Burn(burn.clone()));
-		assert_eq!(proof.check(&state), Ok(()));
+		assert_eq!(proof.check(&BEFORE, &state), Ok(()));
 		assert_eq!(proof.parties(), None);
 		let text = proof.to_text();
 		assert!(text.starts_with("-----BEGIN TAB BURN PROOF-----\n"));
@@ -738,14 +788,22 @@ mod test {
 			purpose: String::from("a bone"),
 			..burn.clone()
 		});
-		assert_eq!(wrong.check(&state), Err(ProofError::Memo));
+		assert_eq!(wrong.check(&BEFORE, &state), Err(ProofError::Memo));
+		// One whose purpose would do something to a terminal is not
+		// read as a proof at all.
+		let mut wrong = proof.clone();
+		wrong.claim = other(Burn {
+			purpose: String::from("a \x1b[2Jbond"),
+			..burn.clone()
+		});
+		assert_eq!(Proof::from_text(&wrong.to_text()), None);
 		// Paid to a key: not burned.
 		let keyed = Output {
 			key: [1; 32],
 			..output
 		};
 		let (keyed, state) = self::proof(keyed, Claim::Burn(burn));
-		assert_eq!(keyed.check(&state), Err(ProofError::NotBurned));
+		assert_eq!(keyed.check(&BEFORE, &state), Err(ProofError::NotBurned));
 		// What a burn may be to the credit of.
 		let address = crate::address::encode(&[3; 32]);
 		assert_eq!(
@@ -765,6 +823,6 @@ mod test {
 			..paid
 		};
 		let (burned, state) = self::proof(burned, claim);
-		assert_eq!(burned.check(&state), Err(ProofError::Receipt));
+		assert_eq!(burned.check(&BEFORE, &state), Err(ProofError::Receipt));
 	}
 }

@@ -749,6 +749,23 @@ mod test {
 	}
 
 	#[test]
+	fn node_lists() {
+		// What the bus of a node goes by, and does not itself check: a
+		// list is one element on it, each of its own under a power of a
+		// challenge, so that a list and the same list with nothing after
+		// it are one. That is sound where every list is as long as every
+		// other, as every list of a node's two tables is: a place and
+		// what is there.
+		let nodes = Nodes::new(small(), 4, 2, 0);
+		for circuit in [&nodes.circuits.0, &nodes.circuits.1] {
+			let lists = [&circuit.sends, &circuit.receives, &circuit.public_sends];
+			let lists = lists.into_iter().flatten();
+			assert!(lists.clone().count() > 0);
+			assert!(lists.into_iter().all(|list| list.len() == 2));
+		}
+	}
+
+	#[test]
 	fn node_proven() {
 		// A node's proof is checked against its name and what it
 		// states: here of tables that check nothing, and only state.

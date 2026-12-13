@@ -217,6 +217,17 @@ pub fn of_muls(circuit: &Circuit, side: fn(&Mul) -> &Sum, each: &[F]) -> Weights
 /// each of its elements under a power of `alpha`, the first under
 /// one. A list of nothing but zeros is `gamma`.
 ///
+/// Nothing of it says how long the list is: a list, and the same list
+/// with zeros after it, are one element, and a list of zeros is the
+/// element of no list at all. So the circuits that are proven together
+/// are to be such that no two lists of different lengths can be the
+/// same but for zeros: which they are where the first word of every
+/// list is its kind, never nothing in a list that is something, and
+/// all the lists of a kind are of one length ([`crate::ask`]), or
+/// where every list is of one length. Tests hold the circuits of a
+/// chain's proofs to that (`leaf::test::kinds_hold`,
+/// `node::test::node_lists`): the bus itself does not.
+///
 /// The sum that is given is that of all the lists, the list `s` under
 /// `each[s]`: where `each` is for more lists than there are, and comes
 /// to one in all, as the weights of a point do.

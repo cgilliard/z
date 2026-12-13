@@ -33,13 +33,14 @@
 //! from being used again for as long as there is a snapshot from before
 //! that commit, which may still have it.
 
+use crate::backend;
 use crate::blake3;
 use crate::error::{Code, Error};
 use crate::free::{self, BLOCK_CELLS, Changes, Lists};
 use crate::platform::{self, FileExt};
 use crate::trie::{self, MAX_KEY_LEN, Root, Verified};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -500,14 +501,10 @@ fn verify_all<C: Cells>(cells: &C, tables: &Root) -> Result<Verified, Error> {
 
 impl Store {
 	/// Opens the store in the file at `path`, which is made if it is not
-	/// there.
+	/// there, for its owner alone to read and write
+	/// ([`backend::open_private`]).
 	pub fn open(path: &Path) -> Result<Self, Error> {
-		let file = OpenOptions::new()
-			.read(true)
-			.write(true)
-			.create(true)
-			.truncate(false)
-			.open(path)?;
+		let file = backend::open_private(path)?;
 		// The file is this one's alone before anything is done with it:
 		// of two that open it at once, one makes the store, if it is to
 		// be made, and the other is told that it is in use.
@@ -1064,6 +1061,13 @@ mod test {
 		assert_eq!(fs::metadata(&path).unwrap().len(), HEADER_LEN);
 		// And no other file is made.
 		assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+		// What is made is its owner's alone to read and write.
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::PermissionsExt;
+			let mode = fs::metadata(&path).unwrap().permissions().mode();
+			assert_eq!(mode & 0o777, 0o600);
+		}
 		drop(store);
 
 		let store = Store::open(&path).unwrap();

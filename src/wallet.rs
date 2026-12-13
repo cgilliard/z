@@ -122,9 +122,10 @@ use crate::aead;
 use crate::blake3;
 use crate::body::Body;
 use crate::chain::{Chain, Seen, UNDO};
+use crate::display;
 use crate::error::{Code, Error};
 use crate::hash::{Digest, Domain, hash_in};
-use crate::name::{Name, Op, REVEAL_UNTIL, Record};
+use crate::name::{Name, Op, REVEAL_FROM, REVEAL_UNTIL, Record};
 use crate::names::Names;
 use crate::outputs::Outputs;
 use crate::payment::{self, Input, MEMO, Output, Transaction};
@@ -196,11 +197,25 @@ fn take<const N: usize>(left: &mut &[u8]) -> Option<[u8; N]> {
 	taken.try_into().ok()
 }
 
-/// How many times a password is hashed for the key that the wallet's
-/// secret is locked under, so that each guess at it costs as much: about
-/// a quarter of a second. (A test's wallet, a few times.) The number is
-/// kept with what is locked, so that it can change.
-const ROUNDS: u32 = if cfg!(test) { 16 } else { 1 << 20 };
+/// What the key that the wallet's secret is locked under costs to make
+/// from a password, by scrypt ([`crate::scrypt`]): `2^17` blocks of
+/// eight, once, which is 128 MiB held for the better part of a second.
+/// So each guess at the password costs whoever guesses that much memory
+/// as well as that much time. (A test's wallet, next to nothing.) The
+/// numbers are kept with what is locked, so that they can change.
+const COST: (u32, u32, u32) = if cfg!(test) { (4, 1, 1) } else { (17, 8, 1) };
+
+/// The most that a wallet as it is kept may say its key costs: a
+/// gibibyte held, and no more times over than a few. A file that says
+/// more is no wallet's, and is not opened by doing as it says.
+const COST_MOST: u64 = 1 << 30;
+const TIMES_MOST: u32 = 4;
+
+/// How many times a password was hashed for the key of a wallet that
+/// was locked before its key was made by scrypt, at the most that such
+/// a wallet says: it is opened still, and locked the new way when its
+/// password is next set.
+const ROUNDS_MOST: u32 = 1 << 26;
 
 /// What [`Wallet::open_with`] asks for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -220,30 +235,42 @@ type Entropy = [u8; phrase::ENTROPY_BYTES];
 ///
 /// ```text
 /// 0 | entropy (16)                                              no password
-/// 1 | rounds (4) | salt (16) | nonce (12) | sealed: the entropy, and the tag (16)
+/// 2 | log n (1) | r (1) | p (1) | salt (16) | nonce (12) | sealed: the entropy, and the tag (16)
+/// 1 | rounds (4) | salt (16) | nonce (12) | sealed              as it was locked before
 /// ```
 ///
-/// Locked with ChaCha20-Poly1305 ([`crate::aead`]), under a key that is
-/// the password and the salt hashed `rounds` times; what is before what
-/// is sealed is what the seal is of besides.
+/// Locked with ChaCha20-Poly1305 ([`crate::aead`]), under a key that
+/// scrypt makes of the password and the salt, at the cost that the
+/// three numbers say; what is before what is sealed is what the seal
+/// is of besides. (Before, the key was the password and the salt hashed
+/// `rounds` times, which costs time and no memory: such a wallet is
+/// opened still.)
 fn seal_secret(entropy: &Entropy, password: &str) -> Result<Vec<u8>, Error> {
 	if password.is_empty() {
 		return Ok([&[0][..], entropy].concat());
 	}
 	let salt: [u8; 16] = random::bytes()?;
 	let nonce: [u8; aead::NONCE_LEN] = random::bytes()?;
-	let mut out = vec![1];
-	out.extend(ROUNDS.to_le_bytes());
+	let (log_n, r, p) = COST;
+	let mut out = vec![2, log_n as u8, r as u8, p as u8];
 	out.extend(salt);
 	out.extend(nonce);
-	let key = password_key(password, &salt, ROUNDS);
+	let key = password_key(password, &salt, COST);
 	let sealed = aead::seal(&key, &nonce, &out, entropy);
 	out.extend(sealed);
 	Ok(out)
 }
 
-/// The key that a secret is locked under, of `password`.
-fn password_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
+/// The key that a secret is locked under, of `password`: by scrypt, at
+/// the cost `cost`.
+fn password_key(password: &str, salt: &[u8], cost: (u32, u32, u32)) -> [u8; 32] {
+	let key = crate::scrypt::scrypt(password.as_bytes(), salt, cost, 32);
+	key.try_into().expect("thirty-two bytes")
+}
+
+/// The key that a secret was locked under before: `password` and the
+/// salt, hashed `rounds` times.
+fn hashed_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
 	let mut key = hash_in(Domain::Password, &[salt, password.as_bytes()]);
 	for _ in 0..rounds {
 		key = hash_in(Domain::Password, &[&key]);
@@ -253,20 +280,42 @@ fn password_key(password: &str, salt: &[u8], rounds: u32) -> [u8; 32] {
 
 /// Whether the secret `record` is locked.
 fn locked(record: &[u8]) -> bool {
-	record.first() == Some(&1)
+	matches!(record.first(), Some(1 | 2))
 }
 
 /// The entropy that the secret `record` is, opened with `password` if it
 /// is locked.
 fn open_secret(record: &[u8], password: &str) -> Result<Entropy, Error> {
-	const HEADER: usize = 1 + 4 + 16 + aead::NONCE_LEN;
+	const HEADER: usize = 1 + 3 + 16 + aead::NONCE_LEN;
+	const HEADER_WAS: usize = 1 + 4 + 16 + aead::NONCE_LEN;
 	let plain = match record.first() {
 		Some(0) => record[1..].to_vec(),
-		Some(1) if record.len() > HEADER => {
-			let rounds = u32::from_le_bytes(record[1..5].try_into().expect("four bytes"));
-			let nonce = record[21..HEADER].try_into().expect("a nonce");
-			let key = password_key(password, &record[5..21], rounds);
+		Some(2) if record.len() > HEADER => {
+			let cost = (
+				u32::from(record[1]),
+				u32::from(record[2]),
+				u32::from(record[3]),
+			);
+			// (Not at any cost that a file says: one that is written
+			// over has the node hold what it has not, or work for ever.)
+			let held = crate::scrypt::memory(cost.0, cost.1, cost.2);
+			let sound = cost.0 >= 1 && cost.1 >= 1 && (1..=TIMES_MOST).contains(&cost.2);
+			if !sound || held.is_none_or(|held| held > COST_MOST) {
+				return Err(Code::WalletCorrupt.into());
+			}
+			let nonce = record[20..HEADER].try_into().expect("a nonce");
+			let key = password_key(password, &record[4..20], cost);
 			let opened = aead::open(&key, &nonce, &record[..HEADER], &record[HEADER..]);
+			opened.ok_or(Code::WalletPassword)?
+		}
+		Some(1) if record.len() > HEADER_WAS => {
+			let rounds = u32::from_le_bytes(record[1..5].try_into().expect("four bytes"));
+			if rounds > ROUNDS_MOST {
+				return Err(Code::WalletCorrupt.into());
+			}
+			let nonce = record[21..HEADER_WAS].try_into().expect("a nonce");
+			let key = hashed_key(password, &record[5..21], rounds);
+			let opened = aead::open(&key, &nonce, &record[..HEADER_WAS], &record[HEADER_WAS..]);
 			opened.ok_or(Code::WalletPassword)?
 		}
 		_ => return Err(Code::WalletCorrupt.into()),
@@ -567,6 +616,10 @@ pub enum Unable {
 	/// to be before it is spent ([`Wallet::min_confirmations`]): so many
 	/// more are waited for.
 	Young(u32),
+	/// A commitment to a name that is in a block, but not so many blocks
+	/// ago as a name may be revealed after ([`REVEAL_FROM`]): so many
+	/// more are waited for.
+	Soon(u32),
 	/// A name whose owner is no key of the wallet's: or a key that
 	/// has no one-time key left to sign with, or has signed already
 	/// with the one that is to sign.
@@ -1077,11 +1130,25 @@ fn read_row(left: &mut &[u8]) -> Option<Row> {
 }
 
 /// What a wallet draws its nonces from: the system's randomness, and
-/// the seed. (Were the system to give none, a wallet of the phrase made
-/// elsewhere might draw the same nonces: it gives some, wherever the
-/// node runs at all.)
+/// the seed. Were the system to give none, which it does wherever the
+/// node runs at all, it is the time, to the nanosecond, the process's
+/// number and where this is in memory that are mixed in with the seed:
+/// so that a wallet of the phrase made elsewhere, or made again here,
+/// does not draw the same nonces, and so make the same keys and sign
+/// with the same one-time keys.
 fn chance(seed: &[u8; 32]) -> Rng {
-	let mut chance = Rng::from_seed(&random::bytes().unwrap_or_default());
+	let given = random::bytes().unwrap_or_else(|_| {
+		let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+		let nanos = now.map_or(0, |now| now.as_nanos());
+		let here = &raw const nanos as usize as u64;
+		let parts = [
+			&nanos.to_le_bytes()[..],
+			&std::process::id().to_le_bytes(),
+			&here.to_le_bytes(),
+		];
+		blake3::hash(&parts.concat())
+	});
+	let mut chance = Rng::from_seed(&given);
 	chance.mix(seed);
 	chance
 }
@@ -1251,6 +1318,21 @@ impl Wallet {
 				.map(|at| HALF + (u32::from(start) + at) % HALF)
 				.find(free),
 		}
+	}
+
+	/// The key of the number `key` has signed what this wallet knows
+	/// nothing of: so which of its one-time keys have signed is not
+	/// known either. It signs from now on as a key that was found again
+	/// does, from the second half, from a one-time key that is drawn:
+	/// and with none of the first half, which whoever signed may have
+	/// used. (A key holds what was paid to it once, as a rule, and has
+	/// then nothing more to sign for: this is for the key that was paid
+	/// to again.)
+	fn signed_elsewhere(&mut self, key: u32) {
+		let drawn = self.drawn();
+		let key = &mut self.keys[key as usize];
+		key.used |= (1 << HALF) - 1;
+		key.found = key.found.or(drawn);
 	}
 
 	/// A one-time key of the second half to begin with, drawn.
@@ -1552,6 +1634,7 @@ impl Wallet {
 				continue;
 			};
 			let was = std::mem::replace(&mut owned.state, State::Spent(height));
+			let key = owned.key;
 			// A transaction of the wallet's that it was sending is in
 			// this block.
 			if let State::Sent(sent) = was
@@ -1560,6 +1643,12 @@ impl Wallet {
 				self.settled.push(Settled::Sent(sent, sending.paid, height));
 				self.staged(sending.row, Stage::Confirmed(height));
 				self.landed.insert(sent, (height, sending));
+			}
+			// And one that the wallet was not sending spent it: another
+			// wallet of the phrase's, or this wallet's own, if its file
+			// is an older copy that was put back.
+			if was == State::Unspent {
+				self.signed_elsewhere(key);
 			}
 		}
 		for (position, output) in (next..).zip(&body.made) {
@@ -1738,6 +1827,7 @@ impl Wallet {
 			let proof = &mut payment.proof;
 			(proof.made, proof.at, proof.position) = (made, at, position);
 			(proof.path, proof.names) = (outputs.beside(position), names.root());
+			proof.next = outputs.next();
 			payment.proven = true;
 			proved = true;
 		}
@@ -2177,7 +2267,8 @@ impl Wallet {
 		if amount == 0 {
 			return Err(Unable::Amount);
 		}
-		if note.len() > proofs::MAX_NOTE || name.len() > proofs::MAX_PAID_AS {
+		let shown = display::is_plain(note) && display::is_plain(name);
+		if note.len() > proofs::MAX_NOTE || name.len() > proofs::MAX_PAID_AS || !shown {
 			return Err(Unable::Note);
 		}
 		let fee = self.choose(amount, 1, 0, fee)?.fee;
@@ -2230,6 +2321,13 @@ impl Wallet {
 			receipt: Some(receipt),
 			..answer
 		})
+	}
+
+	/// Whether the wallet has answered a slate of the id `id`: one that
+	/// comes to it again, of whoever sends it, is the same payment.
+	pub fn answered_slate(&self, id: &[u8; 16]) -> bool {
+		let of = |row: &&Row| row.kind == Kind::Received && row.slate == Some(*id);
+		self.rows.iter().any(|row| of(&row))
 	}
 
 	/// [`Wallet::answer`], but for the receipt: the answer with none,
@@ -2482,7 +2580,7 @@ impl Wallet {
 		if amount == 0 {
 			return Err(Unable::Amount);
 		}
-		if purpose.len() > proofs::MAX_NOTE {
+		if purpose.len() > proofs::MAX_NOTE || !display::is_plain(purpose.as_bytes()) {
 			return Err(Unable::Note);
 		}
 		let burn = Burn {
@@ -2783,6 +2881,7 @@ impl Wallet {
 		for operation in &mut operations {
 			let Op::Update {
 				record,
+				was,
 				key,
 				signature,
 			} = operation
@@ -2791,7 +2890,9 @@ impl Wallet {
 			};
 			let signer = self.by_hash.get(&key.hash()).copied();
 			if let Some(signer) = signer.filter(|_| signature.chains.is_empty()) {
-				*signature = self.secret(signer).sign(signature.leaf, &record.to_sign());
+				*signature = self
+					.secret(signer)
+					.sign(signature.leaf, &record.to_sign(was));
 			}
 		}
 		let input = |(position, key): &(u64, u32)| Input {
@@ -2834,6 +2935,7 @@ impl Wallet {
 				output,
 				path: vec![[0; 32]; crate::outputs::HEIGHT],
 				names: [0; 32],
+				next: 0,
 				claim,
 			};
 			let payment = Payment {
@@ -3294,11 +3396,27 @@ impl Wallet {
 	/// committed to in a block, not too long ago: and leaves `fee`. A
 	/// commitment that the wallet found by its memo, and knows no name
 	/// of, is the name's if it is of the name, the key that is to own
-	/// it, and the salt of those: the name then stands for the wallet's
-	/// address.
+	/// it, and the salt of those, with the name standing for the
+	/// wallet's address: one that was to stand for another is found
+	/// when that is told with the name ([`Wallet::reveal_as`]), what
+	/// it stands for being committed to with it.
 	pub fn reveal(&mut self, name: &Name, fee: Fee) -> Result<Transaction, Unable> {
+		self.reveal_as(name, None, fee)
+	}
+
+	/// The same, of a name that was committed to as standing for
+	/// `value`, and not for the wallet's address: which a wallet made
+	/// again from its phrase is to be told, to find the commitment
+	/// again, as it is told the name. A wallet that knows the name
+	/// knows what it was to stand for, and is told nothing by it.
+	pub fn reveal_as(
+		&mut self,
+		name: &Name,
+		value: Option<Digest>,
+		fee: Fee,
+	) -> Result<Transaction, Unable> {
 		if !self.names.contains_key(name) {
-			self.named_again(name);
+			self.named_again(name, value);
 		}
 		let named = *self.names.get(name).ok_or(Unable::Unnamed)?;
 		let (position, made) = named.committed.ok_or(Unable::Uncommitted)?;
@@ -3307,9 +3425,14 @@ impl Wallet {
 		}
 		// (Revealed only once the commitment is as deep as what is spent
 		// is to be: a block that is taken back would show the name, and
-		// leave whoever saw it to take it first.)
+		// leave whoever saw it to take it first. And no sooner than a
+		// name may be revealed after its commitment.)
+		let deep = self.confirmations(made);
 		if !self.ripe(made) {
 			return Err(Unable::Young(self.waits(made)));
+		}
+		if deep < REVEAL_FROM {
+			return Err(Unable::Soon(REVEAL_FROM - deep));
 		}
 		let operation = Op::Reveal {
 			record: self.record(&named),
@@ -3386,9 +3509,10 @@ impl Wallet {
 	}
 
 	/// Has a commitment that the wallet found, and knew no name of, be
-	/// the commitment to `name`, if it is.
-	fn named_again(&mut self, name: &Name) {
-		let value = self.online_id();
+	/// the commitment to `name`, if it is: to the name standing for
+	/// `value`, or with none for the wallet's address.
+	fn named_again(&mut self, name: &Name, value: Option<Digest>) {
+		let value = value.unwrap_or_else(|| self.online_id());
 		let found = self
 			.unnamed
 			.iter()
@@ -3460,6 +3584,7 @@ impl Wallet {
 		let public = self.keys[key as usize].public;
 		let unsigned = Op::Update {
 			record,
+			was: now.hash(),
 			key: public,
 			signature: Signature {
 				leaf,
@@ -4042,7 +4167,7 @@ mod test {
 	use crate::chain::{COIN, Chain, Network, subsidy};
 	use crate::error::Code;
 	use crate::hash::Digest;
-	use crate::name::{Name, Op, REVEAL_UNTIL};
+	use crate::name::{Name, Op, REVEAL_FROM, REVEAL_UNTIL};
 	use crate::payment::{Output, Transaction, commitment};
 	use crate::phrase;
 	use crate::pool::{DUST, REPLACEMENT_FEE_PER_UNIT};
@@ -4924,11 +5049,32 @@ mod test {
 		assert_eq!(payer.balance().outputs, 2);
 		// What was mined is spent as any output is: and kept, and read
 		// again, with what each key was made from.
+		let copy = paid.records();
 		let spent = paid.pay(&[9; 32], 10, Fee::Total(1)).unwrap();
 		assert!(spent.signed());
 		let read = Wallet::from_records(&paid.records()).unwrap();
 		assert_eq!(read.keys, paid.keys);
 		assert_eq!(read.balance(), paid.balance());
+		// A wallet whose file is an older copy, put back: of before that
+		// was sent. When a block has it, which this wallet knows nothing
+		// of, the keys that signed it are known to have signed with
+		// one-time keys that it cannot tell: they sign with none of the
+		// first half again, but from the second, as keys that were found
+		// again do.
+		let mut old = Wallet::from_records(&copy).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![spent.clone()]);
+		old.follow(&chain);
+		paid.follow(&chain);
+		for input in &spent.inputs {
+			let key = old.key_of(&input.key.hash()).unwrap() as usize;
+			let (used, found) = (old.keys[key].used, old.keys[key].found);
+			assert_eq!(used & ((1 << HALF) - 1), (1 << HALF) - 1);
+			assert!(found.is_some());
+			assert!(Wallet::leaf_of(used, found).is_none_or(|leaf| leaf >= HALF));
+			// (The wallet that sent it knows which it signed with.)
+			let sent = &paid.keys[paid.key_of(&input.key.hash()).unwrap() as usize];
+			assert_ne!(sent.used & ((1 << HALF) - 1), (1 << HALF) - 1);
+		}
 	}
 
 	#[test]
@@ -4963,7 +5109,7 @@ mod test {
 		let proof = &proven.proof;
 		assert_eq!((proof.made, proof.at), (2, 2));
 		let header = chain.header(&chain.at(2).unwrap()).unwrap();
-		assert_eq!(proof.check(&header.state), Ok(()));
+		assert_eq!(proof.check(&header.before, &header.statement), Ok(()));
 		assert_eq!(proof.parties(), Some((payer.online_id(), paid.online_id())));
 		let Claim::Payment { note, .. } = &proof.claim else {
 			panic!("a payment");
@@ -4983,7 +5129,7 @@ mod test {
 		payer.follow(&chain);
 		let proof = &payer.payments()[&burn_row].proof;
 		let header = chain.header(&chain.at(3).unwrap()).unwrap();
-		assert_eq!(proof.check(&header.state), Ok(()));
+		assert_eq!(proof.check(&header.before, &header.statement), Ok(()));
 		assert!(matches!(proof.claim, Claim::Burn(_)));
 		// A payment whose output is spent before the payer comes to it:
 		// not proven of the chain as it is, but of it as it was.
@@ -5002,7 +5148,7 @@ mod test {
 		assert!(payer.prove(4, &outputs, &names));
 		let proof = &payer.payments()[&row].proof;
 		let header = chain.header(&chain.at(4).unwrap()).unwrap();
-		assert_eq!(proof.check(&header.state), Ok(()));
+		assert_eq!(proof.check(&header.before, &header.statement), Ok(()));
 		assert!(payer.unproven().is_empty());
 		// Paid as a name: signed for if it is the wallet's own, by the
 		// chain; and as a name under a name, with its certificate, if the
@@ -5481,6 +5627,74 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_secret_kinds() {
+		// A secret is locked under a key that scrypt makes, at the cost
+		// that is kept with it: and opened with the password alone.
+		use crate::aead;
+		use crate::error::Error;
+		let entropy = [7; phrase::ENTROPY_BYTES];
+		let sealed = super::seal_secret(&entropy, "horse").unwrap();
+		assert_eq!(sealed[..4], [2, 4, 1, 1]);
+		assert_eq!(sealed.len(), 4 + 16 + aead::NONCE_LEN + entropy.len() + 16);
+		assert!(super::locked(&sealed));
+		assert_eq!(super::open_secret(&sealed, "horse").unwrap(), entropy);
+		let code = |opened: Result<super::Entropy, Error>| opened.err().map(|err| err.code());
+		assert_eq!(
+			code(super::open_secret(&sealed, "house")),
+			Some(Code::WalletPassword)
+		);
+		// The cost is what the seal is of besides: another is another
+		// key, and is not what was sealed.
+		let mut other = sealed.clone();
+		other[1] = 5;
+		assert_eq!(
+			code(super::open_secret(&other, "horse")),
+			Some(Code::WalletPassword)
+		);
+		// One that says a cost that no wallet has is none, and is not
+		// opened at that cost: more than a gibibyte held, too many times
+		// over, or nothing.
+		for (at, to) in [(1, 23), (1, 0), (2, 0), (3, 0), (3, 5), (1, 200)] {
+			let mut other = sealed.clone();
+			other[at] = to;
+			assert_eq!(
+				code(super::open_secret(&other, "horse")),
+				Some(Code::WalletCorrupt),
+				"byte {} of {}",
+				at,
+				to
+			);
+		}
+		// One locked as wallets were before is opened still: and not if
+		// it says that its password was hashed more than any was.
+		let (salt, nonce) = ([3; 16], [5; aead::NONCE_LEN]);
+		let was = |rounds: u32| {
+			let mut out = vec![1];
+			out.extend(rounds.to_le_bytes());
+			out.extend(salt);
+			out.extend(nonce);
+			let key = super::hashed_key("horse", &salt, rounds.min(64));
+			let sealed = aead::seal(&key, &nonce, &out, &entropy);
+			out.extend(sealed);
+			out
+		};
+		assert!(super::locked(&was(16)));
+		assert_eq!(super::open_secret(&was(16), "horse").unwrap(), entropy);
+		assert_eq!(
+			code(super::open_secret(&was(16), "house")),
+			Some(Code::WalletPassword)
+		);
+		assert_eq!(
+			code(super::open_secret(&was(u32::MAX), "horse")),
+			Some(Code::WalletCorrupt)
+		);
+		// And with no password, as it is.
+		let plain = super::seal_secret(&entropy, "").unwrap();
+		assert!(!super::locked(&plain));
+		assert_eq!(super::open_secret(&plain, "anything").unwrap(), entropy);
+	}
+
+	#[test]
 	fn wallet_restored() {
 		// A wallet made again from its phrase finds what was paid with
 		// the memos of its seed, however many keys were made and never
@@ -5673,6 +5887,16 @@ mod test {
 			Some(Unable::Late)
 		);
 		wallet.height = height;
+		// Nor too soon after it: a name is revealed no sooner than so
+		// many blocks after its commitment's.
+		assert_eq!(
+			wallet.reveal(&alice, Fee::Total(0)).err(),
+			Some(Unable::Soon(REVEAL_FROM - 1))
+		);
+		for _ in 1..REVEAL_FROM {
+			grow(&mut chain, &[8; 32], 0, Vec::new());
+		}
+		wallet.follow(&chain);
 		// Revealed: the name is registered as the commitment said.
 		let reveal = wallet.reveal(&alice, Fee::Total(0)).unwrap();
 		assert!(reveal.signed());
@@ -5810,18 +6034,28 @@ mod test {
 		let names: Vec<Name> = scanned.names().map(|named| named.name).collect();
 		assert_eq!(names, [alice]);
 		// And a commitment of its own by the commitment's memo: which
-		// it reveals once it is told the name, and only that name.
+		// it reveals once it is told the name, and only that name. (Some
+		// blocks on, when it may be.)
+		for _ in 1..REVEAL_FROM {
+			grow(&mut chain, &[8; 32], 0, Vec::new());
+		}
 		let mut again = Wallet::made_again(&[1; 16], "").unwrap();
 		again.scan(&chain);
 		assert_eq!((again.names().count(), again.unnamed.len()), (0, 1));
 		let carol = Name::new("carol").unwrap();
 		let fee = Fee::Total(1);
 		assert_eq!(again.reveal(&carol, fee).err(), Some(Unable::Unnamed));
-		let reveal = again.reveal(&bob, fee).unwrap();
+		// (Nor that name as standing for the wallet's address, which it
+		// was not committed to as: what it was to stand for is told
+		// with it.)
+		assert_eq!(again.reveal(&bob, fee).err(), Some(Unable::Unnamed));
+		let other = again.reveal_as(&bob, Some([5; 32]), fee);
+		assert_eq!(other.err(), Some(Unable::Unnamed));
+		let reveal = again.reveal_as(&bob, Some([4; 32]), fee).unwrap();
 		let Op::Reveal { record, .. } = &reveal.operations[0] else {
 			panic!("no reveal");
 		};
-		assert_eq!((record.name, record.value), (bob, again.online_id()));
+		assert_eq!((record.name, record.value), (bob, [4; 32]));
 		assert!(again.unnamed.is_empty());
 		// It is kept, unnamed or not.
 		let read = Wallet::from_records(&again.records()).unwrap();

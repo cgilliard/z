@@ -318,14 +318,21 @@ impl Changes {
 
 	/// Reads the next block of the list `n`, if there is one that has
 	/// not been read, and has its runs in mind. Returns the cell of the
-	/// block that was read.
+	/// block that was read. A block that the list has had already, or
+	/// that the transaction has given up, is not one that a commit put
+	/// after the others: the chain comes round to itself, and would have
+	/// no end, or would have its runs taken twice.
 	fn load(&mut self, of: &Lists, file: &File, end: u64, n: usize) -> Result<Option<u64>, Error> {
 		let list = self.list(of, n);
 		if list.next == 0 {
 			return Ok(None);
 		}
 		let block = list.next;
+		if list.blocks.contains(&block) || self.freed_at.contains(&block) {
+			return Err(corrupt());
+		}
 		let (runs, next) = read_chunk(file, end, n, block)?;
+		let list = self.list(of, n);
 		list.loaded.extend(runs);
 		list.blocks.push(block);
 		list.next = next;
@@ -568,8 +575,15 @@ impl Changes {
 		let given_up: u64 = self.freed.iter().map(|&(_, cells)| cells).sum();
 		let old = self.freed.len() - was.0;
 		lists.head = head;
-		lists.free_cells = of.free_cells + self.given + given_up - self.taken;
-		lists.list_cells = of.list_cells - old as u64 * BLOCK_CELLS + (written + 1) * BLOCK_CELLS;
+		// The counts are as the head block had them, which may not be
+		// what a commit wrote: they are not taken on trust.
+		let free_cells = of.free_cells.checked_add(self.given + given_up);
+		let free_cells = free_cells.and_then(|cells| cells.checked_sub(self.taken));
+		lists.free_cells = free_cells.ok_or_else(corrupt)?;
+		let list_cells = of.list_cells.checked_sub(old as u64 * BLOCK_CELLS);
+		let list_cells =
+			list_cells.and_then(|cells| cells.checked_add((written + 1) * BLOCK_CELLS));
+		lists.list_cells = list_cells.ok_or_else(corrupt)?;
 		writes.push((head, lists.encode()));
 		Ok(Flushed {
 			writes,
@@ -581,10 +595,35 @@ impl Changes {
 
 #[cfg(test)]
 mod test {
+	use crate::error::Code;
 	use crate::free::{
-		BLOCK_LEN, EXACT, HEADS_AT, LISTS, MOST_CELLS, ROOM, cells_of, encode_chunk, list_of,
-		rounded,
+		BLOCK_CELLS, BLOCK_LEN, Changes, EXACT, HEADS_AT, LISTS, Lists, MOST_CELLS, ROOM, cells_of,
+		encode_chunk, list_of, rounded,
 	};
+	use crate::platform::FileExt;
+	use crate::store::{CELL_LEN, FIRST_CELL};
+	use std::fs::{self, File};
+	use std::path::PathBuf;
+
+	/// A file of `blocks`, each the block of a list at its cell, with
+	/// zeros between them; and the cell after the last of it.
+	fn file_of(test: &str, blocks: &[(u64, Vec<u8>)]) -> (PathBuf, File, u64) {
+		let dir = crate::testing::scratch(test);
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let file = File::options()
+			.read(true)
+			.write(true)
+			.create_new(true)
+			.open(dir.join("cells"))
+			.unwrap();
+		let end = FIRST_CELL + 8 * BLOCK_CELLS;
+		file.set_len(end * CELL_LEN as u64).unwrap();
+		for (cell, bytes) in blocks {
+			file.write_all_at(bytes, cell * CELL_LEN as u64).unwrap();
+		}
+		(dir, file, end)
+	}
 
 	#[test]
 	fn free_list_of() {
@@ -628,5 +667,81 @@ mod test {
 		assert_eq!(bytes[16..24], 200u64.to_be_bytes());
 		// The head block has room for the first block of every list.
 		const { assert!(HEADS_AT + 8 * LISTS + 32 <= BLOCK_LEN) };
+	}
+
+	/// A chain of blocks that comes round to itself is found to, and is
+	/// not followed for ever, nor are its runs taken twice.
+	#[test]
+	fn free_chain_comes_round() {
+		let (a, b) = (FIRST_CELL, FIRST_CELL + BLOCK_CELLS);
+		let run = FIRST_CELL + 4 * BLOCK_CELLS;
+		let corrupt = Some(Code::StoreCorrupt);
+
+		// Two blocks with no runs, each after the other.
+		let blocks = [(a, encode_chunk(0, &[], b)), (b, encode_chunk(0, &[], a))];
+		let (dir, file, end) = file_of("free_chain_comes_round", &blocks);
+		let mut lists = Lists::none();
+		lists.lists[0].next = a;
+		let mut changes = Changes::default();
+		let taken = changes.take(&lists, &file, end, 1);
+		assert_eq!(taken.err().map(|err| err.code()), corrupt);
+
+		// A block with a run, which is after itself: the run is taken
+		// once.
+		file.write_all_at(&encode_chunk(0, &[(run, 1)], a), a * CELL_LEN as u64)
+			.unwrap();
+		let mut changes = Changes::default();
+		assert_eq!(changes.take(&lists, &file, end, 1).unwrap(), Some(run));
+		let taken = changes.take(&lists, &file, end, 1);
+		assert_eq!(taken.err().map(|err| err.code()), corrupt);
+
+		// The same of the list that blocks are in, which is read when
+		// the lists are written, and its blocks given up as they are.
+		let of_blocks = list_of(BLOCK_CELLS);
+		file.write_all_at(&encode_chunk(of_blocks, &[], a), a * CELL_LEN as u64)
+			.unwrap();
+		let mut lists = Lists::none();
+		lists.lists[of_blocks].next = a;
+		lists.list_cells = BLOCK_CELLS;
+		let mut changes = Changes::default();
+		changes.free(run, 1);
+		let mut after = end;
+		let flushed = changes.flush(&lists, &[], &file, end, &mut after, false);
+		assert_eq!(flushed.err().map(|err| err.code()), corrupt);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// Counts in the head block that are not what a commit wrote are
+	/// found to be so, when the lists are written anew.
+	#[test]
+	fn free_counts_are_checked() {
+		let a = FIRST_CELL;
+		let run = FIRST_CELL + 4 * BLOCK_CELLS;
+		let blocks = [(a, encode_chunk(0, &[(run, 1)], 0))];
+		let (dir, file, end) = file_of("free_counts_are_checked", &blocks);
+		let flush = |free_cells: u64, list_cells: u64| {
+			let mut lists = Lists::none();
+			lists.lists[0].next = a;
+			lists.free_cells = free_cells;
+			lists.list_cells = list_cells;
+			let mut changes = Changes::default();
+			assert_eq!(changes.take(&lists, &file, end, 1).unwrap(), Some(run));
+			let mut after = end;
+			let flushed = changes.flush(&lists, &[], &file, end, &mut after, false);
+			flushed.map(|flushed| (flushed.lists.free_cells, flushed.lists.list_cells))
+		};
+		// As a commit has them: the run is taken, the block that it was
+		// in is free, and the lists are the head block and the block
+		// that has that one.
+		let sound = flush(1, BLOCK_CELLS).unwrap();
+		assert_eq!(sound, (BLOCK_CELLS, 2 * BLOCK_CELLS));
+		let corrupt = Some(Code::StoreCorrupt);
+		// Fewer cells of blocks than the block that is given up.
+		let short = flush(1, BLOCK_CELLS - 1);
+		assert_eq!(short.err().map(|err| err.code()), corrupt);
+		// More cells free than can be counted with those given up.
+		let long = flush(u64::MAX, BLOCK_CELLS);
+		assert_eq!(long.err().map(|err| err.code()), corrupt);
+		let _ = fs::remove_dir_all(&dir);
 	}
 }

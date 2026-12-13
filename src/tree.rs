@@ -51,11 +51,17 @@ pub fn node(domain: Domain, left: &Digest, right: &Digest) -> Digest {
 }
 
 /// The root that the way up from `leaf` at `place` comes to, when
-/// `beside` are the hashes beside the way, the lowest first.
+/// `beside` are the hashes beside the way, the lowest first. A way of
+/// more levels than a tree has ([`HEIGHT_MOST`]) is to the left above
+/// them: a place has no more bits.
 pub fn climb(domain: Domain, leaf: &Digest, place: u128, beside: &[Digest]) -> Digest {
 	let mut below = *leaf;
 	for (level, other) in beside.iter().enumerate() {
-		below = match place >> level & 1 {
+		let bit = match level < HEIGHT_MOST {
+			true => place >> level & 1,
+			false => 0,
+		};
+		below = match bit {
 			0 => node(domain, &below, other),
 			_ => node(domain, other, &below),
 		};

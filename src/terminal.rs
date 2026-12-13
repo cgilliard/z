@@ -385,14 +385,18 @@ fn key(bytes: &[u8]) -> Option<(Option<Key>, usize)> {
 
 impl Prompt {
 	/// Reads a line that is not to be seen as it is typed, nor
-	/// remembered: a password, after `prompt`. Where lines are not
-	/// edited here it is read as any line is, and is seen.
+	/// remembered: a password, after `prompt`. It is not seen wherever
+	/// what is typed is a terminal's that this knows how to set, whether
+	/// or not lines are edited here: as they are not when what the node
+	/// writes goes elsewhere than to the terminal. Where it is no
+	/// terminal's, it is read as any line is.
 	pub fn read_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
 		print!("{}", prompt);
 		io::stdout().flush()?;
 		// What was read already, as keys, and not yet taken is the
 		// beginning of it: all of it, if it has the end of a line in it.
 		let end = self.pending.iter().position(|b| *b == b'\r' || *b == b'\n');
+		let hide = sys::CAN && io::stdin().is_terminal();
 		let mut line = String::new();
 		let read = match end {
 			Some(end) => {
@@ -403,7 +407,7 @@ impl Prompt {
 			None => {
 				let begun = String::from_utf8_lossy(&self.pending).into_owned();
 				self.pending.clear();
-				let hidden = match self.edited {
+				let hidden = match hide {
 					true => Some(Raw::hidden()?),
 					false => None,
 				};
@@ -414,8 +418,10 @@ impl Prompt {
 			}
 		};
 		// (The end of the line was not shown either.)
-		if self.edited {
-			println!();
+		match (self.edited, hide) {
+			(true, _) => println!(),
+			(false, true) => eprintln!(),
+			(false, false) => {}
 		}
 		Ok((read > 0).then(|| String::from(line.trim_end_matches(['\n', '\r']))))
 	}

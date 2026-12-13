@@ -122,7 +122,12 @@ pub fn certified(relay: &Digest, cert: &[u8], now: u64) -> Option<Cert> {
 		serial: number(0),
 		until: number(8),
 	};
+	// (Nor one that holds until later than any does that was made by
+	// now, with an hour for a clock that is ahead: a key is not held to
+	// for longer than a relay keeps it.)
+	let most = now + HANDSHAKE_FOR + HANDSHAKE_OVER + HANDSHAKE_OVER;
 	let holds = id_of(signer) == *relay && cert.serial > 0 && cert.holds(now);
+	let holds = holds && cert.until <= most;
 	(holds && slhdsa::verify(signer, signed, CONTEXT, signature)).then_some(cert)
 }
 
