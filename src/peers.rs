@@ -178,6 +178,11 @@ pub struct Confirmed {
 	pub peer: Peer,
 	/// Whether it was not a peer until now.
 	pub new: bool,
+	/// Whether it asked for the peers that this node knows: as a node
+	/// does that has just come to this one, and every so often after.
+	/// One that is a peer already and asks may have been stopped and
+	/// started again, which nothing else here shows.
+	pub asking: bool,
 }
 
 /// What is to be done about a message that came in.
@@ -1097,6 +1102,7 @@ impl Peers {
 			live.asked = now;
 			state.asked.insert(addr, asked);
 		}
+		let asking = asked == Some(Asked::Answering);
 		outcome.save = save;
 		if save {
 			live.saved = now;
@@ -1106,6 +1112,7 @@ impl Peers {
 			addr,
 			peer: live.peer.clone(),
 			new,
+			asking,
 		});
 	}
 
@@ -1596,7 +1603,7 @@ mod test {
 		assert!(a.handle(addr(2), ack.clone(), NOW).confirmed.unwrap().new);
 		let outcome = a.handle(addr(2), ack.clone(), NOW + 9);
 		let again = outcome.confirmed.unwrap();
-		assert!(!again.new);
+		assert!(!again.new && !again.asking);
 		assert_eq!(again.peer.last_seen, NOW + 9);
 		assert_eq!(a.peers()[0].1.last_seen, NOW + 9);
 		// It was put in the store a moment ago, and is not again until
@@ -1678,7 +1685,13 @@ mod test {
 		assert_eq!(b.handle(addr(9), get(cookie), NOW), Outcome::default());
 		assert_eq!(b.handle(addr(1), get(cookie), old), Outcome::default());
 		assert!(b.is_empty());
-		assert!(b.handle(addr(1), get(cookie), NOW).confirmed.is_some());
+		// One that asks for the peers comes to be a peer: and asks again,
+		// a peer already, as one does that was stopped and started again,
+		// which is told of both times.
+		let came = b.handle(addr(1), get(cookie), NOW).confirmed.unwrap();
+		assert!(came.new && came.asking);
+		let again = b.handle(addr(1), get(cookie), NOW).confirmed.unwrap();
+		assert!(!again.new && again.asking);
 
 		// A cookie is of one node: another, with another secret, makes
 		// another for the same address and time.

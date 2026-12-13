@@ -5673,7 +5673,17 @@ impl Listener {
 	/// Does what `outcome` says is to be done about the message that
 	/// `request` is the request for, and notes on it what was done.
 	fn act(&mut self, request: &mut Request, outcome: Outcome) {
+		// A peer that has just come to be one is told where the chain is:
+		// and so is one that asks for the peers this node knows, as a
+		// node does that has just come to this one, which may be a peer
+		// already that was stopped and started again, and is behind. It
+		// is told after what `outcome` says to send, which may be what
+		// has this node heard there.
+		let mut greet = None;
 		if let Some(confirmed) = outcome.confirmed {
+			if confirmed.new || confirmed.asking {
+				greet = Some(confirmed.addr);
+			}
 			request.proved = Some(if confirmed.new {
 				Proved::New
 			} else {
@@ -5683,7 +5693,6 @@ impl Listener {
 				let id = display::hex(&confirmed.peer.id[..8]);
 				let told = format!("Peer {} connected: node {}", confirmed.addr, id);
 				self.main_log.log(&told);
-				self.greet(confirmed.addr);
 			}
 			// It is put in the store when it is new, and now and then
 			// after. With no thread that writes, the node is stopping.
@@ -5710,6 +5719,9 @@ impl Listener {
 			if let Some(bytes) = self.send(*to, message) {
 				request.replied(message.name(), bytes);
 			}
+		}
+		if let Some(addr) = greet {
+			self.greet(addr);
 		}
 	}
 
