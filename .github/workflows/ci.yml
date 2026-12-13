@@ -111,6 +111,10 @@ jobs:
           - sync::test::sync_pulls_headers
           - sync::test::sync_pulls_withheld_headers
           - sync::test::sync_pulls_headers_latency
+          - sync::test::sync_pulls_silent
+          - sync::test::sync_pulls_latency_large
+          - pagefile::test::pagefile_crash_anywhere_long
+          - pagetrie::test::pagetrie_crash_anywhere_long
           - server::scenarios::scenario_peer_appears_later
           - server::scenarios::scenario_headers_once
           - table::test::table_main
