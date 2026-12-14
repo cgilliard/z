@@ -5278,6 +5278,25 @@ impl Listener {
 					console::coins(paid),
 					display::commas(u64::from(height))
 				),
+				wallet::Settled::Found(position, amount, height) => format!(
+					"Scan: an output of this wallet's that it did not have, of {}, at position {}, \
+					 made in block {}",
+					console::coins(amount),
+					display::commas(position),
+					display::commas(u64::from(height))
+				),
+				wallet::Settled::Gone(position, amount) => format!(
+					"Scan: the output at position {}, of {}, which this wallet had as its own to \
+					 spend, is not in the chain: it is the wallet's no more",
+					display::commas(position),
+					console::coins(amount)
+				),
+				wallet::Settled::Scanned(found, gone) => format!(
+					"Scan: {} found that this wallet did not have, and {} let go that the chain \
+					 has not",
+					display::commas(found as u64),
+					display::commas(gone as u64)
+				),
 				wallet::Settled::Otherwise(amount, height) => format!(
 					"Received {} to this wallet: in block {}, but not as it was answered (under \
 					 another memo), so whoever paid has no proof of it",

@@ -64,7 +64,9 @@ Commands:
   key               A key of the wallet's for a name to be given to: its hash and its memo, for
                     'name-give' at the wallet that has the name. Another each time
   balance           What the wallet has to spend, and what it has sent that is in no block yet
-  outputs           Each output of the wallet's: where it lies, its amount, and what became of it
+  outputs [--all]   Each unspent output of the wallet's, a line: its commitment, its amount, the
+                    row of 'txs' that it came of, where it lies, and its key. With --all, those
+                    that a block spent of late as well, and in which block
   txs [ROW|pending|all]
                     What the wallet did and was paid, a row each with a number that stays: the
                     last thirty, those in no block yet, or all. ROW, wherever a command takes
@@ -375,7 +377,8 @@ impl Console {
 			("address", []) => self.address(),
 			("key", []) => self.key(),
 			("balance", []) => self.balance(),
-			("outputs", []) => self.outputs(),
+			("outputs", []) => self.outputs(false),
+			("outputs", ["--all"]) => self.outputs(true),
 			("txs", []) => self.txs(None),
 			("txs", [which]) => self.txs(Some(which)),
 			("fees", []) => Ok(self.fees()),
@@ -659,29 +662,61 @@ impl Console {
 		Ok(told)
 	}
 
-	fn outputs(&self) -> Result<String, String> {
+	/// The wallet's outputs that no block has spent: or, with `all`,
+	/// those that a block spent of late too, which the wallet keeps for
+	/// as long as that block may be taken back.
+	fn outputs(&self, all: bool) -> Result<String, String> {
 		let wallet = purse(self.wallet()?);
 		let mut told = String::new();
+		let any = wallet.outputs().next().is_some();
+		// A line each: what the chain knows it by, its amount, the row
+		// of 'txs' that it came of, where it lies, and the wallet's key
+		// that it is paid to. With `all`, whether it is spent, and by
+		// the block of which height.
+		let mut head = format!(
+			"{:<64}  {:>18}  {:>4}  {:>10}  {:>4}",
+			"commitment", "amount", "tx", "position", "key"
+		);
+		if all {
+			head += "  status   spent in";
+		}
+		head += "\n";
 		for (position, owned) in wallet.outputs() {
-			let state = match owned.state {
-				State::Unspent => match wallet.waits(owned.made) {
-					0 => String::from("unspent"),
-					1 => String::from("unspent, spendable in 1 block"),
-					blocks => format!("unspent, spendable in {} blocks", blocks),
-				},
-				State::Sent(id) => format!("sent, in {}", short(&id)),
-				State::Spent(height) => {
-					format!("spent in block {}", display::commas(u64::from(height)))
-				}
+			let spent = match owned.state {
+				State::Spent(height) => Some(height),
+				_ => None,
 			};
-			told += &format!(
-				"position {}: {}, made in block {}, key {}: {}\n",
-				display::commas(position),
+			if !all && spent.is_some() {
+				continue;
+			}
+			let commitment = wallet.commitment_of(position).unwrap_or_default();
+			let row = wallet.row_of_output(position);
+			let mut line = format!(
+				"{}  {:>18}  {:>4}  {:>10}  {:>4}",
+				display::hex(&commitment),
 				coins(owned.amount),
-				display::commas(u64::from(owned.made)),
-				owned.key,
-				state
+				row.map_or_else(|| String::from("-"), |row| row.to_string()),
+				display::commas(position),
+				owned.key
 			);
+			if all {
+				line += &match spent {
+					Some(height) => format!("  spent    {}", display::commas(u64::from(height))),
+					None => String::from("  unspent"),
+				};
+			}
+			// What is not to be spent yet, and why.
+			match owned.state {
+				State::Sent(id) => line += &format!("  (sent, in {})", short(&id)),
+				State::Unspent => match wallet.waits(owned.made) {
+					0 => {}
+					1 => line += "  (spendable in 1 block)",
+					blocks => line += &format!("  (spendable in {} blocks)", blocks),
+				},
+				State::Spent(_) => {}
+			}
+			told += &line;
+			told += "\n";
 			if owned.state == State::Unspent && !wallet.is_recoverable(position) {
 				told += &format!(
 					"  not recoverable from the seed, paid under another memo: 'sweep {}'\n",
@@ -689,10 +724,17 @@ impl Console {
 				);
 			}
 		}
-		match told.is_empty() {
-			true => Ok(String::from("The wallet has no outputs.\n")),
-			false => Ok(told),
+		if !any {
+			return Ok(String::from("The wallet has no outputs.\n"));
 		}
+		let mut told = match told.is_empty() {
+			true => String::from("The wallet has no unspent outputs.\n"),
+			false => head + &told,
+		};
+		if !all {
+			told += "To see spent outputs as well, use 'outputs --all'\n";
+		}
+		Ok(told)
 	}
 
 	/// What `sum` says is to be paid, and what is to be left (`fee`, as
@@ -2260,9 +2302,18 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 	let of = row
 		.of
 		.map_or_else(String::new, |of| format!(" (of row {})", of));
+	// (Whom it was to, with the address whole: to be paid again by.)
+	let whom = |to: Payee| {
+		let at = address::encode(&to.id);
+		match (to.label, to.name) {
+			(Some(label), Some(name)) => format!("{}@{} ({})", label, name, at),
+			(None, Some(name)) => format!("@{} ({})", name, at),
+			_ => at,
+		}
+	};
 	let to = row
 		.to
-		.map_or_else(String::new, |to| format!(", to {}", payee_said(&to)));
+		.map_or_else(String::new, |to| format!(", to {}", whom(to)));
 	let to = match note {
 		Some(note) => format!("{}, for \"{}\"", to, display::plain(note)),
 		None => to,
@@ -2278,9 +2329,6 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 		to
 	);
 	if whole {
-		if let Some(to) = row.to {
-			told += &format!("      to {}\n", address::encode(&to.id));
-		}
 		if let Some(slate) = row.slate {
 			told += &format!("      slate {}\n", display::hex(&slate));
 		}
@@ -3491,12 +3539,46 @@ mod test {
 			"spendable   4,500  (in 3 outputs)\n"
 		);
 		assert!(said(&console, "status").ends_with("Wallet:  4,500 to spend, in 3 outputs\n"));
+		// Its outputs, a line each under what each thing is: what the
+		// chain knows it by, its amount, the row that it came of (none,
+		// of what a block gave), where it lies, and its key.
+		let hint = "To see spent outputs as well, use 'outputs --all'\n";
+		let head = format!(
+			"{:<64}  {:>18}  {:>4}  {:>10}  {:>4}",
+			"commitment", "amount", "tx", "position", "key"
+		);
+		let line = |position: u64, amount: &str, row: &str, key: u32| {
+			let commitment = purse(&wallet).commitment_of(position).unwrap();
+			let hex = display::hex(&commitment);
+			format!(
+				"{}  {:>18}  {:>4}  {:>10}  {:>4}",
+				hex, amount, row, position, key
+			)
+		};
 		let listed = [
-			"position 0: 1,500, made in block 1, key 0: unspent\n",
-			"position 1: 1,500, made in block 2, key 1: unspent\n",
-			"position 2: 1,500, made in block 3, key 2: unspent\n",
+			format!("{}\n", head),
+			format!("{}\n", line(0, "1,500", "-", 0)),
+			format!("{}\n", line(1, "1,500", "-", 1)),
+			format!("{}\n", line(2, "1,500", "-", 2)),
+			String::from(hint),
 		];
 		assert_eq!(said(&console, "outputs"), listed.concat());
+		// (As the chain has each: by the same commitment.)
+		let known = display::hex(&purse(&wallet).commitment_of(0).unwrap());
+		assert!(said(&console, "output 0").contains(&format!("commitment {}\n", known)));
+		// With none that a block spent, all of them are those.
+		let all = said(&console, "outputs --all");
+		assert!(
+			all.starts_with(&format!("{}  status   spent in\n", head)),
+			"{}",
+			all
+		);
+		assert!(
+			all.contains(&format!("{}  unspent\n", line(0, "1,500", "-", 0))),
+			"{}",
+			all
+		);
+		assert!(!all.contains(hint));
 
 		// A payment, made by the wallet and given to the node, which
 		// has it in its pool: what it spends is locked, and what it
@@ -3513,13 +3595,10 @@ mod test {
 			"locked      1,500  (spent by what this wallet sent, which is in no block yet)\n",
 		];
 		assert_eq!(said(&console, "balance"), balance.concat());
-		let line = format!(
-			"position 0: 1,500, made in block 1, key 0: sent, in {}\n",
-			id
-		);
-		assert!(said(&console, "outputs").starts_with(&line));
-		let line = format!("{}: spends 1, makes 2, leaves 0.25\n", id);
-		assert_eq!(said(&console, "pool"), line);
+		let sent = format!("{}  (sent, in {})\n", line(0, "1,500", "-", 0), id);
+		assert!(said(&console, "outputs").contains(&sent));
+		let pooled = format!("{}: spends 1, makes 2, leaves 0.25\n", id);
+		assert_eq!(said(&console, "pool"), pooled);
 		// The block that has it: with what it leaves paid to the
 		// wallet, which mines. What it spent is spent, and what it
 		// paid back is the wallet's: to a key of its own, which the
@@ -3534,18 +3613,23 @@ mod test {
 		follow(&console, &wallet);
 		let balance = "spendable   5,899.5  (in 4 outputs)\n";
 		assert_eq!(said(&console, "balance"), balance);
+		// What a block spent is listed no more, but with --all: where
+		// it says which block. What the payment paid back is of its row.
+		let spent = line(0, "1,500", "-", 0);
 		let told = said(&console, "outputs");
-		assert!(told.starts_with("position 0: 1,500, made in block 1, key 0: spent in block 4\n"));
+		assert!(!told.contains(&spent) && told.ends_with(hint), "{}", told);
+		let back = format!("{}\n", line(4, "1,399.25", "1", 3));
+		assert!(told.contains(&back), "{}", told);
+		let mined = format!("{}\n", line(5, "1,500.25", "-", 4));
+		assert!(told.contains(&mined), "{}", told);
+		let told = said(&console, "outputs --all");
 		assert!(
-			told.contains("position 4: 1,399.25, made in block 4, key 3: unspent\n"),
+			told.contains(&format!("{}  spent    4\n", spent)),
 			"{}",
 			told
 		);
-		assert!(
-			told.contains("position 5: 1,500.25, made in block 4, key 4: unspent\n"),
-			"{}",
-			told
-		);
+		let back = format!("{}  unspent\n", line(4, "1,399.25", "1", 3));
+		assert!(told.contains(&back), "{}", told);
 
 		// What cannot be paid, and why: by file, or online.
 		let nowhere = "/no/such/dir/pay.slate";
@@ -3617,8 +3701,9 @@ mod test {
 		follow(&console, &wallet);
 		let outputs = said(&console, "outputs");
 		assert!(
-			outputs
-				.ends_with("  not recoverable from the seed, paid under another memo: 'sweep 0'\n"),
+			outputs.contains(
+				"\n  not recoverable from the seed, paid under another memo: 'sweep 0'\n"
+			),
 			"{}",
 			outputs
 		);

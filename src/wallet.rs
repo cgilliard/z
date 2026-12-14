@@ -722,7 +722,22 @@ pub enum Settled {
 	/// takes it. It is given up, and what else it spent is the wallet's
 	/// to spend again.
 	GivenUp(Digest, u64, u32),
+	/// Reading all that the chain has ([`Wallet::scan`]) found an output
+	/// of the wallet's that the wallet did not have: at this position,
+	/// of so much, made by the block of this height.
+	Found(u64, u64, u32),
+	/// And one that the wallet had as its own to spend is not in the
+	/// chain: at this position, of so much. It is the wallet's no more.
+	Gone(u64, u64),
+	/// How many it found so, and how many it let go, in all: each of
+	/// the first [`SCAN_TOLD`] is told of, and the rest are counted.
+	Scanned(usize, usize),
 }
+
+/// How many outputs that a scan found, and how many that it let go, are
+/// told of one by one: a wallet made again from its phrase finds all
+/// that it has, which is not to be a line each.
+pub const SCAN_TOLD: usize = 20;
 
 /// What a transaction of the wallet's leaves for whoever mines it: so
 /// much in all, or so much a unit of its weight ([`Weights`]), the
@@ -1547,6 +1562,36 @@ impl Wallet {
 			.map(|(position, owned)| (*position, owned))
 	}
 
+	/// What the chain knows the wallet's output at `position` by: its
+	/// commitment, which is of the key that it is paid to and of its
+	/// amount ([`payment::commitment`]).
+	pub fn commitment_of(&self, position: u64) -> Option<Digest> {
+		let owned = self.outputs.get(&position)?;
+		let key = self.keys.get(owned.key as usize)?;
+		Some(payment::commitment(&key.hash, owned.amount))
+	}
+
+	/// The row of the wallet's list that the output at `position` came
+	/// of, if one did: that of the payment that it was paid by, or of
+	/// the wallet's own transaction that made it, as what one pays back
+	/// is made. None, of what a block gave whoever mined it, or of what
+	/// was made too long ago for the wallet to have what made it.
+	pub fn row_of_output(&self, position: u64) -> Option<u32> {
+		let owned = self.outputs.get(&position)?;
+		let paid = |row: &&Row| row.kind == Kind::Received && row.key == Some(owned.key);
+		if let Some(row) = self.rows.iter().rev().find(paid) {
+			return Some(row.number);
+		}
+		let hash = self.keys.get(owned.key as usize)?.hash;
+		let makes = |sending: &&Sending| {
+			let mut made = sending.transaction.outputs.iter();
+			made.any(|output| output.key == hash && output.amount == owned.amount)
+		};
+		let landed = self.landed.values().map(|(_, sending)| sending);
+		let by = self.sending.values().chain(landed).find(makes)?;
+		Some(by.row)
+	}
+
 	/// Has the wallet weigh what it makes by `weights`, and make no output
 	/// of less than `dust`: as its node's pool asks
 	/// ([`crate::pool::Policy`]).
@@ -2043,6 +2088,16 @@ impl Wallet {
 			})
 			.collect();
 		let mut mined: HashMap<Digest, u32> = HashMap::new();
+		// What the wallet had, that no block had spent: to tell of what
+		// is other than it was.
+		let unspent = |outputs: &BTreeMap<u64, Owned>| -> BTreeMap<u64, (u64, u32)> {
+			let held = outputs
+				.iter()
+				.filter(|(_, owned)| !matches!(owned.state, State::Spent(_)));
+			held.map(|(position, owned)| (*position, (owned.amount, owned.made)))
+				.collect()
+		};
+		let had = unspent(&self.outputs);
 		self.outputs.clear();
 		self.unnamed.clear();
 		let mut commits: HashMap<Digest, Name> = HashMap::new();
@@ -2152,6 +2207,24 @@ impl Wallet {
 		};
 		chain.names().each(0, u128::MAX, own);
 		records.iter().for_each(|record| self.owned(record));
+		// What is other than the wallet had it: found, or gone.
+		let has = unspent(&self.outputs);
+		let found: Vec<_> = (has.iter())
+			.filter(|(position, of)| had.get(position) != Some(of))
+			.collect();
+		let gone: Vec<_> = (had.iter())
+			.filter(|(position, of)| has.get(position) != Some(of))
+			.collect();
+		for (position, (amount, made)) in found.iter().take(SCAN_TOLD) {
+			self.settled
+				.push(Settled::Found(**position, *amount, *made));
+		}
+		for (position, (amount, _)) in gone.iter().take(SCAN_TOLD) {
+			self.settled.push(Settled::Gone(**position, *amount));
+		}
+		if !found.is_empty() || !gone.is_empty() {
+			self.settled.push(Settled::Scanned(found.len(), gone.len()));
+		}
 		self.trail = VecDeque::from([chain.best()]);
 		self.height = chain.height();
 		self.current();
@@ -4822,6 +4895,42 @@ mod test {
 		assert!(fits(&other, std::slice::from_ref(&again)));
 		// One that spends nothing of a block that was taken back waits
 		// still, as it did (`wallet_branches`).
+	}
+
+	#[test]
+	fn wallet_scan_tells() {
+		// Reading all that the chain has tells of what is other than
+		// the wallet had it: an output of its own that it did not have,
+		// and one that it had and the chain has not. With nothing other,
+		// it tells of nothing.
+		let mut chain = Chain::new(network());
+		let mut wallet = Wallet::new([1; 16]);
+		wallet.follow(&chain);
+		for _ in 0..3 {
+			grow_own(&mut chain, &mut wallet, Vec::new());
+			wallet.follow(&chain);
+		}
+		let _ = wallet.take_settled();
+		assert_eq!(wallet.scan(&chain), 3);
+		assert!(wallet.take_settled().is_empty());
+		// One that it has not, and one that is not there.
+		let lost = wallet.outputs.remove(&1).unwrap();
+		let none = super::Owned { amount: 7, ..lost };
+		wallet.outputs.insert(99, none);
+		assert_eq!(wallet.scan(&chain), 3);
+		let told = [
+			Settled::Found(1, subsidy(2), 2),
+			Settled::Gone(99, 7),
+			Settled::Scanned(1, 1),
+		];
+		assert_eq!(wallet.take_settled(), told);
+		assert_eq!(unspent(&wallet).len(), 3);
+		// A wallet made again finds all that it has: which is counted,
+		// and not each a line beyond the first few.
+		let mut again = Wallet::new([1; 16]);
+		same_keys(&mut again, &wallet);
+		again.scan(&chain);
+		assert_eq!(again.take_settled().last(), Some(&Settled::Scanned(3, 0)));
 	}
 
 	#[test]
