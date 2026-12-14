@@ -766,6 +766,35 @@ mod test {
 	}
 
 	#[test]
+	fn proofs_fuzz() {
+		// The proof of a burn and of a payment, as bytes and as text,
+		// and a great many things that are nearly one: nothing that is
+		// read brings whoever reads it to a stop, and what is read is
+		// written as the bytes that it was read from.
+		let burn = Burn {
+			beneficiary: Beneficiary::read("label@shop").unwrap(),
+			nonce: [5; 32],
+			purpose: String::from("a bond"),
+		};
+		let (burned, _) = proof(burn.output(70), Claim::Burn(burn));
+		let (payer, payee) = (slhdsa::keygen(&[1; 32]), slhdsa::keygen(&[2; 32]));
+		let (output, claim) = payment(&payer, &payee);
+		let (paid, _) = proof(output, claim);
+		let samples = [burned.to_bytes(), paid.to_bytes()];
+		crate::testing::fuzz_decoder("Proof::from_bytes", &samples, 4_000, |bytes| {
+			let proof = Proof::from_bytes(bytes)?;
+			let _ = proof.parties();
+			Some(Some(proof.to_bytes()))
+		});
+		let samples = [burned.to_text().into_bytes(), paid.to_text().into_bytes()];
+		crate::testing::fuzz_decoder("Proof::from_text", &samples, 1_000, |bytes| {
+			let proof = Proof::from_text(&String::from_utf8_lossy(bytes))?;
+			assert_eq!(Proof::from_text(&proof.to_text()), Some(proof));
+			Some(None)
+		});
+	}
+
+	#[test]
 	fn proofs_burn() {
 		// A burn's proof holds of the output to the key that no key is,
 		// with the memo of what it is for: and of no other.

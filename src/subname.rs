@@ -215,6 +215,29 @@ mod test {
 	use crate::subname::{CERT_LEN, HOLDS, MOST_HOLDS, certify, point, reached, read, split};
 
 	#[test]
+	fn subname_fuzz() {
+		// The certificate of a name under a name, and a great many
+		// things that are nearly one: nothing that is read brings the
+		// node to a stop, and nothing is taken for a certificate but
+		// what was signed.
+		let signer = slhdsa::keygen(&[1; 32]);
+		let (label, name) = split("pay@shop").unwrap();
+		let now = 1_000_000;
+		let cert = certify(&signer, (&label, &name), &[7; 32], (3, now + HOLDS));
+		crate::testing::fuzz_decoder("subname::read", std::slice::from_ref(&cert), 300, |tried| {
+			let read = read(tried, now)?;
+			let _ = read.point();
+			assert_eq!(tried, &cert[..], "a certificate that was not signed");
+			Some(None)
+		});
+		crate::testing::fuzz_decoder("subname::split", &[b"pay@shop".to_vec()], 2_000, |tried| {
+			let (label, name) = split(&String::from_utf8_lossy(tried))?;
+			let _ = point(&label, &name);
+			Some(None)
+		});
+	}
+
+	#[test]
 	fn subname_cert() {
 		// A certificate is read back as it was signed, while it holds;
 		// and is none when it is changed, of another length, run out, or

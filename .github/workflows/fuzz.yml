@@ -1,0 +1,89 @@
+# What reads bytes that anyone may send, tried every night on a great many
+# things that are nearly what it is to read: the tests named `_fuzz`
+# (src/testing.rs has what they share). Each takes what is to be read as
+# it is written, and turns a bit of it, cuts it short, makes it longer,
+# and so on, and gives it to what reads it: which is never to come to a
+# stop, and is to write what it read as the very bytes that it read.
+#
+# The same tests run with every push (ci.yml), a few thousand tries each,
+# from one seed: so that a change that breaks them is seen at once, and a
+# run that fails fails again. Here they are tried many times as often,
+# and from another seed each night, so that what is tried is not the same
+# night after night. The seed is written by each test, and a night that
+# fails is run again as it was by giving the seed.
+name: fuzz
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+    inputs:
+      scale:
+        description: "How many times as many tries as with every push"
+        default: "2000"
+      seed:
+        description: "The seed, to run a night again as it was (none: another each run)"
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: full
+
+# The same shell on every system: Windows has it too.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  fuzz:
+    name: fuzz (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 120
+    strategy:
+      # One system failing does not stop the others: it is worth knowing
+      # which of them fail.
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux x64
+            os: ubuntu-24.04
+          - name: linux arm64
+            os: ubuntu-24.04-arm
+          - name: macos arm64
+            os: macos-15
+          - name: windows x64
+            os: windows-2025
+    env:
+      TABMINER_FUZZ_SCALE: ${{ github.event.inputs.scale || '2000' }}
+    steps:
+      # The repository names its objects by SHA-256, which the checkout
+      # action cannot fetch: it is fetched by hand. The ends of lines are
+      # left as they are, on Windows too.
+      - name: Checkout
+        run: |
+          git init --quiet --object-format=sha256 .
+          git config core.autocrlf false
+          git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
+          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git checkout --quiet FETCH_HEAD
+      - name: Toolchain
+        run: |
+          rustup update stable
+          rustup default stable
+          rustc --version
+      # The seed: the one that was given, or the number of this run, which
+      # is another each night and is written where the run is looked at.
+      - name: Seed
+        run: |
+          seed="${{ github.event.inputs.seed }}"
+          echo "TABMINER_FUZZ_SEED=${seed:-${{ github.run_id }}}" >> "$GITHUB_ENV"
+      # As a node is built, so that what is tried is what a node runs:
+      # and each test's own output is shown, which says the seed and how
+      # many tries.
+      - name: Fuzz
+        run: |
+          echo "seed $TABMINER_FUZZ_SEED, scale $TABMINER_FUZZ_SCALE"
+          cargo test --release --lib -- _fuzz --nocapture

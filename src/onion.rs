@@ -900,6 +900,39 @@ mod test {
 	}
 
 	#[test]
+	fn onion_fuzz() {
+		// A relay's answer to whoever opens a way, with the certificate
+		// of its handshake key, and a great many things that are nearly
+		// that: nothing that is read brings whoever opened the way to a
+		// stop, and nothing is taken for a certificate but what the
+		// relay signed.
+		let (id, keys) = relay_of(1, NOW);
+		let opening = Opening::new(&[7; 96], 0);
+		let (_, answered) = answer(&keys, opening.hello(), &[8; 32]).unwrap();
+		let cert = answered[SEALED_LEN..].to_vec();
+		crate::testing::fuzz_decoder(
+			"onion::certified",
+			std::slice::from_ref(&cert),
+			300,
+			|tried| {
+				certified(&id, tried, NOW)?;
+				assert_eq!(tried, &cert[..], "a certificate that was not signed");
+				Some(None)
+			},
+		);
+		crate::testing::fuzz_decoder("Opening::agreed", &[answered], 300, |tried| {
+			opening
+				.agreed(&id, tried, None, &[9; 32], NOW)
+				.map(|_| None)
+		});
+		// And what opens a way, as a relay takes it.
+		let hello = opening.hello().to_vec();
+		crate::testing::fuzz_decoder("onion::answer", &[hello], 2_000, |tried| {
+			super::answer(&keys, tried, &[8; 32]).map(|_| None)
+		});
+	}
+
+	#[test]
 	fn onion_certified() {
 		// Whoever holds a relay's certificate says so, and is sent none:
 		// and agrees the same keys by the one that it holds. One that

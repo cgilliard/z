@@ -553,6 +553,31 @@ mod test {
 	}
 
 	#[test]
+	fn sealed_fuzz() {
+		// What a wallet announces, and a great many things that are
+		// nearly that: nothing that is read brings a relay to a stop,
+		// and nothing is taken for an announcement but what was signed.
+		let alice = wallet(1);
+		let bytes = said(&alice, 7, 2000);
+		crate::testing::fuzz_decoder(
+			"Announced::read",
+			std::slice::from_ref(&bytes),
+			300,
+			|tried| {
+				let read = Announced::read(tried, 1000)?;
+				let _ = (read.seq(), read.expires(), read.bind());
+				assert_eq!(tried, &bytes[..], "an announcement that was not signed");
+				Some(None)
+			},
+		);
+		let _ = (sealed_to(&bytes), sealed_id(&bytes), announce_hash(&bytes));
+		crate::testing::fuzz_decoder("sealed_to", &[bytes], 2_000, |tried| {
+			let _ = (sealed_to(tried), sealed_id(tried), sealed_answers(tried));
+			Some(None)
+		});
+	}
+
+	#[test]
 	fn sealed_announced() {
 		// An announcement is taken from the key that signed it, while it
 		// holds; changed anywhere, or past its time, it is nothing.

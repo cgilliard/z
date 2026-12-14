@@ -387,6 +387,26 @@ mod test {
 	}
 
 	#[test]
+	fn name_fuzz() {
+		// A record, as bytes, and a great many things that are nearly
+		// one: nothing that is read brings the node to a stop, and what
+		// is read is written as the bytes that it was read from. And so
+		// of what is typed for a name.
+		let samples = [record("alice", 1).to_bytes().to_vec()];
+		let read = crate::testing::fuzz_decoder("Record::from_bytes", &samples, 20_000, |bytes| {
+			let record = Record::from_bytes(bytes)?;
+			let _ = (record.hash(), record.name.place());
+			Some(Some(record.to_bytes().to_vec()))
+		});
+		assert!(read > 0);
+		crate::testing::fuzz_decoder("Name::new", &[b"alice".to_vec()], 20_000, |bytes| {
+			let name = Name::new(&String::from_utf8_lossy(bytes))?;
+			let _ = (name.place(), name.bytes());
+			Some(None)
+		});
+	}
+
+	#[test]
 	fn name_record() {
 		// A record's hash is of all that it says, and of its name: and
 		// so are its commitment and what is signed to make it a name's.

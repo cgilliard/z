@@ -372,6 +372,22 @@ mod test {
 	}
 
 	#[test]
+	fn aux_fuzz() {
+		// The leaves of a block, as bytes, and a great many things that
+		// are nearly that: nothing that is read brings the node to a
+		// stop, and what is read is written as the bytes that it was
+		// read from.
+		let samples = [to_bytes(&leaves(1)), to_bytes(&NONE)];
+		let read =
+			crate::testing::fuzz_decoder("auxiliary::from_bytes", &samples, 20_000, |bytes| {
+				let leaves = from_bytes(bytes)?;
+				let _ = root(&leaves);
+				Some(Some(to_bytes(&leaves)))
+			});
+		assert!(read > 0);
+	}
+
+	#[test]
 	fn aux_root() {
 		assert_eq!(root(&NONE), [0; 32]);
 		// The tree, made level by level.

@@ -2141,6 +2141,12 @@ fn chain_line(loaded: &chain::Loaded) -> Option<String> {
 /// has of it, with the work not done: or does it, the first time, and
 /// puts what it came to in the store ([`chain::save_first`]).
 fn first_work(store: &mut Store, network: &Network) -> Result<(), Error> {
+	// (Of the network that every node is of, it is known beforehand,
+	// and no node does it.)
+	if let Some(mix) = genesis::first_worked(network) {
+		network.first_known(mix);
+		return Ok(());
+	}
 	if let Some(mix) = chain::first_kept(store, network)? {
 		network.first_known(mix);
 		return Ok(());
@@ -5226,15 +5232,14 @@ impl Listener {
 			self.main_log
 				.log(&format!("Cannot write the wallet: {}", err));
 		}
-		// What the blocks settled of the wallet's is told of: what it
-		// was paid, to whoever is at the prompt too, and what it sent, in
-		// the main log alone, whoever sent it having been told that it
-		// was sent.
+		// What the blocks settled of the wallet's is told of in the main
+		// log alone, and never at the prompt: whoever is there was told
+		// when what was sent was sent, and when what was paid came, and
+		// is not broken in on, while typing, by what no one asked for.
+		// (What was paid otherwise than it was to be is in the log too,
+		// and is said by the prompt's `outputs` and `payments` when they
+		// are asked.)
 		for settled in settled {
-			let quiet = matches!(
-				settled,
-				wallet::Settled::Sent(..) | wallet::Settled::SentBy(..)
-			);
 			let told = match settled {
 				wallet::Settled::Received(amount, height) => format!(
 					"Received {} to this wallet: in block {}",
@@ -5269,10 +5274,7 @@ impl Listener {
 					position
 				),
 			};
-			match quiet {
-				true => self.main_log.log(&told),
-				false => self.tell(&told),
-			}
+			self.main_log.log(&told);
 		}
 	}
 
@@ -8825,6 +8827,9 @@ mod test {
 		// And gives Bob a name under it: which he is told of, and is
 		// reached by at the relay.
 		let address = crate::address::encode(&bob_id);
+		// (Alice's wallet is online a little after her node is ready:
+		// and it is as a wallet online that she gives a name.)
+		online_id(&alice);
 		let told = said(&alice, &format!("subname set bob@church {}", address));
 		assert!(told.starts_with("Name bob@church given to "), "{}", told);
 		let given = "] Name bob@church is this wallet's, given by wallet ";
@@ -8844,6 +8849,18 @@ mod test {
 		let bobs = bob.console().unwrap().wallet.unwrap();
 		let paid = || purse(&bobs).balance().spendable == 3 * COIN;
 		assert!(wait_long(paid), "{:?}\n{}", purse(&bobs).balance(), logs());
+		// And Bob is told that a block has it, as of what is paid to his
+		// address.
+		let in_block = "] Received 3 to this wallet: in block ";
+		assert!(wait_long(|| log("bob").contains(in_block)), "{}", logs());
+		// What is paid to a name on the chain comes to the wallet that
+		// it stands for, which is told of it likewise.
+		let told = said(&bob, "pay 1 @church");
+		assert!(told.contains(" begun: 1 to @church "), "{}", told);
+		let received = ": 1 to this wallet, unverified until a block has it";
+		assert!(wait_long(|| log("alice").contains(received)), "{}", logs());
+		let in_block = "] Received 1 to this wallet: in block ";
+		assert!(wait_long(|| log("alice").contains(in_block)), "{}", logs());
 		let _ = fs::remove_dir_all(&dir);
 	}
 

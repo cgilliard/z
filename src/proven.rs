@@ -259,6 +259,51 @@ mod test {
 	use crate::proven::{from_bytes, to_bytes};
 
 	#[test]
+	fn proven_fuzz() {
+		// A proof as bytes, and a great many things that are nearly
+		// one: nothing that is read brings the node to a stop, however
+		// many things it says it has, and what is read is written as
+		// the bytes that it was read from.
+		let f = |of: u128| F(of << 100 | of);
+		let part = Part {
+			constraints: Some(Zero {
+				rounds: vec![[f(1), f(2)]],
+				ends: [f(5), f(6), f(7)],
+			}),
+			bus: Some(product::Proof {
+				products: vec![f(14)],
+				levels: vec![Level::default()],
+			}),
+			row_rounds: vec![[f(15), f(16)]],
+			row_ends: vec![f(17)],
+			sums: vec![f(23); 2],
+			..Part::default()
+		};
+		let proof = Proof {
+			root: [8; 32],
+			nonces: vec![1, u64::MAX],
+			parts: vec![part, Part::default()],
+			point_rounds: vec![[f(24), f(25)]],
+			values: vec![f(26)],
+			opening: Opening {
+				rounds: vec![f(27)],
+				nonces: vec![9],
+				roots: vec![[9; 32]],
+				last: vec![f(29)],
+				leaves: vec![vec![f(30)], vec![]],
+				paths: vec![vec![[11; 32]], vec![]],
+				joined: vec![f(32)],
+				joined_path: vec![[14; 32]],
+			},
+		};
+		let samples = [to_bytes(&proof), to_bytes(&Proof::default())];
+		let read = crate::testing::fuzz_decoder("proven::from_bytes", &samples, 20_000, |bytes| {
+			Some(Some(to_bytes(&from_bytes(bytes)?)))
+		});
+		assert!(read > 0);
+	}
+
+	#[test]
 	fn proven_bytes() {
 		// A proof is read back as it was written, whatever is in it:
 		// and bytes that are not one, cut short anywhere or with more

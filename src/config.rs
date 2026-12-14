@@ -2753,7 +2753,10 @@ mod test {
 			needs.to_string(),
 			"--verbose-request-log needs --request-logs-enabled"
 		);
-		let c = parse(&["--request-log", "/tmp/r.log"]).unwrap();
+		// (In a directory that there is, wherever the tests are run: a
+		// log is to be in one.)
+		let file = std::env::temp_dir().join("r.log");
+		let c = parse(&["--request-log", file.to_str().unwrap()]).unwrap();
 		assert!(!c.logs_requests() && check_config(&c).is_ok());
 		let c = parse(&["--request-logs-enabled"]).unwrap();
 		assert!(c.logs_requests() && c.request_log.is_none() && check_config(&c).is_ok());

@@ -1018,6 +1018,33 @@ mod test {
 	}
 
 	#[test]
+	fn body_fuzz() {
+		// Transactions, a body, and a block with its proof, and a great
+		// many things that are nearly each: nothing that is read brings
+		// the node to a stop, and what is read is written as the bytes
+		// that it was read from.
+		let transactions = vec![shaped(1, 3), named(), under(), shaped(0, 0)];
+		let samples = [encode(&transactions), encode(&[shaped(2, 4)]), encode(&[])];
+		crate::testing::fuzz_decoder("body::decode", &samples, 4_000, |bytes| {
+			let transactions = decode(bytes)?;
+			let _ = Body::of(&transactions);
+			Some(Some(encode(&transactions)))
+		});
+		let bodies = [Body::of(&transactions), Body::default()];
+		let samples: Vec<Vec<u8>> = bodies.iter().map(Body::encode).collect();
+		crate::testing::fuzz_decoder("Body::decode", &samples, 20_000, |bytes| {
+			let body = Body::decode(bytes)?;
+			let _ = (body.len(), body.is_empty());
+			Some(Some(body.encode()))
+		});
+		let samples = [pack(&bodies[0], &[7; 100]), pack(&bodies[1], &[])];
+		crate::testing::fuzz_decoder("body::unpack", &samples, 20_000, |bytes| {
+			let (body, proof) = unpack(bytes)?;
+			Some(Some(pack(&body, &proof)))
+		});
+	}
+
+	#[test]
 	fn body_packed() {
 		// A block is its body and its proof: read back as written,
 		// with a proof or with none.

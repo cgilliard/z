@@ -1558,6 +1558,33 @@ mod test {
 	}
 
 	#[test]
+	fn message_fuzz() {
+		// Every message, and a great many things that are nearly one:
+		// each is a message or is not, nothing that is read brings the
+		// node to a stop, and a message is the same bytes when it is
+		// sent again. (But for what a HELLO is made up with, and an
+		// address that came written in another way than it is written.)
+		let samples: Vec<Vec<u8>> = all().iter().map(Message::encode).collect();
+		let read = crate::testing::fuzz_decoder("Message::decode", &samples, 20_000, |bytes| {
+			let message = Message::decode(bytes).ok()?;
+			let again = message.encode();
+			assert_eq!(Message::decode(&again).as_ref(), Ok(&message));
+			let _ = (message.name(), message.chain_echo());
+			let other = match &message {
+				Message::Hello { .. } => true,
+				Message::Peers { peers, .. } => {
+					let as_written =
+						|peer: &SocketAddr| encode_addr(peer) == encode_addr(&canonical(*peer));
+					!peers.iter().all(as_written)
+				}
+				_ => false,
+			};
+			Some((!other).then_some(again))
+		});
+		assert!(read > 0);
+	}
+
+	#[test]
 	fn message_round_trip() {
 		for message in all() {
 			let bytes = message.encode();

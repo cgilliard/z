@@ -262,6 +262,27 @@ mod test {
 	}
 
 	#[test]
+	fn slate_fuzz() {
+		// A slate, begun and answered, as bytes and as text, and a great
+		// many things that are nearly one: nothing that is read brings
+		// the node to a stop, and what is read is written as it was
+		// read.
+		let begun = Slate::begun([7; 16], (500, 1), [2; 32], b"invoice 7", b"@shop");
+		let slate = answered(&begun);
+		let samples = [begun.to_bytes(), slate.to_bytes()];
+		crate::testing::fuzz_decoder("Slate::from_bytes", &samples, 4_000, |bytes| {
+			let slate = Slate::from_bytes(bytes)?;
+			Some(Some(slate.to_bytes()))
+		});
+		let samples = [begun.to_text().into_bytes(), slate.to_text().into_bytes()];
+		crate::testing::fuzz_decoder("Slate::from_text", &samples, 2_000, |bytes| {
+			let slate = Slate::from_text(&String::from_utf8_lossy(bytes))?;
+			assert_eq!(Slate::from_text(&slate.to_text()), Some(slate));
+			Some(None)
+		});
+	}
+
+	#[test]
 	fn slate_text() {
 		// A slate is read back as it was written: begun, and
 		// answered.

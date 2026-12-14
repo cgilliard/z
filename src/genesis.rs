@@ -75,6 +75,34 @@ pub fn seeds() -> &'static [&'static str] {
 	}
 }
 
+/// What the work of the network's first header comes to
+/// ([`Network::beginning`]), and what the network that it is of is
+/// known by ([`Network::identity`]).
+///
+/// The first header holds what its work comes to, and a node is to
+/// know that header before it does anything: but the work takes the
+/// making of the cache that all work is done with, which is some
+/// seconds on a machine that is slow, every time that a node starts
+/// with a store that is new. It is the same for every node of the
+/// network, so it is here, and no node does it.
+///
+/// It is used only for the network that it is of: were anything above
+/// changed and this not, the network would be known by another hash,
+/// this would be of no network that there is, and a node would do the
+/// work as it did before. (A test does the work and holds this to it,
+/// and says what this is to be where it is not.)
+pub const FIRST_WORKED: (Digest, Digest) = (
+	hex("497dc6517ef2b844257178d56c08d97b98a04327a6be625645e48b0f916638f7"),
+	hex("b4d54b84a1473fc5a17f11929d02dab36b4af51867c580cf47ee693d83c2a41b"),
+);
+
+/// What the work of the first header of `network` comes to, if it is
+/// the network whose first header's work is known here
+/// ([`FIRST_WORKED`]).
+pub fn first_worked(network: &Network) -> Option<Digest> {
+	(network.identity() == FIRST_WORKED.0).then_some(FIRST_WORKED.1)
+}
+
 /// The network: from all of the above, with a block every ten minutes
 /// and a target that is never more than the first.
 pub fn network() -> Network {
@@ -116,9 +144,37 @@ const fn digit(byte: u8) -> u8 {
 
 #[cfg(test)]
 mod test {
+	use crate::chain::Network;
+	use crate::genesis::{FIRST_WORKED, first_worked};
 	use crate::genesis::{INITIAL_DIFFICULTY_ZEROS, NAMED, NONCE, TIMESTAMP, WORK, hex, network};
 	use crate::target::Target;
 	use crate::work::Params;
+
+	#[test]
+	fn genesis_first_worked() {
+		// What is here for the work of the first header is what the work
+		// comes to, of the network as nodes have it: with the chain's
+		// work, which this crate's tests are not built with. And it is
+		// of that network alone.
+		let main = Network {
+			work: Params::MAIN,
+			..network()
+		};
+		let (known_by, mix) = (main.identity(), main.beginning().mix);
+		let hex = crate::display::hex;
+		assert_eq!(
+			(hex(&FIRST_WORKED.0), hex(&FIRST_WORKED.1)),
+			(hex(&known_by), hex(&mix)),
+			"FIRST_WORKED is to be the second of these"
+		);
+		assert_eq!(first_worked(&main), Some(mix));
+		assert_eq!(first_worked(&network()), None);
+		let other = Network {
+			began: main.began + 1,
+			..main
+		};
+		assert_eq!(first_worked(&other), None);
+	}
 
 	#[test]
 	fn genesis_network() {

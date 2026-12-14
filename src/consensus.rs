@@ -820,6 +820,17 @@ mod test {
 	}
 
 	#[test]
+	fn consensus_fuzz() {
+		// A consensus file, and a great many things that are nearly one:
+		// nothing that is read brings the node to a stop.
+		let samples = [onion().into_bytes(), b"mode init\n".to_vec()];
+		let read = crate::testing::fuzz_decoder("File::parse", &samples, 20_000, |bytes| {
+			File::parse(bytes).ok().map(|_| None)
+		});
+		assert!(read > 0);
+	}
+
+	#[test]
 	fn consensus_votes() {
 		let (a, b) = ([1; 32], [2; 32]);
 		let blocks = vec![
