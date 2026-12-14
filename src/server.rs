@@ -2748,6 +2748,8 @@ impl Server {
 		(sync.fetches_at_once, sync.pass_over) =
 			(Some(self.config.block_fetches), Some(self.config.pass_over));
 		sync.sync_peers = Some(self.config.sync_peers);
+		sync.budget_first(self.config.sync_budget_first);
+		sync.headers_wait = Some(self.config.sync_headers_wait);
 		// (A block that has come whole is read with the chain let go of.)
 		sync.beside = true;
 		// What proofs are made and checked by is made ready beside, as
@@ -3245,6 +3247,8 @@ impl Server {
 					None => String::from("one per processor"),
 				},
 			),
+			("sync_budget_first", c.sync_budget_first.to_string()),
+			("sync_headers_wait", display::age(c.sync_headers_wait)),
 		]
 	}
 
@@ -6642,7 +6646,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 84);
+		assert_eq!(lines.len(), 86);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -6667,7 +6671,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[83], "-".repeat(100));
+		assert_eq!(lines[85], "-".repeat(100));
 		assert!(
 			lines[65].ends_with("] no_password:             false"),
 			"{}",
@@ -7489,7 +7493,7 @@ mod test {
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[83..86], all);
+		assert_eq!(lines[85..88], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -7509,7 +7513,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[86], "-".repeat(100));
+		assert_eq!(lines[88], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}

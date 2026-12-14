@@ -259,8 +259,15 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--weight-update" => "a whole number from 1 to 1,000",
 		"--reserve" => "a whole number from 0 to 100",
 		"--block-fetches" | "--sync-peers" => "a whole number from 1 to 64",
-		"--ban-seconds" | "--fee-half-life" | "--pool-expiry" | "--ping-after" | "--peer-drop"
-		| "--pass-over" | "--way-idle" => "a time of a second at the least, as 90, 90s, 60m, 12h or 14d",
+		"--sync-budget-first" => "a whole number from 16 to 4,096",
+		"--ban-seconds"
+		| "--fee-half-life"
+		| "--pool-expiry"
+		| "--ping-after"
+		| "--peer-drop"
+		| "--pass-over"
+		| "--way-idle"
+		| "--sync-headers-wait" => "a time of a second at the least, as 90, 90s, 60m, 12h or 14d",
 		flag if flag.ends_with("-max-age") || flag.ends_with("-interval") => {
 			"a time, as 0, 90, 90s, 60m, 12h or 14d"
 		}
@@ -459,6 +466,16 @@ pub struct NodeConfig {
 	/// How many peers a sync takes from at once, at the most: as many
 	/// as there are, up to so many ([`crate::sync::Sync::sync_peers`]).
 	pub sync_peers: usize,
+	/// How many parts of blocks, of pieces of the state and of runs of
+	/// headers all the peers together are asked for at once, before
+	/// anything is known of what comes ([`crate::sync::FLOW_FIRST`]):
+	/// from then on, as many as the way to them is seen to bear.
+	pub sync_budget_first: u16,
+	/// How long headers are waited for, after some that were not known
+	/// came, before a node that is far behind begins from a proof under
+	/// those that it has ([`crate::sync::COMING`]): in milliseconds.
+	/// Time in which nothing at all comes of any peer is not counted.
+	pub sync_headers_wait: u64,
 	/// Whether the node stands between wallets ([`crate::relay`]): holds
 	/// sessions for those that are reached at it, and passes on what is
 	/// sealed to them; and for how many wallets it holds one, at the
@@ -566,6 +583,8 @@ impl Default for NodeConfig {
 			block_fetches: crate::sync::FETCHES,
 			pass_over: crate::sync::SPURN_FOR,
 			sync_peers: DEFAULT_SYNC_PEERS,
+			sync_budget_first: crate::sync::FLOW_FIRST as u16,
+			sync_headers_wait: crate::sync::COMING,
 			relay: false,
 			max_sessions: relay::DEFAULT_MOST,
 			relay_limits: relay::Limits::default(),
@@ -1007,7 +1026,15 @@ impl NodeConfig {
 					config.block_fetches = count(a, "--block-fetches", 1, 64)?
 				}
 				Some("--sync-peers") => config.sync_peers = count(a, "--sync-peers", 1, 64)?,
+				Some("--sync-budget-first") => {
+					let least = crate::sync::FLOW_LEAST as usize;
+					let flag = "--sync-budget-first";
+					config.sync_budget_first = count(a, flag, least, 4096)? as u16
+				}
 				Some("--pass-over") => config.pass_over = time(a, "--pass-over", 1000)?,
+				Some("--sync-headers-wait") => {
+					config.sync_headers_wait = time(a, "--sync-headers-wait", 1000)?
+				}
 				Some("--pool-size") => {
 					let (least, most) = (
 						(LEAST_POOL_SIZE as u64) << 20,
@@ -1326,6 +1353,8 @@ pub fn help() -> String {
 	let point = display::commas(DEFAULT_SYNC_POINT as u64);
 	let behind = display::commas(DEFAULT_SYNC_BEHIND as u64);
 	let sync_peers = DEFAULT_SYNC_PEERS;
+	let budget_first = crate::sync::FLOW_FIRST;
+	let headers_wait = display::age(crate::sync::COMING);
 	let undo = display::commas(DEFAULT_MAX_UNDO_BLOCKS as u64);
 	let keep = display::commas(DEFAULT_KEEP_BLOCKS as u64);
 	let leaves = display::commas(DEFAULT_MAX_BLOCK_LEAVES as u64);
@@ -1449,6 +1478,8 @@ General node configuration options:
   --sync-point <n>                Blocks under the best header to begin from [default: {point}]
   --sync-behind <n>               Blocks behind at which a node begins so [default: {behind}]
   --sync-peers <n>                Peers that a sync takes from at once, up to n [default: {sync_peers}]
+  --sync-budget-first <n>         Parts asked of all peers at once, at first [default: {budget_first}]
+  --sync-headers-wait <time>      Wait for headers that have stopped, to sync [default: {headers_wait}]
   --max-undo-blocks <n>           Blocks that can be undone, with states served [default: {undo}]
   --keep-blocks <n>               Blocks under the last that are kept; 0: all [default: {keep}]
   --max-block-leaves <n>          Most leaves to the proof of a block mined here [default: {leaves}]
@@ -2431,7 +2462,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 102 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 104 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2576,7 +2607,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 84 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 86 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
@@ -2587,6 +2618,7 @@ mod test {
 				"<name>" => parse(&[name, "dev"]),
 				"<size>" if name == "--pool-size" => parse(&[name, "8m"]),
 				"<size>" if name == "--way-burst" => parse(&[name, "1m"]),
+				"<n>" if name == "--sync-budget-first" => parse(&[name, "64"]),
 				value if value.starts_with('<') => parse(&[name, "1"]),
 				_ => parse(&[name]),
 			};
@@ -2988,6 +3020,21 @@ mod test {
 		assert_eq!((c.block_fetches, c.pass_over), (8, 1_800_000));
 		assert_eq!((c.sync_peers, parse(&[]).unwrap().sync_peers), (3, 8));
 		assert_eq!(parse(&["--sync-peers", "64"]).unwrap().sync_peers, 64);
+		// How much is asked of a peer at first: sixty-four parts, unless
+		// said, and no more than a peer is ever asked for at once.
+		assert_eq!(parse(&[]).unwrap().sync_budget_first, 64);
+		// And how long headers that have stopped coming are waited for:
+		// six seconds, unless said, and a second at the least.
+		assert_eq!(parse(&[]).unwrap().sync_headers_wait, 6_000);
+		let wait = |said: &str| parse(&["--sync-headers-wait", said]).map(|c| c.sync_headers_wait);
+		assert_eq!(
+			(wait("30").unwrap(), wait("2m").unwrap()),
+			(30_000, 120_000)
+		);
+		assert!(wait("0").is_err() && wait("500ms").is_err());
+		let first = |said: &str| parse(&["--sync-budget-first", said]).map(|c| c.sync_budget_first);
+		assert_eq!((first("16").unwrap(), first("4096").unwrap()), (16, 4096));
+		assert!(first("15").is_err() && first("4097").is_err() && first("many").is_err());
 		assert!(check_config(&c).is_ok());
 		// As they are, unless given.
 		let d = parse(&[]).unwrap();
