@@ -27,6 +27,19 @@ lto = true
 [profile.dev]
 opt-level = 1
 
+# What the tests run is counted in a build that is made for speed, as a
+# release is, but with the checks that a build for the tests has
+# (scripts/coverage.sh): so that the tests that prove blocks, which are
+# hours of it built as the tests are, are of those that are counted.
+# Not made as one unit, nor across units: that is long, and is for the
+# node that is run.
+[profile.coverage]
+inherits = "release"
+lto = false
+codegen-units = 16
+debug-assertions = true
+overflow-checks = true
+
 # (A build that counts what the tests run is told so: `cargo llvm-cov`
 # sets this.)
 [lints.rust]

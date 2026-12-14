@@ -23,8 +23,15 @@ pub const LEAST: usize = 1 << 13;
 static THREADS: AtomicUsize = AtomicUsize::new(0);
 
 /// How many threads work is divided among.
+///
+/// But one, when it is not set, in a build that counts what the tests
+/// run (`cfg(coverage)`, as `cargo llvm-cov` sets it): the threads would
+/// each count every product in the same few places in memory, and wait
+/// on each other for them, and a proof would be many times as long made
+/// by all of them as by one.
 pub fn threads() -> usize {
 	match THREADS.load(Ordering::Relaxed) {
+		0 if cfg!(coverage) => 1,
 		0 => thread::available_parallelism().map_or(1, |count| count.get()),
 		set => set,
 	}

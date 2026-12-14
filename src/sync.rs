@@ -1613,7 +1613,9 @@ impl Flow {
 			return;
 		}
 		self.count += 1;
-		let over = now - self.since;
+		// (A part may be counted after one that came later: each is
+		// timed before the node is held to count it.)
+		let over = now.saturating_sub(self.since);
 		if over < FLOW_OVER {
 			return;
 		}
@@ -6689,6 +6691,24 @@ mod test {
 		};
 		assert!(struck(&mut net, 2, 0, part(5000)).is_empty());
 		assert_eq!(struck(&mut net, 2, 0, part(6000)), [addr(0)]);
+	}
+
+	#[test]
+	fn sync_flow_out_of_order() {
+		// Parts are timed by the threads that take them, before the node
+		// is held: so one may be counted after another that came later.
+		// It is counted as having come with it, and the rate is still
+		// what came in the time.
+		let mut flow = Flow::first(None);
+		flow.came(1_000);
+		flow.came(990);
+		assert_eq!(flow.rate, None);
+		for at in 0..=super::FLOW_OVER {
+			flow.came(1_000 + at);
+			flow.came(999 + at);
+		}
+		let rate = flow.rate.expect("a rate, of a while of parts");
+		assert!((1_900..=2_100).contains(&rate), "{rate}");
 	}
 
 	#[test]
