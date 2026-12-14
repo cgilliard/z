@@ -2034,6 +2034,10 @@ mod test {
 		assert!(!first_of_paid.is_empty());
 	}
 
+	/// Over how long, of the nodes' time, the fuzz test gives them what
+	/// it gives: in milliseconds.
+	const FUZZ_SPAN: u64 = 600_000;
+
 	/// How long a wallet may be in being reached again, once the way
 	/// that it was reached by is gone, in milliseconds.
 	const AGAIN: u64 = 120_000;
@@ -2168,7 +2172,13 @@ mod test {
 			if matches!(given, Moved::Point(..)) && net.nodes[&here].relay.is_none() {
 				return Some(None);
 			}
-			now.set(now.get() + chance.next() % 50);
+			// (Some time goes by with each: but no more in all than the
+			// keys and the announcements of the nodes here are good for,
+			// however many are tried. Past that, the nodes would be
+			// unable to open a way for no fault of what they were given.)
+			if now.get() - began < FUZZ_SPAN {
+				now.set(now.get() + chance.next() % 50);
+			}
 			net.given_by_any(here, given, now.get());
 			// And the wallets look to their ways, as they do.
 			if chance.under(40) == 0 {

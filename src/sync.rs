@@ -11279,11 +11279,20 @@ mod test {
 					wanted
 				);
 				let took = took.unwrap_or_else(|| panic!("{}, {} peers: never", name, peers));
-				// (Twice both, where few datagrams wait at the narrow
-				// place: the least that a peer is asked for, of each of
-				// many peers, is more than waits there, and the rest is
-				// lost and asked for again. It comes all the same.)
-				let most = if way.2 <= 30 { 2 } else { 1 };
+				// (Twice both, on the slowest way: where few datagrams
+				// wait at the narrow place, the least that a peer is
+				// asked for, of each of many peers, is more than waits
+				// there, and the rest is lost and asked for again; and
+				// where many wait, the first that many peers are asked
+				// for is long in coming, and some of it is asked for
+				// twice. How much is by the order that the peers are
+				// taken in, which is another each time. It comes all the
+				// same.)
+				let most = if way.2 <= 30 || way.0 <= 200_000 {
+					2
+				} else {
+					1
+				};
 				assert!(
 					took <= most * (ideal + ideal / 2) + 20 * 2 * way.1,
 					"{} {}",

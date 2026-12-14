@@ -8687,6 +8687,7 @@ mod test {
 			samples.push(bytes);
 		}
 		let sent = std::cell::Cell::new(0u64);
+		let cookie = std::cell::Cell::new(cookie);
 		let (tries, _) = crate::testing::fuzz_params(3_000, 0);
 		crate::testing::fuzz_decoder("a node", &samples, 3_000, |bytes| {
 			let mut bytes = bytes.to_vec();
@@ -8694,10 +8695,29 @@ mod test {
 			// tried is taken, and not let fall at the first look.)
 			if bytes.len() >= 22 && !sent.get().is_multiple_of(8) {
 				bytes[..5].copy_from_slice(b"TABM\x01");
-				bytes[6..22].copy_from_slice(&cookie);
+				bytes[6..22].copy_from_slice(&cookie.get());
 			}
 			sent.set(sent.get() + 1);
 			let _ = peer.send_to(&bytes, addr);
+			// Now and then it makes itself known again, as a peer does:
+			// one that says nothing that a peer says is let go after a
+			// while, and what it sends after is heard no more, nor is it
+			// answered. So that all that is tried is tried of a peer,
+			// however long this runs.
+			if sent.get().is_multiple_of(4096) {
+				let _ = peer.send_to(&hello.encode(), addr);
+				sleep(Duration::from_millis(5));
+				peer.set_nonblocking(true).unwrap();
+				let mut datagram = [0u8; 65_535];
+				while let Ok((len, _)) = peer.recv_from(&mut datagram) {
+					if let Ok(Message::HelloAck { cookie: again, .. }) =
+						Message::decode(&datagram[..len])
+					{
+						cookie.set(again);
+					}
+				}
+				peer.set_nonblocking(false).unwrap();
+			}
 			// What the node answers is let go of, so that it is not kept
 			// from answering: and it is not sent more than it takes.
 			if sent.get().is_multiple_of(16) {
@@ -8709,7 +8729,16 @@ mod test {
 			Some(None)
 		});
 		// It answers still: and no thread of it has stopped.
+		// (To a peer that makes itself known, as at the first.)
 		while peer.recv_from(&mut datagram).is_ok() {}
+		let Some(Message::HelloAck { cookie, .. }) = answer(&hello, "HELLO_ACK") else {
+			panic!("the node answers no more");
+		};
+		let get = Message::GetPeers {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [8; 16],
+		};
 		assert!(answer(&get, "PEERS").is_some(), "the node answers no more");
 		assert!(stopped.try_recv().is_err(), "a thread of the node stopped");
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
