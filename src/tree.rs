@@ -76,8 +76,10 @@ pub struct Tree {
 	domain: Domain,
 	/// The hash of each part that is in mind, with when it was put: by
 	/// its level, a leaf's being nothing, and by its place among the
-	/// parts of that level.
-	parts: BTreeMap<(usize, u128), (Digest, u64)>,
+	/// parts of that level. (Shared with the copies of the tree, until
+	/// one of them is put to: so that a copy is no more to make, or to
+	/// keep, than the name of it, however much is in mind.)
+	parts: Arc<BTreeMap<(usize, u128), (Digest, u64)>>,
 	/// The hash of an empty part of each height.
 	empty: Vec<Digest>,
 	/// What the tree is over, if it is not all in mind.
@@ -251,7 +253,7 @@ impl Tree {
 		Self {
 			height,
 			domain,
-			parts: BTreeMap::new(),
+			parts: Arc::default(),
 			empty,
 			under: None,
 			marks: false,
@@ -281,7 +283,9 @@ impl Tree {
 	/// Has all that is in mind be as if put at the time `stamp`.
 	pub fn restamp(&mut self, stamp: u64) {
 		self.stamp = stamp;
-		self.parts.values_mut().for_each(|part| part.1 = stamp);
+		Arc::make_mut(&mut self.parts)
+			.values_mut()
+			.for_each(|part| part.1 = stamp);
 	}
 
 	/// Sets the tree over `under`, which has all that was put in this
@@ -289,7 +293,15 @@ impl Tree {
 	/// and is read from under.
 	pub fn rebase(&mut self, under: Arc<dyn Nodes>, upto: u64) {
 		(self.under, self.marks) = (Some(under), true);
-		self.parts.retain(|_, part| part.1 > upto);
+		// (Where a copy shares them, those that are kept are copied, and
+		// not all of them first.)
+		match Arc::get_mut(&mut self.parts) {
+			Some(parts) => parts.retain(|_, part| part.1 > upto),
+			None => {
+				let kept = self.parts.iter().filter(|(_, part)| part.1 > upto);
+				self.parts = Arc::new(kept.map(|(at, part)| (*at, *part)).collect());
+			}
+		}
 	}
 
 	/// How many hashes are in mind, empty parts that are kept as such
@@ -424,8 +436,8 @@ impl Tree {
 			// What is empty is not kept: unless it is to be known as
 			// empty, where what is under may have it otherwise.
 			match below == self.empty[level] && !self.marks {
-				true => self.parts.remove(&(level, at)),
-				false => self.parts.insert((level, at), (below, self.stamp)),
+				true => Arc::make_mut(&mut self.parts).remove(&(level, at)),
+				false => Arc::make_mut(&mut self.parts).insert((level, at), (below, self.stamp)),
 			};
 			if level < self.height {
 				let other = match beside {
@@ -469,10 +481,12 @@ impl Tree {
 		parts: impl IntoIterator<Item = ((usize, u128), Digest)>,
 	) -> Self {
 		let mut tree = Self::new(height, domain);
-		tree.parts = parts
-			.into_iter()
-			.map(|(at, hash)| (at, (hash, 0)))
-			.collect();
+		tree.parts = Arc::new(
+			parts
+				.into_iter()
+				.map(|(at, hash)| (at, (hash, 0)))
+				.collect(),
+		);
 		tree
 	}
 }

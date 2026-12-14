@@ -4358,7 +4358,11 @@ impl Sync {
 		message: Message,
 		now: u64,
 	) -> Outcome {
+		// (The chain first goes on along a way that it stopped short on,
+		// if what keeps the state has caught up.)
+		let resumed = chain.go_on();
 		let mut outcome = self.handled(chain, pool, peers, from, message, now);
+		outcome.moved |= resumed;
 		self.kept(chain, &mut outcome);
 		outcome
 	}
@@ -4804,8 +4808,10 @@ impl Sync {
 		read: Read,
 		now: u64,
 	) -> Outcome {
+		let resumed = chain.go_on();
 		let mut outcome = Outcome::default();
 		self.whole_taken(chain, read, now, &mut outcome);
+		outcome.moved |= resumed;
 		self.begin(chain, now, &mut outcome);
 		self.pursue(chain, peers, now, &mut outcome);
 		self.kept(chain, &mut outcome);
@@ -5091,7 +5097,10 @@ impl Sync {
 	) -> Outcome {
 		// The chain begins from outputs that have all come, once they
 		// are all kept: which may be now, with nothing having come.
-		let mut outcome = Outcome::default();
+		let mut outcome = Outcome {
+			moved: chain.go_on(),
+			..Outcome::default()
+		};
 		self.begin(chain, now, &mut outcome);
 		self.ticked(chain, pool, peers, now, &mut outcome);
 		self.kept(chain, &mut outcome);

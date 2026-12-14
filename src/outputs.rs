@@ -179,7 +179,9 @@ pub struct Outputs {
 	next: u64,
 	/// Each output that is in mind, or that it is spent, with when it
 	/// was put.
-	records: BTreeMap<u64, (Option<Record>, u64)>,
+	/// (Shared with the copies, until one of them is put to: as the
+	/// tree's hashes are.)
+	records: Arc<BTreeMap<u64, (Option<Record>, u64)>>,
 	/// What the outputs are over, if they are not all in mind.
 	under: Option<Arc<dyn Under>>,
 	/// Whether an output that is spent is kept in mind as spent.
@@ -291,7 +293,7 @@ impl Outputs {
 		Self {
 			tree: Tree::new(HEIGHT, Domain::Outputs),
 			next: 0,
-			records: BTreeMap::new(),
+			records: Arc::default(),
 			under: None,
 			marks: false,
 			stamp: 0,
@@ -305,7 +307,7 @@ impl Outputs {
 		Self {
 			tree: Tree::over(HEIGHT, Domain::Outputs, beneath),
 			next,
-			records: BTreeMap::new(),
+			records: Arc::default(),
 			under: Some(under),
 			marks: true,
 			stamp: 0,
@@ -332,7 +334,7 @@ impl Outputs {
 	pub fn restamp(&mut self, stamp: u64) {
 		self.stamp = stamp;
 		self.tree.restamp(stamp);
-		self.records
+		Arc::make_mut(&mut self.records)
 			.values_mut()
 			.for_each(|record| record.1 = stamp);
 	}
@@ -344,7 +346,13 @@ impl Outputs {
 		self.tree
 			.rebase(Arc::new(Beneath(Arc::clone(&under))), upto);
 		(self.under, self.marks) = (Some(under), true);
-		self.records.retain(|_, record| record.1 > upto);
+		match Arc::get_mut(&mut self.records) {
+			Some(records) => records.retain(|_, record| record.1 > upto),
+			None => {
+				let kept = self.records.iter().filter(|(_, record)| record.1 > upto);
+				self.records = Arc::new(kept.map(|(at, record)| (*at, *record)).collect());
+			}
+		}
 	}
 
 	/// How many outputs and hashes of the tree are in mind: those that
@@ -357,9 +365,9 @@ impl Outputs {
 	fn set(&mut self, position: u64, record: Option<Record>) {
 		match record.is_none() && !self.marks {
 			true => {
-				self.records.remove(&position);
+				Arc::make_mut(&mut self.records).remove(&position);
 			}
-			false => drop(self.records.insert(position, (record, self.stamp))),
+			false => drop(Arc::make_mut(&mut self.records).insert(position, (record, self.stamp))),
 		}
 	}
 
@@ -503,7 +511,7 @@ impl Outputs {
 				past(made) && found.len() < most
 			});
 		}
-		for (position, (record, _)) in &self.records {
+		for (position, (record, _)) in self.records.iter() {
 			if record.is_some_and(|record| record.amount == 0 && past(record.made)) {
 				found.insert(*position);
 			}
@@ -541,7 +549,7 @@ impl Outputs {
 		outputs.tree = Tree::of_parts(HEIGHT, Domain::Outputs, nodes.into_iter().map(wide));
 		outputs.next = next;
 		let record = |(position, record): (u64, Record)| (position, (Some(record), 0));
-		outputs.records = records.into_iter().map(record).collect();
+		outputs.records = Arc::new(records.into_iter().map(record).collect());
 		outputs
 	}
 

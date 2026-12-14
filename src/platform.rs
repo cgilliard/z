@@ -17,6 +17,10 @@
 //! one at a time while a line is typed at the prompt
 //! ([`crate::terminal`]), and how wide it is. On Linux and macOS; on any
 //! other system the prompt reads whole lines, as the system edits them.
+//!
+//! And [`memory`]: how the system's library gives out memory, where that
+//! is to be other than it would be. On Linux with the GNU library; on
+//! any other system nothing is changed.
 
 use std::io;
 
@@ -181,9 +185,10 @@ mod sys {
 	}
 
 	/// Random bytes from the system: what `BCryptGenRandom` gives, from
-	/// the generator that the system prefers. This is the one place in
-	/// the node where there is unsafe code: there is no way to ask the
-	/// system for random bytes but to call it.
+	/// the generator that the system prefers. This is one of the
+	/// places in the node where there is unsafe code (the others are
+	/// [`super::terminal`] and [`super::memory`]): there is no way to
+	/// ask the system for random bytes but to call it.
 	#[allow(unsafe_code)]
 	pub fn seed() -> Result<[u8; SEED_LEN], Error> {
 		#[link(name = "bcrypt")]
@@ -236,8 +241,8 @@ mod sys {
 /// The terminal, where the prompt edits the line being typed itself
 /// ([`crate::terminal`]): its settings, and how wide it is.
 ///
-/// This is the one place, with the seed on Windows, that the node has
-/// unsafe code in it: there is no way in the standard library to have a
+/// This is one of the places that the node has unsafe code in (the
+/// others are the seed on Windows, and [`memory`]): there is no way in the standard library to have a
 /// terminal give keys one at a time, and the system is called for it.
 /// What is unsafe is no more than the calls themselves, each with what
 /// makes it sound beside it.
@@ -416,6 +421,57 @@ pub mod terminal {
 	pub fn columns() -> usize {
 		80
 	}
+}
+
+/// How the system's library gives out memory, on Linux with the GNU
+/// library: set so that what the node has let go of is not kept many
+/// times over.
+///
+/// That library gives the threads of a program pools of memory of their
+/// own, as many as eight to a processor, so that they do not wait on
+/// each other for it: and what a thread lets go of stays in its pool,
+/// and is not given back to the system. A node applies a block on
+/// whichever thread the last of it came to, which takes tens of
+/// megabytes for a while: so in time every pool has been as large as
+/// that, and stays so. A node that has a hundred megabytes in use then
+/// has two thousand of the system's, on a machine of twelve processors.
+/// With one pool it has a few hundred, and is no slower for it: what
+/// takes much memory is done by one thread at a time, with the chain
+/// held.
+///
+/// This module has unsafe code in it, as [`terminal`] has, and the seed
+/// on Windows: the library is told so by a call of its own, which the
+/// standard library has none for. What is unsafe is that one call.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+#[allow(unsafe_code)]
+pub mod memory {
+	unsafe extern "C" {
+		fn mallopt(param: i32, value: i32) -> i32;
+	}
+
+	/// What the library calls the most pools that it makes.
+	const ARENA_MAX: i32 = -8;
+
+	/// Has the library keep to one pool of memory, from now on: to be
+	/// done as the node starts, before it has begun any thread. Where
+	/// whoever starts the node says how many there are to be
+	/// (`MALLOC_ARENA_MAX`), that is left as it is.
+	pub fn spare() {
+		if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
+			return;
+		}
+		// SAFETY: a call that sets a number in the library, with a
+		// parameter that it knows and a count that it takes; made
+		// before any other thread is begun. That it could not be set,
+		// which it says by what it returns, changes nothing.
+		unsafe { mallopt(ARENA_MAX, 1) };
+	}
+}
+
+/// The same, on a system whose library is another: nothing is changed.
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+pub mod memory {
+	pub fn spare() {}
 }
 
 #[cfg(test)]

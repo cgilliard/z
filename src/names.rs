@@ -154,7 +154,9 @@ pub struct Names {
 	tree: Tree,
 	/// Each record that is in mind, or that there is none at its
 	/// place, with when it was put.
-	records: BTreeMap<u128, (Option<Record>, u64)>,
+	/// (Shared with the copies, until one of them is put to: as the
+	/// tree's hashes are.)
+	records: Arc<BTreeMap<u128, (Option<Record>, u64)>>,
 	/// What the names are over, if they are not all in mind.
 	under: Option<Arc<dyn Under>>,
 	/// Whether a place that has no name is kept in mind as having
@@ -174,7 +176,7 @@ impl Names {
 	pub fn new() -> Self {
 		Self {
 			tree: Tree::new(HEIGHT, Domain::Names),
-			records: BTreeMap::new(),
+			records: Arc::default(),
 			under: None,
 			marks: false,
 			stamp: 0,
@@ -186,7 +188,7 @@ impl Names {
 		let beneath = Arc::new(Beneath(Arc::clone(&under)));
 		Self {
 			tree: Tree::over(HEIGHT, Domain::Names, beneath),
-			records: BTreeMap::new(),
+			records: Arc::default(),
 			under: Some(under),
 			marks: true,
 			stamp: 0,
@@ -213,7 +215,7 @@ impl Names {
 	pub fn restamp(&mut self, stamp: u64) {
 		self.stamp = stamp;
 		self.tree.restamp(stamp);
-		self.records
+		Arc::make_mut(&mut self.records)
 			.values_mut()
 			.for_each(|record| record.1 = stamp);
 	}
@@ -225,7 +227,13 @@ impl Names {
 		self.tree
 			.rebase(Arc::new(Beneath(Arc::clone(&under))), upto);
 		(self.under, self.marks) = (Some(under), true);
-		self.records.retain(|_, record| record.1 > upto);
+		match Arc::get_mut(&mut self.records) {
+			Some(records) => records.retain(|_, record| record.1 > upto),
+			None => {
+				let kept = self.records.iter().filter(|(_, record)| record.1 > upto);
+				self.records = Arc::new(kept.map(|(at, record)| (*at, *record)).collect());
+			}
+		}
 	}
 
 	/// How many records and hashes of the tree are in mind: places
@@ -396,9 +404,9 @@ impl Names {
 		self.tree.put_with(place, leaf, ahead.way(place));
 		match record.is_none() && !self.marks {
 			true => {
-				self.records.remove(&place);
+				Arc::make_mut(&mut self.records).remove(&place);
 			}
-			false => drop(self.records.insert(place, (record, self.stamp))),
+			false => drop(Arc::make_mut(&mut self.records).insert(place, (record, self.stamp))),
 		}
 	}
 

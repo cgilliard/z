@@ -653,6 +653,12 @@ impl Weighed {
 	}
 }
 
+/// How many outputs, names and hashes of their trees the chain has in
+/// mind, that what keeps the state has not yet, before it stops applying
+/// blocks that waited together ([`Chain::go_on`]): some two full blocks'
+/// worth. A block by itself is applied whatever is in mind.
+const MIND_MOST: usize = 1_000_000;
+
 /// A block that waits for its proof to be checked: its header's id,
 /// its header, its transactions, and its proof.
 pub type Unverified = (Digest, Header, Body, Vec<u8>);
@@ -935,6 +941,12 @@ pub struct Chain {
 	/// has it: and how many times it has been set over anything.
 	over: Option<Over>,
 	rebased: u64,
+	/// The header that the chain was going over to, when it stopped
+	/// short of it for having too much of the state in mind
+	/// ([`MIND_MOST`]): to be gone on to when what keeps the state has
+	/// caught up ([`Chain::go_on`]).
+	resumes: Option<Digest>,
+	mind_most: usize,
 	/// A block that was applied ahead, if one was given and the
 	/// chain has not come to its block yet ([`Chain::ahead`]).
 	ahead: Option<Ahead>,
@@ -1095,6 +1107,8 @@ impl Chain {
 			anew: 0,
 			over: None,
 			rebased: 0,
+			resumes: None,
+			mind_most: MIND_MOST,
 			ahead: None,
 			#[cfg(test)]
 			adopted: 0,
@@ -2684,6 +2698,21 @@ impl Chain {
 		}
 	}
 
+	/// Goes on along a way that was stopped short of its end for having
+	/// too much of the state in mind, if one was: as far as it may by
+	/// now. Whether the chain is at another block for it. Whoever has
+	/// the chain does it now and then, after [`Chain::rebase`].
+	pub fn go_on(&mut self) -> bool {
+		let Some(id) = self.resumes.take() else {
+			return false;
+		};
+		let was = self.best();
+		// (A block on the way that does not hold is forgotten, and told
+		// of, as ever.)
+		let _ = self.advance(&id);
+		self.best() != was
+	}
+
 	/// The same, once: all of the way, or none of it.
 	fn advance_once(&mut self, id: &Digest) -> Result<bool, Invalid> {
 		let Some(way) = self.way(id) else {
@@ -2707,6 +2736,20 @@ impl Chain {
 			back.push(self.take_back());
 		}
 		for (done, id) in way.iter().enumerate() {
+			// Blocks that waited for one before them are not all applied
+			// at once, where they only go on from the last block and so
+			// much of the state is in mind already: each leaves what it
+			// changed in mind until that is kept, and many full ones
+			// together are hundreds of megabytes of it. The chain is at
+			// the last that was applied, which is a chain of more work
+			// than it was at, and goes on from there later.
+			// (Of a chain that is over what keeps its state: one that is
+			// all in mind has all of it in mind, and nothing catches up.)
+			let over = self.over.is_some() && back.is_empty();
+			if done > 0 && over && self.in_mind().0 > self.mind_most {
+				self.resumes = Some(*last);
+				break;
+			}
 			if let Err(invalid) = self.apply(id) {
 				for _ in 0..done {
 					self.take_back();
@@ -5673,6 +5716,88 @@ pub(crate) mod test {
 	/// up to the change `seq`.
 	fn set_over(chain: &mut Chain, (stored, state): &Over, seq: u64) {
 		chain.rebase((state.clone(), state.clone()), stored.clone(), seq);
+	}
+
+	#[test]
+	fn chain_goes_on() {
+		// Blocks that waited for one before them are not all applied at
+		// once, where the chain has much of the state in mind that is
+		// not yet kept: it stops after the first, at a block of more
+		// work than it was at, and goes on when it is told to, a block
+		// at the least each time. What it comes to is what a chain that
+		// applied them all at once comes to.
+		let given = 1500 * COIN;
+		let (mut store, mut kept, dir) = store("chain_goes_on");
+		let stamped = Stamped::new(true);
+		let proven = || Chain::new(network()).proven_by(stamped.clone());
+		let grow = |chain: &mut Chain, memo: u8| {
+			let block = mined(chain, vec![reward(given, memo)]);
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			let before = *chain.header(&block.header.before).unwrap();
+			let proof = stamped
+				.make(chain.outputs(), chain.names(), &before, &block.body, None)
+				.unwrap();
+			assert_eq!(chain.take_block(&id, block.body.clone(), proof), Ok(true));
+			block
+		};
+		let (mut ours, mut whole) = (proven(), proven());
+		let first = grow(&mut whole, 1);
+		let id = ours.take_header(&first.header, due(12)).unwrap();
+		assert_eq!(ours.take_packed(&id, &whole.block(&id).unwrap()), Ok(true));
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		assert_eq!(ours.in_mind(), (0, 0));
+		// Four blocks after it, whose headers are known: and the last
+		// three come before the first of them, and wait for it.
+		let blocks: Vec<Block> = (2..=5).map(|memo| grow(&mut whole, memo)).collect();
+		let ids: Vec<Digest> = (blocks.iter())
+			.map(|block| ours.take_header(&block.header, due(12)).unwrap())
+			.collect();
+		let give =
+			|chain: &mut Chain, id: &Digest| chain.take_packed(id, &whole.block(id).unwrap());
+		for at in [3, 2, 1] {
+			assert_eq!(give(&mut ours, &ids[at]), Ok(false));
+		}
+		ours.mind_most = 1;
+		assert_eq!(give(&mut ours, &ids[0]), Ok(true));
+		assert_eq!((ours.height(), ours.best()), (2, ids[0]));
+		// On, a block each time, with nothing kept meanwhile: and no
+		// further than the last.
+		for (height, id) in [(3, ids[1]), (4, ids[2]), (5, ids[3])] {
+			assert!(ours.go_on());
+			assert_eq!((ours.height(), ours.best()), (height, id));
+		}
+		assert!(!ours.go_on());
+		assert_eq!((ours.best(), ours.height()), (whole.best(), whole.height()));
+		let (had, have) = (ours.outputs(), whole.outputs());
+		assert_eq!((had.root(), had.next()), (have.root(), have.next()));
+		// Each block that it applied is a change of the state, in turn.
+		let changes = ours.changes();
+		let heights: Vec<u32> = changes.iter().map(|change| change.height).collect();
+		assert_eq!(heights, [2, 3, 4, 5]);
+		// And with room for them, they are applied together.
+		let mut room = proven();
+		let id = room.take_header(&first.header, due(12)).unwrap();
+		assert_eq!(give(&mut room, &id), Ok(true));
+		let stored = {
+			let (mut store, mut kept, _) = crate::chain::test::store("chain_goes_on_room");
+			let mut seq = 0;
+			let stored = written(&mut store, &mut kept, &mut room, &[&first], &mut seq);
+			set_over(&mut room, &stored, seq);
+			stored
+		};
+		for block in &blocks {
+			room.take_header(&block.header, due(12)).unwrap();
+		}
+		for at in [3, 2, 1] {
+			assert_eq!(give(&mut room, &ids[at]), Ok(false));
+		}
+		assert_eq!(give(&mut room, &ids[0]), Ok(true));
+		assert_eq!((room.height(), room.go_on()), (5, false));
+		drop(stored);
+		let _ = fs::remove_dir_all(&dir);
+		let _ = fs::remove_dir_all(scratch("chain_goes_on_room"));
 	}
 
 	#[test]

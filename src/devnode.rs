@@ -337,14 +337,20 @@ impl Listener {
 		let Some(shared) = self.chain.clone() else {
 			return;
 		};
-		let (height, id) = {
+		let (height, id, mind) = {
 			let guard = chained(&shared);
-			(guard.chain.height(), guard.chain.best())
+			(
+				guard.chain.height(),
+				guard.chain.best(),
+				guard.chain.in_mind(),
+			)
 		};
 		self.main_log.log(&format!(
-			"debug apply: block {}: {}, {} blocks applied in {:.3} s",
+			"debug apply: block {}: {}, {} of the state and {} blocks in mind, {} blocks applied in {:.3} s",
 			display::commas(u64::from(height)),
 			display::hex(&id[..8]),
+			display::commas(mind.0 as u64),
+			mind.1,
 			height.saturating_sub(was),
 			took.as_secs_f64()
 		));

@@ -35,6 +35,8 @@ fn unusable(usage: &Usage) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+	// (Before any thread is begun.)
+	tabminer::platform::memory::spare();
 	let config = match NodeConfig::from_env() {
 		Ok(config) => config,
 		Err(usage) => return unusable(&usage),

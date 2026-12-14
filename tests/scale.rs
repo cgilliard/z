@@ -98,6 +98,82 @@ fn report(test: &str, what: &str, value: impl std::fmt::Display) {
 	println!("SCALE {} {} {}", test, what, value);
 }
 
+/// The most memory of its own that a node of these tests is to have, in
+/// megabytes, if it is said (`TABMINER_SCALE_MEMORY_MOST`).
+fn said_most() -> Option<u64> {
+	std::env::var("TABMINER_SCALE_MEMORY_MOST")
+		.ok()?
+		.parse()
+		.ok()
+}
+
+/// The memory of the process `id`, in megabytes, as the system says it:
+/// the most that it has had resident, and what of it is its own now (not
+/// the files that it maps). None, once the process has ended, or where
+/// the system does not say.
+#[cfg(target_os = "linux")]
+fn memory_of(id: u32) -> Option<(u64, u64)> {
+	let status = fs::read_to_string(format!("/proc/{}/status", id)).ok()?;
+	let kb = |what: &str| {
+		let line = status.lines().find(|line| line.starts_with(what))?;
+		line.split_whitespace().nth(1)?.parse::<u64>().ok()
+	};
+	Some((kb("VmHWM:")? / 1000, kb("RssAnon:")? / 1000))
+}
+
+/// The same, on macOS: what is resident, as `ps` says it, and what the
+/// system holds the process to account for, as `top` says it (`MEM`:
+/// a number and its unit, as `412M`, with a sign after it where it has
+/// changed).
+#[cfg(target_os = "macos")]
+fn memory_of(id: u32) -> Option<(u64, u64)> {
+	let said = |program: &str, args: &[&str]| {
+		let out = Command::new(program).args(args).output().ok()?;
+		Some(String::from_utf8_lossy(&out.stdout).into_owned())
+	};
+	let id = id.to_string();
+	let resident = said("ps", &["-o", "rss=", "-p", &id])?;
+	let resident = resident.trim().parse::<u64>().ok()? / 1000;
+	let top = said("top", &["-l", "1", "-pid", &id, "-stats", "mem"])?;
+	let last = top.lines().rev().find(|line| !line.trim().is_empty())?;
+	let last = last.trim().trim_end_matches(['+', '-']);
+	let (number, unit) = last.split_at(last.len().checked_sub(1)?);
+	let number = number.parse::<f64>().ok()?;
+	let own = match unit {
+		"B" => number / 1e6,
+		"K" => number / 1e3,
+		"M" => number,
+		"G" => number * 1e3,
+		_ => return None,
+	};
+	Some((resident, own as u64))
+}
+
+/// The same, on Windows: the most that it has had in memory at once, and
+/// what it has that is its own alone, as the system says them of a
+/// process.
+#[cfg(windows)]
+fn memory_of(id: u32) -> Option<(u64, u64)> {
+	let ask = format!(
+		"$p = Get-Process -Id {}; \"$($p.PeakWorkingSet64) $($p.PrivateMemorySize64)\"",
+		id
+	);
+	let out = Command::new("powershell")
+		.args(["-NoProfile", "-Command", &ask])
+		.output()
+		.ok()?;
+	let said = String::from_utf8_lossy(&out.stdout).into_owned();
+	let mut bytes = said.split_whitespace().map(|bytes| bytes.parse::<u64>());
+	let (resident, own) = (bytes.next()?.ok()?, bytes.next()?.ok()?);
+	Some((resident / 1_000_000, own / 1_000_000))
+}
+
+/// And on any other system, nothing is said.
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn memory_of(_: u32) -> Option<(u64, u64)> {
+	None
+}
+
 /// A port of [`PORTS`] that nothing listens on, and that no other node of
 /// these tests was given.
 fn free_port() -> u16 {
@@ -180,7 +256,8 @@ struct Node {
 	dir: PathBuf,
 	listen: String,
 	/// The most memory that it was seen to have, in megabytes: all of it,
-	/// and what of it is its own (not the files that it maps). Linux only.
+	/// and what of it is its own (not the files that it maps), as each
+	/// system says them ([`memory_of`]).
 	resident: Arc<AtomicU64>,
 	own: Arc<AtomicU64>,
 	/// How many lines of its main log have been shown.
@@ -253,23 +330,18 @@ impl Node {
 			.stderr(Stdio::null())
 			.spawn()
 			.unwrap();
-		// Its memory as the system sees it, every second while it runs:
-		// on Linux, which says.
+		// Its memory as the system sees it, while it runs: every second
+		// on Linux, which says it in a file, and every other second where
+		// a program is run to ask.
 		let (resident, own) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
 		let (all, anon) = (Arc::clone(&resident), Arc::clone(&own));
-		let status = format!("/proc/{}/status", child.id());
+		let id = child.id();
 		thread::spawn(move || {
-			while let Ok(status) = fs::read_to_string(&status) {
-				let kb = |what: &str| {
-					let line = status.lines().find(|line| line.starts_with(what))?;
-					line.split_whitespace().nth(1)?.parse::<u64>().ok()
-				};
-				let (Some(peak), Some(own)) = (kb("VmHWM:"), kb("RssAnon:")) else {
-					break;
-				};
-				all.fetch_max(peak / 1000, Ordering::Relaxed);
-				anon.fetch_max(own / 1000, Ordering::Relaxed);
-				thread::sleep(Duration::from_secs(1));
+			while let Some((resident, own)) = memory_of(id) {
+				all.fetch_max(resident, Ordering::Relaxed);
+				anon.fetch_max(own, Ordering::Relaxed);
+				let pause = if cfg!(target_os = "linux") { 1 } else { 2 };
+				thread::sleep(Duration::from_secs(pause));
 			}
 		});
 		Node {
@@ -369,11 +441,9 @@ impl Node {
 		}
 	}
 
-	/// The memory that is its own now, in megabytes. Linux only.
+	/// The memory that is its own now, in megabytes.
 	fn own_now(&self) -> Option<u64> {
-		let status = fs::read_to_string(format!("/proc/{}/status", self.child.id())).ok()?;
-		let line = status.lines().find(|line| line.starts_with("RssAnon:"))?;
-		Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? / 1000)
+		memory_of(self.child.id()).map(|(_, own)| own)
 	}
 
 	/// Says what the node used: memory, and disk.
@@ -390,6 +460,16 @@ impl Node {
 					seen.load(Ordering::Relaxed),
 				);
 			}
+		}
+		// A node is to need no more memory of its own than is said, where
+		// that is said (`TABMINER_SCALE_MEMORY_MOST`, in megabytes): what a
+		// node is said to need is held to here, at the size of these tests.
+		let own = self.own.load(Ordering::Relaxed);
+		if let Some(most) = said_most().filter(|most| own > *most) {
+			panic!(
+				"{}: the {} node had {} MB of memory of its own, and is to have {} at the most",
+				test, who, own, most
+			);
 		}
 		let mb = |bytes: u64| bytes / 1_000_000;
 		report(test, &format!("{}_disk_mb", who), mb(dir_size(&self.dir)));
