@@ -91,6 +91,7 @@ jobs:
           - chained::test::chained_named
           - chained::test::chained_policies
           - chained::test::chained_built_in
+          - chained::test::chained_proof_fuzz
           - server::test::server_load
           - server::scenarios::scenario_caught_up_by_blocks
           - server::scenarios::scenario_caught_up_by_proof

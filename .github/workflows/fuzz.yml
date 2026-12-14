@@ -87,3 +87,12 @@ jobs:
         run: |
           echo "seed $TABMINER_FUZZ_SEED, scale $TABMINER_FUZZ_SCALE"
           cargo test --release --lib -- _fuzz --nocapture
+      # Those that are long before the first thing is tried, a proof at
+      # the level of the chain being made for them: passed over above, and
+      # with every push run once each (ci.yml). Each try of theirs is the
+      # checking of a proof, so they are tried a tenth as often.
+      - name: Fuzz (slow)
+        run: |
+          export TABMINER_FUZZ_SCALE=$(( TABMINER_FUZZ_SCALE / 10 + 1 ))
+          echo "seed $TABMINER_FUZZ_SEED, scale $TABMINER_FUZZ_SCALE"
+          cargo test --release --lib -- _fuzz --ignored --nocapture

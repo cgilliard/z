@@ -968,6 +968,96 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "slow: a chain's proof over two blocks, at the level of the chain, and many things nearly it"]
+	fn chained_proof_fuzz() {
+		// The proof of a chain of one block, and of two, as each comes
+		// with its block: made as a node makes them, at the level of the
+		// chain, and taken by what each block's header states. And then
+		// a great many things that are nearly one of them: a bit
+		// turned, bytes made others, cut short, made longer, the end of
+		// the other put after. Nothing that is read as a chain's proof
+		// and is not the very proof that was made is taken, for what
+		// either header states: and neither proof is taken for anything
+		// but what its own header states.
+		let network = Network {
+			start: None,
+			began: 1_000_000,
+			named: [0xaa; 32],
+			nonce: [0; 32],
+			schedule: Schedule::main(Target::of_zeros(2), Target::MOST),
+			work: Params::MAIN,
+		};
+		let prover = Prover::new(&network.work);
+		let mut chain = Chain::new(network);
+		let mut proofs: Vec<(Chained, Header)> = Vec::new();
+		for height in 1..=2u32 {
+			let transactions = vec![reward(height)];
+			let before = *chain.header(&chain.best()).unwrap();
+			let was = proofs.last().map(|(chained, _)| chained);
+			let state = (chain.outputs(), &Names::new());
+			let chained = prover
+				.extend(state, &before, &transactions, was, &mut Vec::new())
+				.unwrap();
+			let time = network.began + 600 * u64::from(height);
+			let mut block = chain.build(transactions, time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain.take_header(&block.header, time).unwrap();
+			assert_eq!(chain.take_body(&id, block.body), Ok(true));
+			assert!(prover.verify(&chained, &block.header.statement));
+			proofs.push((chained, block.header));
+		}
+		let samples: Vec<Vec<u8>> = proofs
+			.iter()
+			.map(|(chained, _)| chained.to_bytes())
+			.collect();
+		let began = Instant::now();
+		let read = std::cell::Cell::new(0u64);
+		crate::testing::fuzz_decoder("Prover::verify", &samples, 2_000, |bytes| {
+			let chained = Chained::from_bytes(bytes)?;
+			read.set(read.get() + 1);
+			let mut any = None;
+			for ((_, header), sample) in proofs.iter().zip(&samples) {
+				if prover.verify(&chained, &header.statement) {
+					assert_eq!(bytes, &sample[..], "a proof that was not made is taken");
+					any = Some(None);
+				}
+			}
+			any
+		});
+		println!(
+			"{} read as proofs, and checked, in {:.2?}",
+			read.get(),
+			began.elapsed()
+		);
+		// And each for what its header states alone: not the other's,
+		// and not what is a bit from its own.
+		let (first, second) = (&proofs[0], &proofs[1]);
+		assert!(!prover.verify(&first.0, &second.1.statement));
+		assert!(!prover.verify(&second.0, &first.1.statement));
+		let (tries, seed) = crate::testing::fuzz_params(64, 0xc4a1);
+		let mut chance = crate::testing::Tries(seed | 1);
+		for n in 0..tries {
+			let (chained, header) = &proofs[chance.under(2)];
+			let mut statement = header.statement;
+			statement[chance.under(32)] ^= 1 << chance.under(8);
+			assert!(
+				!prover.verify(chained, &statement),
+				"seed {} try {}",
+				seed,
+				n
+			);
+			let mut other = chained.clone();
+			other.name[chance.under(32)] ^= 1 << chance.under(8);
+			assert!(
+				!prover.verify(&other, &header.statement),
+				"seed {} try {}",
+				seed,
+				n
+			);
+		}
+	}
+
+	#[test]
 	#[ignore = "slow: a chain's proof over three blocks with operations on names, at the level of the chain"]
 	fn chained_named() {
 		// A chain of three blocks, in which a name is committed to,

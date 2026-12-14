@@ -5270,6 +5270,14 @@ impl Listener {
 					console::short(&id),
 					display::commas(u64::from(height))
 				),
+				wallet::Settled::GivenUp(id, paid, height) => format!(
+					"Transaction {}, which was to pay {}, is given up: it spent what block {} made, \
+					 and that block was taken back. What else it spent is this wallet's to spend \
+					 again, and the payment is to be made again if it is still wanted",
+					console::short(&id),
+					console::coins(paid),
+					display::commas(u64::from(height))
+				),
 				wallet::Settled::Otherwise(amount, height) => format!(
 					"Received {} to this wallet: in block {}, but not as it was answered (under \
 					 another memo), so whoever paid has no proof of it",

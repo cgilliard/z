@@ -716,6 +716,12 @@ pub enum Settled {
 	/// position, under a memo that is not its own: a wallet made again
 	/// from its seed would not find it ([`Wallet::sweep_output`]).
 	Unrecoverable(u64, u64, u32),
+	/// A transaction of the wallet's, of this id, which was to pay so
+	/// much to others and was in no block, spent what the block of this
+	/// height made: and that block was taken back, so that no block
+	/// takes it. It is given up, and what else it spent is the wallet's
+	/// to spend again.
+	GivenUp(Digest, u64, u32),
 }
 
 /// What a transaction of the wallet's leaves for whoever mines it: so
@@ -1782,8 +1788,21 @@ impl Wallet {
 	/// it paid the wallet is not there, and what it spent is unspent.
 	fn back(&mut self) {
 		let height = self.height;
+		// What this block made of the wallet's, which is no more: by
+		// where each was.
+		let mut lost: Vec<u64> = (self.outputs.iter())
+			.filter(|(_, owned)| owned.made == height)
+			.map(|(position, _)| *position)
+			.collect();
+		let unnamed = self.unnamed.iter();
+		lost.extend(
+			unnamed
+				.filter(|(_, (made, _, _))| *made == height)
+				.map(|(position, _)| *position),
+		);
 		for named in self.names.values_mut() {
-			if named.committed.is_some_and(|(_, made)| made == height) {
+			if let Some((position, _)) = named.committed.filter(|(_, made)| *made == height) {
+				lost.push(position);
 				named.committed = None;
 			}
 		}
@@ -1826,6 +1845,28 @@ impl Wallet {
 					self.answered.insert(key, (row.amount, height));
 				}
 			}
+		}
+		// What the wallet sent, and no block has, that spends what this
+		// block made: no block takes it, now or later, there being
+		// nothing where what it spends was. (Another block that pays the
+		// same pays it elsewhere, or as another output.) It is given up,
+		// and is not sent again: and what else it spent is the wallet's
+		// to spend, which it would otherwise never be.
+		let spends_lost = |sending: &Sending| {
+			let mut spends = sending.transaction.spends();
+			spends.any(|position| lost.contains(&position))
+		};
+		let given_up: Vec<Digest> = (self.sending.iter())
+			.filter(|(_, sending)| spends_lost(sending))
+			.map(|(id, _)| *id)
+			.collect();
+		for id in given_up {
+			if let Some(sending) = self.sending.get(&id) {
+				self.settled
+					.push(Settled::GivenUp(id, sending.paid, height));
+			}
+			self.again.retain(|again| *again != id);
+			self.release(&id);
 		}
 		// A payment's output that this block made is in no block: and a
 		// proof against this block, or one after it, is to be made again.
@@ -4742,6 +4783,48 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_branches_lost() {
+		// The wallet sends what two blocks paid it, and no block has
+		// the payment yet: and the chain goes over to a branch that has
+		// the first of the two blocks, and not the second. No block
+		// takes the payment now, half of what it spends being nowhere:
+		// it is given up, and told of, and the other half is the
+		// wallet's to spend again. It is not held for a payment that
+		// never comes to a block.
+		let mut chain = Chain::new(network());
+		let mut wallet = Wallet::new([1; 16]);
+		wallet.follow(&chain);
+		grow_own(&mut chain, &mut wallet, Vec::new());
+		let other = branch(&chain, 1);
+		grow_own(&mut chain, &mut wallet, Vec::new());
+		wallet.follow(&chain);
+		let payment = wallet.pay(&[9; 32], subsidy(1) + 5, Fee::Total(0)).unwrap();
+		assert_eq!(payment.inputs.len(), 2);
+		assert_eq!(wallet.balance().locked, subsidy(1) + subsidy(2));
+		let _ = wallet.take_settled();
+		let mut other = other;
+		for tag in 1..=2 {
+			grow(&mut other, &[8; 32], tag, Vec::new());
+		}
+		assert!(wallet.follow(&other));
+		assert_eq!(wallet.at(), Some((3, other.best())));
+		let owned: Vec<_> = wallet.outputs().collect();
+		assert_eq!(owned.len(), 1);
+		assert_eq!((owned[0].0, owned[0].1.state), (0, State::Unspent));
+		let balance = wallet.balance();
+		assert_eq!((balance.spendable, balance.locked), (subsidy(1), 0));
+		assert!(wallet.unconfirmed().is_empty() && wallet.take_again().is_empty());
+		assert_eq!(wallet.rows().last().unwrap().stage, Stage::Cancelled);
+		let given_up = Settled::GivenUp(payment.id(), subsidy(1) + 5, 2);
+		assert_eq!(wallet.take_settled(), [given_up]);
+		// And it is spent again, by a payment that a block takes.
+		let again = wallet.pay(&[9; 32], 5, Fee::Total(0)).unwrap();
+		assert!(fits(&other, std::slice::from_ref(&again)));
+		// One that spends nothing of a block that was taken back waits
+		// still, as it did (`wallet_branches`).
+	}
+
+	#[test]
 	fn wallet_scans() {
 		// Where the blocks are not had, the wallet reads every output
 		// of the chain: and has what is unspent of its own.
@@ -4846,6 +4929,206 @@ mod test {
 		}
 		drop(quiet);
 		assert!(stopped.is_empty(), "seed {}: {:?}", seed, stopped);
+	}
+
+	/// What `wallet` has that no block has spent, by where each is and
+	/// how much it is.
+	fn unspent(wallet: &Wallet) -> Vec<(u64, u64)> {
+		let unspent = |(_, owned): &(u64, &super::Owned)| !matches!(owned.state, State::Spent(_));
+		let held = wallet.outputs().filter(unspent);
+		held.map(|(position, owned)| (position, owned.amount))
+			.collect()
+	}
+
+	/// Whether a block after the last of `chain` may have `body`, with
+	/// a transaction after it that takes what the block is given.
+	fn fits(chain: &Chain, body: &[Transaction]) -> bool {
+		let height = chain.height() + 1;
+		let fees: u64 = body.iter().map(Transaction::fee).sum();
+		let mut body = body.to_vec();
+		body.push(Transaction {
+			outputs: vec![Output {
+				key: [8; 32],
+				amount: subsidy(height) + fees,
+				memo: [0; MEMO],
+			}],
+			..Transaction::default()
+		});
+		let time = BEGAN + 600 * u64::from(height);
+		chain.build(body, time, [0; 32]).is_ok()
+	}
+
+	/// A chain that has the first `blocks` blocks of `chain`, and no
+	/// more: to go on from there another way.
+	fn branch(chain: &Chain, blocks: u32) -> Chain {
+		let mut branch = Chain::new(network());
+		for height in 1..=blocks {
+			let id = chain.at(height).unwrap();
+			let header = *chain.header(&id).unwrap();
+			let time = BEGAN + 600 * u64::from(height);
+			branch.take_header(&header, time).unwrap();
+			branch.take_body(&id, chain.body(&id).unwrap()).unwrap();
+		}
+		branch.changes();
+		branch
+	}
+
+	#[test]
+	fn wallet_sequences_fuzz() {
+		// A wallet through a great many turns of events, in an order of
+		// no pattern: blocks that pay it and blocks that do not, with
+		// its own payments in them or left out; payments that it makes;
+		// the chain going over to another branch, which leaves the
+		// first at any block, with some of the wallet's payments in it
+		// and some not; and the wallet written, let go, and read again.
+		//
+		// Whatever the order, after every block that it goes through
+		// the wallet is where the chain is, and has what a wallet made
+		// again from its phrase finds on that chain, which never went
+		// through the blocks that were taken back: no more and no less.
+		// What it counts comes to what it holds. No two of its payments
+		// that wait spend the one output. And a payment that it makes
+		// is one that the chain it follows takes.
+		let (tries, seed) = crate::testing::fuzz_params(4, 0x3a11e7);
+		let dir = scratch("wallet_sequences_fuzz");
+		for n in 0..tries {
+			let mut chance = crate::testing::Tries(seed.wrapping_mul(0x9e37).wrapping_add(n) | 1);
+			let _ = fs::remove_dir_all(&dir);
+			fs::create_dir_all(&dir).unwrap();
+			let path = dir.join("wallet");
+			let entropy = [n as u8 ^ 0x5a; 16];
+			let mut wallet = Wallet::of_phrase(&entropy, "").unwrap();
+			wallet.keep_in(&path).unwrap();
+			let mut chains = vec![Chain::new(network())];
+			// The chain that the wallet follows, and the payments that
+			// wait for a block.
+			let mut on = 0;
+			let mut waiting: Vec<Transaction> = Vec::new();
+			let mut done = Vec::new();
+			wallet.follow(&chains[on]);
+			for _ in 0..(30 + chance.under(50)) {
+				let what = chance.under(12);
+				done.push(what);
+				let said =
+					|what: &str| format!("seed {} try {}: {}: after {:?}", seed, n, what, done);
+				match what {
+					// A block, on any of the branches: paying the wallet
+					// or another, with what waits and holds there, or
+					// with none of it.
+					0..=4 => {
+						let at = chance.under(chains.len());
+						let chain = &mut chains[at];
+						let mut body: Vec<Transaction> = Vec::new();
+						for payment in &waiting {
+							let with: Vec<_> = body.iter().chain([payment]).cloned().collect();
+							if chance.under(4) > 0 && fits(chain, &with) {
+								body = with;
+							}
+						}
+						let to = match chance.under(3) {
+							0 => ([8; 32], [chance.next() as u8; MEMO]),
+							_ => wallet.mined_to(),
+						};
+						grow_paid(chain, to, body);
+					}
+					// Another branch, from any block of any of them: in
+					// the place of one that the wallet does not follow,
+					// when there are three.
+					5 => {
+						let of = chance.under(chains.len());
+						let blocks = chance.under(chains[of].height() as usize + 1) as u32;
+						let made = branch(&chains[of], blocks);
+						match (chains.len() < 3, (on + 1) % 3) {
+							(true, _) => chains.push(made),
+							(false, other) => chains[other] = made,
+						}
+					}
+					// A payment: of some of what can be spent, or of more
+					// than there is.
+					6..=8 => {
+						let spendable = wallet.balance().spendable;
+						let amount = 1 + chance.next() % (spendable + spendable / 8 + 1);
+						let fee = Fee::Total(chance.next() % 3);
+						if let Ok(payment) = wallet.pay(&[9; 32], amount, fee) {
+							let chain = &chains[on];
+							let synced = wallet.at().map(|at| at.1) == Some(chain.best());
+							let takes = fits(chain, std::slice::from_ref(&payment));
+							assert!(
+								!synced || takes,
+								"{}",
+								said("a payment that no block takes")
+							);
+							waiting.push(payment);
+						}
+					}
+					// Written, let go, and read again.
+					9 => {
+						wallet.save().unwrap();
+						let (records, balance) = (wallet.records(), wallet.balance());
+						drop(wallet);
+						wallet = Wallet::open(&path).unwrap();
+						assert!(wallet.records() == records, "{}", said("read as another"));
+						assert_eq!(wallet.balance(), balance, "{}", said("read as another"));
+					}
+					// The wallet goes through what its chain has: or the
+					// chain goes over to a branch that is longer.
+					_ => {
+						let longer = (0..chains.len()).max_by_key(|at| chains[*at].height());
+						if let Some(longer) = longer.filter(|_| chance.under(2) == 0)
+							&& chains[longer].height() > chains[on].height()
+						{
+							on = longer;
+						}
+						let chain = &chains[on];
+						wallet.follow(chain);
+						waiting.extend(wallet.take_again());
+						let _ = wallet.take_settled();
+						if chain.height() > 0 {
+							let at = Some((chain.height(), chain.best()));
+							assert_eq!(wallet.at(), at, "{}", said("not where the chain is"));
+						}
+						// What it sent and no block has yet is what a
+						// block may have still: nothing of what it holds
+						// is kept from it by a payment that none takes,
+						// what that spent having gone with a block.
+						for payment in wallet.unconfirmed() {
+							let fits = fits(chain, std::slice::from_ref(&payment));
+							assert!(fits, "{}", said("a payment waits that no block takes"));
+						}
+						// What it holds is what a wallet of its phrase
+						// that never saw another branch finds.
+						let mut again = Wallet::made_again(&entropy, &[0; 32], "").unwrap();
+						again.follow(chain);
+						let (has, found) = (unspent(&wallet), unspent(&again));
+						assert_eq!(has, found, "{}", said("not what the chain has of it"));
+					}
+				}
+				// What it counts is what it holds.
+				let sum = |state: fn(&State) -> bool| -> u64 {
+					let of = wallet.outputs().filter(|(_, owned)| state(&owned.state));
+					of.map(|(_, owned)| owned.amount).sum()
+				};
+				let balance = wallet.balance();
+				let counted = balance.spendable + balance.young + balance.unrecoverable;
+				let unspent = sum(|state| *state == State::Unspent);
+				assert_eq!(counted, unspent, "{}: {:?}", said("counted"), balance);
+				let sent = sum(|state| matches!(state, State::Sent(_)));
+				assert_eq!(balance.locked, sent, "{}: {:?}", said("locked"), balance);
+				// And no output is spent by two of its payments that wait.
+				// (An output is known by where it is and what it is: on
+				// another branch, another may be in its place.)
+				let mut spent: Vec<(u64, Digest)> = (wallet.unconfirmed().iter())
+					.flat_map(|payment| payment.inputs.iter())
+					.map(|input| (input.position, input.commitment()))
+					.collect();
+				spent.sort_unstable();
+				let all = spent.len();
+				spent.dedup();
+				assert_eq!(spent.len(), all, "{}", said("an output spent twice"));
+			}
+			drop(wallet);
+		}
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]

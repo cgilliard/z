@@ -2407,6 +2407,83 @@ mod test {
 	}
 
 	#[test]
+	fn argument_fuzz() {
+		// Proofs that are taken, as bytes, and a great many things that
+		// are nearly one of them: a bit turned, bytes made others, cut
+		// short, made longer, the end of another put after. Nothing
+		// that is read as a proof and is not the very proof that was
+		// made is taken: for the tables it was made of, or for any of
+		// the others here. And nothing brings whoever checks to a stop.
+		let [sender, receiver] = passed();
+		let sets: Vec<Vec<Whole>> = vec![
+			vec![mixed_table(4, &[9])],
+			vec![sender, mixed_table(2, &[9]), receiver, mixed_table(4, &[9])],
+			vec![compressions(2)],
+			vec![additions(2), mixed_table(4, &[9]), compressions(1)],
+		];
+		let made: Vec<Proof> = sets.iter().map(|set| prove_all(&small(), set).0).collect();
+		let samples: Vec<Vec<u8>> = made.iter().map(crate::proven::to_bytes).collect();
+		for (set, proof) in sets.iter().zip(&made) {
+			assert!(takes_all(&small(), set, proof));
+		}
+		let taken = crate::testing::fuzz_decoder("argument::verify", &samples, 600, |bytes| {
+			let proof = crate::proven::from_bytes(bytes)?;
+			let mut any = None;
+			for (set, sample) in sets.iter().zip(&samples) {
+				if takes_all(&small(), set, &proof) {
+					assert_eq!(bytes, &sample[..], "a proof that was not made is taken");
+					any = Some(None);
+				}
+			}
+			any
+		});
+		// (What was taken was a proof as it was made: which is tried
+		// too, where what was to be changed was the same already.)
+		let _ = taken;
+		// And a proof is of what it was made of: with a bit of what is
+		// stated turned, of the program or of what is public, it is
+		// taken no more.
+		let (tries, seed) = crate::testing::fuzz_params(200, 0xa26);
+		let mut chance = crate::testing::Tries(seed | 1);
+		let mut sets = sets;
+		for n in 0..tries {
+			let of = chance.under(sets.len());
+			let table = chance.under(sets[of].len());
+			let whole = &mut sets[of][table];
+			let public = chance.under(2) == 0 && !whole.public.is_empty();
+			let words = match public {
+				true => &mut whole.public,
+				false => &mut whole.program,
+			};
+			if words.is_empty() {
+				continue;
+			}
+			let (at, bit) = (chance.under(words.len()), 1 << chance.under(32));
+			words[at] ^= bit;
+			let taken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+				takes_all(&small(), &sets[of], &made[of])
+			}));
+			assert!(
+				matches!(taken, Ok(false)),
+				"seed {} try {}: set {} table {} public {} word {} bit {:#x}: {:?}",
+				seed,
+				n,
+				of,
+				table,
+				public,
+				at,
+				bit,
+				taken.is_ok()
+			);
+			let whole = &mut sets[of][table];
+			match public {
+				true => whole.public[at] ^= bit,
+				false => whole.program[at] ^= bit,
+			}
+		}
+	}
+
+	#[test]
 	fn argument_shapes() {
 		// A proof that is not of the shape that the circuit makes it
 		// is refused, and not otherwise objected to.
