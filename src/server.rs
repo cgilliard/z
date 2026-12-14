@@ -6567,7 +6567,9 @@ mod test {
 	/// How long a test waits for what is to come before it fails: long,
 	/// as it is waited for no longer than it takes to come, and what
 	/// runs the tests may be slow, or busy with others.
-	const PATIENCE: Duration = Duration::from_secs(60);
+	/// (And longer in a build that counts what the tests run, where a
+	/// signature is many times as long to make.)
+	const PATIENCE: Duration = Duration::from_secs(if cfg!(coverage) { 240 } else { 60 });
 
 	fn wait(done: impl Fn() -> bool) -> bool {
 		let deadline = Instant::now() + PATIENCE;

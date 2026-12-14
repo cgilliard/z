@@ -391,12 +391,18 @@ impl Prompt {
 	/// writes goes elsewhere than to the terminal. Where it is no
 	/// terminal's, it is read as any line is.
 	pub fn read_secret(&mut self, prompt: &str) -> io::Result<Option<String>> {
-		print!("{}", prompt);
-		io::stdout().flush()?;
 		// What was read already, as keys, and not yet taken is the
 		// beginning of it: all of it, if it has the end of a line in it.
 		let end = self.pending.iter().position(|b| *b == b'\r' || *b == b'\n');
 		let hide = sys::CAN && io::stdin().is_terminal();
+		// (Hidden before it is asked for: so that nothing typed once it
+		// is asked for is seen.)
+		let hidden = match (hide, end) {
+			(true, None) => Some(Raw::hidden()?),
+			_ => None,
+		};
+		print!("{}", prompt);
+		io::stdout().flush()?;
 		let mut line = String::new();
 		let read = match end {
 			Some(end) => {
@@ -407,16 +413,12 @@ impl Prompt {
 			None => {
 				let begun = String::from_utf8_lossy(&self.pending).into_owned();
 				self.pending.clear();
-				let hidden = match hide {
-					true => Some(Raw::hidden()?),
-					false => None,
-				};
 				let read = io::stdin().read_line(&mut line)?;
-				drop(hidden);
 				line.insert_str(0, &begun);
 				read + begun.len()
 			}
 		};
+		drop(hidden);
 		// (The end of the line was not shown either.)
 		match (self.edited, hide) {
 			(true, _) => println!(),
@@ -443,13 +445,15 @@ pub fn ask_line(asking: &str) -> io::Result<Option<String>> {
 }
 
 fn ask(asking: &str, hide: bool) -> io::Result<Option<String>> {
-	eprint!("{}", asking);
-	io::stderr().flush()?;
+	// (Hidden before it is asked for: so that nothing typed once it is
+	// asked for is seen.)
 	let hidden = hide && sys::CAN && io::stdin().is_terminal();
 	let raw = match hidden {
 		true => Some(Raw::hidden()?),
 		false => None,
 	};
+	eprint!("{}", asking);
+	io::stderr().flush()?;
 	let mut line = String::new();
 	let read = io::stdin().read_line(&mut line)?;
 	drop(raw);
