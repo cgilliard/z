@@ -4805,6 +4805,50 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_fuzz() {
+		// A wallet as its file has it, and a great many things that are
+		// nearly that, as a file that is damaged is: a thing of it cut
+		// short, made longer, a bit of it turned, or not there. Nothing
+		// that is read brings the node to a stop: it is a wallet, or it
+		// is none.
+		let mut wallet = Wallet::new([1; 16]);
+		for _ in 0..3 {
+			wallet.mined_to();
+		}
+		wallet.begin(5, Fee::Total(1), b"a note", b"@shop").ok();
+		let records = wallet.records();
+		assert!(Wallet::from_records(&records).is_some());
+		let keys: Vec<_> = records.keys().cloned().collect();
+		let (tries, seed) = crate::testing::fuzz_params(4_000, 0x3a11e7);
+		let mut chance = crate::testing::Tries(seed);
+		let quiet = crate::testing::Quiet::new();
+		let mut stopped = Vec::new();
+		for n in 0..tries {
+			let mut damaged = records.clone();
+			let key = &keys[chance.under(keys.len())];
+			let value = damaged.get_mut(key).unwrap();
+			let at = chance.under(value.len());
+			match chance.under(5) {
+				0 => value.truncate(at),
+				1 => value.push(chance.next() as u8),
+				2 if !value.is_empty() => value[at] ^= 1 << chance.under(8),
+				3 if !value.is_empty() => value[at] = chance.next() as u8,
+				_ => drop(damaged.remove(key)),
+			}
+			let read = std::panic::catch_unwind(|| {
+				if let Some(mut wallet) = Wallet::from_records(&damaged) {
+					let _ = (wallet.balance(), wallet.records().len(), wallet.address());
+				}
+			});
+			if read.is_err() {
+				stopped.push(format!("try {} of {:?}", n, key));
+			}
+		}
+		drop(quiet);
+		assert!(stopped.is_empty(), "seed {}: {:?}", seed, stopped);
+	}
+
+	#[test]
 	fn wallet_kept() {
 		// The wallet is its store: read back, it is as it was, with its
 		// keys, what they have signed, where it had come to and what it

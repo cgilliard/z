@@ -1090,7 +1090,7 @@ impl Message {
 }
 
 #[cfg(test)]
-mod test {
+pub(crate) mod test {
 	use crate::header::Header;
 	use crate::message::{
 		ADDR_LEN, Invalid, MAX_PEERS, Message, PART_LEN, canonical, decode_addr, encode_addr,
@@ -1102,7 +1102,7 @@ mod test {
 		s.parse().unwrap()
 	}
 
-	fn all() -> Vec<Message> {
+	pub(crate) fn all() -> Vec<Message> {
 		vec![
 			Message::Hello {
 				id: [1; 32],

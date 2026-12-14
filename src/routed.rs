@@ -1385,7 +1385,12 @@ mod test {
 
 	/// Random bytes that are the same in each run: a count, hashed.
 	fn chance() -> impl FnMut() -> Option<[u8; 32]> {
-		let mut count = 0u64;
+		chance_after(0)
+	}
+
+	/// The same, from the count `count` on: so that what is drawn is not
+	/// what was drawn before.
+	fn chance_after(mut count: u64) -> impl FnMut() -> Option<[u8; 32]> {
 		move || {
 			count += 1;
 			Some(crate::blake3::hash(&count.to_le_bytes()))
@@ -1416,6 +1421,15 @@ mod test {
 		named: Vec<(Name, Digest)>,
 		/// Whether the wallets that are no relays keep spare ways.
 		spares: bool,
+		/// What was said at a point, and to a wallet from one, at which
+		/// node: kept while the nodes all keep to the rules.
+		said: Vec<(SocketAddr, Moved)>,
+		/// Whether some of what the nodes are given is not as a node that
+		/// keeps to the rules gives it ([`Net::given_by_any`]): so that
+		/// what a node does of it is not held to be what it does among
+		/// such.
+		lenient: bool,
+		drawn: u64,
 	}
 
 	impl Net {
@@ -1449,7 +1463,50 @@ mod test {
 				given: Vec::new(),
 				named: Vec::new(),
 				spares: false,
+				said: Vec::new(),
+				lenient: false,
+				drawn: 0,
 			}
+		}
+
+		/// Random bytes for what a node does next. The same each time,
+		/// as the tests that say what is drawn have them: but where the
+		/// nodes are given what none that keeps to the rules gives, and
+		/// begin again what they began before, others each time, as a
+		/// node's are. (What a node begins twice with the same bytes is
+		/// the same thing twice, which no node takes twice.)
+		fn chance(&mut self) -> impl FnMut() -> Option<[u8; 32]> + use<> {
+			if self.lenient {
+				self.drawn += 1 << 20;
+			}
+			chance_after(self.drawn)
+		}
+
+		/// Gives the node `here` what `given` says, as whoever does not
+		/// keep to the rules may: a step from a neighbour, something said
+		/// at it as a point, or something said to its wallet from one.
+		/// And has all that comes of it done.
+		fn given_by_any(&mut self, here: SocketAddr, given: Moved, now: u64) {
+			self.lenient = true;
+			let Moved::Send(Sent::Whole(step)) = given else {
+				return self.run(here, vec![given], now);
+			};
+			// (A step is from `step.to`, here: there being no other place
+			// for whom it is from.)
+			let relays = self.relays.clone();
+			let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+			let mut chance = self.chance();
+			let node = self.nodes.get_mut(&here).unwrap();
+			let mut ctx = Ctx {
+				handshakes: node.keys.as_ref(),
+				listed: &listed,
+				chance: &mut chance,
+			};
+			let numbers = (step.circuit, step.kind, step.count);
+			let more = node
+				.routed
+				.step(&mut ctx, step.to, numbers, step.bytes, now);
+			self.run(here, more, now);
 		}
 
 		/// Has what `moved` says at the node `here` done, and all that comes
@@ -1465,8 +1522,11 @@ mod test {
 					.find(|(of, _)| of == name)
 					.map(|(_, value)| *value)
 			};
-			let mut chance = chance();
+			let mut chance = self.chance();
 			while let Some((here, moved)) = queue.pop() {
+				if !self.lenient && !matches!(moved, Moved::Send(..)) {
+					self.said.push((here, moved.clone()));
+				}
 				let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
 				let onion =
 					|addr: &SocketAddr| relays.iter().find(|relay| relay.1 == *addr).copied();
@@ -1535,7 +1595,7 @@ mod test {
 							&values,
 							now,
 						);
-						assert!(acts.is_empty(), "{:?}", acts);
+						assert!(self.lenient || acts.is_empty(), "{:?}", acts);
 						queue.extend(more.into_iter().map(|moved| (here, moved)));
 					}
 					Moved::Wallet(purpose, point, said) => {
@@ -1552,7 +1612,7 @@ mod test {
 							&mut ctx,
 							now,
 						);
-						assert!(direct.is_empty());
+						assert!(self.lenient || direct.is_empty());
 						queue.extend(more.into_iter().map(|moved| (here, moved)));
 						self.events
 							.extend(events.into_iter().map(|event| (here, event)));
@@ -1577,7 +1637,7 @@ mod test {
 				.map(|relay| relay.1)
 				.filter(|peer| *peer != here)
 				.collect();
-			let mut random = chance();
+			let (mut random, mut signing) = (self.chance(), self.chance());
 			let node = self.nodes.get_mut(&here).unwrap();
 			let own = node.relay.as_ref().map(|_| id_of(node.key.public_key()));
 			let plan = Plan {
@@ -1595,6 +1655,14 @@ mod test {
 				chance: &mut random,
 			};
 			let mut moved = node.routed.keep(&plan, &mut ctx, now);
+			// A relay lets go of what it has held long, and of what was
+			// held for ways that are no more: as a node's does, each
+			// time that it looks.
+			if let Some(relay) = node.relay.as_mut() {
+				let acts = relay.tick(now);
+				relay.ways_gone(|way| !node.routed.holds(way));
+				moved.extend(node.routed.down(acts, now).0);
+			}
 			let ids: Vec<Digest> = [node.online.id()]
 				.into_iter()
 				.chain(node.online.names().copied())
@@ -1602,11 +1670,11 @@ mod test {
 			let nodes: Vec<_> = (points.iter())
 				.flat_map(|point| ids.iter().map(|id| (point.1, *id)))
 				.collect();
-			let (outs, events) = node.online.tick(&nodes, now, &mut chance());
+			let (outs, events) = node.online.tick(&nodes, now, &mut signing);
 			let (direct, more, more_events) =
 				node.routed
 					.wallet(&mut node.online, outs, (&onion, &values), &mut ctx, now);
-			assert!(direct.is_empty());
+			assert!(self.lenient || direct.is_empty());
 			moved.extend(more);
 			self.events.extend(
 				events
@@ -1964,6 +2032,181 @@ mod test {
 				.any(|given| given.0 == payer && given.1 == paid)
 		);
 		assert!(!first_of_paid.is_empty());
+	}
+
+	/// How long a wallet may be in being reached again, once the way
+	/// that it was reached by is gone, in milliseconds.
+	const AGAIN: u64 = 120_000;
+
+	#[test]
+	fn routed_ways_fuzz() {
+		// Two wallets and five relays, with ways open between them and a
+		// payment that has gone by them: and then a great many things
+		// that no node that keeps to the rules does, given to them as
+		// from their neighbours, on the ways that are open. Every step
+		// that went from one node to another is given again, with its
+		// bytes changed, its kind another, its count behind or ahead, on
+		// another way, or as from another neighbour; and what was said
+		// at a point, and from a point to a wallet, is said again
+		// changed, on ways that there are and ways that there are not.
+		// (What comes whole so, past the keys of the way, is what a
+		// neighbour that is a relay, or a point, may give at will.)
+		//
+		// None of it brings a node to a stop. And when it is over, a
+		// wallet pays the other by ways as before: what was given did
+		// not leave the nodes unable to.
+		let mut net = Net::new();
+		let (payer, paid) = (at(10), at(20));
+		let point = net.relays[2];
+		// All look to what they have, as each node does as time goes by:
+		// the relays letting go of what is old.
+		let look = |net: &mut Net, now: u64| {
+			for relay in net.relays.clone() {
+				net.tick(relay.1, &[], now);
+			}
+			net.tick(paid, &[point], now);
+			net.tick(payer, &[], now);
+		};
+		let pays = |net: &mut Net, session: u8, mut now: u64| -> Option<u64> {
+			let to = net.nodes[&paid].online.id();
+			let slate = Slate::begun([session; 16], (5, 1), [2; 32], b"", b"");
+			let online = &mut net.nodes.get_mut(&payer).unwrap().online;
+			online
+				.pay((to, false), slate.clone(), vec![point.1], now)
+				.ok()?;
+			for _ in 0..600 {
+				look(net, now);
+				let came = |(at_, event): &(SocketAddr, Event)| {
+					*at_ == paid && matches!(event, Event::Asked(asked) if asked.slate == slate)
+				};
+				if net.events.iter().any(came) {
+					return Some(now);
+				}
+				now += 1000;
+			}
+			None
+		};
+		let began = pays(&mut net, 7, T + 1000).expect("paid, before anything");
+		// What went between the nodes, each thing with where it went: a
+		// number before its bytes says which it is, so that what is
+		// changed is given where it went, or, the number changed, where
+		// another thing went.
+		let mut went: Vec<(SocketAddr, Moved)> = Vec::new();
+		for (from, to, step) in &net.given {
+			let step = Step {
+				to: *from,
+				..step.clone()
+			};
+			went.push((*to, Moved::Send(Sent::Whole(step))));
+		}
+		went.extend(net.said.iter().cloned());
+		assert!(went.iter().any(|went| matches!(went.1, Moved::Point(..))));
+		assert!(went.iter().any(|went| matches!(went.1, Moved::Wallet(..))));
+		let bytes_of = |moved: &Moved| match moved {
+			Moved::Send(Sent::Whole(step)) => step.bytes.clone(),
+			Moved::Point(_, said) | Moved::Wallet(_, _, said) => said.clone(),
+			Moved::Send(Sent::Told { .. }) => Vec::new(),
+		};
+		let samples: Vec<Vec<u8>> = (went.iter().enumerate())
+			.map(|(number, went)| [&(number as u16).to_le_bytes()[..], &bytes_of(&went.1)].concat())
+			.collect();
+		let nodes: Vec<SocketAddr> = [1u8, 2, 3, 4, 5, 10, 20].into_iter().map(at).collect();
+		let (net, now) = (std::cell::RefCell::new(net), std::cell::Cell::new(began));
+		crate::testing::fuzz_decoder("ways", &samples, 4_000, |tried| {
+			// (What else is changed goes by what the bytes are: so that
+			// it is the same, when the same are tried again.)
+			let of = crate::blake3::hash(tried);
+			let of = u64::from_le_bytes(of[..8].try_into().expect("eight bytes"));
+			let (mut net, mut chance) = (net.borrow_mut(), crate::testing::Tries(of | 1));
+			let number = tried
+				.get(..2)
+				.map_or(0, |number| u16::from_le_bytes([number[0], number[1]]));
+			let (here, moved) = &went[usize::from(number) % went.len()];
+			let bytes = tried.get(2..).unwrap_or_default().to_vec();
+			let mut here = *here;
+			// Now and then at another node, or of another way.
+			if chance.under(8) == 0 {
+				here = nodes[chance.under(nodes.len())];
+			}
+			let other = |chance: &mut crate::testing::Tries, was: u64| match chance.under(6) {
+				0 => chance.next(),
+				1 => was.wrapping_add(1),
+				2 => was.wrapping_sub(1),
+				_ => was,
+			};
+			let given = match moved {
+				Moved::Send(Sent::Whole(step)) => {
+					let from = match chance.under(8) {
+						0 => nodes[chance.under(nodes.len())],
+						_ => step.to,
+					};
+					let kind = match chance.under(6) {
+						0 => chance.next() as u8,
+						1 => step.kind ^ (1 << chance.under(8)),
+						_ => step.kind,
+					};
+					Moved::Send(Sent::Whole(Step {
+						to: from,
+						circuit: other(&mut chance, step.circuit),
+						kind,
+						count: other(&mut chance, step.count),
+						bytes,
+					}))
+				}
+				Moved::Point(way, _) => Moved::Point((way.0, other(&mut chance, way.1)), bytes),
+				Moved::Wallet(purpose, point, _) => {
+					let point = match chance.under(8) {
+						0 => nodes[chance.under(nodes.len())],
+						_ => *point,
+					};
+					Moved::Wallet(*purpose, point, bytes)
+				}
+				Moved::Send(Sent::Told { .. }) => return Some(None),
+			};
+			// (What is said at a point is said at a relay, and to a
+			// wallet at a node that has one: as all have.)
+			if matches!(given, Moved::Point(..)) && net.nodes[&here].relay.is_none() {
+				return Some(None);
+			}
+			now.set(now.get() + chance.next() % 50);
+			net.given_by_any(here, given, now.get());
+			// And the wallets look to their ways, as they do.
+			if chance.under(40) == 0 {
+				net.tick(paid, &[point], now.get());
+				net.tick(payer, &[], now.get());
+			}
+			Some(None)
+		});
+		// The way that the wallet is reached by may be gone, a relay on
+		// it having been given what closes it, as a relay that is on a
+		// way may close it: the wallet has another before long, and is
+		// reached again where it was.
+		let mut net = net.into_inner();
+		let id = net.nodes[&paid].online.id();
+		let reached = |net: &Net| {
+			let relay = net.nodes[&point.1].relay.as_ref().unwrap();
+			let open = net.nodes[&paid].routed.ends(Purpose::Session);
+			relay.session(&id).is_some() && open.contains(&(point.1, true))
+		};
+		let mut now = now.get();
+		let till = now + AGAIN;
+		while !reached(&net) && now < till {
+			now += 1000;
+			look(&mut net, now);
+		}
+		assert!(reached(&net), "the wallet is not reached again");
+		// And the wallet pays again, as it did.
+		net.events.clear();
+		let after = pays(&mut net, 8, now + 1000);
+		let told: Vec<String> = (net.events.iter())
+			.map(|(at_, event)| match event {
+				Event::Failed(_, _, why) => format!("{}: failed: {}", at_, why),
+				Event::Asked(..) => format!("{}: asked", at_),
+				Event::Passed(..) => format!("{}: passed", at_),
+				other => format!("{}: {:.60}", at_, format!("{:?}", other)),
+			})
+			.collect();
+		assert!(after.is_some(), "no payment came, after: {:?}", told);
 	}
 
 	#[test]

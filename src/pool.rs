@@ -1854,6 +1854,28 @@ mod test {
 	}
 
 	#[test]
+	fn pool_fuzz() {
+		// The pool as it is kept between runs, and a great many things
+		// that are nearly that, as a file that is damaged is: nothing
+		// that is read brings the node to a stop, and what is taken of
+		// it is no more than was kept.
+		let outputs = outputs();
+		let names = Names::new();
+		let mut pool = empty();
+		let first = spending(&[(0, 100)], vec![paid(100, 9)], 0);
+		let second = spending(&[(1, 100)], vec![paid(100, 9)], 1);
+		pool.take(first, (&outputs, &names), 2, 5).unwrap();
+		pool.take(second, (&outputs, &names), 2, 7).unwrap();
+		let kept = pool.kept();
+		crate::testing::fuzz_decoder("Pool::load", &[kept], 2_000, |bytes| {
+			let mut again = empty();
+			let taken = again.load(bytes, (&outputs, &names), 2, 100);
+			assert!(taken <= 2 && again.all().len() == taken);
+			Some(None)
+		});
+	}
+
+	#[test]
 	fn pool_kept() {
 		// The pool as it is kept between runs: taken again, each as it
 		// came, if it holds; what is cut short, as far as it is whole;

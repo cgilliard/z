@@ -570,6 +570,39 @@ mod test {
 				Some(None)
 			},
 		);
+		// A message sealed to a wallet, and the answer to it: opened by
+		// whom each is for, as it was sealed and as nothing else.
+		let bob = wallet(2);
+		let bob_said_bytes = said(&bob, 1, 5000);
+		let bob_said = Announced::read(&bob_said_bytes, 1000).unwrap();
+		let reply = mlkem::keygen(&[7; 64]);
+		let sent = seal(
+			&bob_said,
+			reply.public_key(),
+			KIND_SLATE,
+			b"a slate",
+			&[9; 32],
+		)
+		.unwrap();
+		let got = open(&bob.1, &bob_said.id(), &sent).unwrap();
+		crate::testing::fuzz_decoder(
+			"sealed::open",
+			std::slice::from_ref(&sent),
+			2_000,
+			|tried| {
+				let _ = (sealed_to(tried), sealed_id(tried), sealed_answers(tried));
+				open(&bob.1, &bob_said.id(), tried)?;
+				assert_eq!(tried, &sent[..], "a message that was not sealed so");
+				Some(None)
+			},
+		);
+		let answer =
+			seal_answer(&bob.0, &got.reply, &got.id, KIND_SLATE, b"yes", &[4; 32]).unwrap();
+		crate::testing::fuzz_decoder("open_answer", std::slice::from_ref(&answer), 300, |tried| {
+			let opened = open_answer(&reply, &got.id, tried)?;
+			let _ = opened.kind;
+			Some(None)
+		});
 		let _ = (sealed_to(&bytes), sealed_id(&bytes), announce_hash(&bytes));
 		crate::testing::fuzz_decoder("sealed_to", &[bytes], 2_000, |tried| {
 			let _ = (sealed_to(tried), sealed_id(tried), sealed_answers(tried));

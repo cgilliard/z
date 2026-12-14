@@ -7724,6 +7724,247 @@ mod test {
 	}
 
 	#[test]
+	fn sync_sequences_fuzz() {
+		// Three nodes that keep to the rules, and a fourth that does not,
+		// through a great many turns of events, in an order of no
+		// pattern: the three make blocks, on whatever each has, so that
+		// their chains part and come together; what they send each other
+		// is lost, or comes late and out of its order; and the fourth
+		// sends them messages that are well made and are not what it was
+		// asked, or are of nothing that there is: headers of any chain
+		// here in any order, tips that are old, or were changed after
+		// their work was done, parts of nothing, and askings for what
+		// there is none of.
+		//
+		// Whatever the order, nothing brings a node to a stop; no node
+		// that keeps to the rules is struck by another; and once nothing
+		// more is lost, the three come to one chain.
+		let (tries, seed) = crate::testing::fuzz_params(12, 0x5e90);
+		for n in 0..tries {
+			let mut chance = crate::testing::Tries(seed.wrapping_mul(0x9e37).wrapping_add(n) | 1);
+			let mut net = Net::new(4);
+			for memo in 1..=3 {
+				net.grow(0, vec![reward(memo)]);
+			}
+			net.announce(0);
+			let mut memo = 10u8;
+			let bad = 3;
+			for _ in 0..(30 + chance.under(60)) {
+				match chance.under(12) {
+					// A node makes a block or a few, and tells of it.
+					0..=2 => {
+						let at = chance.under(3);
+						for _ in 0..1 + chance.under(3) {
+							memo = memo.wrapping_add(1);
+							net.grow(at, vec![reward(memo)]);
+						}
+						net.announce(at);
+					}
+					// Time goes by.
+					3 | 4 => net.tick(),
+					// The fourth sends something.
+					5..=7 => {
+						let to = chance.under(3);
+						let message = forged(&net, &mut chance);
+						net.deliver_one(bad, to, message);
+					}
+					// Some of what is on its way comes: or is lost, or
+					// waits behind what was sent after it.
+					_ => {
+						for _ in 0..chance.under(24) {
+							let Some((from, to, message)) = net.sent.pop_front() else {
+								break;
+							};
+							match chance.under(10) {
+								0 => {}
+								1 | 2 => net.sent.push_back((from, to, message)),
+								_ => net.deliver_one(from, to, message),
+							}
+						}
+					}
+				}
+			}
+			// None of the three struck another of them.
+			let honest = |(by, whom): &(usize, SocketAddr)| *by == bad || *whom == addr(bad);
+			assert!(
+				net.struck.iter().all(honest),
+				"seed {} try {}: {:?}",
+				seed,
+				n,
+				net.struck
+			);
+			// And with nothing more lost, they come to one chain: that
+			// of whichever has the most work, when one of them has made
+			// a block more, so that no two are of the same.
+			let one = |net: &Net| {
+				let best = net.nodes[0].chain.best();
+				net.nodes[..3].iter().all(|node| node.chain.best() == best)
+			};
+			let mut came = false;
+			for _ in 0..6 {
+				for _ in 0..1500 {
+					net.deliver();
+					if one(&net) {
+						break;
+					}
+					net.tick();
+				}
+				came = one(&net);
+				if came {
+					break;
+				}
+				memo = memo.wrapping_add(1);
+				net.grow(0, vec![reward(memo)]);
+				net.announce(0);
+			}
+			let heights: Vec<u32> = net.nodes.iter().map(|node| node.chain.height()).collect();
+			assert!(came, "seed {} try {}: heights {:?}", seed, n, heights);
+		}
+	}
+
+	/// A message that is well made, of what the nodes of `net` have or
+	/// of nothing: as a peer that does not keep to the rules sends.
+	fn forged(net: &Net, chance: &mut crate::testing::Tries) -> Message {
+		let echo = [3; 16];
+		// Any header that any node has, by its height.
+		let header = |chance: &mut crate::testing::Tries| -> Header {
+			let chain = &net.nodes[chance.under(4)].chain;
+			let height = chance.under(chain.height() as usize + 1) as u32;
+			let id = chain.at(height).expect("a block of the chain");
+			*chain.header(&id).expect("its header")
+		};
+		match chance.under(8) {
+			0 => Message::Tip {
+				echo,
+				header: header(chance),
+			},
+			// Changed after its work was done.
+			1 => {
+				let mut changed = header(chance);
+				match chance.under(4) {
+					0 => changed.time += 1,
+					1 => changed.height += 1 + chance.under(50) as u32,
+					2 => changed.before[chance.under(32)] ^= 1,
+					_ => changed.mix[0] ^= 1,
+				}
+				Message::Tip {
+					echo,
+					header: changed,
+				}
+			}
+			2 | 3 => {
+				let mut headers: Vec<Header> =
+					(0..chance.under(5)).map(|_| header(chance)).collect();
+				if chance.under(2) == 0 {
+					headers.sort_by_key(|header| header.height);
+				}
+				let from = match (headers.first(), chance.under(3)) {
+					(Some(first), 0) => first.height,
+					_ => chance.under(40) as u32,
+				};
+				Message::Headers {
+					echo,
+					from,
+					headers,
+				}
+			}
+			4 => Message::GetHeaders {
+				echo,
+				from: [0, 1, 5, 1000, u32::MAX][chance.under(5)],
+				count: chance.next() as u8,
+			},
+			5 => Message::GetParts {
+				echo,
+				id: match chance.under(2) {
+					0 => header(chance).id(),
+					_ => [chance.next() as u8; 32],
+				},
+				tag: chance.next() % 8,
+				runs: (0..chance.under(4))
+					.map(|_| (chance.next() as u16, chance.next() as u16))
+					.collect(),
+			},
+			6 => Message::Part {
+				echo,
+				tag: chance.next() % 64,
+				check: check_of(&[chance.next() as u8; 4]),
+				length: [0, 1, 300, 5000, u32::MAX][chance.under(5)],
+				index: chance.under(6) as u16,
+				bytes: vec![chance.next() as u8; chance.under(200)],
+			},
+			_ => Message::Have {
+				echo,
+				ids: (0..chance.under(5))
+					.map(|_| [chance.next() as u8; 32])
+					.collect(),
+			},
+		}
+	}
+
+	#[test]
+	fn sync_fuzz() {
+		// The state as it comes to a node that begins from a proof: the
+		// roots of its pieces, a piece of the outputs, and a piece of
+		// the names, each as a peer sends it, and a great many things
+		// that are nearly each. Nothing that is read brings the node to
+		// a stop, and what is read is written as the bytes that it was
+		// read from.
+		let record = |position: u64| Record {
+			commitment: [position as u8; 32],
+			memo: [(position >> 8) as u8; 20],
+			amount: position + 1,
+			made: 3,
+		};
+		let part = |seed: u8| ((seed % 4, u128::from(seed)), [seed; 32]);
+		let names: Vec<(Part, Digest)> = Vec::new();
+		let samples = [
+			roots_bytes(2060, &[[1; 32], [2; 32], [3; 32]], &names),
+			roots_bytes(5, &[[4; 32]], &[part(1)]),
+			roots_bytes(0, &[], &[]),
+		];
+		crate::testing::fuzz_decoder("roots_from", &samples, 20_000, |bytes| {
+			let (next, roots, names) = roots_from(bytes)?;
+			let _ = top_root(&roots);
+			Some(Some(roots_bytes(next, &roots, &names)))
+		});
+		let first = 2u64 << PIECE;
+		let own: Vec<(u64, Record)> = [0, 5, 9, 1023]
+			.iter()
+			.map(|at| (first + at, record(first + at)))
+			.collect();
+		let samples = [piece_bytes(2, &own), piece_bytes(2, &own[..1])];
+		let read = crate::testing::fuzz_decoder("piece_from", &samples, 20_000, |bytes| {
+			let records = piece_from(2, bytes)?;
+			let _ = piece_root(&records);
+			Some(Some(piece_bytes(2, &records)))
+		});
+		assert!(read > 0);
+		// The names: under whichever part of their tree has them all.
+		let named = |name: &str| name::Record {
+			name: Name::new(name).unwrap(),
+			owner: [1; 32],
+			value: [2; 32],
+			memo: [3; 32],
+		};
+		let mut records: Vec<(u128, name::Record)> = ["alice", "bob", "carol"]
+			.iter()
+			.map(|name| (named(name).name.place(), named(name)))
+			.collect();
+		records.sort_by_key(|(place, _)| *place);
+		let bytes = named_bytes(&records);
+		let parts = (0..=128u8).map(|level| (level, 0u128));
+		let whole: Vec<Part> = parts
+			.filter(|part| named_from(*part, &bytes).is_some())
+			.collect();
+		assert!(!whole.is_empty());
+		let part = whole[0];
+		crate::testing::fuzz_decoder("named_from", &[bytes], 20_000, |bytes| {
+			let records = named_from(part, bytes)?;
+			Some(Some(named_bytes(&records)))
+		});
+	}
+
+	#[test]
 	fn sync_pieces() {
 		// Outputs of three pieces: the first with some spent, the
 		// second with all spent, the third begun. From the roots

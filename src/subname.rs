@@ -213,6 +213,7 @@ mod test {
 	use crate::sealed;
 	use crate::slhdsa;
 	use crate::subname::{CERT_LEN, HOLDS, MOST_HOLDS, certify, point, reached, read, split};
+	use crate::subname::{cert_check, forged, unchecked};
 
 	#[test]
 	fn subname_fuzz() {
@@ -228,6 +229,32 @@ mod test {
 			let read = read(tried, now)?;
 			let _ = read.point();
 			assert_eq!(tried, &cert[..], "a certificate that was not signed");
+			Some(None)
+		});
+		// And what a relay is given for a wallet that is reached by such
+		// a name: its announcement, and the certificate after it.
+		let holder = slhdsa::keygen(&[2; 32]);
+		let id = sealed::id_of(holder.public_key());
+		let kyber = crate::mlkem::keygen(&[3; 64]);
+		let kyber = kyber.public_key().try_into().unwrap();
+		let announce = sealed::announce(&holder, kyber, (5, now + 60), 0);
+		let cert = certify(&signer, (&label, &name), &id, (1, now + 60));
+		let owner = sealed::id_of(signer.public_key());
+		let value = |of: &Name| (*of == name).then_some(owner);
+		let named = [&announce[..], &cert].concat();
+		assert!(reached(&named, now, &value).is_some());
+		let samples = [named.clone(), announce.clone()];
+		crate::testing::fuzz_decoder("subname::reached", &samples, 200, |tried| {
+			let _ = (
+				forged(tried),
+				unchecked(tried).len(),
+				cert_check(tried).is_some(),
+			);
+			reached(tried, now, &value)?;
+			assert!(
+				tried == &named[..] || tried == &announce[..],
+				"not what was signed"
+			);
 			Some(None)
 		});
 		crate::testing::fuzz_decoder("subname::split", &[b"pay@shop".to_vec()], 2_000, |tried| {

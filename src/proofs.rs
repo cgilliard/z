@@ -786,6 +786,17 @@ mod test {
 			let _ = proof.parties();
 			Some(Some(proof.to_bytes()))
 		});
+		let address = crate::address::encode(&[3; 32]);
+		let typed = ["label@shop", "@shop", &address];
+		let samples: Vec<Vec<u8>> = typed
+			.iter()
+			.map(|typed| typed.as_bytes().to_vec())
+			.collect();
+		crate::testing::fuzz_decoder("Beneficiary::read", &samples, 20_000, |bytes| {
+			let typed = String::from_utf8_lossy(bytes);
+			let _ = crate::address::decode(&typed);
+			Beneficiary::read(&typed).map(|_| None)
+		});
 		let samples = [burned.to_text().into_bytes(), paid.to_text().into_bytes()];
 		crate::testing::fuzz_decoder("Proof::from_text", &samples, 1_000, |bytes| {
 			let proof = Proof::from_text(&String::from_utf8_lossy(bytes))?;

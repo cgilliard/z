@@ -652,6 +652,30 @@ mod test {
 	}
 
 	#[test]
+	fn chained_fuzz() {
+		// A chain's proof as it comes with a block, the name of its
+		// program before it, and a great many things that are nearly
+		// one: nothing that is read brings the node to a stop, and what
+		// is read is written as the bytes that it was read from.
+		let chained = |name: u8, nonces: Vec<u64>| Chained {
+			name: [name; 32],
+			proof: crate::argument::Proof {
+				root: [name; 32],
+				nonces,
+				..Default::default()
+			},
+		};
+		let samples = [
+			chained(1, vec![1, 2]).to_bytes(),
+			chained(2, vec![]).to_bytes(),
+		];
+		let read = crate::testing::fuzz_decoder("Chained::from_bytes", &samples, 20_000, |bytes| {
+			Some(Some(Chained::from_bytes(bytes)?.to_bytes()))
+		});
+		assert!(read > 0);
+	}
+
+	#[test]
 	fn chained_setup() {
 		// The names of the programs are written and read as they
 		// were: and what is not a setup as it is written, whole, is

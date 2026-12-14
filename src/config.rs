@@ -219,7 +219,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 		"--listener" => "an IPv4 address and a port, as 0.0.0.0:3737",
 		"--peer" => "the IPv4 address and the port of a node, as 10.0.0.7:3737",
 		"--seed" => "the name of a node and a port, as seed.example.org:3737",
-		"--threads" => "a whole number from 1 to 1,024",
+		"--threads" | "--mine-threads" => "a whole number from 1 to 1,024",
 		"--request-log-queue"
 		| "--max-live-peers"
 		| "--max-peers-per-host"
@@ -323,6 +323,15 @@ pub struct NodeConfig {
 	pub listener: SocketAddr,
 	/// The threads that listen, all on the one socket; 1 at the least.
 	pub threads: usize,
+	/// How many threads the long work of the miner is divided among:
+	/// the making of the proof of a block, and of the table of the
+	/// work. None is as many as the processor has. (The search for a
+	/// nonce is on one thread, whatever this is.) It is for a node
+	/// that mines beside other work, and leaves that some of the
+	/// processor: and it is the one number for the process, so that
+	/// what else is divided so, as the checking of a proof is, is
+	/// divided among as many.
+	pub mine_threads: Option<usize>,
 	/// The UDP addresses of nodes that this one makes itself known to when
 	/// it starts, and learns of other nodes from.
 	pub peers: Vec<SocketAddr>,
@@ -506,6 +515,7 @@ impl Default for NodeConfig {
 			stat_log: None,
 			request_log: None,
 			request_logs_enabled: false,
+			mine_threads: None,
 			main_log_max_age: DEFAULT_LOG_MAX_AGE,
 			stat_log_max_age: DEFAULT_LOG_MAX_AGE,
 			request_log_max_age: DEFAULT_LOG_MAX_AGE,
@@ -906,6 +916,9 @@ impl NodeConfig {
 				}
 				Some("--listener") => config.listener = addr(a, "--listener")?,
 				Some("--threads") => config.threads = count(a, "--threads", 1, MAX_THREADS)?,
+				Some("--mine-threads") => {
+					config.mine_threads = Some(count(a, "--mine-threads", 1, MAX_THREADS)?)
+				}
 				// Each one that is given is one more.
 				Some("--peer") => config.peers.push(node_addr(a, "--peer")?),
 				Some("--seed") => config.seeds.push(seed(a, "--seed")?),
@@ -1430,6 +1443,7 @@ Debugging options:
 General node configuration options:
   --data-path <dir>               Directory for the store; made if missing [default: ~/.tabminer]
   --no-mine                       Run the node without mining
+  --mine-threads <n>              Threads the miner proves with [default: one per processor]
   --pow-table <file>              The miner's table of the work [default: <data-path>/pow.table]
   --no-proofs                     Take blocks without their proofs, and mine without proving
   --sync-point <n>                Blocks under the best header to begin from [default: {point}]
@@ -1959,6 +1973,32 @@ mod test {
 	}
 
 	#[test]
+	fn config_mine_threads() {
+		// The miner's long work is divided among as many threads as the
+		// processor has, unless it is said among how many: one, or more.
+		assert_eq!(parse(&[]).unwrap().mine_threads, None);
+		assert_eq!(
+			parse(&["--mine-threads", "1"]).unwrap().mine_threads,
+			Some(1)
+		);
+		assert_eq!(
+			parse(&["--mine-threads", "64"]).unwrap().mine_threads,
+			Some(64)
+		);
+		// And of the threads that listen it says nothing.
+		let both = parse(&["--mine-threads", "1", "--threads", "3"]).unwrap();
+		assert_eq!((both.mine_threads, both.threads), (Some(1), 3));
+		for bad in ["0", "-1", "many", "1025"] {
+			let r = parse(&["--mine-threads", bad]);
+			assert!(matches!(r, Err(Usage::InvalidValue("--mine-threads", v)) if v == bad));
+		}
+		assert!(matches!(
+			parse(&["--mine-threads"]),
+			Err(Usage::MissingValue("--mine-threads"))
+		));
+	}
+
+	#[test]
 	fn config_debug() {
 		assert!(!parse(&[]).unwrap().debug);
 		let c = parse(&["--debug"]).unwrap();
@@ -2391,7 +2431,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 101 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 102 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2536,7 +2576,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 83 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 84 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');

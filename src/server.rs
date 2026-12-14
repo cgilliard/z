@@ -2693,6 +2693,11 @@ impl Server {
 			chain,
 			wallet,
 		} = opened;
+		// The long work of the miner is divided among as many threads
+		// as were said, if it was said: for all of the process.
+		if let Some(threads) = self.config.mine_threads {
+			crate::par::set_threads(threads);
+		}
 		// The wallet comes to where the chain is, before anything
 		// else is done.
 		let wallet = match wallet {
@@ -3233,6 +3238,13 @@ impl Server {
 			("way_rate", display::size(c.way_limits.rate)),
 			("way_burst", display::size(c.way_limits.burst)),
 			("request_logs_enabled", c.request_logs_enabled.to_string()),
+			(
+				"mine_threads",
+				match c.mine_threads {
+					Some(threads) => display::commas(threads as u64),
+					None => String::from("one per processor"),
+				},
+			),
 		]
 	}
 
@@ -6603,7 +6615,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 83);
+		assert_eq!(lines.len(), 84);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -6628,7 +6640,7 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[82], "-".repeat(100));
+		assert_eq!(lines[83], "-".repeat(100));
 		assert!(
 			lines[65].ends_with("] no_password:             false"),
 			"{}",
@@ -7450,7 +7462,7 @@ mod test {
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[82..85], all);
+		assert_eq!(lines[83..86], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -7470,7 +7482,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[85], "-".repeat(100));
+		assert_eq!(lines[86], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -8576,6 +8588,116 @@ mod test {
 		let addr = opened.listener.local_addr().unwrap();
 		let (stopped, peers) = server.run(opened).unwrap();
 		(server, Running { stopped, peers }, addr)
+	}
+
+	#[test]
+	fn server_fuzz() {
+		// A node that relays, with a wallet, is sent a great many things
+		// that are nearly messages, by a peer that it hears: every kind
+		// of message, with a bit turned, cut short, made longer, and so
+		// on, each with the cookie that has the node hear it. None of
+		// them brings a thread of the node to a stop, and it answers
+		// after them as it did before.
+		let dir = fresh("server_fuzz");
+		fs::create_dir_all(&dir).unwrap();
+		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+		peer.set_read_timeout(Some(Duration::from_millis(200)))
+			.unwrap();
+		let mut config = local();
+		// (The peer is one that the node was told of as it started: which
+		// is never banned, whatever it sends.)
+		config.peers = vec![peer.local_addr().unwrap()];
+		(config.no_wallet, config.relay) = (false, true);
+		// (With a log of requests: which says how many it heard.)
+		config.request_logs_enabled = true;
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network(time::now() / 1000));
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		let (stopped, _peers) = server.run(opened).unwrap();
+		online_id(&server);
+		// The peer makes itself known, and has the node's cookie.
+		let mut datagram = [0u8; 65_535];
+		let answer = |sent: &Message, wanted: &str| -> Option<Message> {
+			let mut datagram = [0u8; 65_535];
+			for _ in 0..50 {
+				peer.send_to(&sent.encode(), addr).unwrap();
+				while let Ok((len, _)) = peer.recv_from(&mut datagram) {
+					let came = Message::decode(&datagram[..len]).ok();
+					if came.as_ref().is_some_and(|came| came.name() == wanted) {
+						return came;
+					}
+				}
+			}
+			None
+		};
+		let hello = Message::Hello {
+			id: [9; 32],
+			cookie: [8; 16],
+		};
+		let Some(Message::HelloAck { cookie, .. }) = answer(&hello, "HELLO_ACK") else {
+			panic!("no HELLO_ACK");
+		};
+		let get = Message::GetPeers {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [8; 16],
+		};
+		assert!(answer(&get, "PEERS").is_some());
+		// Every kind of message, as it is sent: those of the chain with
+		// the cookie where each has it, which is the same place in all.
+		let mut samples = Vec::new();
+		for message in crate::message::test::all() {
+			let mut bytes = message.encode();
+			if let Some(echo) = message.chain_echo() {
+				assert_eq!(&bytes[6..22], echo);
+				bytes[6..22].copy_from_slice(&cookie);
+			}
+			samples.push(bytes);
+		}
+		let sent = std::cell::Cell::new(0u64);
+		let (tries, _) = crate::testing::fuzz_params(3_000, 0);
+		crate::testing::fuzz_decoder("a node", &samples, 3_000, |bytes| {
+			let mut bytes = bytes.to_vec();
+			// (Most as a peer that is heard sends them: so that what is
+			// tried is taken, and not let fall at the first look.)
+			if bytes.len() >= 22 && !sent.get().is_multiple_of(8) {
+				bytes[..5].copy_from_slice(b"TABM\x01");
+				bytes[6..22].copy_from_slice(&cookie);
+			}
+			sent.set(sent.get() + 1);
+			let _ = peer.send_to(&bytes, addr);
+			// What the node answers is let go of, so that it is not kept
+			// from answering: and it is not sent more than it takes.
+			if sent.get().is_multiple_of(16) {
+				peer.set_nonblocking(true).unwrap();
+				while peer.recv_from(&mut [0u8; 65_535]).is_ok() {}
+				peer.set_nonblocking(false).unwrap();
+				sleep(Duration::from_millis(1));
+			}
+			Some(None)
+		});
+		// It answers still: and no thread of it has stopped.
+		while peer.recv_from(&mut datagram).is_ok() {}
+		assert!(answer(&get, "PEERS").is_some(), "the node answers no more");
+		assert!(stopped.try_recv().is_err(), "a thread of the node stopped");
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(!log.contains("stopped"), "{}", log);
+		// And it heard a good many of them, as messages of a peer: what
+		// was tried was taken, and not all let fall as it came.
+		let heard = requests(&dir)
+			.iter()
+			.filter(|line| !line.contains("not heard") && !line.contains("not logged"))
+			.count() as u64;
+		// (Of very many, not all: some are lost on the way, and the log
+		// leaves out what it has no room for.)
+		assert!(
+			heard >= (tries / 20).min(1000),
+			"{} heard of {}",
+			heard,
+			tries
+		);
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]

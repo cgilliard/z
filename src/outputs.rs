@@ -1841,6 +1841,32 @@ mod test {
 	}
 
 	#[test]
+	fn outputs_fuzz() {
+		// An output as it is kept and sent, and all the outputs as they
+		// are written, and a great many things that are nearly each:
+		// nothing that is read brings the node to a stop, and what is
+		// read is written as the bytes that it was read from.
+		let record = Record {
+			commitment: [7; 32],
+			memo: [8; 20],
+			amount: 9,
+			made: 3,
+		};
+		let samples = [record.to_bytes().to_vec()];
+		crate::testing::fuzz_decoder("Record::from_bytes", &samples, 20_000, |bytes| {
+			let record = Record::from_bytes(bytes)?;
+			let _ = record.leaf();
+			Some(Some(record.to_bytes().to_vec()))
+		});
+		let samples = [Outputs::new().to_bytes()];
+		crate::testing::fuzz_decoder("Outputs::from_bytes", &samples, 4_000, |bytes| {
+			let outputs = Outputs::from_bytes(bytes)?;
+			let _ = (outputs.root(), outputs.next());
+			Some(Some(outputs.to_bytes()))
+		});
+	}
+
+	#[test]
 	fn outputs_named() {
 		// A name, taken: committed to in one block, revealed in
 		// another, and handed to another owner by its key.

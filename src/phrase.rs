@@ -176,6 +176,26 @@ mod test {
 	}
 
 	#[test]
+	fn phrase_fuzz() {
+		// A phrase as it is typed, and a great many things that are
+		// nearly one: nothing that is typed brings the node to a stop,
+		// and what is taken for a phrase is the phrase of what it was
+		// taken to be.
+		let samples = [
+			phrase(&[7; ENTROPY_BYTES]).into_bytes(),
+			phrase(&[0; ENTROPY_BYTES]).into_bytes(),
+		];
+		let read = crate::testing::fuzz_decoder("phrase::entropy", &samples, 20_000, |bytes| {
+			let typed = String::from_utf8_lossy(bytes);
+			let found = entropy(&typed).ok()?;
+			assert_eq!(entropy(&phrase(&found)), Ok(found));
+			let _ = seed(&found);
+			Some(None)
+		});
+		assert!(read > 0);
+	}
+
+	#[test]
 	fn phrase_wrong() {
 		let made: [u8; ENTROPY_BYTES] =
 			std::array::from_fn(|at| (at as u8).wrapping_mul(11).wrapping_add(3));
