@@ -8688,6 +8688,28 @@ mod test {
 		}
 		let sent = std::cell::Cell::new(0u64);
 		let cookie = std::cell::Cell::new(cookie);
+		// How many times the node was asked whether it hears the peer,
+		// and how many times it did not answer.
+		const PROBE_EVERY: u64 = 2048;
+		let (probes, deaf) = (std::cell::Cell::new(0u64), std::cell::Cell::new(0u64));
+		// Takes what the node has sent, without waiting for more: the
+		// cookie of any HELLO_ACK is the peer's from then on. Whether a
+		// message of the kind `wanted` was among it.
+		let heard = |wanted: Option<&str>| -> bool {
+			peer.set_nonblocking(true).unwrap();
+			let (mut datagram, mut found) = ([0u8; 65_535], false);
+			while let Ok((len, _)) = peer.recv_from(&mut datagram) {
+				let Ok(came) = Message::decode(&datagram[..len]) else {
+					continue;
+				};
+				found |= wanted == Some(came.name());
+				if let Message::HelloAck { cookie: given, .. } = came {
+					cookie.set(given);
+				}
+			}
+			peer.set_nonblocking(false).unwrap();
+			found
+		};
 		let (tries, _) = crate::testing::fuzz_params(3_000, 0);
 		crate::testing::fuzz_decoder("a node", &samples, 3_000, |bytes| {
 			let mut bytes = bytes.to_vec();
@@ -8699,32 +8721,44 @@ mod test {
 			}
 			sent.set(sent.get() + 1);
 			let _ = peer.send_to(&bytes, addr);
-			// Now and then it makes itself known again, as a peer does:
-			// one that says nothing that a peer says is let go after a
-			// while, and what it sends after is heard no more, nor is it
-			// answered. So that all that is tried is tried of a peer,
-			// however long this runs.
-			if sent.get().is_multiple_of(4096) {
-				let _ = peer.send_to(&hello.encode(), addr);
-				sleep(Duration::from_millis(5));
-				peer.set_nonblocking(true).unwrap();
-				let mut datagram = [0u8; 65_535];
-				while let Ok((len, _)) = peer.recv_from(&mut datagram) {
-					if let Ok(Message::HelloAck { cookie: again, .. }) =
-						Message::decode(&datagram[..len])
-					{
-						cookie.set(again);
-					}
-				}
-				peer.set_nonblocking(false).unwrap();
-			}
 			// What the node answers is let go of, so that it is not kept
-			// from answering: and it is not sent more than it takes.
+			// from answering: and it is not sent more than it takes. (But
+			// a cookie that it gives is kept: one of the things tried may
+			// have it take the peer for a new one, and give it another.)
 			if sent.get().is_multiple_of(16) {
-				peer.set_nonblocking(true).unwrap();
-				while peer.recv_from(&mut [0u8; 65_535]).is_ok() {}
-				peer.set_nonblocking(false).unwrap();
 				sleep(Duration::from_millis(1));
+				heard(None);
+			}
+			// Now and then, whether the node hears the peer still is
+			// looked at: it is asked for the peers that it knows, with
+			// the cookie that the things tried are sent with, and is to
+			// answer. A node that had let the peer go, or held it to be
+			// another, would hear nothing of what is tried from then on,
+			// and nothing that is tried would then show anything: and
+			// this would be no test, though nothing in it failed. So
+			// each time that it does not answer is counted, and there is
+			// to be none. (The peer then makes itself known again, so
+			// that the rest is tried of a peer all the same.)
+			if sent.get().is_multiple_of(PROBE_EVERY) {
+				probes.set(probes.get() + 1);
+				let get = Message::GetPeers {
+					id: [9; 32],
+					echo: cookie.get(),
+					cookie: [8; 16],
+				};
+				let answers = (0..40).any(|_| {
+					let _ = peer.send_to(&get.encode(), addr);
+					sleep(Duration::from_millis(5));
+					heard(Some("PEERS"))
+				});
+				if !answers {
+					deaf.set(deaf.get() + 1);
+					let _ = (0..40).any(|_| {
+						let _ = peer.send_to(&hello.encode(), addr);
+						sleep(Duration::from_millis(5));
+						heard(Some("HELLO_ACK"))
+					});
+				}
 			}
 			Some(None)
 		});
@@ -8741,6 +8775,19 @@ mod test {
 		};
 		assert!(answer(&get, "PEERS").is_some(), "the node answers no more");
 		assert!(stopped.try_recv().is_err(), "a thread of the node stopped");
+		// And it heard the peer all the while: each time that it was
+		// asked, it answered.
+		eprintln!(
+			"asked {} times whether it hears the peer: {} unanswered",
+			probes.get(),
+			deaf.get()
+		);
+		assert_eq!(
+			deaf.get(),
+			0,
+			"of {} times asked, the node did not hear the peer",
+			probes.get()
+		);
 		let log = fs::read_to_string(dir.join("main.log")).unwrap();
 		assert!(!log.contains("stopped"), "{}", log);
 		// And it heard a good many of them, as messages of a peer: what
