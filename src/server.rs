@@ -8794,18 +8794,29 @@ mod test {
 		assert!(!log.contains("stopped"), "{}", log);
 		// And it heard a good many of them, as messages of a peer: what
 		// was tried was taken, and not all let fall as it came.
-		let heard = requests(&dir)
-			.iter()
-			.filter(|line| !line.contains("not heard") && !line.contains("not logged"))
-			.count() as u64;
+		// (In all the files of the log: it is put aside when it is of a
+		// size, and the one written last may have little in it. They are
+		// read a line at a time, and no further than shows it: they are
+		// large, of very many tries.)
+		let enough = (tries / 20).min(1000);
+		let mut heard = 0u64;
+		for entry in fs::read_dir(&dir).unwrap().flatten() {
+			let name = entry.file_name();
+			let name = name.to_string_lossy();
+			if !name.starts_with("request.") || !name.ends_with(".log") || heard >= enough {
+				continue;
+			}
+			let file = io::BufReader::new(fs::File::open(entry.path()).unwrap());
+			let lines = io::BufRead::lines(file);
+			heard += lines
+				.map_while(Result::ok)
+				.filter(|line| !line.contains("not heard") && !line.contains("not logged"))
+				.take((enough - heard) as usize)
+				.count() as u64;
+		}
 		// (Of very many, not all: some are lost on the way, and the log
 		// leaves out what it has no room for.)
-		assert!(
-			heard >= (tries / 20).min(1000),
-			"{} heard of {}",
-			heard,
-			tries
-		);
+		assert!(heard >= enough, "{} heard of {}", heard, tries);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
