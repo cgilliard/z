@@ -112,6 +112,7 @@ jobs:
           - sync::test::sync_pulls_silent
           - sync::test::sync_pulls_latency_large
           - sync::test::sync_pulls_narrow
+          - sync::test::sync_pulls_short
           - pagefile::test::pagefile_crash_anywhere_long
           - pagetrie::test::pagetrie_crash_anywhere_long
           - server::scenarios::scenario_peer_appears_later

@@ -11203,9 +11203,17 @@ mod test {
 	/// to it goes through one narrow place: of `rate` bits a second,
 	/// where no more than `queue` datagrams wait, each then `delay`
 	/// milliseconds on its way. None, if not within `most` milliseconds.
-	fn taken_narrowly(
+	fn taken_narrowly(net: &mut Net, way: (u64, u64, usize), most: u64) -> (Option<u64>, usize) {
+		taken_narrowly_of(net, way, None, most)
+	}
+
+	/// The same, where the node `short`, if any, sends seven in ten of
+	/// the parts that it is asked for, and not the rest: as a peer does
+	/// that would have the node take the way to be worse than it is.
+	fn taken_narrowly_of(
 		net: &mut Net,
 		(rate, delay, queue): (u64, u64, usize),
+		short: Option<usize>,
 		most: u64,
 	) -> (Option<u64>, usize) {
 		let nodes = net.nodes.len();
@@ -11213,10 +11221,18 @@ mod test {
 		// When each datagram that waits at the narrow place leaves it,
 		// in microseconds.
 		let mut leaving: VecDeque<u64> = VecDeque::new();
-		net.meddle = Some(Box::new(move |_, to, message, now| {
-			let narrow = matches!(message, Message::Part { .. } | Message::Headers { .. });
+		let mut parts = 0usize;
+		net.meddle = Some(Box::new(move |from, to, message, now| {
+			let part = matches!(message, Message::Part { .. });
+			let narrow = part || matches!(message, Message::Headers { .. });
 			if to != 1 || !narrow {
 				return Some(delay);
+			}
+			if part && Some(from) == short {
+				parts += 1;
+				if matches!(parts % 10, 2 | 5 | 8) {
+					return None;
+				}
 			}
 			let micros = now * 1000;
 			while leaving.front().is_some_and(|left| *left <= micros) {
@@ -11236,6 +11252,48 @@ mod test {
 		let took = net.run(most, caught);
 		net.meddle = None;
 		(took, sent(net, "PART"))
+	}
+
+	#[test]
+	#[ignore]
+	fn sync_pulls_short() {
+		// One peer among several sends seven in ten of the parts that it
+		// is asked for, each time, and never the rest: as a peer does
+		// that would have the node take the way to all of them to bear
+		// less than it does, what all are asked for at once being one
+		// thing for them all. The node comes to the chain in little
+		// longer than where every peer sends all: what is lost of one
+		// peer's askings takes little from what the others are asked
+		// for, which is more again with each of theirs that comes whole.
+		// (What came of each is printed, with --nocapture.)
+		let outputs = 96 * 1024 - 8;
+		let ways = [
+			("50 Mbit/s, 60 ms", (50_000_000, 30, 1000)),
+			("10 Mbit/s, 100 ms", (10_000_000, 50, 500)),
+			("3G: 1 Mbit/s, 200 ms", (1_000_000, 100, 300)),
+		];
+		for (name, way) in ways {
+			for peers in [3, 8] {
+				let mut times = Vec::new();
+				for short in [None, Some(2)] {
+					let mut net = held_by(peers + 1, outputs, 5);
+					let (took, parts) = taken_narrowly_of(&mut net, way, short, 600_000);
+					println!(
+						"{:22} {} peers, one sending seven in ten: {:5}: took {:>6.1?} s, {:>5} parts sent",
+						name,
+						peers,
+						short.is_some(),
+						took.map(|took| took as f64 / 1000.0),
+						parts
+					);
+					times.push(took.unwrap_or_else(|| panic!("{}, {} peers: never", name, peers)));
+					assert!(net.struck.is_empty());
+				}
+				// Within a quarter, and a few journeys.
+				let most = times[0] + times[0] / 4 + 10 * 2 * way.1;
+				assert!(times[1] <= most, "{} {}: {:?}", name, peers, times);
+			}
+		}
 	}
 
 	#[test]
