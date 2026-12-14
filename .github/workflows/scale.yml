@@ -60,6 +60,10 @@ jobs:
           - a_fresh_node_takes_a_years_headers
     env:
       TABMINER_SCALE_OUTPUTS: ${{ github.event.inputs.outputs || '180000000' }}
+      # What a node is said to need, in megabytes: no node of these tests
+      # is to have more memory of its own, on any system that says how
+      # much it has.
+      TABMINER_SCALE_MEMORY_MOST: 1000
     steps:
       # The repository names its objects by SHA-256, which the checkout
       # action cannot fetch: it is fetched by hand. The ends of lines are

@@ -153,6 +153,10 @@ jobs:
     name: scale (2,000,000 outputs)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
+    env:
+      # What a node is said to need, in megabytes: no node of these tests
+      # is to have more memory of its own.
+      TABMINER_SCALE_MEMORY_MOST: 1000
     steps:
       # The repository names its objects by SHA-256, which the checkout
       # action cannot fetch: it is fetched by hand.

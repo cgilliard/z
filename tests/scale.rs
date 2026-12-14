@@ -31,6 +31,10 @@
 //! over for the second test, some 75 bytes an output each time. It is
 //! taken away after, unless `TABMINER_SCALE_KEEP` is set.
 //!
+//! A node is said to need a gigabyte of memory: with
+//! `TABMINER_SCALE_MEMORY_MOST` set, to so many megabytes, a test fails if
+//! a node of it had more of its own than that, as the workflows set it.
+//!
 //! Each test prints what it measured as `SCALE` lines, a thing a line, to
 //! be read and compared between runs: `SCALE <test> <what> <value>`. The
 //! last of them say what the machine had left, of disk and of memory: so

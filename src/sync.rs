@@ -11432,10 +11432,6 @@ mod test {
 		// --nocapture. The work of the headers is not counted here: it
 		// is the node's own, whatever the way.)
 		const HEADERS: u32 = 4000;
-		let known = |net: &Net| {
-			let best = net.nodes[0].chain.best();
-			net.nodes[1].chain.header(&best).is_some()
-		};
 		type Meddle = Box<dyn FnMut(usize, usize, &Message, u64) -> Option<u64>>;
 		type Case = (&'static str, fn() -> Option<Meddle>);
 		let cases: [Case; 5] = [
@@ -11490,13 +11486,32 @@ mod test {
 				net.lag = vec![lag; 9];
 				net.meddle = meddle();
 				told(&mut net);
+				// (When each quarter of them was known: the first has
+				// what it takes to find which peers are not to be asked,
+				// and the last is how fast they come after.)
+				let began = net.now;
+				let quarter = |at: u32| net.nodes[0].chain.at(HEADERS * at / 4).unwrap();
+				let marks = [quarter(1), quarter(2), quarter(3), quarter(4)];
+				let came = std::cell::RefCell::new([None::<u64>; 4]);
+				let known = |net: &Net| {
+					let mut came = came.borrow_mut();
+					for (at, mark) in marks.iter().enumerate() {
+						if came[at].is_none() && net.nodes[1].chain.header(mark).is_some() {
+							came[at] = Some(net.now - began);
+						}
+					}
+					came[3].is_some()
+				};
 				let took = net.run(600_000, known);
-				let rate = took.map(|took| u64::from(HEADERS) * 1000 / took.max(1));
+				let came = came.into_inner();
+				let last = came[3].zip(came[2]).map(|(all, most)| all - most);
+				let rate = last.map(|last| u64::from(HEADERS / 4) * 1000 / last.max(1));
 				println!(
-					"round trip {:>4} ms, {:28}: {:>7?} ms, {:>6?} headers a second",
+					"round trip {:>4} ms, {:28}: {:>7?} ms, quarters at {:?}, at the last {:?} a second",
 					4 * lag,
 					name,
 					took,
+					came.map(|came| came.unwrap_or(0)),
 					rate
 				);
 				assert!(took.is_some(), "{} at {} ms: never", name, lag);
