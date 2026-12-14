@@ -1552,8 +1552,9 @@ impl Link {
 /// It goes as a peer's does. It begins small, is more by as much as
 /// each asking that came whole was for, until some asking has lost a
 /// good part of what it was for, and from then on a little more each
-/// time: and after an asking that lost more than a part or two in a
-/// hundred, it is less by what was lost. Nor is it more than comes in
+/// time, a quarter as much again in a round of askings: and after an
+/// asking that lost more than a part or two in a hundred, it is less by
+/// what was lost. Nor is it more than comes in
 /// the time that an asking is to take to come ([`DRAIN`]), at the rate
 /// that parts are seen to come at, of all the peers: so that what is
 /// asked of one peer does not wait for long behind what was asked of
@@ -1622,9 +1623,13 @@ impl Flow {
 	/// is asked for at once.
 	fn whole(&mut self, asked: usize) {
 		let asked = asked as u32;
+		// (A quarter as much again in each round of askings, above what
+		// was once lost at: a way that loses a part now and then,
+		// whatever is sent, is found to bear more in a few rounds, and
+		// not in a great many.)
 		let more = match self.window < self.limit {
 			true => asked,
-			false => (asked / 16).max(1),
+			false => (asked / 4).max(1),
 		};
 		self.window = self.window.saturating_add(more).min(FLOW_MOST);
 	}
@@ -1664,6 +1669,7 @@ impl Flow {
 
 	/// How many of them one of `peers` peers is asked for, the way to
 	/// it being `link`: its share, and no more than its own way bears.
+	#[cfg(test)]
 	fn of_peer(&self, link: &Link, peers: usize) -> u16 {
 		let share = self.most() / peers.max(1) as u32;
 		(share.min(u32::from(link.most())) as u16).max(WINDOW_LEAST)
@@ -2394,16 +2400,6 @@ impl Sync {
 		self.flow = Flow::first(Some(first));
 	}
 
-	/// How many peers what is asked for at once is shared among: those
-	/// that blocks are asked of, or that something is being asked of
-	/// now, whichever are more.
-	/// But no more than what is asked for at once is enough for
-	/// ([`Sync::peers_most`]).
-	fn sharers(&self) -> usize {
-		let asked = self.coming().len();
-		asked.max(self.crew.len()).clamp(1, self.peers_most())
-	}
-
 	/// The peers that something is being asked of, which has not run out
 	/// of time.
 	fn coming(&self) -> HashSet<SocketAddr> {
@@ -2965,10 +2961,25 @@ impl Sync {
 	/// that is being asked of it: its share of what all the peers are
 	/// asked for together, and no more than the way to it bears
 	/// ([`Flow::of_peer`]).
+	///
+	/// Its share is by the rate that parts come of it, among the peers
+	/// that something is being asked of: so that those that send fast
+	/// are asked for most of what is asked for, and what one that is
+	/// slow, or sends nothing, would have been asked for is not left
+	/// unasked. One that nothing is known of yet is taken to send as
+	/// the others do.
 	fn of_peer(&self, peer: &SocketAddr) -> u16 {
 		let first = Link::first(self.window_first);
 		let link = self.links.get(peer).copied().unwrap_or(first);
-		self.flow.of_peer(&link, self.sharers())
+		let mut sharing = self.coming();
+		sharing.insert(*peer);
+		let rate = |peer: &SocketAddr| self.links.get(peer).and_then(|link| link.rate);
+		let known: Vec<u64> = sharing.iter().filter_map(rate).collect();
+		let mean = (known.iter().sum::<u64>() / known.len().max(1) as u64).max(1);
+		let weight = |peer: &SocketAddr| rate(peer).unwrap_or(mean).max(1);
+		let all: u64 = sharing.iter().map(weight).sum();
+		let share = u64::from(self.flow.most()) * weight(peer) / all.max(1);
+		(share.min(u64::from(link.most())) as u16).max(WINDOW_LEAST)
 	}
 
 	/// How many parts are asked for at once of the peer `peer`, for
@@ -4610,6 +4621,10 @@ impl Sync {
 		};
 		// The first that comes of an asking says how long the peer
 		// takes to answer.
+		// (And while it comes, it has not run out of time: what is long
+		// in coming here, the work of each header being done as it
+		// comes, is not asked for again for that.)
+		ask.due = ask.due.max(now + HEADERS_WAIT_MOST / 2);
 		if !ask.heard {
 			ask.heard = true;
 			let first = Link::first(self.window_first);
