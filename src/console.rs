@@ -2694,8 +2694,8 @@ mod test {
 	use crate::chain::{COIN, Chain, Network, Proofs, subsidy};
 	use crate::consensus;
 	use crate::console::{
-		Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, key_given, prompt,
-		shown_phrase,
+		Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, complete, fee_said,
+		holds_name, key_given, prompt, row_line, shown_phrase, unable,
 	};
 	use crate::display;
 	use crate::message::Message;
@@ -3827,6 +3827,9 @@ mod test {
 			said(&paid, &format!("verify-proof {}", proof)),
 			shown.concat()
 		);
+		// A node whose chain has not come to its block says so.
+		let told = said(&console(&key), &format!("verify-proof {}", proof));
+		assert_eq!(told, "this node's chain has no block 2 yet\n");
 		// A proof that was changed holds no longer.
 		let mut changed = std::fs::read_to_string(&proof).unwrap();
 		let at = changed.find('\n').unwrap() + 30;
@@ -3906,6 +3909,53 @@ mod test {
 		);
 		assert_eq!(lines[4], "Circulating:  4,490");
 		assert_eq!(lines[5], "The supply is as expected");
+		// A burn to the credit of nobody said is to the wallet's own;
+		// and of what is nobody, none.
+		let own = address::encode(&purse(&wallet).online_id());
+		let told = said(&payer, "burn 5 \"a pledge\"");
+		let burned = format!("Burned 5 for \"a pledge\", to the credit of {}\n", own);
+		assert!(told.starts_with(&burned), "{}", told);
+		let told = said(&payer, "burn 5 \"a pledge\" nobody!");
+		let nobody = "'nobody!' is no one to burn to the credit of: an address (tab1…), @NAME or LABEL@NAME\n";
+		assert_eq!(told, nobody);
+		let payments = said(&payer, "payments");
+		let pledged = format!("   3  burned {:>16}  for {}, in no block yet\n", "5", own);
+		assert!(payments.ends_with(&pledged), "{}", payments);
+		let body = purse(&wallet).unconfirmed();
+		assert_eq!(body.len(), 1);
+		let to = purse(&wallet).address();
+		grow_to(&payer, &to, body);
+		follow(&payer, &wallet);
+		follow(&paid, &paid_wallet);
+		// A payment by slate that is taken back, in no block yet, is
+		// told of as that.
+		let (slate, answer) = (file("back.slate"), file("back.answer.slate"));
+		said(&payer, &format!("send 20 1 {}", slate));
+		said(&paid, &format!("receive {}", slate));
+		let told = said(&payer, &format!("finalize {}", answer));
+		assert!(told.starts_with("Sent 20 to "), "{}", told);
+		assert!(said(&payer, "payments").ends_with(", in no block yet\n"));
+		let told = said(&payer, "cancel 4");
+		assert!(told.starts_with("Row 4 taken back, by row 5: "), "{}", told);
+		let payments = said(&payer, "payments");
+		let lines: Vec<&str> = payments.lines().collect();
+		assert_eq!(lines.len(), 4);
+		assert!(
+			lines[2].ends_with(", in block 4 (1 confirmation): proof ready"),
+			"{}",
+			payments
+		);
+		assert!(
+			lines[3].starts_with("   4  paid  ") && lines[3].ends_with(", taken back"),
+			"{}",
+			payments
+		);
+		let told = said(&payer, "txs 5");
+		assert!(
+			told.contains(" cancel ") && told.contains("sent, in the pool (of row 4)\n"),
+			"{}",
+			told
+		);
 	}
 
 	#[test]
@@ -4253,6 +4303,74 @@ mod test {
 			told,
 			"'pay@alice' is no name that this wallet gave, or holds\n"
 		);
+		// With the wallet online, the name gives names under it.
+		{
+			let identity = crate::server::signing_key(&wallet);
+			let mut chance = || Some([0x5a; 32]);
+			let online = crate::online::Online::new(identity, NOW, &mut chance);
+			chained(&first.chain).online = online;
+		}
+		let own = purse(&wallet).online_id();
+		let (short, theirs) = (address::short(&own), address::short(&[9; 32]));
+		let nowhere = "  none: no node that wallets are reached at is looked up yet\n";
+		let reached = format!(
+			"Paid as {} (this wallet's address): reached at 0 of 0\n{}",
+			short, nowhere
+		);
+		assert_eq!(said(&first, "relays"), reached);
+		// One for the wallet itself, which is reached by it from then:
+		// and one for another's, which is told of it when a node that
+		// wallets are reached at is a peer.
+		let holds = "the certificate holds a week, and is signed again each day";
+		let own = address::encode(&own);
+		let told = said(&first, &format!("subname set pay@alice {}", own));
+		let given = format!(
+			"Name pay@alice given to {}: {}: this wallet is reached by it\n",
+			short, holds
+		);
+		assert_eq!(told, given);
+		let told = said(&first, &format!("subname set till@alice {}", to));
+		let given = format!(
+			"Name till@alice given to {}: {}: Name till@alice is not given to wallet {} now, \
+			 and is given again later: none of the nodes that wallets are reached at is a peer\n",
+			theirs, holds, theirs
+		);
+		assert_eq!(told, given);
+		let told = said(&first, "subnames");
+		let listed = [
+			format!(
+				"till@alice: given to {}, not passed on yet: holds 7 more days\n",
+				theirs
+			),
+			format!("pay@alice: given to {}, given: holds 7 more days\n", short),
+			format!(
+				"pay@alice: this wallet's, given by {}: holds 7 more days\n",
+				short
+			),
+		];
+		assert_eq!(told.lines().count(), listed.len());
+		assert!(listed.iter().all(|line| told.contains(line)), "{}", told);
+		let named = format!(
+			"{}Paid as pay@alice: reached at 0 of 0\n{}",
+			reached, nowhere
+		);
+		assert_eq!(said(&first, "relays"), named);
+		let told = said(&first, "status");
+		let online = "\nOnline:  reached at 0 of 0 nodes, for its address and 1 name\n";
+		assert!(told.contains(online), "{}", told);
+		// Given no more, and held no more.
+		let no_more =
+			"signed again no more: what was given holds as long as it does, a week at the most";
+		let told = said(&first, "subname drop pay@alice");
+		let dropped = format!(
+			"pay@alice is {}\npay@alice: this wallet is reached by it no more\n",
+			no_more
+		);
+		assert_eq!(told, dropped);
+		let told = said(&first, "subname drop till@alice");
+		assert_eq!(told, format!("till@alice is {}\n", no_more));
+		assert_eq!(said(&first, "subnames"), none);
+		assert_eq!(said(&first, "relays"), reached);
 		let told = said(&first, "name-commit alice");
 		assert_eq!(told, "the name 'alice' is registered already\n");
 		let told = said(&first, "name-reveal alice");
@@ -4300,6 +4418,12 @@ mod test {
 		let told = said(&first, "name alice");
 		let value = address::encode(&[7; 32]);
 		assert!(told.contains(&format!("  value {}\n", value)), "{}", told);
+		// It stands for this wallet's address no more, and gives no
+		// names under it.
+		let told = said(&first, &format!("subname set pay@alice {}", own));
+		let stands =
+			"'@alice' does not stand for this wallet's address: it gives no names under it\n";
+		assert_eq!(told, stands);
 
 		// Given to the other node's wallet: to a key that it gives out
 		// for that, another each time.
@@ -4353,5 +4477,396 @@ mod test {
 		let last = chained(&first.chain).chain.names().record(&alice).unwrap();
 		assert!(last.owner != to && purse(&other_wallet).key_of(&last.owner).is_some());
 		assert_eq!(chained(&first.chain).pool.len(), 0);
+	}
+
+	#[test]
+	fn console_unable_said() {
+		// Why the wallet does not do a thing is said in words, whatever
+		// it is: a line of its own for each, and what it is of in it.
+		use crate::wallet::Unable;
+		let all = [
+			Unable::Amount,
+			Unable::Short(3 * COIN),
+			Unable::Unkept,
+			Unable::Answered,
+			Unable::Unanswered,
+			Unable::Unknown,
+			Unable::Changed,
+			Unable::Committed,
+			Unable::Unnamed,
+			Unable::Uncommitted,
+			Unable::Late,
+			Unable::Young(1),
+			Unable::Young(4),
+			Unable::Soon(2),
+			Unable::Unowned,
+			Unable::Worn,
+			Unable::Fee { min: COIN / 2 },
+			Unable::Landed,
+			Unable::Unpending,
+			Unable::NoChange,
+			Unable::Note,
+			Unable::Receipt,
+			Unable::NotOwned,
+			Unable::Recoverable,
+		];
+		let said: Vec<String> = all.into_iter().map(unable).collect();
+		for (at, line) in said.iter().enumerate() {
+			assert!(line.len() > 10 && !line.contains('\n'), "{}", line);
+			assert!(!said[..at].contains(line), "{}", line);
+		}
+		assert_eq!(unable(Unable::Short(3 * COIN)), "the wallet has 3 to spend");
+		assert!(unable(Unable::Young(1)).contains("wait 1 more block ("));
+		assert!(unable(Unable::Young(4)).contains("wait 4 more blocks ("));
+		assert!(unable(Unable::Soon(2)).ends_with("which is in 2 more"));
+		assert!(unable(Unable::Fee { min: COIN / 2 }).ends_with("0.5 at the least"));
+	}
+
+	#[test]
+	fn console_row_lines() {
+		// A row of the wallet's list as it is said: what it is of, how
+		// it stands, whom it was to and what was said of it: and with
+		// the whole of it asked for, its slate and its transaction.
+		use crate::wallet::{Kind, Payee, Row, Stage};
+		let row = |kind, stage| Row {
+			number: 7,
+			kind,
+			amount: 5 * COIN,
+			fee: COIN / 4,
+			slate: Some([9; 16]),
+			transaction: Some([8; 32]),
+			key: None,
+			of: None,
+			stage,
+			to: None,
+		};
+		let kinds = [
+			(Kind::Sent, "sent"),
+			(Kind::Received, "received"),
+			(Kind::Commit, "commit"),
+			(Kind::Reveal, "reveal"),
+			(Kind::Update, "update"),
+			(Kind::Give, "give"),
+			(Kind::Sweep, "sweep"),
+			(Kind::Cancel, "cancel"),
+			(Kind::Bump, "bump"),
+			(Kind::Burn, "burn"),
+		];
+		for (kind, word) in kinds {
+			let line = row_line(&row(kind, Stage::Cancelled), None, false, false);
+			let begins = format!("   7  {:<8} {:>16}  fee 0.25         given up", word, "5");
+			assert_eq!(line, format!("{}\n", begins));
+		}
+		let stages = [
+			(
+				Kind::Received,
+				Stage::Begun,
+				false,
+				"to come, in no block yet",
+			),
+			(Kind::Sent, Stage::Begun, false, "begun, not signed"),
+			(Kind::Sent, Stage::Sent, true, "sent, in the pool"),
+			(
+				Kind::Sent,
+				Stage::Sent,
+				false,
+				"sent, not in the pool: 'resend' it",
+			),
+			(Kind::Sent, Stage::Confirmed(1200), false, "in block 1,200"),
+			(Kind::Sent, Stage::Replaced(9), false, "replaced by row 9"),
+			(
+				Kind::Sent,
+				Stage::Orphaned,
+				false,
+				"in a block that was taken back",
+			),
+			(
+				Kind::Sent,
+				Stage::By(1300),
+				false,
+				"in a block, no later than block 1,300",
+			),
+			(
+				Kind::Sent,
+				Stage::Otherwise(1400),
+				false,
+				"in block 1,400, but not as answered: no proof of it",
+			),
+		];
+		for (kind, stage, pooled, words) in stages {
+			let line = row_line(&row(kind, stage), None, pooled, false);
+			assert!(line.ends_with(&format!(" {}\n", words)), "{}", line);
+		}
+		// Whom it was to, by the name it was paid by and the address
+		// whole; the row it is of; and what was said of it.
+		let id = [6; 32];
+		let (name, label) = (Name::new("shop"), Name::new("till"));
+		let to = |name, label| Row {
+			of: Some(3),
+			to: Some(Payee { id, name, label }),
+			..row(Kind::Sent, Stage::Cancelled)
+		};
+		let at = address::encode(&id);
+		let line = row_line(&to(None, None), None, false, false);
+		assert!(
+			line.ends_with(&format!("given up (of row 3), to {}\n", at)),
+			"{}",
+			line
+		);
+		let line = row_line(&to(name, None), None, false, false);
+		assert!(
+			line.ends_with(&format!(", to @shop ({})\n", at)),
+			"{}",
+			line
+		);
+		let line = row_line(&to(name, label), Some(b"two loaves"), false, false);
+		let ends = format!(", to till@shop ({}), for \"two loaves\"\n", at);
+		assert!(line.ends_with(&ends), "{}", line);
+		// The whole of it.
+		let whole = row_line(&row(Kind::Sent, Stage::Cancelled), None, false, true);
+		let lines: Vec<&str> = whole.lines().collect();
+		assert_eq!(lines.len(), 3);
+		assert_eq!(lines[1], format!("      slate {}", display::hex(&[9; 16])));
+		assert_eq!(
+			lines[2],
+			format!("      transaction {}", display::hex(&[8; 32]))
+		);
+	}
+
+	#[test]
+	fn console_fees_said() {
+		// A fee as it is typed: coins in all, or base units a unit of
+		// weight.
+		assert_eq!(fee_said("0.25"), Ok(Fee::Total(COIN / 4)));
+		assert_eq!(fee_said("3/unit"), Ok(Fee::PerUnit(3)));
+		assert_eq!(fee_said("1,200/unit"), Ok(Fee::PerUnit(1200)));
+		for none in ["", "x", "/unit", "1.5/unit", "-1/unit", "3/units"] {
+			let why = format!("'{}' is no fee: coins in all, or N/unit", none);
+			assert_eq!(fee_said(none), Err(why));
+		}
+	}
+
+	#[test]
+	fn console_completes() {
+		// What tab finishes: the first word as a command, and a word
+		// after a command that takes a file, or one that is a path, as
+		// the name of a file: with where the word begins.
+		assert_eq!(complete("bal"), (0, vec![String::from("balance")]));
+		let (from, fit) = complete("name-");
+		let names = ["name-commit", "name-reveal", "name-update", "name-give"];
+		assert_eq!((from, fit.len()), (0, names.len()));
+		assert!(names.iter().all(|name| fit.iter().any(|fit| fit == name)));
+		assert_eq!(complete("nothing-such"), (0, Vec::new()));
+		// (Every command, of nothing typed.)
+		let all = HELP.lines().filter_map(command_of).count();
+		assert_eq!(complete("").1.len(), all);
+		// A word after a command that takes no file is finished as
+		// nothing.
+		assert_eq!(complete("block 1"), (6, Vec::new()));
+
+		let dir = crate::testing::scratch("console_completes");
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(dir.join("slates")).unwrap();
+		for file in ["slate.one", "slate.two", ".hidden", "other", "with space"] {
+			std::fs::write(dir.join(file), b"").unwrap();
+		}
+		let at = format!("{}/", dir.display());
+		let sorted = |before: &str| {
+			let (from, mut fit) = complete(before);
+			fit.sort();
+			(from, fit)
+		};
+		let of = |names: &[&str]| -> Vec<String> {
+			names.iter().map(|name| format!("{}{}", at, name)).collect()
+		};
+		// Of a command that takes a file: the files that begin so, and
+		// a directory with a stroke after it. One of a dot is not
+		// shown, unless a dot is typed; and one with a space in it is
+		// not.
+		let fit = sorted(&format!("receive {}sl", at));
+		assert_eq!(fit, (8, of(&["slate.one", "slate.two", "slates/"])));
+		let fit = sorted(&format!("receive {}", at));
+		let all = of(&["other", "slate.one", "slate.two", "slates/"]);
+		assert_eq!(fit, (8, all));
+		assert_eq!(sorted(&format!("send 5 {}.", at)), (7, of(&[".hidden"])));
+		// And of any command, a word that is a path.
+		assert_eq!(sorted(&format!("block {}o", at)), (6, of(&["other"])));
+		assert_eq!(sorted(&format!("block {}none", at)), (6, Vec::new()));
+		// A word of no directory is of the one the node runs in: and
+		// `~` is the user's own.
+		let (from, here) = complete("finalize ");
+		assert_eq!(from, 9);
+		assert!(
+			here.iter()
+				.all(|name| !name.contains(' ') && !name.starts_with('.'))
+		);
+		assert_eq!(complete("finalize ~/").0, 9);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn console_wallet_edges() {
+		// What the wallet's commands say where there is little to say:
+		// of what is too new to spend, of all of it paid, of rows given
+		// up, and of more rows than are listed.
+		let key = Secret::new(&[5; 32], PLAIN);
+		let (payer, wallet) = walleted(&key);
+		let paid_wallet: Purse = Arc::new(Mutex::new(Wallet::new([2; 16])));
+		let paid = Console {
+			chain: Arc::clone(&payer.chain),
+			peers: Arc::clone(&payer.peers),
+			mine_to: None,
+			wallet: Some(Arc::clone(&paid_wallet)),
+			submit: payer.submit.clone(),
+			now: || NOW,
+			timer: Arc::default(),
+		};
+		let follow_both = || {
+			follow(&payer, &wallet);
+			follow(&paid, &paid_wallet);
+		};
+		let dir = crate::testing::scratch("console_wallet_edges");
+		let _ = std::fs::remove_dir_all(&dir);
+		std::fs::create_dir_all(&dir).unwrap();
+		let file = |name: &str| dir.join(name).display().to_string();
+		follow_both();
+		purse(&wallet).min_confirmations(3);
+		let to = purse(&wallet).address();
+		grow_to(&payer, &to, Vec::new());
+		follow_both();
+		// What a block has, but too few blocks after it: it is told of
+		// apart, with how long it is until it is spent.
+		let young = [
+			"spendable   0  (in 0 outputs)\n",
+			"confirming  1,500  (in 1 output: in a block, but too new to be spent yet)\n",
+		];
+		assert_eq!(said(&payer, "balance"), young.concat());
+		let told = said(&payer, "outputs");
+		assert!(told.contains("  (spendable in 2 blocks)\n"), "{}", told);
+		grow(&payer, &key, Vec::new());
+		follow_both();
+		let told = said(&payer, "outputs");
+		assert!(told.contains("  (spendable in 1 block)\n"), "{}", told);
+		grow(&payer, &key, Vec::new());
+		follow_both();
+		assert_eq!(
+			said(&payer, "balance"),
+			"spendable   1,500  (in 1 output)\n"
+		);
+
+		// A row begun and given up, as often as there are more rows
+		// than are listed: with a fee said or with none, as nothing is
+		// sent of it.
+		let slate = file("pay.slate");
+		let rows = super::TXS + 1;
+		for row in 1..=rows {
+			let told = said(&payer, &format!("send 1 0.5 {}", slate));
+			assert!(told.starts_with("Slate written to "), "{}", told);
+			let cancel = match row {
+				1 => String::from("cancel 1 0.25"),
+				row => format!("cancel {}", row),
+			};
+			assert_eq!(said(&payer, &cancel), format!("Row {} given up\n", row));
+		}
+		let told = said(&payer, "txs");
+		let first = format!(
+			"(The last {} of {}: 'txs all' for every one.)\n",
+			super::TXS,
+			rows
+		);
+		assert!(told.starts_with(&first), "{}", told);
+		assert_eq!(told.lines().count(), super::TXS + 1);
+		assert_eq!(said(&payer, "txs all").lines().count(), rows);
+		assert_eq!(said(&payer, "txs pending"), "No rows.\n");
+
+		// What a wallet is to be paid, waited for no longer.
+		let told = said(&payer, &format!("send 1 0.5 {}", slate));
+		assert!(told.starts_with("Slate written to "), "{}", told);
+		let told = said(&paid, &format!("receive {}", slate));
+		assert!(told.starts_with("Answered: 1 is to be paid"), "{}", told);
+		assert_eq!(said(&paid, "cancel 1"), "Row 1 is waited for no longer\n");
+		assert_eq!(
+			said(&payer, &format!("cancel {}", rows + 1)),
+			format!("Row {} given up\n", rows + 1)
+		);
+
+		// All that the wallet has, paid: less what is left for whoever
+		// mines it. With a block that has it, the wallet has nothing
+		// unspent.
+		let told = said(&payer, &format!("send all 0.5 {}", slate));
+		let all = format!(
+			"Slate written to '{}': to pay 1,499.5, leaving 0.5\n",
+			slate
+		);
+		assert!(told.starts_with(&all), "{}", told);
+		let told = said(&paid, &format!("receive {}", slate));
+		assert!(
+			told.starts_with("Answered: 1,499.5 is to be paid"),
+			"{}",
+			told
+		);
+		let told = said(&payer, &format!("finalize {}", file("pay.answer.slate")));
+		assert!(!chained(&payer.chain).pool.is_empty(), "{}", told);
+		let body: Vec<Transaction> = purse(&wallet).unconfirmed();
+		assert_eq!(body.len(), 1);
+		grow(&payer, &key, body);
+		follow_both();
+		assert_eq!(
+			said(&payer, "outputs"),
+			"The wallet has no unspent outputs.\nTo see spent outputs as well, use 'outputs --all'\n"
+		);
+		assert_eq!(said(&payer, "balance"), "spendable   0  (in 0 outputs)\n");
+		// And one with no outputs at all, and so nothing to pay all of.
+		let (empty, _) = walleted(&key);
+		assert_eq!(said(&empty, "outputs"), "The wallet has no outputs.\n");
+		let told = said(&empty, &format!("send all 0.5 {}", slate));
+		assert!(told.starts_with("the wallet has 0 to spend"), "{}", told);
+
+		// A node with no wallet has no phrase and no password.
+		let none = Console {
+			wallet: None,
+			..payer
+		};
+		let told = "this node has no wallet: it was started with --no-wallet\n";
+		assert_eq!(none.phrase(""), told);
+		assert_eq!(none.new_password("", "a", "a"), told);
+		std::fs::remove_dir_all(&dir).unwrap();
+	}
+
+	#[test]
+	fn console_holds_name() {
+		// Whether a name that a payment was made by is the wallet's
+		// that was paid, still: by what the chain says the name stands
+		// for, and of a name under a name, by its certificate.
+		use crate::subname;
+		let (alice, bob) = (Name::new("alice").unwrap(), Name::new("bob").unwrap());
+		let identity = crate::sealed::identity_of(&[4; 32]);
+		let by = crate::sealed::id_of(identity.public_key());
+		let (to, now) = ([6; 32], NOW / 1000);
+		// (The chain: alice stands for the wallet that gives names under
+		// it, and bob for the wallet that was paid.)
+		let value = |name: &Name| match name {
+			name if *name == alice => Some(by),
+			name if *name == bob => Some(to),
+			_ => None,
+		};
+		assert!(holds_name("@bob", &[], &to, &value, now));
+		assert!(!holds_name("@alice", &[], &to, &value, now));
+		assert!(!holds_name("@carol", &[], &to, &value, now));
+		assert!(!holds_name("@Bob", &[], &to, &value, now));
+		// A name under a name: its certificate is to be of that name,
+		// for the wallet paid, in its time, and by the wallet that the
+		// name stands for.
+		let pay = Name::new("pay").unwrap();
+		let expires = now + subname::HOLDS;
+		let cert = subname::certify(&identity, (&pay, &alice), &to, (1, expires));
+		assert!(holds_name("pay@alice", &cert, &to, &value, now));
+		assert!(!holds_name("till@alice", &cert, &to, &value, now));
+		assert!(!holds_name("pay@alice", &cert, &[7; 32], &value, now));
+		assert!(!holds_name("pay@alice", &cert, &to, &value, expires));
+		assert!(!holds_name("pay@alice", &cert[1..], &to, &value, now));
+		assert!(!holds_name("pay", &cert, &to, &value, now));
+		let other = subname::certify(&identity, (&pay, &bob), &to, (1, expires));
+		assert!(!holds_name("pay@bob", &other, &to, &value, now));
 	}
 }

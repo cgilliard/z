@@ -11613,6 +11613,10 @@ mod test {
 		println!();
 
 		// The bounds: wide of what a node does that does well.
+		// (And wider, of how long things take, in a build that counts
+		// what the tests run, where everything takes longer: it is run
+		// there for what it runs.)
+		let slow = if cfg!(coverage) { 20.0 } else { 1.0 };
 		assert_eq!(refused, 0, "the source refused transactions");
 		assert!(
 			flooded < Duration::from_secs(SECONDS + 5),
@@ -11637,11 +11641,11 @@ mod test {
 			relayed.len()
 		);
 		assert!(
-			ninety_ninth(&relayed) < 500.0,
+			ninety_ninth(&relayed) < 500.0 * slow,
 			"transactions were long in coming"
 		);
 		assert!(
-			!followed.is_empty() && ninety_ninth(&followed) < 750.0,
+			!followed.is_empty() && ninety_ninth(&followed) < 750.0 * slow,
 			"blocks were long in coming"
 		);
 		assert!(
@@ -11650,7 +11654,7 @@ mod test {
 			answered,
 			asked
 		);
-		assert!(worst < 250.0, "an answer took {} ms", worst);
+		assert!(worst < 250.0 * slow, "an answer took {} ms", worst);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

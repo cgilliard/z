@@ -28,6 +28,11 @@ fi
 # here, or prove what those below prove.) What all ran is told together.
 slow="sync::test:: server::scenarios:: pagefile::test:: pagetrie::test::"
 
+# What a node does under load, with nothing else run beside it: it
+# measures how long the node is about things, and is not to wait on the
+# other tests for the processor.
+load="server::test::server_load"
+
 # And those that prove blocks, each a process of its own, as many at
 # once as there are processors. A proof is made by one thread in this
 # build (src/par.rs), and tests in one process count in the same places
@@ -43,6 +48,7 @@ run() {
 	cargo llvm-cov --profile coverage --no-report
 	# shellcheck disable=SC2086
 	cargo llvm-cov --profile coverage --no-report -- --ignored $slow
+	cargo llvm-cov --profile coverage --no-report -- --ignored --exact "$load"
 	# shellcheck disable=SC2086
 	printf '%s\n' $proofs | xargs -P "$jobs" -I '{}' \
 		cargo llvm-cov --profile coverage --no-report -- --ignored --exact '{}'
