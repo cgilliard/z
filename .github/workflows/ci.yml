@@ -270,7 +270,7 @@ jobs:
       # The report to browse, made from what the tests already left: they
       # are not run again.
       - name: Report
-        run: cargo llvm-cov report --profile coverage --html
+        run: scripts/coverage.sh --html-again
       - uses: actions/upload-artifact@v4
         with:
           name: coverage
