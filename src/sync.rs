@@ -11431,18 +11431,14 @@ mod test {
 		// takes, and how many headers a second that is. (Printed, with
 		// --nocapture. The work of the headers is not counted here: it
 		// is the node's own, whatever the way.)
-		#[allow(non_snake_case)]
-		let HEADERS: u32 = std::env::var("H")
-			.ok()
-			.and_then(|h| h.parse().ok())
-			.unwrap_or(4000);
+		const HEADERS: u32 = 4000;
 		let known = |net: &Net| {
 			let best = net.nodes[0].chain.best();
 			net.nodes[1].chain.header(&best).is_some()
 		};
 		type Meddle = Box<dyn FnMut(usize, usize, &Message, u64) -> Option<u64>>;
-		let bad = |node: usize| node == 2 || node == 3;
-		let cases: [(&str, fn() -> Option<Meddle>); 5] = [
+		type Case = (&'static str, fn() -> Option<Meddle>);
+		let cases: [Case; 5] = [
 			("all good", || None),
 			("two silent", || {
 				Some(Box::new(move |from, to, message: &Message, _| {
@@ -11488,12 +11484,7 @@ mod test {
 				}))
 			}),
 		];
-		let _ = bad;
-		let lags: Vec<u64> = match std::env::var("H") {
-			Ok(_) => vec![50, 150],
-			Err(_) => vec![10, 50, 150, 300],
-		};
-		for lag in lags {
+		for lag in [10u64, 50, 150, 300] {
 			for (name, meddle) in &cases {
 				let mut net = chain_held_by(9, HEADERS);
 				net.lag = vec![lag; 9];
