@@ -119,6 +119,10 @@ jobs:
           - server::scenarios::scenario_headers_once
           - table::test::table_main
           - chain::test::chain_full
+          - fill::test::fill_block_timed
+          - mlkem::test::mlkem_times
+          - pagereceive::test::pagereceive_measure
+          - slhdsa::test::slhdsa_times
     steps:
       # The repository names its objects by SHA-256, which the checkout
       # action cannot fetch: it is fetched by hand.

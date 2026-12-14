@@ -22,34 +22,32 @@ fi
 # The build is made for speed, as a release is, with the checks that a
 # build for the tests has (the `coverage` profile of Cargo.toml).
 #
-# What is run is the tests that are run with every change, and those of
-# the slow ones that are minutes at the most so built. The long
-# scenarios of nodes, and the proofs of whole blocks, are not: they are
-# an hour and more of it, and are run for what they show, apart
-# (.github/workflows/ci.yml). What they alone run is for a quick test
-# to run.
-
-# What a node does under load, with nothing else run beside it: it
-# measures how long the node is about things, and is not to wait on the
-# other tests for the processor.
-load="server::test::server_load"
-
-# Those that prove the parts of a block, each a process of its own, as
-# many at once as there are processors. A proof is made by one thread in
-# this build (src/par.rs), and tests in one process count in the same
-# places in memory as its threads would: so they are apart.
-proofs="chains::test::chains_proven node::test::node_joined
-node::test::node_stepped recursion::test::recursion_proven
-signed::test::signed_proven table::test::table_main
-worked::test::worked_main"
+# What is run is the tests that are run with every change, on every
+# system, and no others: the slow ones have tasks of their own
+# (.github/workflows/ci.yml), and what they alone run is for a quick
+# test to run.
+#
+# They are run by as many processes as there are processors, each a
+# share of them, one test at a time. In this build each thing that is
+# run is counted in a place in memory, the same for every thread of a
+# process: and tests that are threads of one process, as they are when
+# they are run as ever, wait on each other for those places, most of all
+# the many that sign, and are several times as long about it.
 jobs="$(getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
 run() {
 	cargo llvm-cov clean --workspace
-	cargo llvm-cov --profile coverage --no-report
-	cargo llvm-cov --profile coverage --no-report -- --ignored --exact "$load"
-	# shellcheck disable=SC2086
-	printf '%s\n' $proofs | xargs -P "$jobs" -I '{}' \
-		cargo llvm-cov --profile coverage --no-report -- --ignored --exact '{}'
+	# (Built here, once: and what tests there are, told.)
+	tests="$(mktemp)"
+	cargo llvm-cov --profile coverage --no-report -- --list --format terse >"$tests"
+	shares="$(mktemp)"
+	sed -n 's/: test$//p' "$tests" | sort | awk -v n="$jobs" '
+		{ share[NR % n] = share[NR % n] " " $0 }
+		END { for (at = 0; at < n; at++) if (share[at] != "") print share[at] }
+	' >"$shares"
+	xargs -P "$jobs" -L 1 \
+		cargo llvm-cov --profile coverage --no-report -- --test-threads 1 --exact \
+		<"$shares"
+	rm -f "$tests" "$shares"
 }
 
 # What is told of: all but the file of the long scenarios, which is of
