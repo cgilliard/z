@@ -11421,6 +11421,98 @@ mod test {
 		assert!(took[1] <= took[0], "{:?}", took);
 	}
 
+	#[test]
+	#[ignore]
+	fn sync_pulls_headers_of_eight() {
+		// The headers of a chain of some thousands of blocks, of eight
+		// peers, by ways of several round trips: with all of them good,
+		// and with two of them silent, slow, losing much, or answering
+		// each asking with the first of it and no more. How long it
+		// takes, and how many headers a second that is. (Printed, with
+		// --nocapture. The work of the headers is not counted here: it
+		// is the node's own, whatever the way.)
+		#[allow(non_snake_case)]
+		let HEADERS: u32 = std::env::var("H")
+			.ok()
+			.and_then(|h| h.parse().ok())
+			.unwrap_or(4000);
+		let known = |net: &Net| {
+			let best = net.nodes[0].chain.best();
+			net.nodes[1].chain.header(&best).is_some()
+		};
+		type Meddle = Box<dyn FnMut(usize, usize, &Message, u64) -> Option<u64>>;
+		let bad = |node: usize| node == 2 || node == 3;
+		let cases: [(&str, fn() -> Option<Meddle>); 5] = [
+			("all good", || None),
+			("two silent", || {
+				Some(Box::new(move |from, to, message: &Message, _| {
+					let silent = (from == 2 || from == 3 || to == 2 || to == 3)
+						&& matches!(
+							message,
+							Message::Headers { .. } | Message::GetHeaders { .. }
+						);
+					(!silent).then_some(0)
+				}))
+			}),
+			("two slow (2 s more)", || {
+				Some(Box::new(move |from, _, message: &Message, _| {
+					let slow =
+						(from == 2 || from == 3) && matches!(message, Message::Headers { .. });
+					Some(if slow { 2_000 } else { 0 })
+				}))
+			}),
+			("two lose 1 in 3", || {
+				let mut count = 0u64;
+				Some(Box::new(move |from, _, message: &Message, _| {
+					count += 1;
+					let lossy =
+						(from == 2 || from == 3) && matches!(message, Message::Headers { .. });
+					(!(lossy && count.is_multiple_of(3))).then_some(0)
+				}))
+			}),
+			("two give the first of each", || {
+				let mut last = [0u32; 2];
+				Some(Box::new(move |from, _, message: &Message, _| {
+					let Message::Headers { headers, .. } = message else {
+						return Some(0);
+					};
+					if from != 2 && from != 3 {
+						return Some(0);
+					}
+					// (The first message of an answer is the one whose
+					// headers do not go on from the last that it sent.)
+					let first = headers.first().map_or(0, |header| header.height);
+					let goes_on = first == last[from - 2] + 1;
+					last[from - 2] = headers.last().map_or(0, |header| header.height);
+					(!goes_on).then_some(0)
+				}))
+			}),
+		];
+		let _ = bad;
+		let lags: Vec<u64> = match std::env::var("H") {
+			Ok(_) => vec![50, 150],
+			Err(_) => vec![10, 50, 150, 300],
+		};
+		for lag in lags {
+			for (name, meddle) in &cases {
+				let mut net = chain_held_by(9, HEADERS);
+				net.lag = vec![lag; 9];
+				net.meddle = meddle();
+				told(&mut net);
+				let took = net.run(600_000, known);
+				let rate = took.map(|took| u64::from(HEADERS) * 1000 / took.max(1));
+				println!(
+					"round trip {:>4} ms, {:28}: {:>7?} ms, {:>6?} headers a second",
+					4 * lag,
+					name,
+					took,
+					rate
+				);
+				assert!(took.is_some(), "{} at {} ms: never", name, lag);
+			}
+		}
+	}
+
 	/// The first node of `net`, as [`held_by`] makes it, makes one more
 	/// block of the reward, with its proof.
 	fn grow_held(net: &mut Net, memo: u8) {
