@@ -659,6 +659,13 @@ impl Weighed {
 /// worth. A block by itself is applied whatever is in mind.
 const MIND_MOST: usize = 1_000_000;
 
+/// And how many it has in mind before it applies no block at all, though
+/// one came by itself, until what keeps the state has caught up: twice
+/// as many. Where the state is slow to be kept, as on a slow disk, each
+/// block would else leave what it changed in mind after the one before
+/// it, with no end to it.
+const MIND_STOP: usize = 2 * MIND_MOST;
+
 /// A block that waits for its proof to be checked: its header's id,
 /// its header, its transactions, and its proof.
 pub type Unverified = (Digest, Header, Body, Vec<u8>);
@@ -947,6 +954,7 @@ pub struct Chain {
 	/// caught up ([`Chain::go_on`]).
 	resumes: Option<Digest>,
 	mind_most: usize,
+	mind_stop: usize,
 	/// A block that was applied ahead, if one was given and the
 	/// chain has not come to its block yet ([`Chain::ahead`]).
 	ahead: Option<Ahead>,
@@ -1109,6 +1117,7 @@ impl Chain {
 			rebased: 0,
 			resumes: None,
 			mind_most: MIND_MOST,
+			mind_stop: MIND_STOP,
 			ahead: None,
 			#[cfg(test)]
 			adopted: 0,
@@ -1804,6 +1813,25 @@ impl Chain {
 		};
 		let found = self.heavier().find(|(id, _)| led(id));
 		found.map(|(id, known)| (*id, known.header.height))
+	}
+
+	/// Whether so much of the state is in mind, that what keeps it has
+	/// not yet, that blocks which waited together are not all applied
+	/// ([`MIND_MOST`]): whoever makes blocks waits meanwhile, and does not
+	/// make another on what is not kept.
+	pub fn waits_to_be_kept(&self) -> bool {
+		self.over.is_some() && self.in_mind().0 > self.mind_most
+	}
+
+	/// How high the header of the most work that is known is: found at
+	/// once, with no header gone back from, so that it can be asked as
+	/// each message comes.
+	pub fn known_height(&self) -> u32 {
+		let most = self
+			.sums
+			.last()
+			.and_then(|(_, Reverse(id))| self.known.get(id));
+		most.map_or(self.height(), |known| known.header.height)
 	}
 
 	/// The headers that are known of more work than the chain that is
@@ -2745,8 +2773,14 @@ impl Chain {
 			// than it was at, and goes on from there later.
 			// (Of a chain that is over what keeps its state: one that is
 			// all in mind has all of it in mind, and nothing catches up.)
+			// (Nor the first of them, where there is twice as much: it
+			// waits as the others do.)
 			let over = self.over.is_some() && back.is_empty();
-			if done > 0 && over && self.in_mind().0 > self.mind_most {
+			let most = match done {
+				0 => self.mind_stop,
+				_ => self.mind_most,
+			};
+			if over && self.in_mind().0 > most {
 				self.resumes = Some(*last);
 				break;
 			}
@@ -5759,8 +5793,10 @@ pub(crate) mod test {
 		for at in [3, 2, 1] {
 			assert_eq!(give(&mut ours, &ids[at]), Ok(false));
 		}
-		ours.mind_most = 1;
+		(ours.mind_most, ours.mind_stop) = (1, usize::MAX);
+		assert!(!ours.waits_to_be_kept());
 		assert_eq!(give(&mut ours, &ids[0]), Ok(true));
+		assert!(ours.waits_to_be_kept());
 		assert_eq!((ours.height(), ours.best()), (2, ids[0]));
 		// On, a block each time, with nothing kept meanwhile: and no
 		// further than the last.
@@ -5780,7 +5816,7 @@ pub(crate) mod test {
 		let mut room = proven();
 		let id = room.take_header(&first.header, due(12)).unwrap();
 		assert_eq!(give(&mut room, &id), Ok(true));
-		let stored = {
+		let over_room = {
 			let (mut store, mut kept, _) = crate::chain::test::store("chain_goes_on_room");
 			let mut seq = 0;
 			let stored = written(&mut store, &mut kept, &mut room, &[&first], &mut seq);
@@ -5795,9 +5831,30 @@ pub(crate) mod test {
 		}
 		assert_eq!(give(&mut room, &ids[0]), Ok(true));
 		assert_eq!((room.height(), room.go_on()), (5, false));
-		drop(stored);
+		// And one that has much more in mind than it may applies not
+		// even the first, though it came by itself, until that is kept.
+		let mut slow = proven();
+		let id = slow.take_header(&first.header, due(12)).unwrap();
+		assert_eq!(give(&mut slow, &id), Ok(true));
+		let (mut store, mut kept, _) = crate::chain::test::store("chain_goes_on_slow");
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut slow, &[&first], &mut seq);
+		set_over(&mut slow, &stored, seq);
+		for block in &blocks {
+			slow.take_header(&block.header, due(12)).unwrap();
+		}
+		(slow.mind_most, slow.mind_stop) = (1, 2);
+		assert_eq!(give(&mut slow, &ids[0]), Ok(true));
+		assert_eq!(give(&mut slow, &ids[1]), Ok(false));
+		assert_eq!((slow.height(), slow.go_on()), (2, false));
+		let stored = written(&mut store, &mut kept, &mut slow, &[&blocks[0]], &mut seq);
+		set_over(&mut slow, &stored, seq);
+		assert!(slow.go_on());
+		assert_eq!((slow.height(), slow.best()), (3, ids[1]));
+		drop((over_room, stored));
 		let _ = fs::remove_dir_all(&dir);
 		let _ = fs::remove_dir_all(scratch("chain_goes_on_room"));
+		let _ = fs::remove_dir_all(scratch("chain_goes_on_slow"));
 	}
 
 	#[test]

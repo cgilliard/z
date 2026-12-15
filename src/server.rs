@@ -3744,7 +3744,7 @@ impl Listener {
 				chain.worked(done);
 				sync.worked(ids);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
-				for phase in sync.phases(chain, now) {
+				for phase in sync.phases(chain, now, false) {
 					self.main_log.log(&phase_line(&phase));
 				}
 				// A consensus file that came whole is held; a step of a way
@@ -3850,7 +3850,7 @@ impl Listener {
 					self.rebase(chain);
 					self.staged(sync);
 					let mut taken = sync.whole(chain, &reachable, read, now);
-					for phase in sync.phases(chain, now) {
+					for phase in sync.phases(chain, now, false) {
 						self.main_log.log(&phase_line(&phase));
 					}
 					let begun = self.keep(&mut taken);
@@ -5776,6 +5776,16 @@ impl Listener {
 					thread::sleep(Duration::from_millis(100));
 					continue;
 				}
+				// Nor while much of what the last blocks did is yet to be
+				// kept: a block made now would be one more whose changes
+				// are in mind, and where the state is slow to be kept
+				// there would be no end to them.
+				self.rebase(&mut guard.chain);
+				if guard.chain.waits_to_be_kept() {
+					drop(guard);
+					thread::sleep(Duration::from_millis(100));
+					continue;
+				}
 				(
 					guard.sync.behind(&guard.chain, time::now()),
 					guard.chain.height(),
@@ -6345,7 +6355,7 @@ impl Listener {
 				// so often: the headers, and the outputs that it is to
 				// begin from, may be long in coming, with no block
 				// taken meanwhile to tell of.
-				for phase in sync.phases(chain, now) {
+				for phase in sync.phases(chain, now, true) {
 					self.main_log.log(&phase_line(&phase));
 				}
 				if let Some(progress) = sync.progress(chain, now) {

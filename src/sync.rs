@@ -5288,7 +5288,13 @@ impl Sync {
 	/// whoever runs it sees when each began and how long it took. Not of
 	/// a header or a block by itself, as each new one of the chain is:
 	/// of two or more.
-	pub fn phases(&mut self, chain: &Chain, now: u64) -> Vec<Phase> {
+	///
+	/// With `all`, of the blocks too: whether the node is behind by
+	/// blocks is found by going back along the headers of the chain of
+	/// the most work, which is long of a chain of many that none is
+	/// applied of, and is not done as each message comes, but every so
+	/// often. The headers and the state are looked at each time.
+	pub fn phases(&mut self, chain: &Chain, now: u64, all: bool) -> Vec<Phase> {
 		let told = self.tips.values().max().copied().unwrap_or(0);
 		// (Each: from where and up to where it is now, if it is being
 		// taken; and whether what was being taken has all come.)
@@ -5307,28 +5313,29 @@ impl Sync {
 			.waited
 			.is_some_and(|(at, _)| now.saturating_sub(at) < COMING);
 		let begins = chain.fresh() && (state.is_some() || headers.is_some() || waits);
-		let blocks = match self.behind(chain, now) {
+		let blocks = || match self.behind(chain, now) {
 			Behind::Blocks { height, .. } if !begins => Some((chain.height(), height)),
 			Behind::Blocks { .. } | Behind::State | Behind::No => None,
 		};
+		let blocks = all.then(blocks);
 		// (How high the headers that are known go: those of the climb,
-		// while there is one, and after it those of the chain of the
-		// most work that is known.)
-		let heaviest = || {
-			let best = chain.heaviest(&HashSet::new());
-			best.map_or(chain.height(), |(_, height)| height)
-		};
+		// while there is one, and after it the header of the most work
+		// that is known.)
 		let known = match &self.climb {
 			Some(climb) => climb.next.saturating_sub(1),
-			None => heaviest(),
+			None => chain.known_height(),
 		};
 		let now_at = [
-			(Taking::Headers, headers, known),
-			(Taking::State, state, chain.begun()),
+			(Taking::Headers, Some(headers), known),
+			(Taking::State, Some(state), chain.begun()),
 			(Taking::Blocks, blocks, chain.height()),
 		];
 		let mut phases = Vec::new();
 		for (at, (taking, now_is, came)) in now_at.into_iter().enumerate() {
+			// (Not looked at, this time.)
+			let Some(now_is) = now_is else {
+				continue;
+			};
 			match (self.phased[at], now_is) {
 				(None, Some((from, to))) => {
 					self.phased[at] = Some((now, from, to));
