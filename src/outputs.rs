@@ -31,7 +31,7 @@ use crate::name::{self, Op, REVEAL_UNTIL};
 use crate::names::{self, Names};
 use crate::payment::{self, MEMO, Transaction};
 use crate::policy;
-use crate::tree::{self, Ahead, EMPTY, Nodes, Read, ReadMany, Reader, Tree};
+use crate::tree::{self, Ahead, EMPTY, Nodes, ReadMany, Reader, Reads, Tree};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -222,7 +222,7 @@ pub trait Under: Send + Sync {
 	/// them in pages reads many far sooner than one after another. None,
 	/// if they cannot be had so: and each is asked for by itself, when
 	/// it is wanted.
-	fn read_ahead(&self, _positions: &[u64], _ways: bool) -> Option<Vec<Read<Record>>> {
+	fn read_ahead(&self, _positions: &[u64], _ways: bool) -> Option<Reads<Record>> {
 		None
 	}
 }
@@ -410,7 +410,7 @@ impl Outputs {
 			if at % AHEAD == 0 {
 				ahead = reader.next_run();
 			}
-			let read = ahead.get(u128::from(*position)).map(|read| read.record);
+			let read = ahead.get(u128::from(*position));
 			let spent = |(record, live): (Record, bool)| (!live).then_some(record);
 			taken.push(match read {
 				Some(record) => record.and_then(spent),
@@ -443,7 +443,7 @@ impl Outputs {
 	/// `ahead` is what was read ahead from under: what is in mind is
 	/// what is other than that.
 	fn record_in(&self, ahead: &Ahead<Record>, position: u64) -> Option<Record> {
-		let read = || ahead.get(u128::from(position)).map(|read| read.record);
+		let read = || ahead.get(u128::from(position));
 		match (self.records.get(&position), read()) {
 			(Some((record, _)), _) => *record,
 			(None, Some(read)) => read.filter(|(_, live)| *live).map(|(record, _)| record),
@@ -454,8 +454,16 @@ impl Outputs {
 	/// The hashes beside the way up from `position`, as
 	/// [`Outputs::beside`] has them, where `ahead` is what was read ahead.
 	fn beside_in(&self, ahead: &Ahead<Record>, position: u64) -> Vec<Digest> {
+		let mut beside = Vec::new();
+		self.beside_into(ahead, position, &mut beside);
+		beside
+	}
+
+	/// The same, put in `into` in the stead of what was there
+	/// ([`Tree::beside_into`]).
+	fn beside_into(&self, ahead: &Ahead<Record>, position: u64, into: &mut Vec<Digest>) {
 		let place = u128::from(position);
-		self.tree.beside_with(place, ahead.way(place))
+		self.tree.beside_into(place, ahead.way(place), into);
 	}
 
 	/// Every output, with its position: in the order of their
@@ -724,6 +732,8 @@ impl Outputs {
 		let mut reader = self.reader(&positions, true);
 		let mut ahead = Ahead::none();
 		let mut taken = Vec::with_capacity(spends);
+		// (The hashes beside each place, in the same room for all.)
+		let mut beside = Vec::new();
 		for (at, position) in positions.into_iter().enumerate() {
 			if at % AHEAD == 0 {
 				ahead = reader.next_run();
@@ -731,7 +741,7 @@ impl Outputs {
 			let Some(output) = at.checked_sub(spends).map(|at| &body.made[at]) else {
 				let record = after.record_in(&ahead, position);
 				let record = record.ok_or(Refused::NotThere)?;
-				let beside = after.beside_in(&ahead, position);
+				after.beside_into(&ahead, position, &mut beside);
 				after.tree.put_beside(u128::from(position), EMPTY, &beside);
 				after.set(position, None);
 				taken.push((position, record));
@@ -747,7 +757,7 @@ impl Outputs {
 				amount: output.amount,
 				made: height,
 			};
-			let beside = after.beside_in(&ahead, position);
+			after.beside_into(&ahead, position, &mut beside);
 			after
 				.tree
 				.put_beside(u128::from(position), record.leaf(), &beside);

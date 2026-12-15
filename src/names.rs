@@ -36,7 +36,7 @@
 use crate::hash::{Digest, Domain, hash_in};
 use crate::logic::Refused;
 use crate::name::{HEIGHT, Name, Op, Record};
-use crate::tree::{self, Ahead, EMPTY, Nodes, Read, ReadMany, Reader, Tree};
+use crate::tree::{self, Ahead, EMPTY, Nodes, ReadMany, Reader, Reads, Tree};
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -124,7 +124,7 @@ pub trait Under: Send + Sync {
 	/// the hashes beside the way up from each ([`Under::beside`]): all
 	/// at once, as a store reads many far sooner than one after
 	/// another. None, if they cannot be had so.
-	fn read_ahead(&self, _places: &[u128], _ways: bool) -> Option<Vec<Read<Record>>> {
+	fn read_ahead(&self, _places: &[u128], _ways: bool) -> Option<Reads<Record>> {
 		None
 	}
 }
@@ -271,7 +271,7 @@ impl Names {
 	/// The same, where `ahead` is what was read ahead from under: what
 	/// is in mind is what is other than that.
 	pub fn at_in(&self, ahead: &Ahead<Record>, place: u128) -> Option<Record> {
-		let read = || ahead.get(place).map(|read| read.record);
+		let read = || ahead.get(place);
 		match (self.records.get(&place), read()) {
 			(Some((record, _)), _) => *record,
 			(None, Some(read)) => read.filter(|(_, live)| *live).map(|(record, _)| record),

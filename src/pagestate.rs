@@ -69,7 +69,7 @@ use crate::pagetrie::{
 use crate::pagewindow::{Undo, Window, get_extent, put_extent};
 use crate::sparse::{self, Empty};
 use crate::sync::{self, Parts};
-use crate::tree::{EMPTY, Read};
+use crate::tree::{EMPTY, Reads};
 use std::collections::{BTreeMap, HashMap};
 use std::io;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -907,30 +907,18 @@ impl<B: Backend + 'static> Snapshot<B> {
 	/// is unspent; and if `beside`, the hashes beside the way up from each:
 	/// as [`Snapshot::output`] and [`Snapshot::outputs_path`] give them one
 	/// at a time, but in one walk down ([`pagetrie::ways`]).
-	pub fn outputs_ways(
-		&self,
-		positions: &[u64],
-		beside: bool,
-	) -> Result<Vec<Read<Record>>, Error> {
-		// A position past the tree has nothing, and no way up.
+	pub fn outputs_ways(&self, positions: &[u64], beside: bool) -> Result<Reads<Record>, Error> {
+		// A position past the tree has nothing: and is asked for no way
+		// up, which a tree has for none but its own places.
 		let within = positions.partition_point(|p| p >> outputs::HEIGHT == 0);
 		let keys: Vec<u128> = positions[..within].iter().map(|p| u128::from(*p)).collect();
 		let root = self.meta.tries.outputs;
-		let mut found = pagetrie::ways::<OutputTree>(&self.held, root, &keys, beside)?;
-		let none = || Read {
-			record: None,
-			beside: None,
-		};
-		found.extend(positions[within..].iter().map(|_| none()));
-		Ok(found)
+		let found = pagetrie::ways::<OutputTree>(&self.held, root, &keys, beside)?;
+		Ok(found.and_none(positions.len() - within))
 	}
 
 	/// The same in the names' tree, at `places`.
-	pub fn names_ways(
-		&self,
-		places: &[u128],
-		beside: bool,
-	) -> Result<Vec<Read<name::Record>>, Error> {
+	pub fn names_ways(&self, places: &[u128], beside: bool) -> Result<Reads<name::Record>, Error> {
 		pagetrie::ways::<NameTree>(&self.held, self.meta.tries.names, places, beside)
 	}
 
@@ -1062,7 +1050,7 @@ impl<B: Backend + 'static> outputs::Under for Snapshot<B> {
 	}
 
 	/// All in one walk down ([`Snapshot::outputs_ways`]).
-	fn read_ahead(&self, positions: &[u64], ways: bool) -> Option<Vec<Read<Record>>> {
+	fn read_ahead(&self, positions: &[u64], ways: bool) -> Option<Reads<Record>> {
 		let found = self.outputs_ways(positions, ways);
 		Some(found.unwrap_or_else(|err| unread(&err)))
 	}
@@ -1091,15 +1079,11 @@ impl<B: Backend + 'static> names::Under for Snapshot<B> {
 
 	/// All in one walk down ([`Snapshot::names_ways`]): each record as
 	/// [`Snapshot::name`] has it, whether it is live or not.
-	fn read_ahead(&self, places: &[u128], ways: bool) -> Option<Vec<Read<name::Record>>> {
+	fn read_ahead(&self, places: &[u128], ways: bool) -> Option<Reads<name::Record>> {
 		let found = self
 			.names_ways(places, ways)
 			.unwrap_or_else(|err| unread(&err));
-		let named = |read: Read<name::Record>| Read {
-			record: read.record.map(|(record, _)| (record, true)),
-			..read
-		};
-		Some(found.into_iter().map(named).collect())
+		Some(found.told(|_| true))
 	}
 
 	fn records(&self, from: u128, last: u128, visit: &mut dyn FnMut(u128, name::Record)) {

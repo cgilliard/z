@@ -606,30 +606,46 @@ pub fn piece_from(piece: u32, bytes: &[u8]) -> Option<Vec<(u64, Record)>> {
 
 /// The hash of a part of the outputs' tree, made a level at a time:
 /// from those at the level `from`, each with its place among the parts
-/// of that level, up to the one at the level `to`.
-fn climbed(from: usize, to: usize, lowest: BTreeMap<u64, Digest>) -> Digest {
+/// of that level, up to the one at the level `to`. Those of each level
+/// lie one after another, in the order of their places, in one piece of
+/// memory: a piece of the state is a thousand of them, and a state is
+/// very many pieces.
+fn climbed(from: usize, to: usize, mut lowest: Vec<(u64, Digest)>) -> Digest {
 	let empty = empties();
+	// (In the order of their places, the last of any that are at one.)
+	lowest.sort_by_key(|(place, _)| *place);
+	lowest.reverse();
+	lowest.dedup_by_key(|(place, _)| *place);
+	lowest.reverse();
 	let mut level = lowest;
 	for height in from..to {
-		let mut above = BTreeMap::new();
-		let places: Vec<u64> = level.keys().map(|place| place >> 1).collect();
-		for place in places {
-			let child = |which: u64| level.get(&(2 * place + which)).unwrap_or(&empty[height]);
-			let hash = tree::node(Domain::Outputs, child(0), child(1));
-			if hash != empty[height + 1] {
-				above.insert(place, hash);
+		let mut above = Vec::with_capacity(level.len() / 2 + 1);
+		let mut at = 0;
+		while at < level.len() {
+			let (place, hash) = level[at];
+			// The other under the same part: the next, if this is the
+			// first of the two and the next is the second.
+			let next = level.get(at + 1).filter(|(next, _)| *next == place | 1);
+			let (first, second) = match (place & 1, next) {
+				(0, Some((_, second))) => (hash, *second),
+				(0, None) => (hash, empty[height]),
+				_ => (empty[height], hash),
+			};
+			at += 1 + usize::from(place & 1 == 0 && next.is_some());
+			let part = tree::node(Domain::Outputs, &first, &second);
+			if part != empty[height + 1] {
+				above.push((place >> 1, part));
 			}
 		}
 		level = above;
 	}
-	level.values().next().copied().unwrap_or(empty[to])
+	level.first().map_or(empty[to], |(_, hash)| *hash)
 }
 
 /// The root of a piece whose outputs are `records`, with their
 /// positions.
 pub fn piece_root(records: &[(u64, Record)]) -> Digest {
-	let leaves: BTreeMap<u64, Digest> = records
-		.iter()
+	let leaves = (records.iter())
 		.map(|(position, record)| (*position, record.leaf()))
 		.collect();
 	climbed(0, PIECE, leaves)
@@ -641,7 +657,7 @@ pub fn top_root(roots: &[Digest]) -> Digest {
 	let full = |(place, root): (usize, &Digest)| {
 		(*root != empties()[PIECE]).then_some((place as u64, *root))
 	};
-	let lowest: BTreeMap<u64, Digest> = roots.iter().enumerate().filter_map(full).collect();
+	let lowest = roots.iter().enumerate().filter_map(full).collect();
 	climbed(PIECE, outputs::HEIGHT, lowest)
 }
 
@@ -11699,6 +11715,77 @@ mod test {
 				let took = took.unwrap_or_else(|| panic!("{} at {} ms: never", name, lag));
 				let good = *good.get_or_insert(took);
 				assert!(took <= 3 * good, "{} at {} ms: {} ms", name, lag, took);
+			}
+		}
+	}
+
+	#[test]
+	#[ignore]
+	fn sync_pulls_state_of_eight() {
+		// The state of ninety-six pieces, and the blocks after it, of
+		// eight peers, by ways of several round trips: with all of them
+		// good, and with two of them silent, slow, narrow, or losing
+		// much of what they send. How long it takes: with two that are
+		// not good, no more than three times as long as with none.
+		// (Printed, with --nocapture.)
+		let outputs = 96 * 1024 - 8;
+		type Meddle = Box<dyn FnMut(usize, usize, &Message, u64) -> Option<u64>>;
+		type Case = (&'static str, fn() -> Option<Meddle>);
+		// (What the two send of what they are asked for by its parts:
+		// the pieces of the state, and the blocks.)
+		fn theirs(from: usize, message: &Message) -> bool {
+			(from == 2 || from == 3) && matches!(message, Message::Part { .. })
+		}
+		let cases: [Case; 5] = [
+			("all good", || None),
+			("two silent", || {
+				Some(Box::new(|from, _, message: &Message, _| {
+					(!theirs(from, message)).then_some(0)
+				}))
+			}),
+			("two slow (2 s more)", || {
+				Some(Box::new(|from, _, message: &Message, _| {
+					Some(if theirs(from, message) { 2_000 } else { 0 })
+				}))
+			}),
+			("two send 200 parts a second", || {
+				let mut free = [0u64; 2];
+				Some(Box::new(move |from, _, message: &Message, now| {
+					if !theirs(from, message) {
+						return Some(0);
+					}
+					let at = free[from - 2].max(now) + 5;
+					free[from - 2] = at;
+					Some(at - now)
+				}))
+			}),
+			("two lose 1 in 3", || {
+				let mut count = 0u64;
+				Some(Box::new(move |from, _, message: &Message, _| {
+					count += 1;
+					(!(theirs(from, message) && count.is_multiple_of(3))).then_some(0)
+				}))
+			}),
+		];
+		for lag in [10u64, 50, 150] {
+			let mut good = None;
+			for (name, meddle) in &cases {
+				let mut net = held_by(9, outputs, 5);
+				net.lag = vec![lag; 9];
+				net.meddle = meddle();
+				told(&mut net);
+				let took = net.run(600_000, caught);
+				println!("round trip {:>4} ms, {:28}: {:>7?} ms", 4 * lag, name, took);
+				let took = took.unwrap_or_else(|| panic!("{} at {} ms: never", name, lag));
+				let good = *good.get_or_insert(took);
+				assert!(
+					took <= 3 * good + 3_000,
+					"{} at {} ms: {} ms",
+					name,
+					lag,
+					took
+				);
+				assert!(net.struck.is_empty(), "{}: {:?}", name, net.struck);
 			}
 		}
 	}

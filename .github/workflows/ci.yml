@@ -114,6 +114,7 @@ jobs:
           - sync::test::sync_pulls_narrow
           - sync::test::sync_pulls_short
           - sync::test::sync_pulls_headers_of_eight
+          - sync::test::sync_pulls_state_of_eight
           - pagefile::test::pagefile_crash_anywhere_long
           - pagetrie::test::pagetrie_crash_anywhere_long
           - server::scenarios::scenario_peer_appears_later

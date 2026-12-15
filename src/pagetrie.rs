@@ -67,7 +67,7 @@ use crate::outputs;
 use crate::pagefile::{Extent, PageFile, ReadPages, Txn, UNIT};
 use crate::par;
 use crate::sparse::{self, Empty};
-use crate::tree::{EMPTY, Read};
+use crate::tree::{EMPTY, Reads};
 use std::fmt;
 use std::ops::Range;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1922,7 +1922,10 @@ struct Down {
 struct Going<'a, R> {
 	down: Down,
 	page: &'a [u8],
-	found: &'a mut [Read<R>],
+	found: &'a mut [Option<(R, bool)>],
+	/// The hashes beside the ways up from its keys, one way after
+	/// another: none, if they are not wanted.
+	ways: &'a mut [Digest],
 	next: Vec<Down>,
 	failed: Option<Error>,
 }
@@ -1943,18 +1946,16 @@ pub fn ways<T: Tree>(
 	root: Child,
 	keys: &[u128],
 	beside: bool,
-) -> Result<Vec<Read<T::Record>>, Error> {
+) -> Result<Reads<T::Record>, Error> {
 	if let Some(at) = keys.windows(2).position(|two| two[0] >= two[1]) {
 		return Err(T::refuse(keys[at + 1], Fault::Order));
 	}
 	if let Some(last) = keys.last() {
 		within::<T>(*last)?;
 	}
-	let none = || Read {
-		record: None,
-		beside: beside.then(|| vec![EMPTY; T::HEIGHT as usize]),
-	};
-	let mut found: Vec<Read<T::Record>> = keys.iter().map(|_| none()).collect();
+	// (The ways in one piece, a tree's height of hashes to each key.)
+	let high = T::HEIGHT as usize;
+	let mut all = Reads::of(keys.len(), high, beside);
 	let mut level = match keys.is_empty() {
 		true => Vec::new(),
 		false => vec![Down {
@@ -1975,7 +1976,9 @@ pub fn ways<T: Tree>(
 		// Each part of the way with its page and its keys' share of what
 		// is found: the parts' keys are apart, and in their order.
 		let mut raw = paged.iter().zip(bufs.chunks(PAGE));
-		let (mut rest, mut from) = (&mut found[..], 0);
+		let (mut rest, mut rest_ways) = all.parts();
+		let mut from = 0;
+		let each = if beside { high } else { 0 };
 		let mut going = Vec::with_capacity(level.len());
 		for down in level {
 			let page = match down.child.page() {
@@ -1985,20 +1988,29 @@ pub fn ways<T: Tree>(
 				}
 				None => &[],
 			};
-			let (_, after) = std::mem::take(&mut rest).split_at_mut(down.keys.start - from);
-			let (own, after) = after.split_at_mut(down.keys.len());
-			(rest, from) = (after, down.keys.end);
+			let (before, count) = (down.keys.start - from, down.keys.len());
+			let (_, after) = std::mem::take(&mut rest).split_at_mut(before);
+			let (own, after) = after.split_at_mut(count);
+			let (_, ways_after) = std::mem::take(&mut rest_ways).split_at_mut(before * each);
+			let (own_ways, ways_after) = ways_after.split_at_mut(count * each);
+			(rest, rest_ways, from) = (after, ways_after, down.keys.end);
 			going.push(Going {
 				down,
 				page,
 				found: own,
+				ways: own_ways,
 				next: Vec::new(),
 				failed: None,
 			});
 		}
 		par::chunks(&mut going, 1, WAYS_LEAST, |_, part| {
+			// (What a leaf's page says, read into the same room for each
+			// leaf of the part: and not into room of its own for every
+			// leaf that is gone through, of which a full block has tens
+			// of thousands.)
+			let mut slots = Vec::new();
 			for going in part {
-				going.failed = go_down::<T>(going, keys).err();
+				going.failed = go_down::<T>(going, keys, &mut slots).err();
 			}
 		});
 		level = Vec::new();
@@ -2009,30 +2021,28 @@ pub fn ways<T: Tree>(
 			level.extend(going.next);
 		}
 	}
-	Ok(found)
+	Ok(all)
 }
 
 /// Goes through one part of the way down of [`ways`]: what its page
 /// says of its keys is put in what is found of them, and the parts under
 /// it that the way goes on to are noted.
-fn go_down<T: Tree>(going: &mut Going<'_, T::Record>, keys: &[u128]) -> Result<(), Error> {
+fn go_down<T: Tree>(
+	going: &mut Going<'_, T::Record>,
+	keys: &[u128],
+	slots: &mut Vec<Slot<T::Record>>,
+) -> Result<(), Error> {
 	let empty = T::empty();
 	let (child, height, base) = (going.down.child, going.down.height, going.down.base);
 	let from = going.down.keys.start;
 	let under = &keys[going.down.keys.clone()];
-	let beside = going
-		.found
-		.first()
-		.is_some_and(|read| read.beside.is_some());
+	let beside = !going.ways.is_empty();
+	let high = T::HEIGHT as usize;
 	match child {
 		// Nothing below: the hashes beside are those of empty parts.
 		Child::Empty => {
-			for read in going.found.iter_mut() {
-				let way = read
-					.beside
-					.iter_mut()
-					.flat_map(|way| &mut way[..height as usize]);
-				for (level, hash) in way.enumerate() {
+			for way in going.ways.chunks_mut(high) {
+				for (level, hash) in way[..height as usize].iter_mut().enumerate() {
 					*hash = *empty.at(level as u32);
 				}
 			}
@@ -2043,9 +2053,10 @@ fn go_down<T: Tree>(going: &mut Going<'_, T::Record>, keys: &[u128]) -> Result<(
 			let children = read_node(going.page, height)?;
 			let low = below(height);
 			let levels = beside.then(|| levels::<T>(&children, height, base));
-			for (at, (key, read)) in under.iter().zip(going.found.iter_mut()).enumerate() {
+			for (at, key) in under.iter().enumerate() {
 				let (k, span) = group_of(&children, height, ((key - base) >> low) as usize);
-				if let (Some(levels), Some(way)) = (&levels, &mut read.beside) {
+				let way = going.ways.chunks_mut(high).nth(at);
+				if let (Some(levels), Some(way)) = (&levels, way) {
 					for up in span..height - low {
 						let level = low + up;
 						let other = shr(*key, level) ^ 1;
@@ -2070,11 +2081,11 @@ fn go_down<T: Tree>(going: &mut Going<'_, T::Record>, keys: &[u128]) -> Result<(
 		// As in [`path`], but the leaf's hashes are made once, and each
 		// level's lifted once, for all of its keys.
 		Child::Leaf { records, live, .. } => {
-			let mut slots = Vec::with_capacity(records as usize);
-			read_leaf::<T>(going.page, base, height, records, live, &mut slots)?;
+			slots.clear();
+			read_leaf::<T>(going.page, base, height, records, live, slots)?;
 			for (key, read) in under.iter().zip(going.found.iter_mut()) {
 				let at = slots.binary_search_by_key(key, |slot| slot.key).ok();
-				read.record = at.map(|at| (slots[at].record, slots[at].live));
+				*read = at.map(|at| (slots[at].record, slots[at].live));
 			}
 			if !beside {
 				return Ok(());
@@ -2086,15 +2097,13 @@ fn go_down<T: Tree>(going: &mut Going<'_, T::Record>, keys: &[u128]) -> Result<(
 				n += 1;
 			}
 			for level in 0..height {
-				for (key, read) in under.iter().zip(going.found.iter_mut()) {
+				for (key, way) in under.iter().zip(going.ways.chunks_mut(high)) {
 					let other = shr(*key, level) ^ 1;
 					let hash = match parts[..n].binary_search_by_key(&other, |part| part.0) {
 						Ok(at) => parts[at].1,
 						Err(_) => *empty.at(level),
 					};
-					if let Some(way) = &mut read.beside {
-						way[level as usize] = hash;
-					}
+					way[level as usize] = hash;
 				}
 				n = sparse::level_up(empty, level, &mut parts[..n]);
 			}
@@ -2898,13 +2907,15 @@ mod test {
 			many.extend([thick as u128 + 7, 1 << 40, (1 << 41) - 400]);
 			many.sort_unstable();
 			many.dedup();
-			let found = ways::<OutputTree>(&file, root, &many, true).unwrap();
+			let found = ways::<OutputTree>(&file, root, &many, true).unwrap().each();
 			for (key, read) in many.iter().zip(&found) {
 				assert_eq!(read.record, get::<OutputTree>(&file, root, *key).unwrap());
 				let (_, beside) = path::<OutputTree>(&file, root, *key).unwrap();
 				assert_eq!(read.beside.as_ref(), Some(&beside), "{key}");
 			}
-			let bare = ways::<OutputTree>(&file, root, &many, false).unwrap();
+			let bare = ways::<OutputTree>(&file, root, &many, false)
+				.unwrap()
+				.each();
 			let alike = |(bare, read): (&Read<_>, &Read<_>)| bare.record == read.record;
 			assert!(bare.iter().zip(&found).all(alike));
 			assert!(bare.iter().all(|bare| bare.beside.is_none()));
@@ -2999,7 +3010,7 @@ mod test {
 		many.extend(&keys);
 		many.sort_unstable();
 		many.dedup();
-		let found = ways::<NameTree>(&file, root, &many, true).unwrap();
+		let found = ways::<NameTree>(&file, root, &many, true).unwrap().each();
 		for (key, read) in many.iter().zip(&found) {
 			assert_eq!(read.record, get::<NameTree>(&file, root, *key).unwrap());
 			assert_eq!(read.beside.as_ref(), Some(&names.beside(*key)));

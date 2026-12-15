@@ -162,32 +162,133 @@ pub struct Read<R> {
 	pub beside: Option<Vec<Digest>>,
 }
 
+/// What is kept at a place, if anything is: the record, and whether it
+/// is in the tree.
+pub type Kept<R> = Option<(R, bool)>;
+
+/// What is read of many places at once ([`Read`], of each): the records,
+/// and the hashes beside the way up from each, if they were wanted, one
+/// way after another, each of as many hashes as the tree has levels.
+///
+/// The ways are in one piece of memory, and not a piece to each place: a
+/// full block asks for those of tens of thousands of places, and what
+/// gives out memory keeps for itself what so many small pieces leave
+/// behind when they are let go.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reads<R> {
+	records: Vec<Option<(R, bool)>>,
+	ways: Vec<Digest>,
+	height: usize,
+}
+
+impl<R: Copy> Reads<R> {
+	/// Nothing read, of no place.
+	pub fn none() -> Self {
+		Self::of(0, 0, false)
+	}
+
+	/// Of `count` places of a tree of `height` levels, with nothing at
+	/// any of them, and if `ways`, the way up from each as from a tree
+	/// that has nothing: to be filled in ([`Reads::parts`]).
+	pub fn of(count: usize, height: usize, ways: bool) -> Self {
+		Self {
+			records: vec![None; count],
+			ways: vec![EMPTY; if ways { count * height } else { 0 }],
+			height,
+		}
+	}
+
+	/// Of how many places.
+	pub fn len(&self) -> usize {
+		self.records.len()
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.records.is_empty()
+	}
+
+	/// What is kept at the place that is `at` among them.
+	pub fn record(&self, at: usize) -> Option<(R, bool)> {
+		self.records.get(at).copied().flatten()
+	}
+
+	/// The way up from the place that is `at` among them, if the ways
+	/// were wanted.
+	pub fn way(&self, at: usize) -> Option<&[Digest]> {
+		let from = at.checked_mul(self.height)?;
+		self.ways
+			.get(from..from + self.height)
+			.filter(|_| self.height > 0)
+	}
+
+	/// The records and the ways, to be filled in: the ways as they lie,
+	/// `height` hashes to each place, and none if they were not wanted.
+	pub fn parts(&mut self) -> (&mut [Kept<R>], &mut [Digest]) {
+		(&mut self.records, &mut self.ways)
+	}
+
+	/// How many hashes the way up from each place is of.
+	pub fn height(&self) -> usize {
+		self.height
+	}
+
+	/// With `count` more places after these, of which nothing is read:
+	/// no record, and the way up as from a tree that has nothing.
+	pub fn and_none(mut self, count: usize) -> Self {
+		let ways = !self.ways.is_empty() || self.records.is_empty();
+		self.records.extend((0..count).map(|_| None));
+		if ways && self.height > 0 {
+			self.ways.extend((0..count * self.height).map(|_| EMPTY));
+		}
+		self
+	}
+
+	/// With each record that is there told of as `live` says.
+	pub fn told(mut self, live: impl Fn(bool) -> bool) -> Self {
+		for record in self.records.iter_mut().flatten() {
+			record.1 = live(record.1);
+		}
+		self
+	}
+
+	/// Each as by itself ([`Read`]): for the tests, which look at one
+	/// and another.
+	pub fn each(&self) -> Vec<Read<R>> {
+		let read = |at: usize| Read {
+			record: self.record(at),
+			beside: self.way(at).map(<[Digest]>::to_vec),
+		};
+		(0..self.len()).map(read).collect()
+	}
+}
+
 /// What was read ahead of many places, for a run of what a block does:
 /// by their places, which ascend. What is in mind is still to be looked
 /// at first, as what is other than what is under.
 pub struct Ahead<R> {
 	places: Vec<u128>,
-	read: Vec<Read<R>>,
+	read: Reads<R>,
 }
 
-impl<R> Ahead<R> {
+impl<R: Copy> Ahead<R> {
 	/// Nothing read ahead: each place is asked for when it is wanted.
 	pub fn none() -> Self {
 		Self {
 			places: Vec::new(),
-			read: Vec::new(),
+			read: Reads::none(),
 		}
 	}
 
-	/// What was read of a place, if it was.
-	pub fn get(&self, place: u128) -> Option<&Read<R>> {
+	/// What was read of a place, if it was: the record there, if one is.
+	pub fn get(&self, place: u128) -> Option<Option<(R, bool)>> {
 		let at = self.places.binary_search(&place).ok()?;
-		self.read.get(at)
+		Some(self.read.record(at))
 	}
 
 	/// The way up from a place, if it was read ([`Tree::beside_with`]).
 	pub fn way(&self, place: u128) -> Option<&[Digest]> {
-		self.get(place)?.beside.as_deref()
+		let at = self.places.binary_search(&place).ok()?;
+		self.read.way(at)
 	}
 }
 
@@ -199,7 +300,7 @@ const AHEAD_LEAST: usize = if cfg!(debug_assertions) { 8 } else { 64 };
 
 /// How a run of places is read from what a tree is over, all at once:
 /// as [`crate::outputs::Under::read_ahead`] does, of places that ascend.
-pub type ReadMany<R> = Arc<dyn Fn(&[u128]) -> Option<Vec<Read<R>>> + Send + Sync>;
+pub type ReadMany<R> = Arc<dyn Fn(&[u128]) -> Option<Reads<R>> + Send + Sync>;
 
 /// Reads ahead, a run at a time, what a block will ask of what a tree is
 /// over: each run on a thread of its own, while the run before it is
@@ -212,7 +313,7 @@ pub struct Reader<R: Send + 'static> {
 	coming: Option<JoinHandle<Ahead<R>>>,
 }
 
-impl<R: Send + 'static> Reader<R> {
+impl<R: Copy + Send + 'static> Reader<R> {
 	/// What reads `runs`, in their order, by `read`: or nothing, where
 	/// there is nothing under to read from.
 	pub fn new(read: Option<ReadMany<R>>, runs: Vec<Vec<u128>>) -> Self {
@@ -424,6 +525,15 @@ impl Tree {
 	/// is not asked for again, and what is in mind is put in its stead
 	/// as ever. (Of a tree that is over nothing, it is not looked at.)
 	pub fn beside_with(&self, place: u128, read: Option<&[Digest]>) -> Vec<Digest> {
+		let mut beside = Vec::new();
+		self.beside_into(place, read, &mut beside);
+		beside
+	}
+
+	/// The same, put in `into` in the stead of what was there: so that
+	/// whoever asks for the hashes beside many places, one after
+	/// another, as a block's are asked for, has room for them once.
+	pub fn beside_into(&self, place: u128, read: Option<&[Digest]>, into: &mut Vec<Digest>) {
 		assert!(self.has(place), "a place that the tree has not");
 		let read = read.filter(|read| read.len() == self.height && self.under.is_some());
 		// What is under gives the whole way at once, if it can: and what
@@ -445,7 +555,8 @@ impl Tree {
 				(None, None) => self.part(level, at),
 			}
 		};
-		(0..self.height).map(other).collect()
+		into.clear();
+		into.extend((0..self.height).map(other));
 	}
 
 	/// Puts `leaf` at `place`, in the stead of what was there: an empty
