@@ -1203,10 +1203,14 @@ mod test {
 			vec![Condition::After(1000)],
 			vec![Condition::Signed { by: 2, keys }, Condition::Older(1)],
 		]);
+		// (The swap is not held to the outputs: an input that is, by a
+		// covenant or as a channel's, is to be the only one under a
+		// policy of its transaction, and the swap is spent beside
+		// another. The channel's update, which is held to them, is.)
 		let to = paid(700, 8);
 		let swap = Policy(vec![vec![
 			Condition::Lock(policy::lock(&opens)),
-			Condition::Outputs(policy::cover(&[to])),
+			Condition::After(1),
 		]]);
 		let pair = vec![key().public().hash(), other.public().hash()];
 		let state = |above: u32| {

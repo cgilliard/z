@@ -1873,10 +1873,13 @@ mod test {
 			vec![Condition::After(900)],
 			vec![Condition::Signed { by: 1, keys }, Condition::Older(1)],
 		]);
+		// (Neither is held to the outputs, by a covenant or as a
+		// channel's: such an input is to be the only one under a policy
+		// of its transaction.)
 		let to = paid(700, 8);
 		let swap = Policy(vec![vec![
 			Condition::Lock(policy::lock(&opens)),
-			Condition::Outputs(policy::cover(&[to])),
+			Condition::After(2),
 		]]);
 		// The chain before it: an output to spend by its key, and one
 		// under each policy.

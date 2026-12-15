@@ -6659,9 +6659,19 @@ mod test {
 	/// itself known to `seeds`: the server, what it runs with, and the
 	/// address it listens on.
 	fn node(dir: &Path, seeds: &[SocketAddr]) -> (Server, Running, SocketAddr) {
+		node_with(dir, seeds, |_| {})
+	}
+
+	/// The same, with `change` made to its configuration.
+	fn node_with(
+		dir: &Path,
+		seeds: &[SocketAddr],
+		change: impl FnOnce(&mut NodeConfig),
+	) -> (Server, Running, SocketAddr) {
 		fs::create_dir_all(dir).unwrap();
 		let mut config = local();
 		config.peers = seeds.to_vec();
+		change(&mut config);
 		// (With a log of requests, which a node has only where it is
 		// asked for: tests read it.)
 		config.request_logs_enabled = true;
@@ -7635,8 +7645,13 @@ mod test {
 		// A datagram that the node has reason to hear is a line of the
 		// request log, with no `debug`: and one that it has none to is
 		// counted there.
+		//
+		// (Of a node that listens on one thread: so that each datagram
+		// is done with, and counted, before the next is taken. Of two,
+		// one that was not heard may be counted after a request that
+		// was sent later is logged, and be told of in another line.)
 		let dir = fresh("server_request_log");
-		let (_server, running, addr) = node(&dir, &[]);
+		let (_server, running, addr) = node_with(&dir, &[], |config| config.threads = 1);
 		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
 		sender.set_read_timeout(Some(PATIENCE)).unwrap();
 		let from = sender.local_addr().unwrap();
@@ -7661,8 +7676,8 @@ mod test {
 			echo: cookie,
 			cookie: [0; 16],
 		};
-		// One at a time: two threads listen, and the lines are in the
-		// order that the requests were done with. When one is logged,
+		// One at a time: the lines are in the order that the requests
+		// were done with. When one is logged,
 		// there is a line for those that were not heard, if it is the
 		// first for a while.
 		let unheard = |line: &String| line.ends_with(" not heard, and not logged");
@@ -7691,7 +7706,7 @@ mod test {
 				let (before, micros) = before.rsplit_once(' ').unwrap();
 				assert!(micros.replace(',', "").parse::<u64>().is_ok(), "{}", line);
 				let (thread, after) = after.split_at(1);
-				assert!(thread.parse::<usize>().unwrap() < 2, "{}", line);
+				assert_eq!(thread, "0", "{}", line);
 				format!("{}{}", before, after)
 			})
 			.collect();

@@ -53,7 +53,15 @@ use crate::sealed;
 use crate::subname;
 use crate::sync::Object;
 use crate::way::{self, Came, Certs, Limits, Purpose, Relayed, Step, Way};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+
+/// How long what came along a way whole is kept for the wallet to be
+/// given, and the ids of what came down its way, in milliseconds: and
+/// how many bytes of the one, and how many of the other, are kept at the
+/// most ([`Routed::stashed`]).
+pub const STASH_FOR: u64 = 120_000;
+pub const STASH_MOST: usize = 8 << 20;
+pub const TAKEN_MOST: usize = 4096;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -268,8 +276,17 @@ pub struct Routed {
 	/// What the wallet is to be given as if it asked for it: what came
 	/// along a way whole, by its hash or id; and the ids of the messages
 	/// that came down its way, that it is to say came.
-	stash: HashMap<Digest, Vec<u8>>,
-	taken: HashSet<Digest>,
+	///
+	/// Each with when it came, and in that order beside: so that what
+	/// the wallet never took, as what was not for it, is let go after a
+	/// while, and what is kept is never more than so much ([`STASH_MOST`],
+	/// [`TAKEN_MOST`]). A relay, or a wallet that is paid, may send
+	/// along a way as much as the way bears, for as long as it is open.
+	stash: HashMap<Digest, (Vec<u8>, u64)>,
+	stashed: std::collections::VecDeque<(u64, Digest)>,
+	stash_bytes: usize,
+	taken: HashMap<Digest, u64>,
+	took: std::collections::VecDeque<(u64, Digest)>,
 	/// What the numbers of ways, and of stretches of them, are made of:
 	/// a number at random, and how many have been made.
 	next: u64,
@@ -347,7 +364,10 @@ impl Routed {
 			waiting: Vec::new(),
 			suspect: HashMap::new(),
 			stash: HashMap::new(),
-			taken: HashSet::new(),
+			stashed: std::collections::VecDeque::new(),
+			stash_bytes: 0,
+			taken: HashMap::new(),
+			took: std::collections::VecDeque::new(),
 			next: start,
 			made: 0,
 			chance: None,
@@ -1172,7 +1192,7 @@ impl Routed {
 					moved.extend(self.say(purpose, point, made(code, &[&bytes]), now));
 				}
 				online::Out::Notice(_, id, notice) => {
-					if notice == Notice::Taken && self.taken.remove(&id) {
+					if notice == Notice::Taken && self.taken.remove(&id).is_some() {
 						moved.extend(self.say(
 							Purpose::Session,
 							point,
@@ -1184,9 +1204,10 @@ impl Routed {
 				// What came along a way whole is had: as if it had been asked
 				// for.
 				online::Out::Fetch(_, object, hash) => {
-					let Some(bytes) = self.stash.remove(&hash) else {
+					let Some((bytes, _)) = self.stash.remove(&hash) else {
 						continue;
 					};
+					self.stash_bytes = self.stash_bytes.saturating_sub(bytes.len());
 					let (outs, more) = match object {
 						Object::Announce => {
 							online.announcement(to, (&hash, &bytes), values, now, &mut ctx.chance)
@@ -1200,6 +1221,42 @@ impl Routed {
 			}
 		}
 		(direct, moved, events)
+	}
+
+	/// Keeps `bytes`, which came along a way whole, for the wallet to be
+	/// given if it asks for what has the hash `hash`: and lets go of what
+	/// was kept too long, and of the first kept, while more is kept than
+	/// may be. And of the ids of messages that came down the wallet's
+	/// way, likewise.
+	fn stashed(&mut self, hash: Digest, bytes: &[u8], now: u64) {
+		if let Some((was, _)) = self.stash.insert(hash, (bytes.to_vec(), now)) {
+			self.stash_bytes = self.stash_bytes.saturating_sub(was.len());
+		}
+		self.stash_bytes += bytes.len();
+		self.stashed.push_back((now, hash));
+		while let Some(&(at, first)) = self.stashed.front() {
+			let late = now.saturating_sub(at) >= STASH_FOR;
+			if !late && self.stash_bytes <= STASH_MOST {
+				break;
+			}
+			self.stashed.pop_front();
+			// (Not of one that was kept again since, which is in the order
+			// again further on.)
+			if self.stash.get(&first).is_some_and(|(_, kept)| *kept == at) {
+				let (gone, _) = self.stash.remove(&first).expect("one that is kept");
+				self.stash_bytes = self.stash_bytes.saturating_sub(gone.len());
+			}
+		}
+		while let Some(&(at, first)) = self.took.front() {
+			let late = now.saturating_sub(at) >= STASH_FOR;
+			if !late && self.taken.len() <= TAKEN_MOST {
+				break;
+			}
+			self.took.pop_front();
+			if self.taken.get(&first) == Some(&at) {
+				self.taken.remove(&first);
+			}
+		}
 	}
 
 	/// The node `point`, at the end of a way of this node's for `purpose`,
@@ -1233,8 +1290,9 @@ impl Routed {
 				let (Some(to), id) = (sealed::sealed_to(rest), sealed::sealed_id(rest)) else {
 					return (Vec::new(), Vec::new(), Vec::new());
 				};
-				self.stash.insert(id, rest.to_vec());
-				self.taken.insert(id);
+				self.stashed(id, rest, now);
+				self.taken.insert(id, now);
+				self.took.push_back((now, id));
 				(
 					online
 						.offered(point, &to, &id, rest.len() as u32)
@@ -1250,7 +1308,7 @@ impl Routed {
 					return (Vec::new(), Vec::new(), Vec::new());
 				};
 				let hash = sealed::announce_hash(rest);
-				self.stash.insert(hash, rest.to_vec());
+				self.stashed(hash, rest, now);
 				online.announced_is(point, &at, &hash, now)
 			}
 			(Purpose::Send, way::ABSENT) => match rest.try_into() {
@@ -1277,7 +1335,7 @@ impl Routed {
 				else {
 					return (Vec::new(), Vec::new(), Vec::new());
 				};
-				self.stash.insert(id, rest.to_vec());
+				self.stashed(id, rest, now);
 				(
 					online
 						.offered(point, &whom, &id, rest.len() as u32)
@@ -1684,6 +1742,42 @@ mod test {
 			);
 			self.run(here, moved, now);
 		}
+	}
+
+	#[test]
+	fn routed_stash_bounded() {
+		// What came along a way whole and the wallet never took, as what
+		// was not for it, is let go after a while: and no more is kept
+		// at once than so much, however fast it comes.
+		use crate::routed::{STASH_FOR, STASH_MOST, TAKEN_MOST};
+		let mut routed = Routed::new(0);
+		let big = vec![7u8; 256 << 10];
+		for at in 0..200u32 {
+			let mut hash = [0; 32];
+			hash[..4].copy_from_slice(&at.to_le_bytes());
+			routed.stashed(hash, &big, 1000 + u64::from(at));
+			routed.taken.insert(hash, 1000 + u64::from(at));
+			routed.took.push_back((1000 + u64::from(at), hash));
+			assert!(routed.stash_bytes <= STASH_MOST + big.len());
+		}
+		let kept: usize = routed.stash.values().map(|(bytes, _)| bytes.len()).sum();
+		assert_eq!(kept, routed.stash_bytes);
+		assert!(kept <= STASH_MOST && !routed.stash.is_empty());
+		// Later than they may be kept: all let go, but the last.
+		let later = 1000 + 200 + STASH_FOR;
+		routed.stashed([9; 32], b"small", later);
+		assert_eq!(routed.stash.len(), 1);
+		assert_eq!(routed.stash_bytes, 5);
+		assert!(routed.taken.is_empty());
+		// And of the ids, no more than so many.
+		for at in 0..2 * TAKEN_MOST as u32 {
+			let mut id = [1; 32];
+			id[..4].copy_from_slice(&at.to_le_bytes());
+			routed.taken.insert(id, later);
+			routed.took.push_back((later, id));
+			routed.stashed([9; 32], b"small", later);
+		}
+		assert!(routed.taken.len() <= TAKEN_MOST + 1);
 	}
 
 	#[test]

@@ -187,6 +187,10 @@ pub struct Registers {
 	/// How many commits the block has had, and how many reveals.
 	pub commits: u32,
 	pub reveals: u32,
+	/// How many of the transaction's inputs are under policies, as its
+	/// head said: an input whose leaf has a covenant, or is a channel's,
+	/// is to be the only one ([`Registers::spend`]).
+	pub bound: u32,
 	/// The root of the set of all that is known to be signed.
 	pub signed: Digest,
 }
@@ -226,6 +230,7 @@ impl Registers {
 			names: [0; 32],
 			commits: 0,
 			reveals: 0,
+			bound: 0,
 			cover: [0; 32],
 			signed,
 		})
@@ -261,7 +266,7 @@ impl Registers {
 		for one in [&self.spends, &self.makes, &self.tree, &self.names] {
 			hash(&mut words, one);
 		}
-		words.extend([self.commits, self.reveals, 0, 0]);
+		words.extend([self.commits, self.reveals, self.bound, 0]);
 		hash(&mut words, &self.cover);
 		hash(&mut words, &self.signed);
 		words.try_into().expect("so many words")
@@ -311,6 +316,7 @@ impl Registers {
 			operations,
 			covered,
 			cover: *cover,
+			bound: policies,
 			..*self
 		})
 	}
@@ -373,6 +379,15 @@ impl Registers {
 			return Err(Refused::TooNew);
 		}
 		spend.holds(self.height, made, &self.cover)?;
+		// A covenant names the outputs that are to be made, and not how
+		// much is spent into them: and a channel's keys sign the outputs
+		// and the state, and not which output they are spent from. Two
+		// such inputs in one transaction would each hold by the same
+		// outputs, and the second would be spent with nothing to show for
+		// it. So an input of such a leaf is the only one under a policy.
+		if spend.binds_outputs() && self.bound != 1 {
+			return Err(Refused::Covenant);
+		}
 		let commitment = spend.commitment();
 		let leaf = payment::leaf(&commitment, memo, spend.amount, made);
 		let after = Self {
@@ -861,6 +876,16 @@ mod test {
 		// said: these, and no others.
 		let covenant = shown(1, vec![Shown::Nothing]);
 		assert!(keyed.spend(&covenant, &memo, 8).is_ok());
+		// And only where it is the one input under a policy: two such
+		// inputs in one transaction would both hold by these outputs,
+		// which are made once.
+		let two = begun().head([2, 2, 3, 0, 2], id, &cover).unwrap();
+		assert_eq!(two.bound, 2);
+		assert_eq!(
+			two.spend(&covenant, &memo, 8).err(),
+			Some(Refused::Covenant)
+		);
+		assert!(two.spend(&spend, &memo, 8).is_ok());
 		let other = Registers {
 			cover: policy::cover(&outputs[..1]),
 			..keyed

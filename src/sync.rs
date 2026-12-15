@@ -298,6 +298,13 @@ const SOURCES: usize = 1 << 13;
 /// tells of many that it does not send takes its share of the room, and
 /// leaves the rest to what the others tell of.
 pub const LOOSE_FETCHES: usize = 32;
+/// How many things that are asked for by their hashes may be being
+/// asked for at once ([`Sync::fetch_object`]), in all, and of one peer
+/// that told of them: so that a peer that offers sealed messages, or
+/// steps of ways, without end does not have the node ask for all of
+/// them, nor have each part that comes be looked for among them all.
+pub const OBJECTS_MOST: usize = 1024;
+pub const OBJECTS_EACH: usize = 64;
 pub const LOOSE_EACH: usize = 4;
 const WAITING_MOST: usize = 1024;
 const WAITING_EACH: usize = 64;
@@ -1042,6 +1049,10 @@ struct Climb {
 	/// not been let go since: whose word of how high their chain is has
 	/// something behind it.
 	gave: HashSet<SocketAddr>,
+	/// When headers of each peer were last taken, that were not known
+	/// before: so that a peer is waited on for having sent some, and not
+	/// for ever after ([`Sync::pursue_quick`]).
+	took_of: HashMap<SocketAddr, u64>,
 }
 
 /// A run of headers, from the height `from`, as it is asked for: of
@@ -1103,6 +1114,7 @@ impl Climb {
 			ranges: BTreeMap::new(),
 			rooms: HashMap::new(),
 			gave: HashSet::new(),
+			took_of: HashMap::new(),
 		}
 	}
 
@@ -2961,6 +2973,7 @@ impl Sync {
 			let climb = self.climb.as_mut().expect("the climb");
 			if outcome.keep.len() > known {
 				climb.came = Some(now);
+				climb.took_of.insert(peer, now);
 			}
 			match fault {
 				None => climb.next = next + headers.len() as u32,
@@ -3251,6 +3264,19 @@ impl Sync {
 		if peers.is_empty() || self.objects.contains_key(hash) {
 			return outcome;
 		}
+		// (No more than so many at once: in all, and of the peer that told
+		// of it. What is not asked for is the teller's to send again.)
+		let of_peer = |peer: &SocketAddr| {
+			self.objects
+				.values()
+				.filter(|fetch| fetch.peer == *peer)
+				.count()
+		};
+		let full =
+			self.objects.len() >= OBJECTS_MOST || of.is_some_and(|of| of_peer(&of) >= OBJECTS_EACH);
+		if full {
+			return outcome;
+		}
 		let peer = match of {
 			Some(peer) => peer,
 			None => {
@@ -3489,7 +3515,9 @@ impl Sync {
 		// high chain and sends nothing of it keeps nothing waiting, and
 		// one that sent some and sends no more does so only until its
 		// askings have run out of time, after which it is let go and is
-		// believed no more until it sends again ([`Sync::climb_late`]).
+		// believed no more until it sends again ([`Sync::climb_late`]);
+		// and, where it cannot be let go, as when it is alone, for no
+		// longer than a while after headers of it were last taken.
 		// A node that begins from a proof under headers that are not
 		// the last begins again when the rest come, having taken a
 		// state that it had no use for.
@@ -3512,8 +3540,17 @@ impl Sync {
 				let told = tips.get(peer).copied().unwrap_or(0);
 				told > climb.next.saturating_add(point)
 			};
-			let owed =
-				|peer: &&SocketAddr| climb.crew.has(peer) && far(peer) && climb.busy(peer) > 0;
+			// (And for no longer than so long after headers of it were
+			// last taken: a peer that sent a run and then only keeps an
+			// asking open, or sends what is no use, as one that is alone
+			// in the crew can, keeps nothing waiting after that.)
+			let sent = |peer: &SocketAddr| {
+				let took = climb.took_of.get(peer).copied();
+				took.is_some_and(|took| now.saturating_sub(took) < wait.max(2 * HEADERS_WAIT_MOST))
+			};
+			let owed = |peer: &&SocketAddr| {
+				climb.crew.has(peer) && far(peer) && climb.busy(peer) > 0 && sent(peer)
+			};
 			let owed = climb.gave.iter().any(|peer| owed(&peer));
 			(
 				climb.came.is_some_and(of_late) || owed,
@@ -7281,6 +7318,39 @@ mod test {
 	}
 
 	#[test]
+	fn sync_objects_bounded() {
+		// A peer that offers sealed messages without end, each another,
+		// and sends none of them: the node asks it for so many at once,
+		// and no more; another peer is still asked for what it offers,
+		// up to the most that are asked for in all.
+		use super::{OBJECTS_EACH, OBJECTS_MOST};
+		let mut net = Net::new(20);
+		let peers = net.peers(1);
+		let node = &mut net.nodes[1];
+		let offer = |node: &mut Node, at: u32, of: usize| {
+			let hash = super::Object::Sealed.hash(&at.to_le_bytes());
+			let kind = (super::Object::Sealed, &hash);
+			!node
+				.sync
+				.fetch_object(&peers, kind, Some(addr(of)), NOW)
+				.send
+				.is_empty()
+		};
+		let asked = (0..OBJECTS_EACH as u32 * 4)
+			.filter(|at| offer(node, *at, 0))
+			.count();
+		assert_eq!(asked, OBJECTS_EACH);
+		assert!(offer(node, 1 << 20, 2));
+		let mut at = 1 << 21;
+		for _ in 0..4 * OBJECTS_MOST {
+			let _ = offer(node, at, 2 + (at as usize) % 18);
+			at += 1;
+		}
+		assert!(!offer(node, at, 19));
+		assert_eq!(node.sync.objects.len(), OBJECTS_MOST);
+	}
+
+	#[test]
 	fn sync_file_silent() {
 		// A peer that sends nothing of a consensus file is asked for it
 		// twice, and no more: the next peer is asked then, and not
@@ -9359,6 +9429,51 @@ mod test {
 		});
 		let took = net.now - began;
 		assert!(begun && took <= 20_000, "{} after {} ms", begun, took);
+		assert!(net.nodes[1].chain.base() > 0);
+	}
+
+	#[test]
+	fn sync_tip_lie_during() {
+		// A peer that sends runs of the headers, as the others do, and
+		// while they still come tells of a chain far higher, and sends
+		// nothing of it: it is the one peer left to ask once the others'
+		// headers end, and cannot be let go for that. The node waits on it
+		// for no longer than a while after its headers were last taken,
+		// and begins from a proof under the headers that it has.
+		let (mut net, _, _) = proven_among(3, 90, true);
+		let heavy = net.nodes[0].chain.best();
+		net.nodes[2].mirror = Some(0);
+		let lied = std::rc::Rc::new(std::cell::Cell::new(false));
+		let lies = std::rc::Rc::clone(&lied);
+		net.meddle = Some(Box::new(move |from, _, message, _| {
+			let above = matches!(message, Message::Headers { from, .. } if *from > 90);
+			(from != 2 || !lies.get() || !above).then_some(0)
+		}));
+		let began = net.now;
+		net.announce(0);
+		net.announce(2);
+		// Message by message, until the run that the peer is asked for
+		// is coming: then it tells of more, and its run comes whole, and
+		// the others' headers end.
+		while let Some((from, to, message)) = net.sent.pop_front() {
+			net.deliver_one(from, to, message);
+			let climb = net.nodes[1].sync.climb.as_ref();
+			if climb.is_some_and(|climb| (66..90).contains(&climb.next)) {
+				break;
+			}
+		}
+		lied.set(true);
+		net.nodes[1].sync.tip(addr(2), 1000);
+		net.deliver();
+		let climb = net.nodes[1].sync.climb.as_ref();
+		assert!(climb.is_some_and(|climb| climb.gave.contains(&addr(2)) && climb.next > 90));
+		let begun = (0..60).any(|_| {
+			net.deliver();
+			net.tick();
+			net.nodes[1].chain.best() == heavy
+		});
+		let took = net.now - began;
+		assert!(begun && took <= 30_000, "{} after {} ms", begun, took);
 		assert!(net.nodes[1].chain.base() > 0);
 	}
 

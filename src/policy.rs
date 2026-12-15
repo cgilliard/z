@@ -401,6 +401,17 @@ impl Spend {
 		Ok(())
 	}
 
+	/// Whether the leaf that is shown holds the spend to the outputs
+	/// that are made: by a covenant, or as a channel's, whose keys sign
+	/// them. Such a spend is the only one under a policy in its
+	/// transaction ([`crate::logic::Registers::spend`]).
+	pub fn binds_outputs(&self) -> bool {
+		let binds = |condition: &Condition| {
+			matches!(condition, Condition::Outputs(_) | Condition::Rebind { .. })
+		};
+		self.conditions.iter().any(binds)
+	}
+
 	/// How many keys sign for the leaf that is shown.
 	pub fn signers(&self) -> usize {
 		let of = |shown: &Shown| match shown {

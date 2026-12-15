@@ -109,7 +109,8 @@ mod at {
 	pub const TREE: usize = 12;
 	/// The hash of what is done to the tree of names: and after it,
 	/// one element, of how many commits and reveals the block has
-	/// had. The set is last.
+	/// had, and how many of the transaction's inputs are under
+	/// policies, as its head said. The set is last.
 	pub const NAMES: usize = 14;
 	pub const BLOCK: usize = 16;
 	/// The hash of the covered outputs that are still to come.
@@ -390,6 +391,15 @@ fn head<C: Ctx>(n: &mut Named<C>) {
 	let mut parts = taken.parts.clone();
 	[parts[at::ID], parts[at::ID + 1]] = halves(&id);
 	[parts[at::BODY], parts[at::BODY + 1]] = halves(&body);
+	// (How many of its inputs are under policies, kept through it: a
+	// spend of a covenant, or of a channel, is to be the only one.)
+	let before = &taken.parts[at::BLOCK];
+	let block = n.free("block", 4);
+	for word in [0, 1, 3] {
+		n.same(&block[word], &before[word]);
+	}
+	n.same(&block[2], &counts[1]);
+	parts[at::BLOCK] = block;
 	(parts[at::COUNTS], parts[at::MISC]) = (counts, misc);
 	[parts[at::COVER], parts[at::COVER + 1]] = halves(&cover);
 	n.left(LOGIC, &taken, parts);
@@ -1939,7 +1949,17 @@ fn spend<C: Ctx>(n: &mut Named<C>) {
 	n.small(&held[0]);
 	n.same(&held[1], &misc[1]);
 	n.same(&held[2], &lain.height);
-	n.same(&held[3], &misc[0]);
+	// How many outputs are covered, as the conditions see it: none, but
+	// where this is the transaction's only input under a policy. A
+	// condition of the outputs, a covenant's or a channel's, holds only
+	// where some are ([`condition`]): so it holds of one input at the
+	// most, and two inputs are not spent into the same outputs.
+	let only = mark(n, "only");
+	let one = n.c.constant(1);
+	let other = n.c.xor(&taken.parts[at::BLOCK][2], &one);
+	n.c.disjoint(&other, &only);
+	let seen = n.c.and(&only, &misc[0]);
+	n.same(&held[3], &seen);
 	let held_to = |head: Part<C::V>| -> Vec<Part<C::V>> {
 		let parts = [id, cover, signed].into_iter().flatten().cloned();
 		std::iter::once(head)
@@ -2505,6 +2525,7 @@ impl Logic {
 		values.insert("by keys", vec![after.inputs - after.policies]);
 		values.insert("cover", words(cover));
 		values.insert("covers", vec![mask(after.covered != 0)]);
+		values.insert("block", vec![after.commits, after.reveals, after.bound, 0]);
 		values.insert("id", words(&id));
 		let bytes: Vec<u8> = counts
 			.iter()
@@ -2716,7 +2737,12 @@ impl Logic {
 
 		// The conditions, each a row: the thread goes from nothing
 		// to the leaf that they are.
-		let held = [spend.state, before.height, made, before.covered];
+		// (The covered outputs, as the conditions see them: none, where
+		// this is not the transaction's only input under a policy.)
+		let only = before.bound == 1;
+		values.insert("only", vec![mask(only)]);
+		let covered = if only { before.covered } else { 0 };
+		let held = [spend.state, before.height, made, covered];
 		let mut thread = Come {
 			count: 0,
 			leaf: EMPTY,
@@ -2925,7 +2951,7 @@ impl Logic {
 		let (counts, misc) = Self::counts(&after);
 		values.insert("counts", counts);
 		values.insert("misc", misc);
-		values.insert("block", vec![after.commits, after.reveals, 0, 0]);
+		values.insert("block", vec![after.commits, after.reveals, after.bound, 0]);
 		values.insert("room", vec![COMMITS - after.commits]);
 		self.rows[3].push(values);
 		self.registers = after;
@@ -3026,7 +3052,7 @@ impl Logic {
 		values.insert("names half", self.asked.given(from).to_vec());
 		values.insert("names", words(&after.names));
 		values.insert("counts", Self::counts(&after).0);
-		values.insert("block", vec![after.commits, after.reveals, 0, 0]);
+		values.insert("block", vec![after.commits, after.reveals, after.bound, 0]);
 		values.insert("room", vec![REVEALS - after.reveals]);
 		self.rows[4].push(values);
 		self.registers = after;
@@ -3788,7 +3814,7 @@ mod test {
 
 	/// How many words a row of each kind has, as a power of two, and
 	/// how many constraints.
-	const SIZES: [(usize, usize); 4] = [(8, 45), (8, 66), (8, 110), (7, 33)];
+	const SIZES: [(usize, usize); 4] = [(8, 49), (8, 66), (8, 110), (7, 33)];
 
 	#[test]
 	fn items_block() {
@@ -5291,10 +5317,13 @@ mod test {
 		(key, signature)
 	}
 
-	/// A transaction of an input by a key and two under policies,
+	/// Two transactions, of an input by a key and two under policies,
 	/// which between them show a condition of each kind, and of three
 	/// outputs, of which two are covered: gathered, with the registers
-	/// that it began from.
+	/// that they began from. The input under the policy whose leaf is
+	/// held to the outputs, a covenant's and a channel's, is the only
+	/// one under a policy of its transaction, as it is to be: the first
+	/// transaction has the other two, and makes nothing.
 	fn policed() -> &'static (Logic, Registers) {
 		static MADE: OnceLock<(Logic, Registers)> = OnceLock::new();
 		MADE.get_or_init(policed_once)
@@ -5355,14 +5384,15 @@ mod test {
 			(spends[0].commitment(), 17),
 			(spends[1].commitment(), 18),
 		];
-		let id = Transaction::id_under(&named, 2, &outputs, 2, &[]);
+		let first_id = Transaction::id_under(&named[..2], 1, &[], 0, &[]);
+		let id = Transaction::id_under(&named[2..], 1, &outputs, 2, &[]);
 		// All that is known to be signed: the entry of the input by
 		// a key, and of each key that signs for a condition.
 		let message = policy::rebind(&channel, &cover, 5);
 		let entries = [
-			entry(&by_key, &id, 1),
-			entry(&keys[0], &id, 2),
-			entry(&keys[2], &id, 0),
+			entry(&by_key, &first_id, 1),
+			entry(&keys[0], &first_id, 2),
+			entry(&keys[2], &first_id, 0),
 			entry(&keys[1], &message, 5),
 		];
 		let places = [3u128, 4, 9, 11];
@@ -5373,13 +5403,14 @@ mod test {
 		let way = |at: usize| (places[at], set.beside(places[at]));
 		let begun = Registers::begin(400, 100, 50, set.root()).unwrap();
 		let mut logic = Logic::begin(begun);
-		logic.head([3, 2, 3, 0, 2], id, &cover).unwrap();
+		logic.head([2, 1, 0, 0, 0], first_id, &EMPTY).unwrap();
 		logic
 			.input(&by_key, 600, &[3; 20], 8, 16, 1, places[0], &way(0).1)
 			.unwrap();
 		logic
 			.spend(&spends[0], &[4; 20], 380, &[way(1), way(2)])
 			.unwrap();
+		logic.head([1, 1, 3, 0, 2], id, &cover).unwrap();
 		logic.spend(&spends[1], &[5; 20], 399, &[way(3)]).unwrap();
 		let rest = policy::cover(&outputs[1..2]);
 		logic.held(&outputs[0], &rest).unwrap();
@@ -5391,7 +5422,7 @@ mod test {
 
 	/// How many words a row of each of those has, as a power of two,
 	/// and how many constraints.
-	const POLICIES: [(usize, usize); 3] = [(8, 70), (8, 148), (7, 44)];
+	const POLICIES: [(usize, usize); 3] = [(8, 74), (8, 148), (7, 44)];
 
 	/// Which of the gatherer's rows the tables of [`policed`] are of:
 	/// the head, the input, the output, and the three of policies.
@@ -5413,7 +5444,7 @@ mod test {
 			.collect();
 		assert_eq!(sizes, POLICIES);
 		let counts: Vec<usize> = logic.rows.iter().map(Vec::len).collect();
-		assert_eq!(counts, [1, 1, 3, 0, 0, 0, 0, 2, 7, 5]);
+		assert_eq!(counts, [2, 1, 3, 0, 0, 0, 0, 2, 7, 5]);
 		// What each says. An input under a policy asks for five
 		// hashes and the way up its policy: and begins its
 		// conditions' thread, and ends it. A condition asks for four
@@ -5508,11 +5539,11 @@ mod test {
 		// A head: no more inputs under policies than inputs. And a
 		// hash of covered outputs only where some are covered: which
 		// the mark says truly.
-		assert!(fails(0, 0, &|values| {
-			values.get_mut("counts").unwrap()[1] = 4;
+		assert!(fails(0, 1, &|values| {
+			values.get_mut("counts").unwrap()[1] = 2;
 			values.insert("by keys", vec![u32::MAX]);
 		}));
-		assert!(fails(0, 0, &set("covers", 0, 0)));
+		assert!(fails(0, 1, &set("covers", 0, 0)));
 		let none = |cover: u32, covers: u32| {
 			move |values: &mut Values| {
 				values.get_mut("misc").unwrap()[0] = 0;
@@ -5521,9 +5552,13 @@ mod test {
 				values.insert("covers", vec![covers]);
 			}
 		};
-		assert!(!fails(0, 0, &none(0, 0)));
-		assert!(fails(0, 0, &none(1, 0)));
-		assert!(fails(0, 0, &none(0, !0)) && fails(0, 0, &none(1, !0)));
+		assert!(!fails(0, 1, &none(0, 0)));
+		assert!(fails(0, 1, &none(1, 0)));
+		assert!(fails(0, 1, &none(0, !0)) && fails(0, 1, &none(1, !0)));
+		// And how many inputs are under policies is kept as the counts
+		// say, for the spends to be held to ([`spend`]).
+		assert!(fails(0, 1, &set("block", 2, 2)));
+		assert!(fails(0, 0, &set("block", 2, 0)));
 		// An input by a key, when only those under policies are to
 		// come.
 		assert!(fails(1, 0, &|values| {
@@ -5585,6 +5620,20 @@ mod test {
 		assert!(fails(7, 0, &set("held to", 1, 399)));
 		assert!(fails(7, 0, &set("held to", 2, 381)));
 		assert!(fails(7, 0, &set("held to", 3, 1)));
+		// The outputs are seen as covered by the conditions only where
+		// this is the only input under a policy: as the head said.
+		let bound = 1 + 4 * 16 + 2;
+		let more = |only: u32, covered: u32| {
+			move |values: &mut Values| {
+				values.get_mut("taken").unwrap()[bound] = 2;
+				values.insert("only", vec![only]);
+				values.get_mut("held to").unwrap()[3] = covered;
+			}
+		};
+		assert!(fails(7, 1, &more(!0, 2)));
+		assert!(fails(7, 1, &more(0, 2)));
+		assert!(!fails(7, 1, &more(0, 0)));
+		assert!(fails(7, 1, &set("only", 0, 0)));
 		assert!(fails(7, 0, &|values| values.get_mut("spent").unwrap()[0] += 1));
 
 		// A condition is of one kind, which is the kind that it is
