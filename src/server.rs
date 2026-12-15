@@ -8823,13 +8823,31 @@ mod test {
 					sleep(Duration::from_millis(5));
 					heard(Some("PEERS"))
 				});
-				if !answers {
-					deaf.set(deaf.get() + 1);
+				// (Not answered: it may be that the cookie that the peer
+				// was last given was lost on its way, among the many
+				// answers to what is tried, as where the system keeps few
+				// datagrams for a socket, as Windows does. The peer makes
+				// itself known again, and asks again: only if the node does
+				// not answer then has it let the peer go.)
+				let answers = answers || {
 					let _ = (0..40).any(|_| {
 						let _ = peer.send_to(&hello.encode(), addr);
 						sleep(Duration::from_millis(5));
 						heard(Some("HELLO_ACK"))
 					});
+					let get = Message::GetPeers {
+						id: [9; 32],
+						echo: cookie.get(),
+						cookie: [8; 16],
+					};
+					(0..40).any(|_| {
+						let _ = peer.send_to(&get.encode(), addr);
+						sleep(Duration::from_millis(5));
+						heard(Some("PEERS"))
+					})
+				};
+				if !answers {
+					deaf.set(deaf.get() + 1);
 				}
 			}
 			Some(None)
