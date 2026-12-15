@@ -3744,7 +3744,7 @@ impl Listener {
 				chain.worked(done);
 				sync.worked(ids);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
-				for phase in sync.phases(chain, now, false) {
+				for phase in sync.phases(chain, now) {
 					self.main_log.log(&phase_line(&phase));
 				}
 				// A consensus file that came whole is held; a step of a way
@@ -3850,7 +3850,7 @@ impl Listener {
 					self.rebase(chain);
 					self.staged(sync);
 					let mut taken = sync.whole(chain, &reachable, read, now);
-					for phase in sync.phases(chain, now, false) {
+					for phase in sync.phases(chain, now) {
 						self.main_log.log(&phase_line(&phase));
 					}
 					let begun = self.keep(&mut taken);
@@ -6355,7 +6355,7 @@ impl Listener {
 				// so often: the headers, and the outputs that it is to
 				// begin from, may be long in coming, with no block
 				// taken meanwhile to tell of.
-				for phase in sync.phases(chain, now, true) {
+				for phase in sync.phases(chain, now) {
 					self.main_log.log(&phase_line(&phase));
 				}
 				if let Some(progress) = sync.progress(chain, now) {

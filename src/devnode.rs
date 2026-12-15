@@ -204,6 +204,9 @@ impl Listener {
 				let ready = guard.mining && behind == sync::Behind::No;
 				let Chained { chain, .. } = &mut *guard;
 				self.rebase(chain);
+				// (Nor while much of what the last blocks did is yet to be
+				// kept: as the miner waits.)
+				let ready = ready && !chain.waits_to_be_kept();
 				ready.then(|| chain.tip())
 			};
 			let Some(tip) = tip else {
