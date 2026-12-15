@@ -2734,6 +2734,12 @@ impl Chain {
 		let Some(id) = self.resumes.take() else {
 			return false;
 		};
+		// (A header that is known no longer, as one of a chain that was
+		// let go of when the node began anew from a proof, is gone on
+		// to no more.)
+		if !self.known.contains_key(&id) {
+			return false;
+		}
 		let was = self.best();
 		// (A block on the way that does not hold is forgotten, and told
 		// of, as ever.)
@@ -2781,7 +2787,12 @@ impl Chain {
 				_ => self.mind_most,
 			};
 			if over && self.in_mind().0 > most {
-				self.resumes = Some(*last);
+				// (The one of the more work, where one was stopped short
+				// of already: so that a block of a lighter chain that
+				// comes meanwhile does not have the heavier forgotten.)
+				let sum = |id: &Digest| self.known.get(id).map(|known| known.sum);
+				let heavier = self.resumes.filter(|was| sum(was) > sum(last));
+				self.resumes = Some(heavier.unwrap_or(*last));
 				break;
 			}
 			if let Err(invalid) = self.apply(id) {
