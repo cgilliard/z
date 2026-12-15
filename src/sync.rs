@@ -1110,23 +1110,18 @@ impl Climb {
 		self.ranges.iter().map(of).sum()
 	}
 
-	/// Whether the first run, which is the next to be taken, is held
-	/// up: nothing of it has come whole, of the one peer that is asked
-	/// for it, while a run after it has, of another. That peer is slow,
-	/// or loses much, or sends nothing, and what the others have sent
-	/// waits on it: so it is asked of another as well, at once, and not
-	/// when its time has run out.
-	fn held_up(&self) -> bool {
-		let mut ranges = self.ranges.iter();
-		let Some((until, first)) = ranges.next() else {
-			return false;
-		};
-		let from = first.from.max(self.next);
-		let come = |(until, range): (&u32, &Range)| {
+	/// The run after which every run is waited for and none has come:
+	/// by the height after it. A run before it that has not come whole,
+	/// of the one peer that is asked for it, is held up: runs after it
+	/// have come, of others, and wait on it. That peer is slow, or loses
+	/// much, or sends nothing: so the run is asked of another as well,
+	/// at once, and not when its time has run out ([`Climb::pick`]).
+	fn come_up_to(&self) -> Option<u32> {
+		let come = |(until, range): &(&u32, &Range)| {
 			let from = range.from.max(self.next);
-			range.asks.iter().any(|ask| ask.whole(from, *until))
+			range.asks.iter().any(|ask| ask.whole(from, **until))
 		};
-		first.asks.len() == 1 && !come((until, first)) && ranges.any(come) && from < *until
+		self.ranges.iter().rev().find(come).map(|(until, _)| *until)
 	}
 
 	/// How many runs `peer` is asked for at once.
@@ -1172,10 +1167,23 @@ impl Climb {
 			members.any(|(other, _)| other != peer && reaches(other, range) && !asked(other))
 		};
 		// (The first, if it is held up, of one that is not asked for it.)
-		let first = self.ranges.iter().next();
-		let first = first.filter(|(_, first)| !held(first) && reaches(peer, first));
-		if let Some((until, _)) = first.filter(|_| self.held_up()) {
-			return Some((*until, false));
+		// (The lowest that is held up, of one that is not asked for it.
+		// The run that is next to be taken is asked of a third, where
+		// the two that are asked for it have both not sent it: all else
+		// waits on it, and the second may be no better than the first.)
+		let first = self.ranges.keys().next().copied();
+		let asked_most = |until: &u32| if Some(*until) == first { 3 } else { 2 };
+		if let Some(come) = self.come_up_to() {
+			let held_up = |(until, range): &(&u32, &Range)| {
+				let from = range.from.max(self.next);
+				let whole = range.asks.iter().any(|ask| ask.whole(from, **until));
+				let more = range.asks.len() < asked_most(until);
+				more && !whole && !held(range) && reaches(peer, range)
+			};
+			let before = self.ranges.range(..come);
+			if let Some((until, _)) = before.into_iter().find(held_up) {
+				return Some((*until, false));
+			}
 		}
 		let again = self.ranges.iter().find(|(_, range)| {
 			live(range) == 0 && reaches(peer, range) && !(held(range) && others(range))
@@ -1188,11 +1196,11 @@ impl Climb {
 			let until = (last + u32::from(MAX_ASKED_HEADERS)).min(tip(peer) + 1);
 			return Some((until, false));
 		}
-		let twin = |range: &Range| live(range) == 1 && range.asks.len() < 2 && !held(range);
-		let twin = self
-			.ranges
-			.iter()
-			.find(|(_, range)| twin(range) && reaches(peer, range));
+		let twin = |(until, range): &(&u32, &Range)| {
+			let more = range.asks.len() < asked_most(until);
+			live(range) >= 1 && more && !held(range) && reaches(peer, range)
+		};
+		let twin = self.ranges.iter().find(twin);
 		twin.filter(|_| self.crew.len() > 1)
 			.map(|(until, _)| (*until, false))
 	}
@@ -5276,10 +5284,15 @@ impl Sync {
 			let height = height.map_or(0, |header| header.height);
 			(height, height)
 		});
+		// (Not of a chain that has yet to begin, while its headers come
+		// or the state that it is to begin from does: no block is asked
+		// for meanwhile, as [`Sync::progress`] has it.)
+		let waits = self
+			.waited
+			.is_some_and(|(at, _)| now.saturating_sub(at) < COMING);
+		let begins = chain.fresh() && (state.is_some() || headers.is_some() || waits);
 		let blocks = match self.behind(chain, now) {
-			Behind::Blocks { height, .. } if !(state.is_some() && chain.fresh()) => {
-				Some((chain.height(), height))
-			}
+			Behind::Blocks { height, .. } if !begins => Some((chain.height(), height)),
 			Behind::Blocks { .. } | Behind::State | Behind::No => None,
 		};
 		// (How high the headers that are known go: those of the climb,
@@ -11577,7 +11590,7 @@ mod test {
 	fn sync_pulls_headers_of_eight() {
 		// The headers of a chain of some thousands of blocks, of eight
 		// peers, by ways of several round trips: with all of them good,
-		// and with two of them silent, slow, losing much, or answering
+		// and with two of them silent, slow, narrow, losing much, or answering
 		// each asking with the first of it and no more. How long it
 		// takes, and how many headers a second that is: with two that
 		// are not good, no more than three times as long as with none,
@@ -11587,7 +11600,7 @@ mod test {
 		const HEADERS: u32 = 4000;
 		type Meddle = Box<dyn FnMut(usize, usize, &Message, u64) -> Option<u64>>;
 		type Case = (&'static str, fn() -> Option<Meddle>);
-		let cases: [Case; 5] = [
+		let cases: [Case; 6] = [
 			("all good", || None),
 			("two silent", || {
 				Some(Box::new(move |from, to, message: &Message, _| {
@@ -11604,6 +11617,21 @@ mod test {
 					let slow =
 						(from == 2 || from == 3) && matches!(message, Message::Headers { .. });
 					Some(if slow { 2_000 } else { 0 })
+				}))
+			}),
+			("two send 100 messages a second", || {
+				// (Each of their messages waits behind those before it,
+				// ten milliseconds each: as by a narrow way.)
+				let mut free = [0u64; 2];
+				Some(Box::new(move |from, _, message: &Message, now| {
+					let narrow =
+						(from == 2 || from == 3) && matches!(message, Message::Headers { .. });
+					if !narrow {
+						return Some(0);
+					}
+					let at = free[from - 2].max(now) + 10;
+					free[from - 2] = at;
+					Some(at - now)
 				}))
 			}),
 			("two lose 1 in 3", || {
