@@ -31,7 +31,7 @@ use crate::relay::{Act, Notice, Relay, Values};
 use crate::request::{self, Proved, Request, Requests};
 use crate::routed::{Ctx, Listed, Moved, Plan, Routed, Sent};
 use crate::sealed;
-use crate::serve::Serve;
+use crate::serve::{self, Serve};
 use crate::slate::Slate;
 use crate::slhdsa;
 use crate::stats::{self, Gauges, Stats};
@@ -91,6 +91,10 @@ const MINE_FOR: Duration = Duration::from_secs(30);
 /// How many commitments to names, past their time, a miner sweeps in
 /// a block at the most.
 const SWEEPS: usize = 16;
+/// How many transactions of the pool that would leave the proof of a
+/// block of more leaves than a miner has it of, a miner passes over at
+/// the most, to try those after them.
+const PASSED_OVER: usize = 4;
 /// How many inputs a leaf of a block's proof has room for, and how
 /// many bytes of a block's body are left for the transaction that pays
 /// the miner. A miner takes no more of the pool for a block than as
@@ -104,14 +108,35 @@ const REWARD_ROOM: usize = 1024;
 /// made, to be given part by part: so that a peer that asks for
 /// several blocks together has each made once.
 const SERVED: usize = 8;
+/// How many bytes of them are kept at the most: as many as sixteen full
+/// blocks. (Pieces of the state are small, and more of them are kept:
+/// [`sync::STATES_SERVED`].)
+const SERVED_BYTES: usize = 16 * body::BLOCK_MOST;
+
+/// How many bytes of what is not kept already a host may have read for
+/// it, to be given in parts, in a second: and in a while, at once. More
+/// than the node sends in a second ([`serve::DEFAULT_RATE`]), so that
+/// one that is given all that it asks for is not held to it: but a peer
+/// that asks for one part of each of many blocks, each a datagram, does
+/// not have the node read and hash megabytes for each, all the time.
+const READ_RATE: u64 = 16 << 20;
+const READ_BURST: u64 = 3 * READ_RATE;
+/// How many hosts are noted with what they had read before those that
+/// owe nothing any more are let go of.
+const READS_HOSTS: usize = 1024;
 
 /// The things that were last asked for in parts, as they are sent:
-/// each by what it is known by, with the first bytes of its hash.
-/// The threads share it, and none holds it for longer than it takes
-/// to look.
+/// each by what it is known by, with the first bytes of its hash, the
+/// last that was asked for first. And how much each host had read for
+/// it of late. The threads share it, and none holds it for longer than
+/// it takes to look.
 #[derive(Default)]
 pub(crate) struct Served {
 	wholes: Mutex<VecDeque<(Digest, Whole)>>,
+	/// For each host that had something read of late: how many bytes
+	/// it had read that are not yet made up for, by the rate, as of
+	/// when (in milliseconds).
+	reads: Mutex<HashMap<SocketAddr, (u64, u64)>>,
 }
 
 /// The state as it was after a block, for a node that begins from a
@@ -123,18 +148,58 @@ type Then = Arc<Past<FileBackend>>;
 type Whole = (Check, Arc<Vec<u8>>);
 
 impl Served {
+	/// What is known by `id`, if it is kept: and it is then the first.
 	fn get(&self, id: &Digest) -> Option<Whole> {
-		let served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
-		let found = served.iter().find(|(of, _)| of == id);
-		found.map(|(_, (check, bytes))| (*check, Arc::clone(bytes)))
+		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
+		let at = served.iter().position(|(of, _)| of == id)?;
+		let found = served.remove(at).expect("one that was found");
+		let whole = (found.1.0, Arc::clone(&found.1.1));
+		served.push_front(found);
+		Some(whole)
 	}
 
 	fn put(&self, id: Digest, bytes: Vec<u8>) -> Whole {
 		let whole = (sync::check_of(&bytes), Arc::new(bytes));
 		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
-		served.truncate(sync::STATES_SERVED.max(SERVED) - 1);
 		served.push_front((id, (whole.0, Arc::clone(&whole.1))));
+		served.truncate(sync::STATES_SERVED.max(SERVED));
+		let mut bytes = 0;
+		let within = served.iter().position(|(_, (_, of))| {
+			bytes += of.len();
+			bytes > SERVED_BYTES
+		});
+		// (The one that was asked for now is kept, however long.)
+		let within = within.unwrap_or(served.len()).max(1);
+		served.truncate(within);
 		whole
+	}
+
+	/// The bytes that `from`'s host had read for it, and are not made up
+	/// for, at `now` (in milliseconds).
+	fn owed(reads: &HashMap<SocketAddr, (u64, u64)>, host: &SocketAddr, now: u64) -> u64 {
+		let (owed, at) = reads.get(host).copied().unwrap_or((0, now));
+		let made_up = READ_RATE.saturating_mul(now.saturating_sub(at)) / 1000;
+		owed.saturating_sub(made_up)
+	}
+
+	/// Whether something that is not kept may be read for `from`, at
+	/// `now` (in milliseconds).
+	fn may_read(&self, from: &SocketAddr, now: u64) -> bool {
+		let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+		Self::owed(&reads, &serve::host(from), now) < READ_BURST
+	}
+
+	/// Notes that `bytes` were read for `from`, at `now`.
+	fn read(&self, from: &SocketAddr, bytes: usize, now: u64) {
+		let host = serve::host(from);
+		let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+		let owed = Self::owed(&reads, &host, now).saturating_add(bytes as u64);
+		reads.insert(host, (owed, now));
+		// (Those of hosts that owe nothing any more are let go.)
+		if reads.len() > READS_HOSTS {
+			let made_up = |at: u64| READ_RATE.saturating_mul(now.saturating_sub(at)) / 1000;
+			reads.retain(|_, (owed, at)| *owed > made_up(*at));
+		}
 	}
 }
 
@@ -195,11 +260,15 @@ pub(crate) struct Chained {
 	/// the chain let go of ([`Aside`]).
 	pub(crate) aside: Vec<Waits>,
 	/// When each of the slates that came to the wallet of late was
-	/// answered: no more are in a minute than so many ([`ASKED_A_MINUTE`]).
+	/// answered: no more are in a minute than so many ([`ASKED_A_MINUTE`],
+	/// unless the node is told otherwise). Each answer is signed, which
+	/// is a sixth of a second and more of work.
 	pub(crate) asked: VecDeque<u64>,
+	pub(crate) asked_most: usize,
 	/// What the names of relays that are no addresses were looked up as:
-	/// none, of one that could not be.
-	pub(crate) resolved: HashMap<String, Option<SocketAddr>>,
+	/// none, of one that could not be; and when they were last looked up
+	/// (in milliseconds), to be looked up again ([`RESOLVE_AGAIN`]).
+	pub(crate) resolved: HashMap<String, (Option<SocketAddr>, u64)>,
 	/// The transactions of the node's wallet that were given to a relay
 	/// to be told of, in onion mode, and that it has not said it took
 	/// ([`Publishing`]): by their ids.
@@ -237,6 +306,12 @@ pub(crate) struct Publishing {
 const PUBLISH_WAIT: u64 = 45_000;
 const PUBLISH_TRIES: u32 = 3;
 
+/// How long after a relay's name was looked up it is looked up again,
+/// in milliseconds: where it could not be, and where it was, so that a
+/// node that could not at first, as before its network was up, or whose
+/// relay has moved, comes to have it where the others do.
+const RESOLVE_AGAIN: (u64, u64) = (60_000, 600_000);
+
 /// The longest transaction that goes along a way, as its bytes: what
 /// goes along one is two bytes (that it is said, and that it is to be
 /// told of), the transaction, and four bytes of its length. As long as
@@ -257,17 +332,42 @@ impl Chained {
 	/// where they are: an address as it is written, or a name as it was
 	/// looked up.
 	fn relays_of(&self, file: Option<&consensus::File>) -> Vec<Listed> {
+		let all = self.all_relays_of(file);
+		all.into_iter()
+			.filter_map(|(id, at)| Some((id, at?)))
+			.collect()
+	}
+
+	/// The same, each in its place in the file: where it is, if that is
+	/// known. Wallets are reached at places in the file, and so at the
+	/// same relays by every node, whichever of them it knows where they
+	/// are ([`Chained::reached_at`]).
+	fn all_relays_of(&self, file: Option<&consensus::File>) -> Vec<(Digest, Option<SocketAddr>)> {
 		let Some(file) = file.filter(|file| file.mode == consensus::Mode::Onion) else {
 			return Vec::new();
 		};
 		let at = |addr: &String| {
 			let written = addr.parse::<SocketAddr>().ok();
-			written.or_else(|| self.resolved.get(addr).copied().flatten())
+			written.or_else(|| self.resolved.get(addr).and_then(|(at, _)| *at))
 		};
-		file.relays
-			.iter()
-			.filter_map(|relay| Some((relay.id, at(&relay.addr)?)))
+		(file.relays.iter())
+			.map(|relay| (relay.id, at(&relay.addr)))
 			.collect()
+	}
+
+	/// The relays of the file in force, and of the one before it while a
+	/// change lasts, each in its place ([`Chained::all_relays_of`]); and
+	/// whether whoever sends goes by the one before still.
+	fn all_listed(&self) -> AllListed {
+		let now = self.all_relays_of(self.consensus.current().0.file.as_ref());
+		match self.consensus.before(self.chain.height()) {
+			Some((_, _, preferred)) => (
+				now,
+				self.all_relays_of(self.consensus.before_file()),
+				!preferred,
+			),
+			None => (now, Vec::new(), false),
+		}
 	}
 
 	/// The relays of the file in force, and of the one before it while a
@@ -298,16 +398,18 @@ impl Chained {
 		all
 	}
 
-	/// The names of relays of the files that are no addresses, and have
-	/// not been looked up.
-	pub(crate) fn unresolved(&self) -> Vec<String> {
-		let (now, _) = self.consensus.current();
-		let files = now.file.iter().chain(self.consensus.before_file());
+	/// The names of relays of the files that are no addresses, and are to
+	/// be looked up at `now`: that have not been, or not for a while
+	/// ([`RESOLVE_AGAIN`]).
+	pub(crate) fn unresolved(&self, now: u64) -> Vec<String> {
+		let (current, _) = self.consensus.current();
+		let files = current.file.iter().chain(self.consensus.before_file());
 		let names = files.flat_map(|file| file.relays.iter().map(|relay| relay.addr.clone()));
-		let unknown = |addr: &String| {
-			addr.parse::<SocketAddr>().is_err() && !self.resolved.contains_key(addr)
+		let due = |addr: &String| {
+			addr.parse::<SocketAddr>().is_err() && resolve_due(self.resolved.get(addr), now)
 		};
-		let mut names: Vec<String> = names.filter(unknown).collect();
+		let mut names: Vec<String> = names.filter(due).collect();
+		names.sort();
 		names.dedup();
 		names
 	}
@@ -348,10 +450,16 @@ impl Chained {
 	/// ([`sealed::reached_points`]).
 	pub(crate) fn reached_at(&self, id: &Digest) -> Vec<SocketAddr> {
 		let height = self.chain.height();
-		let relays = self.sending();
+		let relays = match self.all_listed() {
+			(_, before, true) => before,
+			(now, _, _) => now,
+		};
 		if !relays.is_empty() {
-			let points = sealed::reached_points(id, height, relays.len());
-			return points.into_iter().map(|point| relays[point].1).collect();
+			// (By the places in the file: one whose name could not be
+			// looked up is not gone to, and the others are where they are
+			// for every node.)
+			let points = points_of(&relays, id, height);
+			return points.into_iter().map(|point| point.1).collect();
 		}
 		let seeds: Vec<SocketAddr> = self.seeds.iter().flatten().copied().collect();
 		let points = sealed::reached_points(id, height, seeds.len());
@@ -368,13 +476,13 @@ impl Chained {
 		peers: &[SocketAddr],
 	) -> (Vec<Listed>, Vec<SocketAddr>) {
 		let height = self.chain.height();
-		let (now, before, _) = self.listed();
+		let (now, before, _) = self.all_listed();
 		let changing = self.consensus.before(height).is_some();
 		let mut by_ways: Vec<Listed> = Vec::new();
 		for list in [&now, &before] {
-			for point in sealed::reached_points(id, height, list.len()) {
-				if !by_ways.contains(&list[point]) {
-					by_ways.push(list[point]);
+			for point in points_of(list, id, height) {
+				if !by_ways.contains(&point) {
+					by_ways.push(point);
 				}
 			}
 		}
@@ -390,6 +498,37 @@ impl Chained {
 		};
 		(by_ways, direct)
 	}
+}
+
+/// The relays of the file in force and of the one before, each in its
+/// place, and whether the one before is gone by ([`Chained::all_listed`]).
+type AllListed = (
+	Vec<(Digest, Option<SocketAddr>)>,
+	Vec<(Digest, Option<SocketAddr>)>,
+	bool,
+);
+
+/// The relays of `relays`, each in its place in a file, that the wallet
+/// of the id `id` is reached at, at the height `height`: chosen by their
+/// places ([`sealed::reached_points`]), so that every node chooses the
+/// same, and those of them that it knows where they are.
+fn points_of(relays: &[(Digest, Option<SocketAddr>)], id: &Digest, height: u32) -> Vec<Listed> {
+	let points = sealed::reached_points(id, height, relays.len());
+	let point = |point: usize| relays[point].1.map(|at| (relays[point].0, at));
+	points.into_iter().filter_map(point).collect()
+}
+
+/// Whether a relay's name, which was last looked up as `looked` if it
+/// has been, is to be looked up at `now` ([`RESOLVE_AGAIN`]).
+fn resolve_due(looked: Option<&(Option<SocketAddr>, u64)>, now: u64) -> bool {
+	let again = |(at, when): &(Option<SocketAddr>, u64)| {
+		let wait = match at {
+			Some(_) => RESOLVE_AGAIN.1,
+			None => RESOLVE_AGAIN.0,
+		};
+		now.saturating_sub(*when) >= wait
+	};
+	looked.is_none_or(again)
 }
 
 /// Whether `all` has the relay `relay`, by its id.
@@ -1645,7 +1784,7 @@ fn progress_lines(progress: &sync::Progress) -> Vec<String> {
 
 /// How many slates that come to the wallet are answered in a minute, at
 /// the most: the rest are not, and whoever sent one sends it again.
-const ASKED_A_MINUTE: usize = 30;
+pub(crate) const ASKED_A_MINUTE: usize = 30;
 
 /// In how long a node makes no more views of the state as it was after
 /// a block than it keeps ([`sync::VIEWS`]): each is long to make, of a
@@ -1714,6 +1853,40 @@ struct Pending {
 	most: usize,
 }
 
+impl Waiting {
+	/// Whether a state as it was after a block is to be made now for the
+	/// host of `from`: if so, it is counted.
+	fn may_make(&mut self, from: &SocketAddr) -> bool {
+		let host = serve::host(from);
+		let made = match self.made {
+			Some((since, made)) if since.elapsed() < VIEWS_EVERY => made,
+			_ => {
+				self.made = Some((Instant::now(), 0));
+				0
+			}
+		};
+		self.made_for
+			.retain(|_, since| since.elapsed() < VIEWS_EVERY);
+		if made >= sync::VIEWS || self.made_for.contains_key(&host) {
+			return false;
+		}
+		if let Some((_, made)) = self.made.as_mut() {
+			*made += 1;
+		}
+		self.made_for.insert(host, Instant::now());
+		true
+	}
+
+	/// That one that was to be made for the host of `from` was not, there
+	/// being none to be had: it is not counted.
+	fn not_made(&mut self, from: &SocketAddr) {
+		if let Some((_, made)) = self.made.as_mut() {
+			*made = made.saturating_sub(1);
+		}
+		self.made_for.remove(&serve::host(from));
+	}
+}
+
 #[derive(Default)]
 struct Waiting {
 	by_addr: BTreeMap<Of, Update>,
@@ -1751,8 +1924,10 @@ struct Waiting {
 	/// meanwhile gives no answer, to be asked again.)
 	pasts: VecDeque<(Digest, Option<Then>)>,
 	/// Since when those were made that were made of late, and how many:
-	/// no more are made in a while than are kept ([`VIEWS_EVERY`]).
+	/// no more are made in a while than are kept ([`VIEWS_EVERY`]). And
+	/// when each host that had one made last had: one in that while.
 	made: Option<(Instant, usize)>,
+	made_for: HashMap<SocketAddr, Instant>,
 }
 
 /// The store and the state as they were written, and the number of the
@@ -1841,10 +2016,12 @@ impl Updates {
 	/// The state as it was after the block `block`, made of the state as
 	/// it was last written: as it was made for whoever asked last, or as
 	/// `make` makes it, which is then kept until the state is written
-	/// again. None, too, while another thread is making it.
+	/// again. None, too, while another thread is making it. `from` is
+	/// the peer that asks: a host has one made in a while at the most.
 	fn past(
 		&self,
 		block: &Digest,
+		from: &SocketAddr,
 		make: impl FnOnce(&Arc<Snapshot<FileBackend>>) -> Option<Past<FileBackend>>,
 	) -> Option<Then> {
 		let state = {
@@ -1858,19 +2035,11 @@ impl Updates {
 			// (No more of them in a while than are kept: a peer that
 			// asks about one block after another, each a datagram, has
 			// the node make one for each no oftener. What is not made is
-			// not answered, and is asked for again.)
-			let made = match waiting.made {
-				Some((since, made)) if since.elapsed() < VIEWS_EVERY => made,
-				_ => {
-					waiting.made = Some((Instant::now(), 0));
-					0
-				}
-			};
-			if made >= sync::VIEWS {
+			// not answered, and is asked for again. Nor more than one for
+			// a host: so that one does not have them all made for it, and
+			// none for a node that begins from a proof.)
+			if !waiting.may_make(from) {
 				return None;
-			}
-			if let Some((_, made)) = waiting.made.as_mut() {
-				*made += 1;
 			}
 			waiting.pasts.truncate(sync::VIEWS - 1);
 			waiting.pasts.push_front((*block, None));
@@ -1888,6 +2057,11 @@ impl Updates {
 			// There is none to be had: it is being made no longer.
 			(None, Some(at)) => drop(pasts.remove(at)),
 			(None, None) => {}
+		}
+		// (One that there was none of is not counted: it is little work
+		// to find that.)
+		if past.is_none() {
+			waiting.not_made(from);
 		}
 		past
 	}
@@ -2051,10 +2225,25 @@ fn filled(
 	// is to have: if whoever proves can say.
 	let mut sweeps = Vec::new();
 	if let Some((proofs, before)) = chain.proofs().zip(before.as_ref()) {
-		let last = reward(&body, &[]).1;
 		let state = (chain.outputs(), chain.names());
-		let held = proofs.room(state.0, state.1, before, &body, last.as_ref(), leaves);
-		body.truncate(held.unwrap_or(body.len()));
+		let room = |body: &[Transaction]| {
+			let last = reward(body, &[]).1;
+			let held = proofs.room(state.0, state.1, before, body, last.as_ref(), leaves);
+			held.unwrap_or(body.len())
+		};
+		// One that would leave the proof of more leaves is passed over,
+		// and those after it are tried: they may be of fewer. (Each of
+		// the pool holds against the chain alone, and not on another.)
+		// A few, at the most, so that it does not take long.
+		let mut held = room(&body);
+		for _ in 0..PASSED_OVER {
+			if held >= body.len() {
+				break;
+			}
+			body.remove(held);
+			held = room(&body);
+		}
+		body.truncate(held);
 		let plan = |body: &[Transaction], sweeps: &[u64]| {
 			let last = reward(body, sweeps).1;
 			let all: Vec<Transaction> = body.iter().cloned().chain(last).collect();
@@ -2082,14 +2271,12 @@ fn filled(
 		// And the commitments to names that are past their time are
 		// swept, in the miner's own transaction: as many as leave the
 		// proof of the same leaves, so that they cost it nothing.
-		// None that a transaction of the block takes out.
+		// None that a transaction of the block takes out: by a sweep or
+		// a reveal, or as an input, where whoever committed made the
+		// commitment one to a key of theirs and an amount of nothing.
 		let taken = |position: &u64| {
-			let takes = |operation: &Op| match operation {
-				Op::Sweep { position: at } | Op::Reveal { position: at, .. } => at == position,
-				_ => false,
-			};
-			let operations = body.iter().flat_map(|transaction| &transaction.operations);
-			operations.into_iter().any(takes)
+			body.iter()
+				.any(|transaction| transaction.spends().any(|at| at == *position))
 		};
 		let mut found = chain.outputs().expired(chain.height() + 1, SWEEPS);
 		found.retain(|position| !taken(position));
@@ -2748,6 +2935,7 @@ impl Server {
 		let wallet = match wallet {
 			Some(mut wallet) => {
 				wallet.min_confirmations(self.config.min_confirmations);
+				wallet.unpaid_most(self.config.max_unpaid);
 				let policy = self.pool_policy();
 				wallet.fees(policy.weights, policy.dust);
 				let kept = match wallet.follow(&chain) {
@@ -2836,6 +3024,7 @@ impl Server {
 			handshakes: None,
 			aside: Vec::new(),
 			asked: VecDeque::new(),
+			asked_most: self.config.max_slates_per_minute,
 			resolved: HashMap::new(),
 			publishing: HashMap::new(),
 			max_names: self.config.max_names,
@@ -3169,6 +3358,11 @@ impl Server {
 			("max_sessions", display::commas(c.max_sessions as u64)),
 			("max_names", display::commas(c.max_names as u64)),
 			("min_confirmations", c.min_confirmations.to_string()),
+			("max_unpaid", display::commas(c.max_unpaid as u64)),
+			(
+				"max_slates_per_minute",
+				display::commas(c.max_slates_per_minute as u64),
+			),
 			// Those that the store has from the last time the node ran.
 			("known_peers", display::commas(known as u64)),
 			("peer_max_age", max_age(c.peer_max_age)),
@@ -3862,6 +4056,17 @@ impl Listener {
 				let Some(tip) = &tip else {
 					break;
 				};
+				// (Not one that the pool would not take whether it held or
+				// not, as one that pays too little: whether it holds is most
+				// of the work, and a peer would else have it done for
+				// nothing, and as often as it liked.)
+				if chained(&shared)
+					.pool
+					.would_take(&transaction, now / 1000)
+					.is_err()
+				{
+					continue;
+				}
 				let state = (tip.outputs(), tip.names());
 				let holds = pool::holds(&transaction, state, tip.height() + 1);
 				// One that is no transaction of anyone's: signed by none
@@ -4059,6 +4264,7 @@ impl Listener {
 		request: &mut Request,
 	) -> Option<()> {
 		let echo = sync::echo(reachable, &from)?;
+		let now = time::now();
 		let (check, bytes) = match self.served.get(id) {
 			Some(served) => served,
 			None => {
@@ -4071,6 +4277,18 @@ impl Listener {
 						let check = sync::check_of(&step);
 						self.send_parts((from, echo), (tag, check), &step, runs, request);
 						return Some(());
+					}
+					// (Not, where the peer's host had much read for it of
+					// late, or there is no room for what it asks to be
+					// sent: it asks again.)
+					let takes = |serving: &Arc<Serving>| {
+						let serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
+						serve.takes(&from, tag)
+					};
+					let room = self.serving.as_ref().is_none_or(takes);
+					if !room || !self.served.may_read(&from, now) {
+						self.log_debug(|| format!("GETPARTS of {} not read: too much was", from));
+						return None;
 					}
 					let guard = guard;
 					let loose = || {
@@ -4101,6 +4319,7 @@ impl Listener {
 					Held::Bytes(bytes) => bytes,
 					Held::Kept(blocks) => blocks.block(id)?,
 				};
+				self.served.read(&from, bytes.len(), now);
 				self.served.put(*id, bytes)
 			}
 		};
@@ -4206,7 +4425,7 @@ impl Listener {
 					let past = state.past(height).ok()??;
 					(past.tip() == (height, *block)).then_some(past)
 				};
-				let past = self.updates.past(block, then)?;
+				let past = self.updates.past(block, &from, then)?;
 				let bytes = sync::state_bytes(&past, piece).ok()??;
 				self.served.put(id, bytes)
 			}
@@ -4631,24 +4850,24 @@ impl Listener {
 						self.log_debug(|| String::from("A slate that was answered came again"));
 						continue;
 					}
-					let room = {
+					let (room, most) = {
 						let mut guard = chained(shared);
 						let of_late = |at: &u64| now.saturating_sub(*at) < 60_000;
 						while guard.asked.front().is_some_and(|at| !of_late(at)) {
 							guard.asked.pop_front();
 						}
-						let room = guard.asked.len() < ASKED_A_MINUTE;
+						let room = guard.asked.len() < guard.asked_most;
 						if room {
 							guard.asked.push_back(now);
 						}
-						room
+						(room, guard.asked_most)
 					};
 					if !room {
 						let told = format!(
 							"Payment {} of {} came, and was not answered: more than {} came in a minute",
 							payment(&asked.slate),
 							console::coins(asked.slate.amount),
-							ASKED_A_MINUTE
+							most
 						);
 						self.main_log.log(&told);
 						continue;
@@ -5573,17 +5792,27 @@ impl Listener {
 		};
 		let id = transaction.id();
 		// Held to the rules of the next block with the chain let go, as
-		// one that came from a peer is.
-		let tip = chained(shared).chain.tip();
+		// one that came from a peer is: if the pool would take it.
+		let seconds = now / 1000;
+		let (tip, asked) = {
+			let mut guard = chained(shared);
+			(
+				guard.chain.tip(),
+				guard.pool.would_take(&transaction, seconds),
+			)
+		};
 		let state = (tip.outputs(), tip.names());
-		let held = pool::holds(&transaction, state, tip.height() + 1);
+		let held = match asked {
+			Ok(()) => pool::holds(&transaction, state, tip.height() + 1),
+			Err(_) => Ok(()),
+		};
 		let (taken, send) = {
 			let mut guard = chained(shared);
 			let Chained {
 				chain, sync, pool, ..
 			} = &mut *guard;
-			let seconds = now / 1000;
 			let taken = match (chain.best() == tip.best(), held) {
+				_ if asked.is_err() => asked.map(|()| id),
 				(true, Ok(())) => pool.take_checked(transaction, seconds),
 				(true, Err(refused)) => Err(Unwanted::Refused(refused)),
 				(false, _) => {
@@ -6407,7 +6636,7 @@ impl Listener {
 				let peers: Vec<SocketAddr> = reachable.iter().map(|(at, _)| *at).collect();
 				let (republished, given_up) = Self::republish(&mut guard, now);
 				let relays = guard.onion_relays();
-				let unresolved = guard.unresolved();
+				let unresolved = guard.unresolved(now);
 				// Where the wallet is reached: for its id, and for each name
 				// under a name that it holds.
 				let ids: Vec<Digest> = match guard.online.as_ref() {
@@ -6440,8 +6669,10 @@ impl Listener {
 					resolved: looked_up,
 					..
 				} = &mut *guard;
+				// (Noted as looked up now, so that it is not again while it
+				// is: what it was found at before is kept meanwhile.)
 				for name in &unresolved {
-					looked_up.insert(name.clone(), None);
+					looked_up.entry(name.clone()).or_insert((None, now)).1 = now;
 				}
 				let acts = relay
 					.as_mut()
@@ -6451,6 +6682,10 @@ impl Listener {
 				}
 				if let Some(relay) = relay.as_mut() {
 					relay.ways_gone(|way| !routed.holds(way));
+					// (And of names under names whose name went to another.)
+					let values =
+						|name: &Name| chain.names().record(name).map(|record| record.value);
+					relay.unbound(&values);
 				}
 				let plan = Plan {
 					relays: &relays,
@@ -6493,7 +6728,8 @@ impl Listener {
 				}
 				// The relays are to be peers, as the seeds are: what goes
 				// along a way goes from one peer to the next. And a relay
-				// known by a name is looked up, once.
+				// known by a name is looked up: and again now and then. (One
+				// that was found and is not now is where it was.)
 				let addrs: Vec<SocketAddr> = relays.iter().map(|relay| relay.1).collect();
 				self.peers.seed(&addrs);
 				for name in unresolved {
@@ -6503,7 +6739,9 @@ impl Listener {
 						let found = resolved(&name)
 							.ok()
 							.and_then(|addrs| addrs.first().copied());
-						chained(&shared).resolved.insert(name, found);
+						let mut guard = chained(&shared);
+						let entry = guard.resolved.entry(name).or_insert((None, now));
+						entry.0 = found.or(entry.0);
 					});
 				}
 				(outcome, begun, (leaves, looked.said, wallets, events))
@@ -6569,13 +6807,14 @@ mod test {
 	use crate::pool::{Pool, Unwanted};
 	use crate::request::{self, Request};
 	use crate::server::{
-		Chained, Listener, MainLog, STORE_FILE, Server, Shared, Update, came, chained, coloured,
-		filled, painted, purse, start, store_full_line, updates, worked, write,
+		Chained, Listener, MainLog, READ_BURST, SERVED, SERVED_BYTES, STORE_FILE, Served, Server,
+		Shared, Update, Waiting, came, chained, coloured, filled, painted, points_of, purse,
+		resolve_due, start, store_full_line, updates, worked, write,
 	};
 	use crate::signature::{PLAIN, Secret};
 	use crate::stats::Stats;
 	use crate::store::Store;
-	use crate::sync::{Keep, Sync};
+	use crate::sync::{self, Keep, Sync};
 	use crate::table::{self, Table};
 	use crate::target::{Schedule, Target};
 	use crate::time;
@@ -6728,7 +6967,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 86);
+		assert_eq!(lines.len(), 88);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -6753,9 +6992,9 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[85], "-".repeat(100));
+		assert_eq!(lines[87], "-".repeat(100));
 		assert!(
-			lines[65].ends_with("] no_password:             false"),
+			lines[67].ends_with("] no_password:             false"),
 			"{}",
 			s
 		);
@@ -7527,10 +7766,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[38].contains("] no_mine: "), "{}", s);
+		assert!(lines[40].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:               '{}'", table.display());
-		assert!(lines[39].ends_with(&table), "{}", s);
+		assert!(lines[41].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -7539,43 +7778,43 @@ mod test {
 			s
 		);
 		assert!(
-			lines[40].ends_with("] sync_point:              144"),
+			lines[42].ends_with("] sync_point:              144"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[41].ends_with("] sync_behind:             288"),
+			lines[43].ends_with("] sync_behind:             288"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[42].ends_with("] max_undo_blocks:         1,008"),
+			lines[44].ends_with("] max_undo_blocks:         1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[43].ends_with("] keep_blocks:             1,040"),
+			lines[45].ends_with("] keep_blocks:             1,040"),
 			"{}",
 			s
 		);
-		assert!(lines[44].ends_with("] max_block_leaves:        4"), "{}", s);
+		assert!(lines[46].ends_with("] max_block_leaves:        4"), "{}", s);
 		assert!(
-			lines[45].ends_with("] max_tx_size:             256 KiB"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[61].ends_with("] no_prompt:               false"),
+			lines[47].ends_with("] max_tx_size:             256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[62].ends_with("] no_wallet:               true"),
+			lines[63].ends_with("] no_prompt:               false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[64].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[85..88], all);
+		assert_eq!(lines[87..90], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -7595,7 +7834,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[88], "-".repeat(100));
+		assert_eq!(lines[90], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -10594,12 +10833,114 @@ mod test {
 		);
 		assert_eq!((body[1].clone(), swept(&body)), (sweeper, Vec::new()));
 		assert!(chain.build(body, time::now() / 1000, [0; 32]).is_ok());
+		// Nor one that a transaction of the pool takes out as an input.
+		let taker = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: 0,
+				position: 3,
+				signature: secret.sign(9, &[0; 32]),
+			}],
+			..Transaction::default()
+		};
+		let pooled = vec![taker, spending(4, 5, vec![commit(4)])];
+		let (body, _) = filled(&chain.tip(), pooled.clone(), (to, [0; MEMO]), 4);
+		assert_eq!(swept(&body), Vec::<u64>::new());
+		let (body, _) = filled(&chain.tip(), pooled[1..].to_vec(), (to, [0; MEMO]), 4);
+		assert_eq!(swept(&body), [3]);
 		// No more of the pool's than whoever proves says there is
 		// room for.
 		stamped.room.store(1, Ordering::Relaxed);
 		let pooled = vec![spending(5, 6, Vec::new()), spending(6, 7, Vec::new())];
 		let (body, _) = filled(&chain.tip(), pooled.clone(), (to, [0; MEMO]), 4);
 		assert_eq!((body.len(), &body[0]), (2, &pooled[0]));
+		// One that there is no room for after the first is passed over,
+		// and those after it are in the block still.
+		stamped.room.store(0, Ordering::Relaxed);
+		stamped.wide.store(2, Ordering::Relaxed);
+		let paid = Output {
+			key: to,
+			amount: 1,
+			memo: [0; MEMO],
+		};
+		let wide = Transaction {
+			outputs: vec![paid; 3],
+			..Transaction::default()
+		};
+		let (first, last) = (spending(5, 6, Vec::new()), spending(6, 7, Vec::new()));
+		let pooled = vec![first.clone(), wide.clone(), last.clone()];
+		let (body, _) = filled(&chain.tip(), pooled, (to, [0; MEMO]), 4);
+		assert_eq!(body[..2], [first, last]);
+		assert_eq!(body.len(), 3);
+		// As first, it is in a block alone.
+		let (body, _) = filled(&chain.tip(), vec![wide.clone()], (to, [0; MEMO]), 4);
+		assert_eq!(body[0], wide);
+	}
+
+	#[test]
+	fn server_points_placed() {
+		// A wallet is reached at relays chosen by their places in the
+		// file: a node that does not know where one of them is chooses
+		// the same others as one that does, and not that one.
+		let at = |n: u8| Some(SocketAddr::from(([10, 0, 0, n], 3737)));
+		let all: Vec<(Digest, Option<SocketAddr>)> = (1..=12u8).map(|n| ([n; 32], at(n))).collect();
+		for n in 0..40u8 {
+			let id = [n; 32];
+			let known = points_of(&all, &id, 100);
+			let mut short = all.clone();
+			let unknown = known[0].0[0] as usize - 1;
+			short[unknown].1 = None;
+			assert_eq!(points_of(&short, &id, 100), known[1..], "{n}");
+		}
+		// A name is looked up again: in a minute, where it could not be;
+		// in ten, where it was.
+		let now = 1_000_000;
+		assert!(resolve_due(None, now));
+		assert!(!resolve_due(Some(&(None, now - 59_999)), now));
+		assert!(resolve_due(Some(&(None, now - 60_000)), now));
+		assert!(!resolve_due(Some(&(at(1), now - 60_000)), now));
+		assert!(resolve_due(Some(&(at(1), now - 600_000)), now));
+	}
+
+	#[test]
+	fn server_served() {
+		// What was last asked for in parts is kept, what was asked for
+		// last first: so many things, and so many bytes, at the most.
+		let served = Served::default();
+		let (a, b) = ([1; 32], [2; 32]);
+		served.put(a, vec![1; 10]);
+		served.put(b, vec![2; 10]);
+		assert_eq!(served.get(&a).map(|(_, bytes)| bytes.len()), Some(10));
+		for n in 3..(2 + sync::STATES_SERVED.max(SERVED)) {
+			served.put([n as u8; 32], vec![0; 1]);
+		}
+		assert!(served.get(&a).is_some() && served.get(&b).is_none());
+		served.put(b, vec![2; SERVED_BYTES - 5]);
+		served.put(a, vec![1; 10]);
+		assert!(served.get(&a).is_some() && served.get(&b).is_none());
+		assert!(served.get(&[3; 32]).is_none());
+		// A host that had much read for it of late has no more read, on
+		// any port, until it is made up for: and other hosts have.
+		let at = |host: u8, port: u16| SocketAddr::from(([10, 0, 0, host], port));
+		assert!(served.may_read(&at(1, 1), 0));
+		served.read(&at(1, 1), READ_BURST as usize, 0);
+		assert!(!served.may_read(&at(1, 1), 0));
+		assert!(!served.may_read(&at(1, 2), 0));
+		assert!(served.may_read(&at(2, 1), 0));
+		assert!(served.may_read(&at(1, 1), 1000));
+		// A state as it was after a block is made for one host at a time
+		// in a while: so many in all. One that could not be made is not
+		// counted.
+		let mut waiting = Waiting::default();
+		assert!(waiting.may_make(&at(1, 1)));
+		assert!(!waiting.may_make(&at(1, 2)));
+		for host in 2..=sync::VIEWS as u8 {
+			assert!(waiting.may_make(&at(host, 1)));
+		}
+		assert!(!waiting.may_make(&at(9, 1)));
+		waiting.not_made(&at(2, 1));
+		assert!(waiting.may_make(&at(9, 1)));
+		assert!(!waiting.may_make(&at(2, 1)));
 	}
 
 	#[test]
@@ -10626,7 +10967,7 @@ mod test {
 			name: Name::new("alice").unwrap(),
 			owner: key.hash(),
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		};
 		let salt = [8; 32];
 		// A transaction that spends what the block of the height
@@ -10897,7 +11238,7 @@ mod test {
 			name: Name::new("alice").unwrap(),
 			owner: key.hash(),
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		};
 		// A transaction that spends what the block of the height
 		// `spent` paid the miner, and has `operation`: given to the
@@ -11119,6 +11460,7 @@ mod test {
 			handshakes: None,
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
+			asked_most: crate::server::ASKED_A_MINUTE,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,

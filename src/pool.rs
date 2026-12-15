@@ -733,6 +733,53 @@ impl Pool {
 		signed: bool,
 		(arrived, now): (u64, u64),
 	) -> Result<Digest, Unwanted> {
+		let (id, fee, weight, size, odds) = self.asks(&transaction, (arrived, now))?;
+		// Whether it holds last: its signatures are most of what that
+		// costs.
+		if let Some((state, height)) = held_to {
+			holds_as(&transaction, state, height, signed).map_err(Unwanted::Refused)?;
+		}
+		let entry = Entry {
+			transaction,
+			id,
+			fee,
+			weight,
+			size,
+			arrived,
+			order: self.next,
+		};
+		self.next += 1;
+		// What it replaces goes first, so that its room counts: and is
+		// had again if there is no room for this all the same.
+		let replaced: Vec<Entry> = odds.iter().filter_map(|id| self.remove(id)).collect();
+		if let Err(unwanted) = self.make_room(entry.size, entry.rate(), now) {
+			for entry in replaced {
+				self.add(entry);
+			}
+			return Err(unwanted);
+		}
+		self.add(entry);
+		Ok(id)
+	}
+
+	/// Whether the pool would take `transaction` at `now` by all that it
+	/// asks of one, short of whether it holds in a block: so that one
+	/// that it would not is not checked for that, which is most of the
+	/// work. (Whether it pays enough goes by the amounts that it says it
+	/// spends, which are held to the outputs only then.)
+	pub fn would_take(&mut self, transaction: &Transaction, now: u64) -> Result<(), Unwanted> {
+		self.asks(transaction, (now, now)).map(|_| ())
+	}
+
+	/// What the pool asks of `transaction`, short of whether it holds,
+	/// as one that came at `arrived`: its id, fee, weight and size, and
+	/// what it takes the place of.
+	#[allow(clippy::type_complexity)]
+	fn asks(
+		&mut self,
+		transaction: &Transaction,
+		(arrived, now): (u64, u64),
+	) -> Result<(Digest, u64, u64, usize, Vec<Digest>), Unwanted> {
 		if transaction.inputs.is_empty() && transaction.policies.is_empty() {
 			return Err(Unwanted::NoInput);
 		}
@@ -757,12 +804,12 @@ impl Pool {
 		// What it pays for its weight: the floor at the least, and as
 		// much as the pool asks now, unless it is to be among the
 		// oldest, which are taken whatever is asked.
-		let (fee, weight) = (transaction.fee(), self.policy.weights.weigh(&transaction));
+		let (fee, weight) = (transaction.fee(), self.policy.weights.weigh(transaction));
 		let floor = self.policy.min_fee(weight);
 		if fee < floor {
 			return Err(Unwanted::FeeTooLow { min: floor });
 		}
-		let size = size_of(&transaction);
+		let size = size_of(transaction);
 		self.settle_rolling(now);
 		let asked = self.rolling_rate(now);
 		if rate(fee, weight) < asked && !self.would_protect((arrived, self.next), size) {
@@ -772,7 +819,7 @@ impl Pool {
 		// What it is at odds with: it takes their place, if it pays
 		// for that. A name that one of the pool has to do with is to
 		// be had only by one that takes the place of that one.
-		let mut odds: Vec<Digest> = spends(&transaction)
+		let mut odds: Vec<Digest> = spends(transaction)
 			.filter_map(|position| self.spent.get(&position).copied())
 			.collect();
 		odds.sort();
@@ -782,7 +829,7 @@ impl Pool {
 				.get(&place)
 				.is_some_and(|holder| !odds.contains(holder))
 		};
-		if names_of(&transaction).any(named) {
+		if names_of(transaction).any(named) {
 			return Err(Unwanted::Named);
 		}
 		// Nor does one take the place of a reveal of a name and leave it
@@ -813,32 +860,7 @@ impl Pool {
 		if size > self.policy.capacity {
 			return Err(Unwanted::Full);
 		}
-		// Whether it holds last: its signatures are most of what that
-		// costs.
-		if let Some((state, height)) = held_to {
-			holds_as(&transaction, state, height, signed).map_err(Unwanted::Refused)?;
-		}
-		let entry = Entry {
-			transaction,
-			id,
-			fee,
-			weight,
-			size,
-			arrived,
-			order: self.next,
-		};
-		self.next += 1;
-		// What it replaces goes first, so that its room counts: and is
-		// had again if there is no room for this all the same.
-		let replaced: Vec<Entry> = odds.iter().filter_map(|id| self.remove(id)).collect();
-		if let Err(unwanted) = self.make_room(entry.size, entry.rate(), now) {
-			for entry in replaced {
-				self.add(entry);
-			}
-			return Err(unwanted);
-		}
-		self.add(entry);
-		Ok(id)
+		Ok((id, fee, weight, size, odds))
 	}
 
 	/// Puts out what pays least for its weight, of what is not kept
@@ -1027,13 +1049,18 @@ impl Pool {
 			.into_iter()
 			.filter(|entry| !of.contains(&entry.id))
 			.collect();
+		// (Of those it kept, only those that the pool holds still: not one
+		// that was let go meanwhile, as for another that took its place.)
+		let held: HashSet<Digest> = self.held.keys().copied().collect();
 		self.held.clear();
 		self.by_age.clear();
 		self.spent.clear();
 		self.named.clear();
 		self.bytes = 0;
 		for entry in kept {
-			self.add(entry);
+			if held.contains(&entry.id) {
+				self.add(entry);
+			}
 		}
 		for entry in meanwhile {
 			match self.fits(&entry) && holds_as(&entry.transaction, state, height, true).is_ok() {
@@ -1382,6 +1409,34 @@ mod test {
 		};
 		outputs.apply(1, 400, [0; 32], &[made]).unwrap();
 		outputs
+	}
+
+	#[test]
+	fn pool_would_take() {
+		// Whether the pool would take one by all that it asks, short of
+		// whether it holds: not one that it has, nor one that takes the
+		// place of another and pays too little for that. One whose
+		// signature is no signature would be, short of that.
+		let outputs = outputs();
+		let none = Names::new();
+		let mut pool = empty();
+		let first = spending(&[(0, 100)], vec![paid(90, 9)], 0);
+		assert_eq!(pool.would_take(&first, 0), Ok(()));
+		pool.take(first.clone(), (&outputs, &none), 2, 0).unwrap();
+		assert_eq!(pool.would_take(&first, 0), Err(Unwanted::Known));
+		let again = spending(&[(0, 100)], vec![paid(80, 9)], 1);
+		assert!(matches!(
+			pool.would_take(&again, 0),
+			Err(Unwanted::Replacement { .. })
+		));
+		let mut forged = spending(&[(1, 100)], vec![paid(90, 9)], 2);
+		forged.outputs[0].amount = 80;
+		assert_eq!(pool.would_take(&forged, 0), Ok(()));
+		assert!(matches!(
+			pool.take(forged, (&outputs, &none), 2, 0),
+			Err(Unwanted::Refused(_))
+		));
+		assert_eq!(pool.len(), 1);
 	}
 
 	#[test]
@@ -1999,15 +2054,22 @@ mod test {
 				.unwrap();
 		}
 		assert_eq!((pool.ids(8), &pool.spent), (same.ids(8), &same.spent));
-		// One that was taken meanwhile and does not hold beside what
-		// is left is let go.
-		let all = pool.all();
-		let settled = Settled::of(all, (&outputs, &none), 3);
-		let mut late = empty();
-		let clash = spending(&[(2, 100)], vec![paid(60, 5), paid(40, 5)], 5);
-		late.take(clash, (&outputs, &none), 3, 0).unwrap();
-		assert_eq!(late.settled(settled, (&outputs, &none), 3).len(), 1);
-		assert_eq!(late.ids(8), [third.id(), onward.id()]);
+		// One that was let go meanwhile, for another that took its
+		// place, is not had again: the other is kept.
+		let mut open = Pool::with_policy(pool::Policy {
+			replacement_per_unit: 0,
+			..pool::Policy::NONE
+		});
+		for transaction in [&third, &onward] {
+			open.take(transaction.clone(), (&outputs, &none), 3, 0)
+				.unwrap();
+		}
+		let settled = Settled::of(open.all(), (&outputs, &none), 3);
+		let replacing = spending(&[(2, 100)], vec![paid(50, 5)], 5);
+		open.take(replacing.clone(), (&outputs, &none), 3, 0)
+			.unwrap();
+		assert_eq!(open.settled(settled, (&outputs, &none), 3).len(), 0);
+		assert_eq!(open.ids(8), [onward.id(), replacing.id()]);
 	}
 
 	/// A transaction that spends the output of 100 at `position`,
@@ -2088,7 +2150,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner: [owner; 32],
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		};
 		let (alice, bob) = (record("alice", 1), record("bob", 2));
 		let commit = |record: &Record, salt: u8| Op::Commit {

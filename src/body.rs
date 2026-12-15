@@ -727,7 +727,7 @@ mod test {
 			name: Name::new("alice_1").unwrap(),
 			owner: [1; 32],
 			value: [2; 32],
-			memo: [3; 32],
+			memo: crate::name::unnumbered([3; 32]),
 		};
 		let signed = shaped(1, 3).inputs.remove(0);
 		let mut transaction = shaped(0, 0);

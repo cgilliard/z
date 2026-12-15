@@ -40,6 +40,13 @@ pub const MOST_HOLDS: u64 = 90 * 86_400;
 /// How many names under names a wallet is reached by, unless it is told
 /// otherwise.
 pub const DEFAULT_MAX_NAMES: usize = 5;
+/// And under any one name, at the most: so that one who owns a name
+/// cannot fill them all with names under it that the wallet did not
+/// ask for.
+pub const EACH_NAME: usize = 2;
+
+/// Where in a certificate the name that it is under lies.
+pub const UNDER: std::ops::Range<usize> = 32..64;
 
 /// What a certificate's signature is of: so that nothing else that the
 /// key signs is taken for one.
@@ -124,7 +131,7 @@ pub fn read(bytes: &[u8], now: u64) -> Option<Cert> {
 	}
 	Some(Cert {
 		label: Name::from_bytes(&at(0))?,
-		name: Name::from_bytes(&at(32))?,
+		name: Name::from_bytes(&at(UNDER.start))?,
 		holder: at(64),
 		seq,
 		expires,

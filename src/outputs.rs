@@ -1893,7 +1893,7 @@ mod test {
 			name: Name::new("alice").unwrap(),
 			owner: owner.hash(),
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		};
 		let (salt, memo) = ([8; 32], [6; 20]);
 		let commit = alice.commit(&salt);
@@ -1996,7 +1996,8 @@ mod test {
 			owner: next.public().hash(),
 			value: [5; 32],
 			..alice
-		};
+		}
+		.with_serial(1);
 		let update_of =
 			|record: name::Record, by: &Secret, of: &name::Record, was: Digest| Op::Update {
 				record,
@@ -2030,14 +2031,30 @@ mod test {
 		assert_eq!((names.minded().0.len(), applied.named.number), (1, 1));
 		assert_eq!(applied.named.root, names.root());
 		// The key that owned it owns it no longer: the next does.
-		let back = update(alice, key(), &alice);
+		let returned = alice.with_serial(2);
+		let back = update(returned, key(), &returned);
 		let tried = |op: Op| refused(&outputs, &names, 10, vec![op]);
 		assert_eq!(tried(back), Some(Refused::NotOwner));
-		assert_eq!(tried(update(alice, &next, &alice)), Some(Refused::NotOwner));
+		assert_eq!(
+			tried(update(returned, &next, &returned)),
+			Some(Refused::NotOwner)
+		);
 		// (Nor does what it signed of the record that the name had
-		// before do: it is of the one that the name has now.)
-		let handed = update_of(alice, &next, &alice, later.hash());
-		assert_eq!(tried(handed), None);
+		// before do: it is of the one that the name has now.) And not of
+		// the number that the record has, nor of the same.
+		let handed = update_of(returned, &next, &returned, later.hash());
+		assert_eq!(tried(handed.clone()), None);
+		let alike = update_of(alice, &next, &alice, later.hash());
+		assert_eq!(tried(alike), Some(Refused::Serial));
+		// Handed back, as it was but for its number: what the first key
+		// signed to hand it on is nothing to it now, and it stays.
+		let (mut back_names, mut back_outputs) = (names.clone(), outputs.clone());
+		let block = [naming(8, vec![handed])];
+		(back_outputs.apply_with(&mut back_names, 10, 8, [0; 32], &block)).unwrap();
+		assert_eq!(back_names.record(&alice.name), Some(returned));
+		let replayed = update(later, key(), &later);
+		let replay = refused(&back_outputs, &back_names, 11, vec![replayed]);
+		assert_eq!(replay, Some(Refused::Serial));
 
 		// The sweep: of the commitment that was not revealed, when it
 		// is past its time and not before. And of no output that is

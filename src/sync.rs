@@ -305,6 +305,11 @@ pub const LOOSE_FETCHES: usize = 32;
 /// them, nor have each part that comes be looked for among them all.
 pub const OBJECTS_MOST: usize = 1024;
 pub const OBJECTS_EACH: usize = 64;
+/// And how many bytes they may be, all together, as far as they are
+/// known: each as long as it says it is, or as one of its kind may be,
+/// until something of it has come. (A few hundred of the longest steps
+/// of ways, or many thousands of what is short.)
+pub const OBJECTS_BYTES: usize = 64 << 20;
 pub const LOOSE_EACH: usize = 4;
 const WAITING_MOST: usize = 1024;
 const WAITING_EACH: usize = 64;
@@ -3272,8 +3277,14 @@ impl Sync {
 				.filter(|fetch| fetch.peer == *peer)
 				.count()
 		};
-		let full =
-			self.objects.len() >= OBJECTS_MOST || of.is_some_and(|of| of_peer(&of) >= OBJECTS_EACH);
+		let bytes = |(hash, fetch): (&Digest, &Fetch)| match fetch.whole {
+			Some((_, length)) => length as usize,
+			None => self.kinds.get(hash).map_or(0, |kind| kind.most() as usize),
+		};
+		let held: usize = self.objects.iter().map(bytes).sum();
+		let full = self.objects.len() >= OBJECTS_MOST
+			|| of.is_some_and(|of| of_peer(&of) >= OBJECTS_EACH)
+			|| held + object.most() as usize > OBJECTS_BYTES;
 		if full {
 			return outcome;
 		}
@@ -5093,10 +5104,11 @@ impl Sync {
 		let first = Link::first(self.window_first);
 		let link = self.links.entry(from).or_insert(first);
 		let most = self.loose_most;
+		// (What comes of it is not learnt from by the flow of all that is
+		// asked, but by the peer's own: it is asked of whoever told of it,
+		// whom anyone may be, and a peer that sends little of each would
+		// else have every other peer asked for little.)
 		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
-		if matches!(came, Came::Round | Came::All) {
-			self.flow.over(fetch.came, fetch.came, fetch.full);
-		}
 		let unknown = fetch.whole.is_none();
 		match came {
 			// One that is more than a transaction may be is asked
@@ -5160,10 +5172,8 @@ impl Sync {
 		let first = Link::first(self.window_first);
 		let link = self.links.entry(from).or_insert(first);
 		let most = object.most();
+		// (Nor of these, likewise.)
 		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
-		if matches!(came, Came::Round | Came::All) {
-			self.flow.over(fetch.came, fetch.came, fetch.full);
-		}
 		let unknown = fetch.whole.is_none();
 		match came {
 			// One that is more than one of its kind may be is asked for
@@ -5528,12 +5538,14 @@ impl Sync {
 	/// way to the peer bore so much of what was asked. Whether
 	/// nothing came at all, and that more times than a peer is given.
 	fn fell_short(
-		(links, flow): (&mut HashMap<SocketAddr, Link>, &mut Flow),
+		(links, flow): (&mut HashMap<SocketAddr, Link>, Option<&mut Flow>),
 		fetch: &mut Fetch,
 		came: usize,
 	) -> bool {
 		if came > 0 {
-			flow.over(came, fetch.asked_for(), fetch.full);
+			if let Some(flow) = flow {
+				flow.over(came, fetch.asked_for(), fetch.full);
+			}
 			// (Of nothing coming, nothing is learnt: the peer may
 			// have nothing to send.)
 			let link = links.entry(fetch.peer).or_default();
@@ -5564,7 +5576,11 @@ impl Sync {
 			let Some(pull) = self.fetches.out.get_mut(&key) else {
 				continue;
 			};
-			match Self::fell_short((&mut self.links, &mut self.flow), &mut pull.fetch, came) {
+			match Self::fell_short(
+				(&mut self.links, Some(&mut self.flow)),
+				&mut pull.fetch,
+				came,
+			) {
 				true => {
 					let id = pull.id;
 					self.fetches.remove(key);
@@ -5601,18 +5617,21 @@ impl Sync {
 		// not asked.
 		for (id, _, came) in self.overdue(&self.loose, now) {
 			let fetch = self.loose.get_mut(&id).expect("a fetch that was found");
-			match Self::fell_short((&mut self.links, &mut self.flow), fetch, came) {
+			match Self::fell_short((&mut self.links, None), fetch, came) {
 				true => drop(self.loose.remove(&id)),
 				false => self.ask_loose(peers, &id, now, outcome),
 			}
 		}
+		// Nor one that has been too long in coming, though something of it
+		// comes each time.
+		self.loose.retain(|_, fetch| now < Self::object_over(fetch));
 		// And things asked for by their hashes, likewise: one that does
 		// not come of a peer is asked of the next when it is next
 		// wanted.
 		for (hash, _, came) in self.overdue(&self.objects, now) {
 			let fetch = self.objects.get_mut(&hash).expect("a fetch that was found");
 			let file = self.kinds.get(&hash) == Some(&Object::File);
-			let short = Self::fell_short((&mut self.links, &mut self.flow), fetch, came);
+			let short = Self::fell_short((&mut self.links, None), fetch, came);
 			match short || (file && fetch.tries >= FILE_TRIES) {
 				true => {
 					self.objects.remove(&hash);
@@ -5638,7 +5657,11 @@ impl Sync {
 			let Some(pull) = self.states.out.get_mut(&key) else {
 				continue;
 			};
-			match Self::fell_short((&mut self.links, &mut self.flow), &mut pull.fetch, came) {
+			match Self::fell_short(
+				(&mut self.links, Some(&mut self.flow)),
+				&mut pull.fetch,
+				came,
+			) {
 				true => {
 					self.release_state(key);
 					stirred = true;
@@ -7348,6 +7371,27 @@ mod test {
 		}
 		assert!(!offer(node, at, 19));
 		assert_eq!(node.sync.objects.len(), OBJECTS_MOST);
+		// Nor more bytes than so many, as far as they are known: of steps
+		// of ways, each as long as one may be until it says otherwise,
+		// fewer are asked for.
+		let mut net = Net::new(20);
+		let peers = net.peers(1);
+		let node = &mut net.nodes[1];
+		let step = crate::way::MAX_STEP;
+		let mut asked = 0;
+		for at in 0..OBJECTS_MOST as u32 {
+			let hash = super::Object::Step.hash(&at.to_le_bytes());
+			let kind = (super::Object::Step, &hash);
+			let of = Some(addr(2 + at as usize % 18));
+			asked += usize::from(
+				!node
+					.sync
+					.fetch_object(&peers, kind, of, NOW)
+					.send
+					.is_empty(),
+			);
+		}
+		assert_eq!(asked, super::OBJECTS_BYTES / step);
 	}
 
 	#[test]
@@ -7706,6 +7750,76 @@ mod test {
 			sync.loose.get(&[0; 32]).map(|fetch| fetch.peer),
 			Some(other)
 		);
+	}
+
+	#[test]
+	fn sync_relay_flow() {
+		// A peer that tells of transactions, and sends a part of each at a
+		// time of a length that is long, has what is asked of it cut: but
+		// not what is asked of every peer. Nor is each asked of it for
+		// longer than anything is waited for.
+		let mut net = settled(2);
+		let most = net.nodes[1].sync.flow.window;
+		let ids: Vec<Digest> = (1..=LOOSE_EACH as u8).map(|id| [id; 32]).collect();
+		let have = Message::Have {
+			echo: [0; 16],
+			ids: ids.clone(),
+		};
+		let mut asked = answered(&mut net, 1, 0, have);
+		assert_eq!(asked.len(), LOOSE_EACH);
+		let length = LOOSE_MOST - 1;
+		let top = (length as usize).div_ceil(crate::message::PART_LEN) as u16 - 1;
+		let began = net.now;
+		for round in 0..40 {
+			let peers = net.peers(1);
+			for message in std::mem::take(&mut asked) {
+				let Message::GetParts { tag, runs, .. } = message else {
+					continue;
+				};
+				// (The last that was asked for.)
+				let Some(&(first, count)) = runs.last() else {
+					continue;
+				};
+				let index = (first + count - 1).min(top);
+				let part = Message::Part {
+					echo: [0; 16],
+					tag,
+					check: [1; 8],
+					length,
+					index,
+					bytes: vec![0; crate::message::part_len(length, index)],
+				};
+				let node = &mut net.nodes[1];
+				let from = addr(0);
+				let outcome = (node.sync).handle(
+					&mut node.chain,
+					&mut node.pool,
+					&peers,
+					from,
+					part,
+					net.now,
+				);
+				assert!(outcome.strikes.is_empty());
+			}
+			net.now += ASK_AGAIN;
+			let node = &mut net.nodes[1];
+			let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
+			let parts = |(_, message): &(SocketAddr, Message)| message.name() == "GET_PARTS";
+			asked = outcome
+				.send
+				.into_iter()
+				.filter(parts)
+				.map(|(_, message)| message)
+				.collect();
+			assert!(net.nodes[1].sync.flow.window >= most, "round {round}");
+		}
+		// Asked for as long as anything is, and then no longer.
+		let over = began + OVER_MOST + (top as u64 + 1) * super::OBJECT_PART;
+		net.now = net.now.max(over);
+		let peers = net.peers(1);
+		let node = &mut net.nodes[1];
+		node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
+		assert!(net.nodes[1].sync.loose.is_empty());
 	}
 
 	#[test]
@@ -8771,7 +8885,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner: [1; 32],
 			value: [2; 32],
-			memo: [3; 32],
+			memo: crate::name::unnumbered([3; 32]),
 		};
 		let mut records: Vec<(u128, name::Record)> = ["alice", "bob", "carol"]
 			.iter()
@@ -9038,7 +9152,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner,
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		}
 	}
 
@@ -9221,7 +9335,7 @@ mod test {
 		}
 		// After the block that the node is to begin from, one of the
 		// names is handed on.
-		let later = named("alice", [9; 32]);
+		let later = named("alice", [9; 32]).with_serial(1);
 		let update = Op::Update {
 			record: later,
 			was: records[0].hash(),
@@ -10260,7 +10374,7 @@ mod test {
 				now += PACE;
 			}
 			let came = fetch.came;
-			let gone = Sync::fell_short((&mut links, &mut Flow::default()), &mut fetch, came);
+			let gone = Sync::fell_short((&mut links, Some(&mut Flow::default())), &mut fetch, came);
 			assert!(!gone, "nothing came, too many times");
 		}
 		let all: Vec<u8> = fetch.parts.into_iter().flatten().flatten().collect();
@@ -10608,7 +10722,7 @@ mod test {
 				} else if held.over(&link, now) {
 					let came = held.came;
 					crawl.silent += usize::from(came == 0);
-					match Sync::fell_short((&mut links, &mut flow), held, came) {
+					match Sync::fell_short((&mut links, Some(&mut flow)), held, came) {
 						// Let go: and asked for anew, as of a peer that
 						// is the only one.
 						true => {

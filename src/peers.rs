@@ -298,8 +298,9 @@ struct State {
 	asked: HashMap<SocketAddr, Asked>,
 	/// The anchors, as the store has them.
 	anchors: Vec<SocketAddr>,
-	/// Of each peer that sent what no honest peer sends, how many times,
-	/// and when it last did ([`Peers::strike`]).
+	/// Of each host of a peer that sent what no honest peer sends, how
+	/// many times, and when it last did ([`Peers::strike`]): by its
+	/// address as it is banned ([`ban_key`]).
 	strikes: HashMap<SocketAddr, (u32, u64)>,
 	/// The hosts that are banned, and since when: by their address, of no
 	/// port, but where it is the machine's own, where it is by its port.
@@ -904,7 +905,10 @@ impl Peers {
 		if seed(addr) || !state.live.contains_key(addr) {
 			return None;
 		}
-		let struck = state.strikes.entry(*addr).or_insert((0, now));
+		// (Counted for the host, as it is banned: not for each port of it,
+		// so that one that comes from several has no more strikes.)
+		let key = ban_key(addr);
+		let struck = state.strikes.entry(key).or_insert((0, now));
 		if now.saturating_sub(struck.1) >= STRIKES_LAST {
 			struck.0 = 0;
 		}
@@ -914,7 +918,7 @@ impl Peers {
 		}
 		// Banned: room is made, the oldest ban let go, for no more than
 		// so many at once.
-		let key = ban_key(addr);
+		state.strikes.remove(&key);
 		let most = 4 * self.limits.live.max(1);
 		while state.banned.len() >= most {
 			let oldest = state.banned.iter().min_by_key(|(_, since)| **since);
@@ -940,7 +944,6 @@ impl Peers {
 		for at in &gone {
 			state.live.remove(at);
 			state.asked.remove(at);
-			state.strikes.remove(at);
 		}
 		for at in tried {
 			state.tried.remove(&at);
@@ -1566,8 +1569,9 @@ mod test {
 		assert_eq!(node.strike(&bad, NOW + 1), None);
 		assert_eq!(node.strike(&bad, NOW + 1 + STRIKES_LAST), None);
 		assert_eq!(node.strike(&bad, NOW + 2 + STRIKES_LAST), None);
+		// (The third from another port of the host counts with them.)
 		let at = NOW + 3 + STRIKES_LAST;
-		assert_eq!(node.strike(&bad, at), Some(bad.ip()));
+		assert_eq!(node.strike(&same_host, at), Some(bad.ip()));
 		assert_eq!((node.len(), node.banned(at)), (0, 1));
 		// Not made a peer again while it is banned, at either port.
 		assert!(comes(&node, bad, at).confirmed.is_none());

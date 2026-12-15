@@ -616,6 +616,19 @@ impl Consensus {
 		true
 	}
 
+	/// The file that is to be asked for: of those voted for that are
+	/// not had, the first, the most voted first. Of the window that
+	/// decided, none with fewer votes than the most: it decides nothing,
+	/// and one that nobody has, voted for by a block or two, would else be
+	/// asked for again and again in place of the running window's.
+	fn wanted(&self) -> Option<Digest> {
+		let most = self.decided.counts.first().map_or(0, |counted| counted.1);
+		let deciding = (self.decided.counts.iter()).filter(|counted| counted.1 >= most);
+		(deciding.chain(&self.running.counts))
+			.map(|counted| counted.0)
+			.find(|hash| !self.held.contains(hash))
+	}
+
 	/// What is in force, and the boundary that it was decided at.
 	pub fn current(&self) -> (&Current, u32) {
 		(&self.current, self.at)
@@ -750,15 +763,15 @@ impl Consensus {
 			self.before = None;
 		}
 		// The files that are voted for, the most voted first: the first
-		// of those that is not had is asked for.
+		// of those that is not had is asked for. Of the window that
+		// decided, none with fewer votes than the most: it decides
+		// nothing, and one that nobody has, voted for by a block or two,
+		// would else be asked for in place of the running window's.
+		looked.wanted = self.wanted();
 		let voted: Vec<Digest> = (self.decided.counts.iter())
 			.chain(&self.running.counts)
 			.map(|counted| counted.0)
 			.collect();
-		looked.wanted = voted
-			.iter()
-			.find(|hash| !self.held.contains(*hash))
-			.copied();
 		// And those that nobody votes for are let go: but not the one in
 		// force, the one before it, or the one this node votes for.
 		let mut wanted: HashSet<Digest> = voted.into_iter().collect();
@@ -1097,6 +1110,22 @@ mod test {
 		let id = grown_with(chain, auxiliary::root(&leaves));
 		aux.mined(&id, &leaves);
 		id
+	}
+
+	#[test]
+	fn consensus_wanted() {
+		// The file asked for: of the window that decided, one that may
+		// decide; then the running window's, the most voted first.
+		let (won, stray, next, other) = ([1; 32], [2; 32], [3; 32], [4; 32]);
+		let mut consensus = Consensus::new(vec![won]);
+		consensus.decided.counts = vec![(won, 80, 140), (stray, 1, 100)];
+		consensus.running.counts = vec![(next, 50, 200), (other, 2, 201)];
+		assert_eq!(consensus.wanted(), Some(next));
+		consensus.held.insert(next);
+		assert_eq!(consensus.wanted(), Some(other));
+		// One that ties with the most may decide, and comes first.
+		consensus.decided.counts = vec![(won, 80, 140), (stray, 80, 100)];
+		assert_eq!(consensus.wanted(), Some(stray));
 	}
 
 	#[test]

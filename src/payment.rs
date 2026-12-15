@@ -402,7 +402,7 @@ mod test {
 			name: Name::new("alice").unwrap(),
 			owner: [1; 32],
 			value: [2; 32],
-			memo: [3; 32],
+			memo: crate::name::unnumbered([3; 32]),
 		};
 		let commit = Op::Commit {
 			commit: record.commit(&[9; 32]),

@@ -439,6 +439,19 @@ impl fmt::Debug for Hop {
 }
 
 impl Hop {
+	/// Keys of nothing, for the tests: of a way that is held, where
+	/// nothing is to be sealed or opened along it.
+	#[cfg(test)]
+	pub(crate) fn blank() -> Hop {
+		Hop {
+			out: [0; aead::KEY_LEN],
+			out_seal: [0; aead::KEY_LEN],
+			back: [0; aead::KEY_LEN],
+			back_seal: [0; aead::KEY_LEN],
+			count: [0; 32],
+		}
+	}
+
 	/// Half of a count, made of the other half: for the `round`-th time.
 	fn half(&self, round: u8, half: u32) -> u32 {
 		let mut sponge = Sponge::shake256();

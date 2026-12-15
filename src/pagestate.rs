@@ -1383,7 +1383,7 @@ pub(crate) mod test {
 					name,
 					owner: digest(rng),
 					value: digest(rng),
-					memo: digest(rng),
+					memo: crate::name::unnumbered(digest(rng)),
 				});
 			}
 			// Now and then a name taken away, as undoing a block does.
@@ -2017,7 +2017,7 @@ pub(crate) mod test {
 			name: Name::new("ahead").unwrap(),
 			owner,
 			value: [1; 32],
-			memo: [2; 32],
+			memo: crate::name::unnumbered([2; 32]),
 		};
 		let first = model.outputs.next();
 		let body = Body {
@@ -2046,7 +2046,7 @@ pub(crate) mod test {
 			name,
 			owner: digest(rng),
 			value: digest(rng),
-			memo: digest(rng),
+			memo: crate::name::unnumbered(digest(rng)),
 		};
 		let mut named: Vec<name::Record> = (0..30)
 			.map(|at| record(&mut rng, Name::new(&format!("new{at}")).unwrap()))
@@ -2150,7 +2150,8 @@ pub(crate) mod test {
 		let handed = name::Record {
 			owner: [9; 32],
 			..owned
-		};
+		}
+		.with_serial(1);
 		let hands = Transaction {
 			inputs: vec![input(*last, 1_000)],
 			outputs: vec![paid(1_000)],

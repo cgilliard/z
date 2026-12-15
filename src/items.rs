@@ -858,6 +858,9 @@ fn to_named<C: Ctx>(
 	)
 }
 
+/// The word of a record's bytes that is its number ([`Record::serial`]).
+const SERIAL_WORD: usize = crate::name::SERIAL.start / 4;
+
 /// The hash of the record of a name whose hash is `name`, with the
 /// owner `owner`, the value `value` and the bytes `memo`: asked for
 /// under `names`.
@@ -1084,6 +1087,9 @@ fn reveal<C: Ctx>(n: &mut Named<C>) {
 		&name,
 		[&owner, &value, &bytes],
 	);
+	// Its number is nothing ([`Record::serial`]): the last word of its
+	// bytes.
+	n.c.zero(&bytes[SERIAL_WORD]);
 	// The commitment: of the salt and the record's hash, and so of all
 	// that the record says.
 	let salt = n.free("salt", 8);
@@ -1187,6 +1193,13 @@ fn update<C: Ctx>(n: &mut Named<C>) {
 		[&owner, &value, &bytes],
 	);
 	differ(n, &old[0], &owner);
+	// Its number is one more than the name's record's ([`Record::serial`]),
+	// with nothing carried out of the top.
+	let one = n.c.constant(1);
+	let (next, carried) = n.c.carried(&old[2][SERIAL_WORD], &one);
+	n.same(&next, &bytes[SERIAL_WORD]);
+	let top = n.c.constant(1 << 31);
+	n.c.disjoint(&carried, &top);
 	// What the owner's key signed, and the entry that says so: with
 	// the way up from it to the root of what is known to be signed.
 	let from = n.domain(Domain::NameUpdate);
@@ -4963,7 +4976,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner: [owner; 32],
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		}
 	}
 
@@ -4980,7 +4993,7 @@ mod test {
 		// The owner that the name is handed to is other than the one
 		// that it has in one word, and no other.
 		let (alice, carol) = (record("alice", 1), record("carol", 2));
-		let mut later = record("carol", 2);
+		let mut later = record("carol", 2).with_serial(1);
 		later.owner[0] = 5;
 		let (salt, memo) = ([8; 32], [6; 20]);
 		let commit = record("bob", 1).commit(&salt);
@@ -5038,7 +5051,7 @@ mod test {
 
 	/// How many words a row of each of those has, as a power of two,
 	/// and how many constraints.
-	const OPERATIONS: [(usize, usize); 5] = [(8, 62), (9, 334), (9, 108), (8, 43), (7, 15)];
+	const OPERATIONS: [(usize, usize); 5] = [(8, 62), (9, 335), (9, 111), (8, 43), (7, 15)];
 
 	#[test]
 	fn items_operations() {

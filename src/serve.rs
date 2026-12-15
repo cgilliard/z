@@ -12,7 +12,9 @@
 //! What waits is held to so many jobs in all, so many of one host, and so
 //! many parts of one host. What is asked for past that is not sent: it
 //! is not answered at all, and whoever asked asks again, as for a part
-//! that was lost.
+//! that was lost. Where as many jobs wait in all as may, a host with
+//! fewer than another still has one, and the other's last is let go of:
+//! so that a few hosts that ask for much do not keep the rest out.
 //!
 //! Nothing here sends anything, nor has a clock: what is to be sent is
 //! given ([`Serve::offer`]), and taken at a time, in microseconds, when
@@ -35,7 +37,7 @@ const BURST: u64 = 32;
 
 /// What a host is: its address, of no port; or, of the machine itself,
 /// where every node is at one address, the address and its port.
-fn host(addr: &SocketAddr) -> SocketAddr {
+pub(crate) fn host(addr: &SocketAddr) -> SocketAddr {
 	match addr.ip().is_loopback() {
 		true => *addr,
 		false => SocketAddr::new(addr.ip(), 0),
@@ -99,15 +101,8 @@ impl Serve {
 	/// other begins a job.
 	pub fn offer(&mut self, to: SocketAddr, tag: u64, bytes: Vec<u8>) -> bool {
 		let host = host(&to);
-		let line = self.lines.get(&host);
-		let parts = line.map_or(0, |line| line.parts);
-		let last = line.and_then(|line| line.jobs.back());
-		let same = last.is_some_and(|job| (job.to, job.tag) == (to, tag));
-		let jobs = line.map_or(0, |line| line.jobs.len());
-		let room = match same {
-			true => parts < PARTS_EACH,
-			false => parts < PARTS_EACH && jobs < self.each && self.jobs < self.most,
-		};
+		let (same, jobs, room) = self.room(&to, tag);
+		let room = room && (same || self.jobs < self.most || self.make_room(&host, jobs));
 		if !room {
 			self.refused += 1;
 			return false;
@@ -125,6 +120,52 @@ impl Serve {
 		job.parts.push_back(bytes);
 		line.parts += 1;
 		self.waiting += 1;
+		true
+	}
+
+	/// Whether a part to `to` of the tag `tag` would go with the last job
+	/// of its host; how many jobs the host has; and whether the host has
+	/// room for it, as far as its own line goes.
+	fn room(&self, to: &SocketAddr, tag: u64) -> (bool, usize, bool) {
+		let line = self.lines.get(&host(to));
+		let parts = line.map_or(0, |line| line.parts);
+		let last = line.and_then(|line| line.jobs.back());
+		let same = last.is_some_and(|job| (job.to, job.tag) == (*to, tag));
+		let jobs = line.map_or(0, |line| line.jobs.len());
+		let room = parts < PARTS_EACH && (same || jobs < self.each);
+		(same, jobs, room)
+	}
+
+	/// Whether a part to `to` of the tag `tag` would be taken now
+	/// ([`Serve::offer`]): so that what would not be sent is not made.
+	pub fn takes(&self, to: &SocketAddr, tag: u64) -> bool {
+		let (same, jobs, room) = self.room(to, tag);
+		let host = host(to);
+		let most =
+			|(other, line): (&SocketAddr, &Line)| *other != host && line.jobs.len() > jobs + 1;
+		room && (same || self.jobs < self.most || self.lines.iter().any(most))
+	}
+
+	/// Room for a job of `host`, which has `jobs` waiting, where as many
+	/// wait in all as may: the last job of the host with the most is let
+	/// go of, where that host has more than one more than this. Whether
+	/// there is room now. So hosts that keep the line full do not keep
+	/// out one that asks for little, and each comes to have its share.
+	fn make_room(&mut self, host: &SocketAddr, jobs: usize) -> bool {
+		let most = self.lines.iter().filter(|(other, _)| *other != host);
+		let most = most.max_by_key(|(_, line)| line.jobs.len());
+		let Some((&other, line)) = most else {
+			return false;
+		};
+		if line.jobs.len() <= jobs + 1 {
+			return false;
+		}
+		let line = self.lines.get_mut(&other).expect("a line that was found");
+		let gone = line.jobs.pop_back().expect("a line has a job");
+		line.parts -= gone.parts.len();
+		self.jobs -= 1;
+		self.waiting -= gone.parts.len();
+		self.refused += gone.parts.len() as u64;
 		true
 	}
 
@@ -247,14 +288,25 @@ mod test {
 		assert!(!serve.offer(at(1, 2), 3, vec![1]));
 		assert!(serve.offer(at(1, 1), 2, vec![1]));
 		assert!(serve.offer(at(2, 1), 1, vec![2]));
-		assert!(!serve.offer(at(3, 1), 1, vec![3]));
-		assert_eq!((serve.waiting(), serve.refused()), ((5, 3), 2));
+		assert_eq!((serve.waiting(), serve.refused()), ((5, 3), 1));
+		// A host that has no job waiting has one, where another has more
+		// than one: that one's last is let go of, and its parts are not
+		// sent.
+		assert!(serve.takes(&at(3, 1), 1));
+		assert!(serve.offer(at(3, 1), 1, vec![3]));
+		assert_eq!((serve.waiting(), serve.refused()), ((4, 3), 3));
+		// And none where each has as many as the host that asks, or one
+		// more.
+		assert!(!serve.takes(&at(4, 1), 1));
+		assert!(!serve.offer(at(4, 1), 1, vec![4]));
+		assert!(!serve.offer(at(3, 1), 2, vec![3]));
+		assert_eq!(serve.waiting(), (4, 3));
 		// And room again once a job is done.
 		serve.next(1_000_000);
 		serve.next(1_000_000);
 		serve.next(1_000_000);
-		assert_eq!(serve.waiting(), (2, 1));
-		assert!(serve.offer(at(3, 1), 1, vec![3]));
+		assert_eq!(serve.waiting(), (1, 1));
+		assert!(serve.offer(at(4, 1), 1, vec![4]));
 		// No more parts of a host than so many.
 		let mut serve = Serve::new(1000, 10, 10);
 		for _ in 0..PARTS_EACH {

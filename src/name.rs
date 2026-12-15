@@ -190,8 +190,19 @@ pub struct Record {
 	pub owner: Digest,
 	/// What the name stands for, to whoever looks it up.
 	pub value: Digest,
-	/// The owner's to fill.
+	/// The owner's to fill: but for the last four bytes, which are the
+	/// record's number ([`Record::serial`]).
 	pub memo: Digest,
+}
+
+/// Where in a record's bytes its number lies ([`Record::serial`]).
+pub const SERIAL: std::ops::Range<usize> = 28..32;
+
+/// `bytes`, as a record's of the number nothing: for the tests.
+#[cfg(test)]
+pub fn unnumbered(mut bytes: Digest) -> Digest {
+	bytes[SERIAL].fill(0);
+	bytes
 }
 
 impl Record {
@@ -211,12 +222,30 @@ impl Record {
 		commit(&self.hash(), salt)
 	}
 
+	/// The record's number: nothing, of one that a name is revealed as,
+	/// and one more with each update ([`crate::logic::Registers::update`]).
+	/// So no record of a name is ever what an earlier one was, though it
+	/// names the same owner and says the same: and what the owner's key
+	/// signed for the record that the name had then is nothing to it now
+	/// ([`Record::to_sign`]).
+	pub fn serial(&self) -> u32 {
+		u32::from_le_bytes(self.memo[SERIAL].try_into().expect("four bytes"))
+	}
+
+	/// The record, of the number `serial`.
+	pub fn with_serial(mut self, serial: u32) -> Self {
+		self.memo[SERIAL].copy_from_slice(&serial.to_le_bytes());
+		self
+	}
+
 	/// What the key that owns the name signs, for the name's record to
 	/// become this one: of the hash of the record that it has, `was`,
 	/// and of this one's. So what is signed is that this record takes
 	/// the place of that one, and is nothing to the name once its record
 	/// is another: a key that the name comes back to, having signed for
-	/// it before, has not signed for it to go where it went then.
+	/// it before, has not signed for it to go where it went then. (No
+	/// record that the name has is one that it had before: each is of a
+	/// number one more than the last, [`Record::serial`].)
 	pub fn to_sign(&self, was: &Digest) -> Digest {
 		hash_in(Domain::NameUpdate, &[was, &self.hash()])
 	}
@@ -329,7 +358,7 @@ impl Op {
 #[cfg(test)]
 mod test {
 	use crate::hash::{Domain, hash_in};
-	use crate::name::{COMMIT, Name, Op, REVEAL, Record, SWEEP, UPDATE, commit, place};
+	use crate::name::{COMMIT, Name, Op, REVEAL, Record, SWEEP, UPDATE, commit, place, unnumbered};
 	use crate::payment;
 	use crate::signature::Secret;
 	use crate::tree::EMPTY;
@@ -339,7 +368,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner: [owner; 32],
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		}
 	}
 
@@ -424,7 +453,10 @@ mod test {
 		let (name, owner) = (alice.name.hash(), alice.owner);
 		assert_eq!(
 			alice.hash(),
-			hash_in(Domain::Record, &[&name, &owner, &[3; 32], &[4; 32]])
+			hash_in(
+				Domain::Record,
+				&[&name, &owner, &[3; 32], &unnumbered([4; 32])]
+			)
 		);
 		assert_eq!(
 			alice.to_sign(&was),

@@ -187,7 +187,8 @@ mod sys {
 	/// Random bytes from the system: what `BCryptGenRandom` gives, from
 	/// the generator that the system prefers. This is one of the
 	/// places in the node where there is unsafe code (the others are
-	/// [`super::terminal`] and [`super::memory`]): there is no way to
+	/// [`super::terminal`], which on Windows hides a password as it is
+	/// typed, and [`super::memory`]): there is no way to
 	/// ask the system for random bytes but to call it.
 	#[allow(unsafe_code)]
 	pub fn seed() -> Result<[u8; SEED_LEN], Error> {
@@ -246,14 +247,28 @@ mod sys {
 /// terminal give keys one at a time, and the system is called for it.
 /// What is unsafe is no more than the calls themselves, each with what
 /// makes it sound beside it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(
+	all(
+		target_os = "linux",
+		any(
+			target_arch = "x86_64",
+			target_arch = "aarch64",
+			target_arch = "riscv64",
+			target_arch = "x86",
+			target_arch = "arm"
+		)
+	),
+	target_os = "macos"
+))]
 #[allow(unsafe_code)]
 pub mod terminal {
 	use std::io;
 	use std::sync::atomic::{AtomicBool, Ordering};
 
-	/// Whether the line can be edited here.
+	/// Whether the line can be edited here: and whether what is typed
+	/// can be hidden ([`Raw::hidden`]).
 	pub const CAN: bool = true;
+	pub const HIDES: bool = true;
 
 	unsafe extern "C" {
 		fn tcgetattr(fd: i32, termios: *mut u8) -> i32;
@@ -354,9 +369,14 @@ pub mod terminal {
 				unsafe {
 					WERE = now;
 					atexit(put_back);
-					// (Interrupt, quit, hang-up and terminate.)
+					// (Interrupt, quit, hang-up and terminate. One that the
+					// node was begun ignoring, as by whoever began it so that
+					// it outlives the terminal, it goes on ignoring: one is
+					// the system's ignoring of it.)
 					for sig in [2, 3, 1, 15] {
-						signal(sig, ended as extern "C" fn(i32) as usize);
+						if signal(sig, ended as extern "C" fn(i32) as usize) == 1 {
+							signal(sig, 1);
+						}
 					}
 				}
 			}
@@ -400,11 +420,25 @@ pub mod terminal {
 
 /// The same, on a system where the line is not edited here: the
 /// terminal is left as it is.
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+#[cfg(not(any(
+	all(
+		target_os = "linux",
+		any(
+			target_arch = "x86_64",
+			target_arch = "aarch64",
+			target_arch = "riscv64",
+			target_arch = "x86",
+			target_arch = "arm"
+		)
+	),
+	target_os = "macos",
+	windows
+)))]
 pub mod terminal {
 	use std::io;
 
 	pub const CAN: bool = false;
+	pub const HIDES: bool = false;
 
 	pub struct Raw;
 
@@ -415,6 +449,78 @@ pub mod terminal {
 
 		pub fn hidden() -> io::Result<Raw> {
 			Ok(Raw)
+		}
+	}
+
+	pub fn columns() -> usize {
+		80
+	}
+}
+
+/// The same, on Windows: the line is not edited here, but what is typed
+/// is not shown while a password is ([`Raw::hidden`]), the console being
+/// told not to echo it.
+///
+/// This is one of the places that the node has unsafe code in: there is
+/// no way in the standard library to have the console not show what is
+/// typed. What is unsafe is no more than the calls themselves, each with
+/// what makes it sound beside it.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub mod terminal {
+	use core::ffi::c_void;
+	use std::io;
+
+	pub const CAN: bool = false;
+	pub const HIDES: bool = true;
+
+	#[link(name = "kernel32")]
+	unsafe extern "system" {
+		fn GetStdHandle(which: u32) -> *mut c_void;
+		fn GetConsoleMode(console: *mut c_void, mode: *mut u32) -> i32;
+		fn SetConsoleMode(console: *mut c_void, mode: u32) -> i32;
+	}
+
+	/// The handle of what is typed (`STD_INPUT_HANDLE`, which is -10),
+	/// and the flag of the console's mode by which what is typed is
+	/// shown.
+	const INPUT: u32 = -10i32 as u32;
+	const ECHO: u32 = 0x4;
+
+	/// What is typed not shown, for as long as this is kept: with the
+	/// console's mode as it was before, to be put back.
+	pub struct Raw(Option<u32>);
+
+	impl Raw {
+		pub fn enter() -> io::Result<Raw> {
+			Ok(Raw(None))
+		}
+
+		/// Whole lines, as the console edits them, and nothing shown.
+		pub fn hidden() -> io::Result<Raw> {
+			// SAFETY: asks for a handle, of no memory of the node's. One
+			// that is no console's is refused by the call after.
+			let input = unsafe { GetStdHandle(INPUT) };
+			let mut mode = 0u32;
+			// SAFETY: the mode is written to `mode`, which is there for the
+			// whole of the call.
+			if unsafe { GetConsoleMode(input, &mut mode) } == 0 {
+				return Err(io::Error::last_os_error());
+			}
+			// SAFETY: the mode the console gave, with one flag off.
+			if unsafe { SetConsoleMode(input, mode & !ECHO) } == 0 {
+				return Err(io::Error::last_os_error());
+			}
+			Ok(Raw(Some(mode)))
+		}
+	}
+
+	impl Drop for Raw {
+		fn drop(&mut self) {
+			if let Some(mode) = self.0 {
+				// SAFETY: the handle as before, and the mode it had.
+				unsafe { SetConsoleMode(GetStdHandle(INPUT), mode) };
+			}
 		}
 	}
 

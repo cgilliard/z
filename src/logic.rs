@@ -120,6 +120,10 @@ pub enum Refused {
 	NotRegistered,
 	/// An update to the owner that the name has.
 	SameOwner,
+	/// A reveal of a record whose number is not nothing, or an update to
+	/// a record whose number is not one more than the name's
+	/// ([`Record::serial`]).
+	Serial,
 	/// An update whose key is not the name's owner.
 	NotOwner,
 	/// An operation on names, where there are no names at hand to
@@ -531,6 +535,9 @@ impl Registers {
 		if !(REVEAL_FROM..=REVEAL_UNTIL).contains(&since) {
 			return Err(Refused::Window);
 		}
+		if record.serial() != 0 {
+			return Err(Refused::Serial);
+		}
 		let leaf = payment::leaf(&record.commit(salt), memo, 0, made);
 		let hash = record.hash();
 		let after = Self {
@@ -557,6 +564,9 @@ impl Registers {
 		}
 		if old.owner == record.owner {
 			return Err(Refused::SameOwner);
+		}
+		if old.serial().checked_add(1) != Some(record.serial()) {
+			return Err(Refused::Serial);
 		}
 		let (was, hash) = (old.hash(), record.hash());
 		Ok(Self {
@@ -1008,7 +1018,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner: [owner; 32],
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		}
 	}
 
@@ -1017,7 +1027,7 @@ mod test {
 		// A transaction of an output and four operations on names, one
 		// of each kind: each a step, which leaves the registers as its
 		// rule says, and the transaction whole at the end.
-		let (alice, later) = (record("alice", 1), record("alice", 2));
+		let (alice, later) = (record("alice", 1), record("alice", 2).with_serial(1));
 		let (salt, memo) = ([8; 32], [6; 20]);
 		let commit = record("bob", 1).commit(&salt);
 		let secret = Secret::new(&[6; 32], 2);

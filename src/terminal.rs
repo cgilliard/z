@@ -394,7 +394,7 @@ impl Prompt {
 		// What was read already, as keys, and not yet taken is the
 		// beginning of it: all of it, if it has the end of a line in it.
 		let end = self.pending.iter().position(|b| *b == b'\r' || *b == b'\n');
-		let hide = sys::CAN && io::stdin().is_terminal();
+		let hide = sys::HIDES && io::stdin().is_terminal();
 		// (Hidden before it is asked for: so that nothing typed once it
 		// is asked for is seen.)
 		let hidden = match (hide, end) {
@@ -444,14 +444,23 @@ pub fn ask_line(asking: &str) -> io::Result<Option<String>> {
 	ask(asking, false)
 }
 
+/// What whoever types a secret is told, where it cannot be hidden as
+/// it is typed.
+pub const SHOWN_AS_TYPED: &str = "(What is typed here is shown: on this system it cannot be \
+	hidden. A password can be given in a file instead, with --password-file.)";
+
 fn ask(asking: &str, hide: bool) -> io::Result<Option<String>> {
 	// (Hidden before it is asked for: so that nothing typed once it is
 	// asked for is seen.)
-	let hidden = hide && sys::CAN && io::stdin().is_terminal();
+	let hidden = hide && sys::HIDES && io::stdin().is_terminal();
 	let raw = match hidden {
 		true => Some(Raw::hidden()?),
 		false => None,
 	};
+	// (Where it cannot be, whoever types is told so first.)
+	if hide && !hidden && io::stdin().is_terminal() {
+		eprintln!("{}", SHOWN_AS_TYPED);
+	}
 	eprint!("{}", asking);
 	io::stderr().flush()?;
 	let mut line = String::new();

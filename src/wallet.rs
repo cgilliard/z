@@ -328,6 +328,16 @@ fn open_secret(record: &[u8], password: &str) -> Result<Entropy, Error> {
 /// taken back.
 pub const ANSWERED_FOR: u32 = UNDO as u32;
 
+/// How many payments to the wallet that it answered and was never paid
+/// it keeps, at the most, unless it is told otherwise: waiting to be
+/// paid, or given up. Past that, the oldest is let go of: its row, and
+/// the key that it was to be paid to, which is made anew. Anyone who
+/// knows the wallet's address can ask it to be paid, and asks that are
+/// never paid would else be kept without end. (What is paid all the
+/// same to one let go of is found, by its memo, as any output of the
+/// wallet's is: [`Wallet::by_memo`].)
+pub const DEFAULT_UNPAID_MOST: usize = 1000;
+
 /// What the salt of a commitment to a name is made from, with the
 /// seed, the name and the hash of the key that is to own it: so that a
 /// wallet made again from its phrase, which finds the commitment by
@@ -962,11 +972,19 @@ pub struct Wallet {
 	again: Vec<Digest>,
 	/// What the wallet did and was paid, a row each, the first first:
 	/// row `n` is at `n - 1`.
-	rows: Vec<Row>,
+	rows: BTreeMap<u32, Row>,
+	/// The highest number of a row that was let go of, as one of a
+	/// payment to the wallet that was never made ([`Wallet::make_room`]):
+	/// no row is given a number again.
+	dropped: u32,
 	/// Of the last transaction signed to take another's place, while
 	/// it is not known whether the node takes it: its id, and the id
 	/// of the other, as that one was. (Not kept in the file.)
 	replaced: Option<(Digest, Digest, Sending)>,
+	/// Of each transaction that is sent that took the place of others:
+	/// those, as they were, any of which a block may have instead, as one
+	/// that had them before it does. (Not kept in the file.)
+	replaced_by: HashMap<Digest, Vec<(Digest, Sending)>>,
 	/// What blocks settled of the wallet's that is not yet told of.
 	/// (Not kept in the file.)
 	settled: Vec<Settled>,
@@ -976,6 +994,10 @@ pub struct Wallet {
 	/// spends is to be before it is spent ([`Wallet::min_confirmations`]).
 	/// (Not kept in the file: the node says.)
 	min_confirmations: u32,
+	/// How many payments that it answered and was never paid the wallet
+	/// keeps ([`DEFAULT_UNPAID_MOST`]). (Not kept in the file: the node
+	/// says.)
+	unpaid_most: usize,
 	/// What each thing weighs in a fee, and the least output: as the
 	/// node's pool asks ([`Wallet::fees`]), so that what the wallet makes
 	/// is what its own node takes.
@@ -1234,11 +1256,14 @@ impl Wallet {
 			sending: BTreeMap::new(),
 			landed: BTreeMap::new(),
 			again: Vec::new(),
-			rows: Vec::new(),
+			rows: BTreeMap::new(),
+			dropped: 0,
 			replaced: None,
+			replaced_by: HashMap::new(),
 			settled: Vec::new(),
 			kept: None,
 			min_confirmations: 1,
+			unpaid_most: DEFAULT_UNPAID_MOST,
 			weights: Weights::DEFAULT,
 			dust: DUST,
 		};
@@ -1579,7 +1604,7 @@ impl Wallet {
 	pub fn row_of_output(&self, position: u64) -> Option<u32> {
 		let owned = self.outputs.get(&position)?;
 		let paid = |row: &&Row| row.kind == Kind::Received && row.key == Some(owned.key);
-		if let Some(row) = self.rows.iter().rev().find(paid) {
+		if let Some(row) = self.rows.values().rev().find(paid) {
 			return Some(row.number);
 		}
 		let hash = self.keys.get(owned.key as usize)?.hash;
@@ -1606,6 +1631,61 @@ impl Wallet {
 	/// it, unless as many are.
 	pub fn min_confirmations(&mut self, confirmations: u32) {
 		self.min_confirmations = confirmations.max(1);
+	}
+
+	/// Has the wallet keep `most` payments to it that it answered and was
+	/// never paid, at the most (one, the least).
+	pub fn unpaid_most(&mut self, most: usize) {
+		self.unpaid_most = most.max(1);
+	}
+
+	/// Lets go of the oldest payments to the wallet that it answered and
+	/// was never paid, waiting or given up, so that there is room for one
+	/// more ([`DEFAULT_UNPAID_MOST`]): each row, its note, and what it was
+	/// waited for as. Its key, which nothing was paid to, is made anew:
+	/// what is paid to it after all is found by its memo.
+	fn make_room(&mut self) {
+		let unpaid = |row: &&Row| {
+			row.kind == Kind::Received
+				&& row.slate.is_some()
+				&& matches!(row.stage, Stage::Begun | Stage::Cancelled)
+		};
+		let unpaid: Vec<(u32, Option<u32>)> = (self.rows.values().filter(unpaid))
+			.map(|row| (row.number, row.key))
+			.collect();
+		let over = (unpaid.len() + 1).saturating_sub(self.unpaid_most);
+		for (number, key) in unpaid.into_iter().take(over) {
+			self.rows.remove(&number);
+			self.notes.remove(&number);
+			self.dropped = self.dropped.max(number);
+			if let Some(key) = key {
+				self.answered.remove(&key);
+				self.renew(key);
+			}
+		}
+	}
+
+	/// Makes the key of the number `number` anew, of a nonce drawn for
+	/// it, if nothing was paid to it, it signed nothing, and no row is to
+	/// be paid to it: so that keys that were given and never paid to are
+	/// not kept without end.
+	fn renew(&mut self, number: u32) {
+		let Some(key) = self.keys.get(number as usize) else {
+			return;
+		};
+		let owned = self.outputs.values().any(|owned| owned.key == number);
+		let rowed = self.rows.values().any(|row| row.key == Some(number));
+		if key.found.is_some() || key.used > 0 || owned || rowed {
+			return;
+		}
+		let (hash, nonce) = (key.hash, key.nonce);
+		self.by_hash.remove(&hash);
+		self.nonces.remove(&nonce);
+		let nonce = self.chance.bytes();
+		let fresh = self.key_of_nonce(nonce, None);
+		self.by_hash.insert(fresh.hash, number);
+		self.nonces.insert(fresh.nonce, number);
+		self.keys[number as usize] = fresh;
 	}
 
 	/// In how many blocks what a block of the height `made` made is: the
@@ -1734,13 +1814,32 @@ impl Wallet {
 			let was = std::mem::replace(&mut owned.state, State::Spent(height));
 			let key = owned.key;
 			// A transaction of the wallet's that it was sending is in
-			// this block.
+			// this block: or one whose place it took, which a miner that
+			// had it first put in instead, and which the block's outputs
+			// tell.
 			if let State::Sent(sent) = was
 				&& let Some(sending) = self.sending.remove(&sent)
 			{
-				self.settled.push(Settled::Sent(sent, sending.paid, height));
+				let made = |sending: &Sending| {
+					let outputs = &sending.transaction.outputs;
+					outputs.iter().all(|output| body.made.contains(output))
+				};
+				let before = self.replaced_by.remove(&sent).unwrap_or_default();
+				let instead = match made(&sending) {
+					true => None,
+					false => before.into_iter().find(|(_, was)| made(was)),
+				};
+				let (landed, sending) = match instead {
+					Some((was, landed)) => {
+						self.staged(sending.row, Stage::Cancelled);
+						(was, landed)
+					}
+					None => (sent, sending),
+				};
+				self.settled
+					.push(Settled::Sent(landed, sending.paid, height));
 				self.staged(sending.row, Stage::Confirmed(height));
-				self.landed.insert(sent, (height, sending));
+				self.landed.insert(landed, (height, sending));
 			}
 			// And one that the wallet was not sending spent it: another
 			// wallet of the phrase's, or this wallet's own, if its file
@@ -1766,12 +1865,19 @@ impl Wallet {
 				None => self.by_memo(&output.memo, |hash| *hash == output.key),
 			};
 			if let Some(key) = key {
+				// (One that a transaction that the wallet sends spends, as
+				// one made again by another block of the same, at the same
+				// place: it is sent still, and not the wallet's to spend.)
+				let state = match self.sent_from(position, key, output.amount) {
+					Some(sent) => State::Sent(sent),
+					None => State::Unspent,
+				};
 				let owned = Owned {
 					amount: output.amount,
 					memo: output.memo,
 					made: height,
 					key,
-					state: State::Unspent,
+					state,
 				};
 				self.outputs.insert(position, owned);
 				self.keys[key as usize].paid = true;
@@ -1792,6 +1898,56 @@ impl Wallet {
 		self.landed.retain(|_, (landed, _)| *landed > kept);
 		self.outputs
 			.retain(|_, owned| !matches!(owned.state, State::Spent(spent) if spent <= kept));
+	}
+
+	/// The transaction that the wallet is sending that spends what is at
+	/// `position`, paid to its key `key`, of `amount`: if one does.
+	fn sent_from(&self, position: u64, key: u32, amount: u64) -> Option<Digest> {
+		let hash = self.keys.get(key as usize)?.hash;
+		let spends = |sending: &Sending| {
+			let input = |input: &Input| input.position == position && input.amount == amount;
+			(sending.transaction.inputs.iter()).any(|i| input(i) && i.key.hash() == hash)
+		};
+		let found = self.sending.iter().find(|(_, sending)| spends(sending));
+		found.map(|(id, _)| *id)
+	}
+
+	/// Gives up each of `doubtful`, a transaction that the wallet was
+	/// sending and the height of the block taken back that made something
+	/// that it spends, if it is sent still and what it spends is not all
+	/// there now, as the wallet's: no block takes it, now or later. What
+	/// else it spent is the wallet's to spend, which it would otherwise
+	/// never be. (Where the blocks gone over to made the same, at the same
+	/// places, it holds still, and is sent still: [`Wallet::sent_from`].)
+	fn give_up_lost(&mut self, doubtful: Vec<(Digest, u32)>) {
+		for (id, height) in doubtful {
+			let Some(sending) = self.sending.get(&id) else {
+				continue;
+			};
+			let inputs = &sending.transaction.inputs;
+			let had = |input: &Input| {
+				self.outputs.get(&input.position).is_some_and(|owned| {
+					owned.amount == input.amount && owned.state == State::Sent(id)
+				})
+			};
+			let named = |position: &u64| {
+				self.outputs.contains_key(position)
+					|| self.unnamed.contains_key(position)
+					|| (self.names.values())
+						.any(|named| named.committed.is_some_and(|(at, _)| at == *position))
+			};
+			let by_key: Vec<u64> = inputs.iter().map(|input| input.position).collect();
+			let others: Vec<u64> = (sending.transaction.spends())
+				.filter(|at| !by_key.contains(at))
+				.collect();
+			if inputs.iter().all(had) && others.iter().all(named) {
+				continue;
+			}
+			let paid = sending.paid;
+			self.settled.push(Settled::GivenUp(id, paid, height));
+			self.again.retain(|again| *again != id);
+			self.release(&id);
+		}
 	}
 
 	/// The output at `position`, of `amount` under `memo`, which the
@@ -1823,7 +1979,7 @@ impl Wallet {
 		self.settled.push(told);
 		// (Or of a block taken back, paid again.)
 		let waits = |row: &&Row| matches!(row.stage, Stage::Begun | Stage::Orphaned);
-		let row = (self.rows.iter().rev()).find(|row| row.key == Some(key) && waits(row));
+		let row = (self.rows.values().rev()).find(|row| row.key == Some(key) && waits(row));
 		if let Some(row) = row.map(|row| row.number) {
 			self.staged(row, stage);
 		}
@@ -1831,7 +1987,7 @@ impl Wallet {
 
 	/// Takes back the last block that the wallet went through: what
 	/// it paid the wallet is not there, and what it spent is unspent.
-	fn back(&mut self) {
+	fn back(&mut self) -> Vec<(Digest, u32)> {
 		let height = self.height;
 		// What this block made of the wallet's, which is no more: by
 		// where each was.
@@ -1878,7 +2034,7 @@ impl Wallet {
 				owned.state = State::Unspent;
 			}
 		}
-		for row in &mut self.rows {
+		for row in self.rows.values_mut() {
 			if matches!(row.stage, Stage::Confirmed(at) | Stage::Otherwise(at) if at == height) {
 				row.stage = match resent.contains(&row.number) {
 					true => Stage::Sent,
@@ -1892,27 +2048,19 @@ impl Wallet {
 			}
 		}
 		// What the wallet sent, and no block has, that spends what this
-		// block made: no block takes it, now or later, there being
-		// nothing where what it spends was. (Another block that pays the
-		// same pays it elsewhere, or as another output.) It is given up,
-		// and is not sent again: and what else it spent is the wallet's
-		// to spend, which it would otherwise never be.
+		// block made: no block takes it, unless the blocks that are gone
+		// over to make the same again, at the same places, as another
+		// block of the same transactions does. Which is known once they
+		// are gone through ([`Wallet::give_up_lost`]): until then it is
+		// as it was.
 		let spends_lost = |sending: &Sending| {
 			let mut spends = sending.transaction.spends();
 			spends.any(|position| lost.contains(&position))
 		};
-		let given_up: Vec<Digest> = (self.sending.iter())
+		let doubtful: Vec<(Digest, u32)> = (self.sending.iter())
 			.filter(|(_, sending)| spends_lost(sending))
-			.map(|(id, _)| *id)
+			.map(|(id, _)| (*id, height))
 			.collect();
-		for id in given_up {
-			if let Some(sending) = self.sending.get(&id) {
-				self.settled
-					.push(Settled::GivenUp(id, sending.paid, height));
-			}
-			self.again.retain(|again| *again != id);
-			self.release(&id);
-		}
 		// A payment's output that this block made is in no block: and a
 		// proof against this block, or one after it, is to be made again.
 		for payment in self.payments.values_mut() {
@@ -1925,6 +2073,7 @@ impl Wallet {
 		}
 		self.trail.pop_back();
 		self.height = height.saturating_sub(1);
+		doubtful
 	}
 
 	/// The output `output`, which the block of the height `made` made at
@@ -1994,7 +2143,7 @@ impl Wallet {
 			if let Some(payment) = self.payments.get(&number) {
 				return Some((number, payment));
 			}
-			let row = self.rows.get(number.checked_sub(1)? as usize)?;
+			let row = self.rows.get(&number)?;
 			number = row.of?;
 		}
 		None
@@ -2265,12 +2414,13 @@ impl Wallet {
 			self.height = chain.height();
 		}
 		// Back to a block that the chain has.
+		let mut doubtful = Vec::new();
 		while self
 			.trail
 			.back()
 			.is_some_and(|id| chain.at(self.height) != Some(*id))
 		{
-			self.back();
+			doubtful.extend(self.back());
 		}
 		// And on: by the blocks, each with the position that its
 		// first output took, if they are all had.
@@ -2289,6 +2439,7 @@ impl Wallet {
 		if !whole {
 			self.scan(chain);
 		}
+		self.give_up_lost(doubtful);
 		self.prove(chain.height(), chain.outputs(), chain.names());
 		self.forget_settled();
 		self.current();
@@ -2313,8 +2464,10 @@ impl Wallet {
 			.map(|(_, sending)| sending.row)
 			.collect();
 		self.sending.retain(|id, _| sent(id));
+		let sending = &self.sending;
+		self.replaced_by.retain(|id, _| sending.contains_key(id));
 		for row in gone {
-			let stage = self.rows.get(row as usize - 1).map(|row| row.stage);
+			let stage = self.rows.get(&row).map(|row| row.stage);
 			if stage == Some(Stage::Sent) {
 				self.staged(row, Stage::Cancelled);
 			}
@@ -2339,7 +2492,7 @@ impl Wallet {
 	fn unexpected(&mut self, key: u32) {
 		let row = self
 			.rows
-			.iter()
+			.values()
 			.rev()
 			.find(|row| row.key == Some(key) && row.stage == Stage::Begun);
 		if let Some(row) = row.map(|row| row.number) {
@@ -2349,29 +2502,30 @@ impl Wallet {
 
 	/// Has the row `number` stand at `stage`.
 	fn staged(&mut self, number: u32, stage: Stage) {
-		if let Some(row) = number
-			.checked_sub(1)
-			.and_then(|at| self.rows.get_mut(at as usize))
-		{
+		if let Some(row) = self.rows.get_mut(&number) {
 			row.stage = stage;
 		}
 	}
 
 	/// A new row, of `kind`, standing at `stage`: its number is given.
 	fn row(&mut self, kind: Kind, amount: u64, fee: u64, stage: Stage) -> u32 {
-		let number = self.rows.len() as u32 + 1;
-		self.rows.push(Row {
+		let last = self.rows.keys().next_back().copied().unwrap_or(0);
+		let number = last.max(self.dropped) + 1;
+		self.rows.insert(
 			number,
-			kind,
-			amount,
-			fee,
-			slate: None,
-			transaction: None,
-			key: None,
-			of: None,
-			stage,
-			to: None,
-		});
+			Row {
+				number,
+				kind,
+				amount,
+				fee,
+				slate: None,
+				transaction: None,
+				key: None,
+				of: None,
+				stage,
+				to: None,
+			},
+		);
 		number
 	}
 
@@ -2382,7 +2536,13 @@ impl Wallet {
 		let Some(number) = self.row_of_slate(id) else {
 			return;
 		};
-		if let Some(to) = self.rows[number as usize - 1].to.as_mut() {
+		if let Some(to) = self
+			.rows
+			.get_mut(&number)
+			.expect("a row that is there")
+			.to
+			.as_mut()
+		{
 			to.id = holder;
 			let _ = self.save();
 		}
@@ -2392,20 +2552,25 @@ impl Wallet {
 	/// row says from then on.
 	pub fn paying(&mut self, id: &[u8; 16], to: Payee) {
 		if let Some(number) = self.row_of_slate(id) {
-			self.rows[number as usize - 1].to = Some(to);
+			self.rows.get_mut(&number).expect("a row that is there").to = Some(to);
 			let _ = self.save();
 		}
 	}
 
 	/// What the wallet did and was paid, a row each, the first first.
-	pub fn rows(&self) -> &[Row] {
-		&self.rows
+	pub fn rows(&self) -> Vec<Row> {
+		self.rows.values().copied().collect()
+	}
+
+	/// The row of the number `number`, if the wallet has it.
+	pub fn row_of(&self, number: u32) -> Option<Row> {
+		self.rows.get(&number).copied()
 	}
 
 	/// The row of the slate `id`.
 	fn row_of_slate(&self, id: &[u8; 16]) -> Option<u32> {
 		self.rows
-			.iter()
+			.values()
 			.rev()
 			.find(|row| row.slate == Some(*id))
 			.map(|row| row.number)
@@ -2437,7 +2602,6 @@ impl Wallet {
 		let mut id = [0; 16];
 		id.copy_from_slice(&random[..16]);
 		let secret: [u8; 32] = self.chance.bytes();
-		let was = self.rows.len();
 		let begun = Begun {
 			amount,
 			fee,
@@ -2447,14 +2611,14 @@ impl Wallet {
 		};
 		self.begun.insert(id, begun);
 		let row = self.row(Kind::Sent, amount, fee, Stage::Begun);
-		self.rows[row as usize - 1].slate = Some(id);
+		self.rows.get_mut(&row).expect("a row that is there").slate = Some(id);
 		if !note.is_empty() {
 			self.notes.insert(row, note.to_vec());
 		}
 		if self.save().is_err() {
 			self.begun.remove(&id);
 			self.notes.remove(&row);
-			self.rows.truncate(was);
+			self.rows.remove(&row);
 			return Err(Unable::Unkept);
 		}
 		let tag = proofs::sender_tag(&self.online_id(), &secret);
@@ -2488,7 +2652,7 @@ impl Wallet {
 	/// comes to it again, of whoever sends it, is the same payment.
 	pub fn answered_slate(&self, id: &[u8; 16]) -> bool {
 		let of = |row: &&Row| row.kind == Kind::Received && row.slate == Some(*id);
-		self.rows.iter().any(|row| of(&row))
+		self.rows.values().any(|row| of(&row))
 	}
 
 	/// [`Wallet::answer`], but for the receipt: the answer with none,
@@ -2508,13 +2672,13 @@ impl Wallet {
 			return Err(Unable::Amount);
 		}
 		let (name, bundle) = self.paid_as(&slate.name, value, now);
+		self.make_room();
 		let current = self.give() as usize;
 		let answered = (slate.amount, self.height);
 		self.answered.insert(current as u32, answered);
-		let was = self.rows.len();
 		let row = self.row(Kind::Received, slate.amount, slate.fee, Stage::Begun);
-		self.rows[row as usize - 1].key = Some(current as u32);
-		self.rows[row as usize - 1].slate = Some(slate.id);
+		self.rows.get_mut(&row).expect("a row that is there").key = Some(current as u32);
+		self.rows.get_mut(&row).expect("a row that is there").slate = Some(slate.id);
 		if !slate.note.is_empty() {
 			self.notes.insert(row, slate.note.clone());
 		}
@@ -2522,7 +2686,7 @@ impl Wallet {
 			self.keys[current].paid = false;
 			self.answered.remove(&(current as u32));
 			self.notes.remove(&row);
-			self.rows.truncate(was);
+			self.rows.remove(&row);
 			return Err(Unable::Unkept);
 		}
 		let output = Output {
@@ -2713,7 +2877,7 @@ impl Wallet {
 				// Of a slate passed as a file: whom it paid, by its
 				// receipt.
 				if let Some(row) = self.row_of_slate(&slate.id) {
-					let row = &mut self.rows[row as usize - 1];
+					let row = self.rows.get_mut(&row).expect("a row that is there");
 					if row.to.is_none() {
 						row.to = Some(Payee {
 							id: receipt.signer(),
@@ -2778,7 +2942,7 @@ impl Wallet {
 			};
 			self.begun.insert(slate.id, begun);
 		}
-		let row = &mut self.rows[number as usize - 1];
+		let row = self.rows.get_mut(&number).expect("a row that is there");
 		(row.transaction, row.stage) = (None, Stage::Begun);
 	}
 
@@ -3073,7 +3237,7 @@ impl Wallet {
 			Some(row) => row,
 			None => {
 				let row = self.row(signing.kind, signing.paid, signing.fee, Stage::Sent);
-				self.rows[row as usize - 1].slate = signing.slate;
+				self.rows.get_mut(&row).expect("a row that is there").slate = signing.slate;
 				row
 			}
 		};
@@ -3082,10 +3246,13 @@ impl Wallet {
 			&& let Some(replaced) = self.sending.remove(&old)
 		{
 			self.staged(replaced.row, Stage::Replaced(row));
-			self.rows[row as usize - 1].of = Some(replaced.row);
+			self.rows.get_mut(&row).expect("a row that is there").of = Some(replaced.row);
+			let mut before = self.replaced_by.remove(&old).unwrap_or_default();
+			before.push((old, replaced.clone()));
+			self.replaced_by.insert(id, before);
 			self.replaced = Some((id, old, replaced));
 		}
-		let kept = &mut self.rows[row as usize - 1];
+		let kept = self.rows.get_mut(&row).expect("a row that is there");
 		(kept.transaction, kept.stage, kept.fee) = (Some(id), Stage::Sent, signing.fee);
 		// What is to be proven of it, once a block has it.
 		let claimed = signing.claim.take().is_some_and(|(output, claim)| {
@@ -3129,9 +3296,7 @@ impl Wallet {
 	/// begins with the digits `said` (enough of them to be no other's).
 	pub fn row_said(&self, said: &str) -> Option<Row> {
 		if let Ok(number) = said.parse::<u32>()
-			&& let Some(row) = number
-				.checked_sub(1)
-				.and_then(|at| self.rows.get(at as usize))
+			&& let Some(row) = self.rows.get(&number)
 		{
 			return Some(*row);
 		}
@@ -3150,7 +3315,7 @@ impl Wallet {
 				.is_some_and(|id| hex(&id).starts_with(&said))
 				|| row.slate.is_some_and(|id| hex(&id).starts_with(&said))
 		};
-		let mut fits = self.rows.iter().filter(of);
+		let mut fits = self.rows.values().filter(of);
 		let row = fits.next()?;
 		fits.next().is_none().then_some(*row)
 	}
@@ -3174,10 +3339,7 @@ impl Wallet {
 
 	/// The transaction in no block yet of the row `number`, and its id.
 	fn sending_of(&self, number: u32) -> Result<(Digest, &Sending), Unable> {
-		let row = number
-			.checked_sub(1)
-			.and_then(|at| self.rows.get(at as usize))
-			.ok_or(Unable::Unpending)?;
+		let row = self.rows.get(&number).ok_or(Unable::Unpending)?;
 		match row.stage {
 			Stage::Confirmed(_) | Stage::Otherwise(_) | Stage::By(_) => {
 				return Err(Unable::Landed);
@@ -3274,6 +3436,12 @@ impl Wallet {
 		if let Some(gone) = self.sending.remove(&new) {
 			self.staged(gone.row, Stage::Cancelled);
 		}
+		if let Some(mut before) = self.replaced_by.remove(&new) {
+			before.retain(|(was, _)| *was != old);
+			if !before.is_empty() {
+				self.replaced_by.insert(old, before);
+			}
+		}
 		self.staged(sending.row, Stage::Sent);
 		self.sending.insert(old, sending);
 		let _ = self.save();
@@ -3302,10 +3470,7 @@ impl Wallet {
 	/// least that takes its place), signed anew. What a block has is
 	/// not to be taken back.
 	pub fn cancel(&mut self, number: u32, fee: Option<Fee>) -> Result<Option<Transaction>, Unable> {
-		let row = *number
-			.checked_sub(1)
-			.and_then(|at| self.rows.get(at as usize))
-			.ok_or(Unable::Unpending)?;
+		let row = *self.rows.get(&number).ok_or(Unable::Unpending)?;
 		match (row.kind, row.stage) {
 			(_, Stage::Confirmed(_) | Stage::By(_)) => Err(Unable::Landed),
 			(Kind::Received, Stage::Begun) => {
@@ -3641,9 +3806,17 @@ impl Wallet {
 	/// `expires`: in the place of an earlier one of it, or as another,
 	/// while it holds fewer than `most`. Whether it is held. Kept.
 	pub fn hold_name(&mut self, point: Digest, held: Held, most: usize) -> bool {
+		// (No more than so many under one name: so that whoever owns a
+		// name, and gives names under it to a wallet that did not ask, does
+		// not have it reached by those and by none that it wants.)
+		let under = |held: &Held| held.cert.get(subname::UNDER).map(<[u8]>::to_vec);
+		let of_name = |name: &Option<Vec<u8>>| {
+			let same = self.held.values().filter(|was| under(was) == *name);
+			name.is_some() && same.count() >= subname::EACH_NAME
+		};
 		let later = match self.held.get(&point) {
 			Some(was) => was.seq < held.seq,
-			None => self.held.len() < most,
+			None => self.held.len() < most && !of_name(&under(&held)),
 		};
 		if !later {
 			return false;
@@ -3730,12 +3903,15 @@ impl Wallet {
 			(None, true) => now.value,
 			(None, false) => self.online_id(),
 		};
+		// (Of the number after the record's: [`Record::serial`].)
+		let serial = now.serial().checked_add(1).ok_or(Unable::Unpending)?;
 		let record = Record {
 			name: now.name,
 			owner,
 			value,
 			memo: with_memo(&memo, &now.memo),
-		};
+		}
+		.with_serial(serial);
 		// The one-time key is kept as used by the writing of the file
 		// that keeps what the transaction spends as sent: and signs
 		// with it ([`Wallet::sign`]). The transaction's id is of the
@@ -3886,6 +4062,7 @@ impl Wallet {
 		put(ONE, b"network", self.network.to_vec());
 		put(ONE, b"height", self.height.to_le_bytes().to_vec());
 		put(ONE, b"restored", vec![u8::from(self.restored)]);
+		put(ONE, b"dropped", self.dropped.to_le_bytes().to_vec());
 		for (number, key) in self.keys.iter().enumerate() {
 			put(KEYS, &(number as u32).to_be_bytes(), key_bytes(key));
 		}
@@ -3969,7 +4146,7 @@ impl Wallet {
 			let value = [&height.to_le_bytes()[..], &sending_bytes(sending)].concat();
 			put(LANDED, id, value);
 		}
-		for row in &self.rows {
+		for row in self.rows.values() {
 			let mut value = Vec::new();
 			row_bytes(&mut value, row);
 			put(ROWS, &row.number.to_be_bytes(), value);
@@ -3999,6 +4176,11 @@ impl Wallet {
 		let mut wallet = Self::new_kept(seed, secret);
 		wallet.network = network;
 		wallet.height = number(one(b"height")?)?;
+		// (None, of a file from before rows were let go of.)
+		wallet.dropped = match one(b"dropped") {
+			Some(dropped) => number(dropped)?,
+			None => 0,
+		};
 		wallet.restored = match one(b"restored")?.as_slice() {
 			[0] => false,
 			[1] => true,
@@ -4187,14 +4369,20 @@ impl Wallet {
 			let landed = (height, read_sending(left)?);
 			wallet.landed.insert(key.try_into().ok()?, landed);
 		}
-		for (at, (key, value)) in of(ROWS).enumerate() {
+		// (Each by its number, the first first: a row may have been let go
+		// of, and no number is had twice.)
+		for (key, value) in of(ROWS) {
 			let mut left = value;
 			let row = read_row(&mut left)?;
-			let number = at as u32 + 1;
-			if key != number.to_be_bytes() || row.number != number || !left.is_empty() {
+			let after = wallet
+				.rows
+				.keys()
+				.next_back()
+				.is_none_or(|last| row.number > *last);
+			if key != row.number.to_be_bytes() || !after || row.number == 0 || !left.is_empty() {
 				return None;
 			}
-			wallet.rows.push(row);
+			wallet.rows.insert(row.number, row);
 		}
 		(!wallet.keys.is_empty()).then_some(wallet)
 	}
@@ -4226,11 +4414,14 @@ impl Wallet {
 			sending: BTreeMap::new(),
 			landed: BTreeMap::new(),
 			again: Vec::new(),
-			rows: Vec::new(),
+			rows: BTreeMap::new(),
+			dropped: 0,
 			replaced: None,
+			replaced_by: HashMap::new(),
 			settled: Vec::new(),
 			kept: None,
 			min_confirmations: 1,
+			unpaid_most: DEFAULT_UNPAID_MOST,
 			weights: Weights::DEFAULT,
 			dust: DUST,
 		}
@@ -4696,6 +4887,34 @@ mod test {
 	}
 
 	#[test]
+	fn wallet_replaced_lands() {
+		// A payment that was sped up, and then taken back: and a miner
+		// that had the first puts that in a block. It is the first that
+		// is confirmed, and what took its place that is not.
+		let mut chain = Chain::new(network());
+		let mut wallet = Wallet::new([4; 16]);
+		wallet.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut wallet, Vec::new());
+			wallet.follow(&chain);
+		}
+		let first = wallet.pay(&[9; 32], COIN, Fee::PerUnit(30_000)).unwrap();
+		wallet.bump(1, None).unwrap();
+		wallet.cancel(2, None).unwrap().unwrap();
+		let _ = wallet.take_settled();
+		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
+		wallet.follow(&chain);
+		let settled = wallet.take_settled();
+		assert!(matches!(settled[..], [Settled::Sent(id, _, 3)] if id == first.id()));
+		let stages: Vec<Stage> = wallet.rows().iter().map(|row| row.stage).collect();
+		assert_eq!(
+			stages,
+			[Stage::Confirmed(3), Stage::Replaced(3), Stage::Cancelled]
+		);
+		assert!(wallet.unconfirmed().is_empty());
+	}
+
+	#[test]
 	fn wallet_replaces() {
 		// A payment in no block yet: sped up, from its change; taken back,
 		// all of it to the wallet; and given up, if the node does not take
@@ -4895,6 +5114,70 @@ mod test {
 		assert!(fits(&other, std::slice::from_ref(&again)));
 		// One that spends nothing of a block that was taken back waits
 		// still, as it did (`wallet_branches`).
+	}
+
+	#[test]
+	fn wallet_branches_same() {
+		// The wallet sends what two blocks paid it, and the chain goes
+		// over to a branch whose second block pays it the same, at the
+		// same place, as a block of the same transactions does: the
+		// payment holds still, and is sent still, and lands as any does.
+		let mut chain = Chain::new(network());
+		let mut wallet = Wallet::new([1; 16]);
+		wallet.follow(&chain);
+		grow_own(&mut chain, &mut wallet, Vec::new());
+		wallet.follow(&chain);
+		let to = wallet.address();
+		let memo = wallet.memo_of(wallet.key_of(&to).unwrap());
+		// (Two outputs: the wallet's, the same in both, and another's.)
+		let paying = |chain: &mut Chain, tag: u8, body: Vec<Transaction>| {
+			let height = chain.height() + 1;
+			let fees: u64 = body.iter().map(Transaction::fee).sum();
+			let mut body = body;
+			body.push(Transaction {
+				outputs: vec![
+					Output {
+						key: to,
+						amount: subsidy(height) - 1,
+						memo,
+					},
+					Output {
+						key: [8; 32],
+						amount: 1 + fees,
+						memo: [tag; MEMO],
+					},
+				],
+				..Transaction::default()
+			});
+			let time = BEGAN + 600 * u64::from(height);
+			let mut block = chain.build(body, time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain.take_header(&block.header, time).unwrap();
+			chain.take_body(&id, block.body).unwrap();
+			chain.changes();
+		};
+		let mut other = branch(&chain, 1);
+		paying(&mut chain, 1, Vec::new());
+		wallet.follow(&chain);
+		let payment = wallet.pay(&[9; 32], subsidy(1) + 5, Fee::Total(0)).unwrap();
+		assert_eq!(payment.inputs.len(), 2);
+		let _ = wallet.take_settled();
+		paying(&mut other, 2, Vec::new());
+		grow(&mut other, &[8; 32], 3, Vec::new());
+		assert!(wallet.follow(&other));
+		assert_eq!(wallet.at(), Some((3, other.best())));
+		assert!(wallet.take_settled().is_empty());
+		assert_eq!(wallet.sent(), [payment.id()]);
+		assert_eq!(wallet.rows().last().unwrap().stage, Stage::Sent);
+		let sent = State::Sent(payment.id());
+		assert!(wallet.outputs().all(|(_, owned)| owned.state == sent));
+		assert_eq!(wallet.balance().spendable, 0);
+		// And it lands.
+		grow(&mut other, &[8; 32], 4, vec![payment.clone()]);
+		wallet.follow(&other);
+		let settled = wallet.take_settled();
+		assert!(matches!(settled[..], [Settled::Sent(id, _, 4)] if id == payment.id()));
+		assert_eq!(wallet.rows().last().unwrap().stage, Stage::Confirmed(4));
 	}
 
 	#[test]
@@ -5737,7 +6020,7 @@ mod test {
 				Settled::Otherwise(COIN, 3)
 			]
 		);
-		let row = paid.rows().last().unwrap();
+		let row = *paid.rows().last().unwrap();
 		assert_eq!(row.stage, Stage::Otherwise(3));
 		assert!(!paid.is_recoverable(position));
 		let balance = paid.balance();
@@ -5956,6 +6239,23 @@ mod test {
 		assert!(wallet.hold_name([3; 32], held(1), 2));
 		assert!(!wallet.hold_name([4; 32], held(1), 2));
 		assert_eq!(wallet.held_names()[&[2; 32]], held(6));
+		// No more than so many under one name.
+		let under = |name: u8, seq: u64| {
+			let mut cert = vec![0; crate::subname::CERT_LEN];
+			cert[crate::subname::UNDER].fill(name);
+			super::Held {
+				seq,
+				expires: 800,
+				cert,
+			}
+		};
+		let mut many = Wallet::new([2; 16]);
+		for at in 0..crate::subname::EACH_NAME as u8 {
+			assert!(many.hold_name([10 + at; 32], under(1, 1), 10));
+		}
+		assert!(!many.hold_name([20; 32], under(1, 1), 10));
+		assert!(many.hold_name([20; 32], under(2, 1), 10));
+		assert!(many.hold_name([10; 32], under(1, 2), 10));
 		let read = Wallet::from_records(&wallet.records()).unwrap();
 		assert_eq!(read.given_names(), wallet.given_names());
 		assert_eq!(read.held_names(), wallet.held_names());
@@ -6006,7 +6306,10 @@ mod test {
 			label: Name::new("pay"),
 		};
 		payer.paying(&slate.id, to);
-		let row = payer.rows().iter().find(|row| row.slate == Some(slate.id));
+		let row = payer
+			.rows()
+			.into_iter()
+			.find(|row| row.slate == Some(slate.id));
 		assert_eq!(row.and_then(|row| row.to), Some(to));
 		let read = Wallet::from_records(&payer.records()).unwrap();
 		assert_eq!(read.rows(), payer.rows());
@@ -6276,6 +6579,58 @@ mod test {
 			assert_eq!(key.used, 1);
 		}
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn wallet_unpaid_room() {
+		// The wallet keeps so many payments to it that it answered and was
+		// never paid, at the most: the oldest is let go of, its row and
+		// the key that it was to be paid to, which is made anew. One of
+		// those that is paid after all is found, as any output of the
+		// wallet's is.
+		let mut chain = Chain::new(network());
+		let mut payer = Wallet::new([1; 16]);
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let mut paid = Wallet::new([2; 16]);
+		paid.follow(&chain);
+		paid.unpaid_most(2);
+		let none = |_: &Name| None;
+		let first = payer.begin(700, Fee::Total(5), b"", b"").unwrap();
+		let answer = paid.answer(&first, &none, 0).unwrap();
+		let to = answer.to.unwrap();
+		for _ in 0..2 {
+			let slate = payer.begin(1, Fee::Total(5), b"", b"").unwrap();
+			paid.answer_unsigned(&slate, &none, 0).unwrap();
+		}
+		let numbers: Vec<u32> = paid.rows().iter().map(|row| row.number).collect();
+		assert_eq!(numbers, [2, 3]);
+		assert!(!paid.answered_slate(&first.id) && paid.key_of(&to).is_none());
+		assert_eq!(paid.answered.len(), 2);
+		// Many more: no more rows kept, nor keys made, than so many; and
+		// no row has a number that another had.
+		let keys = paid.keys.len();
+		for _ in 0..20 {
+			let slate = payer.begin(1, Fee::Total(5), b"", b"").unwrap();
+			paid.answer_unsigned(&slate, &none, 0).unwrap();
+		}
+		let numbers: Vec<u32> = paid.rows().iter().map(|row| row.number).collect();
+		assert_eq!(numbers, [22, 23]);
+		assert!(paid.keys.len() <= keys + 1, "{} keys", paid.keys.len());
+		let read = Wallet::from_records(&paid.records()).unwrap();
+		assert_eq!((read.rows(), read.dropped), (paid.rows(), 21));
+		// The first is paid all the same: the wallet has what it was paid.
+		let payment = payer.finish(&answer, None).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		paid.follow(&chain);
+		assert!(paid.outputs().any(|(_, owned)| owned.amount == 700));
+		assert_eq!(
+			paid.key_of(&to).map(|key| paid.keys[key as usize].hash),
+			Some(to)
+		);
 	}
 
 	#[test]

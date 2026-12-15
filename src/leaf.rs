@@ -1675,7 +1675,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner,
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		}
 	}
 
@@ -1688,7 +1688,10 @@ mod test {
 		let circuits = circuits();
 		let owner = key().public().hash();
 		let (alice, bob) = (record("alice", [1; 32]), record("bob", [2; 32]));
-		let (carol, later) = (record("carol", owner), record("carol", [9; 32]));
+		let (carol, later) = (
+			record("carol", owner),
+			record("carol", [9; 32]).with_serial(1),
+		);
 		let (salt, memo) = ([8; 32], [6; 20]);
 		// The chain before it: an output to spend, a commitment that
 		// is past its time and one that is not, and a name.

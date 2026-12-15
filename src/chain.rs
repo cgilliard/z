@@ -2766,6 +2766,7 @@ impl Chain {
 			return Ok(false);
 		}
 		let mut back = Vec::new();
+		let was = self.known[&self.best()].sum;
 		while self.height() > parted {
 			back.push(self.take_back());
 		}
@@ -2781,7 +2782,11 @@ impl Chain {
 			// all in mind has all of it in mind, and nothing catches up.)
 			// (Nor the first of them, where there is twice as much: it
 			// waits as the others do.)
-			let over = self.over.is_some() && back.is_empty();
+			// (Where blocks were taken back for the way, it goes at the
+			// least as far as a chain of more work than the one it left,
+			// and stops after that as any other does.)
+			let ahead = back.is_empty() || self.known[&self.best()].sum > was;
+			let over = self.over.is_some() && ahead;
 			let most = match done {
 				0 => self.mind_stop,
 				_ => self.mind_most,
@@ -3708,6 +3713,9 @@ pub(crate) mod test {
 		/// with one after them, and for how many leaves at the most.
 		pub(crate) room: AtomicUsize,
 		pub(crate) asked: Mutex<Vec<(usize, bool, usize)>>,
+		/// How many outputs a transaction has at the most for there to
+		/// be room for it, other than as the first: nothing, and any.
+		pub(crate) wide: AtomicUsize,
 	}
 
 	impl Stamped {
@@ -3718,6 +3726,7 @@ pub(crate) mod test {
 				made: Mutex::new(Vec::new()),
 				room: AtomicUsize::new(0),
 				asked: Mutex::new(Vec::new()),
+				wide: AtomicUsize::new(0),
 			})
 		}
 
@@ -3765,7 +3774,11 @@ pub(crate) mod test {
 			let room = self.room.load(Ordering::Relaxed);
 			let asked = (pooled.len(), last.is_some(), most);
 			self.asked.lock().unwrap().push(asked);
-			(room > 0).then_some(room.min(pooled.len()))
+			let wide = self.wide.load(Ordering::Relaxed);
+			let unfit = |transaction: &Transaction| wide > 0 && transaction.outputs.len() > wide;
+			let first_unfit = pooled.iter().skip(1).position(unfit).map(|at| at + 1);
+			let room = (room > 0).then_some(room.min(pooled.len()));
+			room.into_iter().chain(first_unfit).min()
 		}
 
 		/// One leaf: and a second, of another size, if the block
@@ -5490,12 +5503,13 @@ pub(crate) mod test {
 			name: Name::new("alice").unwrap(),
 			owner: owner.hash(),
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		};
 		let later = Record {
 			owner: [9; 32],
 			..alice
-		};
+		}
+		.with_serial(1);
 		let (salt, memo) = ([8; 32], [6; 20]);
 		let with = |operations: Vec<Op>, tag: u8| Transaction {
 			inputs: Vec::new(),
@@ -5809,12 +5823,30 @@ pub(crate) mod test {
 		assert_eq!(give(&mut ours, &ids[0]), Ok(true));
 		assert!(ours.waits_to_be_kept());
 		assert_eq!((ours.height(), ours.best()), (2, ids[0]));
+		// A block of a lighter way that comes meanwhile, and is not
+		// applied either: the heavier way is the one gone on along.
+		let mut side = proven();
+		for block in [&first, &blocks[0]] {
+			let id = side.take_header(&block.header, due(12)).unwrap();
+			assert_eq!(give(&mut side, &id), Ok(true));
+		}
+		let lighter = grow(&mut side, 9);
+		let lighter = ours.take_header(&lighter.header, due(12)).unwrap();
+		ours.mind_stop = 1;
+		assert_eq!(
+			ours.take_packed(&lighter, &side.block(&lighter).unwrap()),
+			Ok(false)
+		);
+		ours.mind_stop = usize::MAX;
 		// On, a block each time, with nothing kept meanwhile: and no
 		// further than the last.
 		for (height, id) in [(3, ids[1]), (4, ids[2]), (5, ids[3])] {
 			assert!(ours.go_on());
 			assert_eq!((ours.height(), ours.best()), (height, id));
 		}
+		assert!(!ours.go_on());
+		// Nor along a way whose header is known no longer.
+		ours.resumes = Some([7; 32]);
 		assert!(!ours.go_on());
 		assert_eq!((ours.best(), ours.height()), (whole.best(), whole.height()));
 		let (had, have) = (ours.outputs(), whole.outputs());
@@ -5866,6 +5898,64 @@ pub(crate) mod test {
 		let _ = fs::remove_dir_all(&dir);
 		let _ = fs::remove_dir_all(scratch("chain_goes_on_room"));
 		let _ = fs::remove_dir_all(scratch("chain_goes_on_slow"));
+	}
+
+	#[test]
+	fn chain_goes_on_back() {
+		// A way that takes a block back is applied as far as a chain of
+		// more work than the one it left, and, with much in mind, no
+		// further: it goes on from there as any other way does.
+		let given = 1500 * COIN;
+		let (mut store, mut kept, dir) = store("chain_goes_on_back");
+		let stamped = Stamped::new(true);
+		let proven = || Chain::new(network()).proven_by(stamped.clone());
+		let grow = |chain: &mut Chain, memo: u8| {
+			let block = mined(chain, vec![reward(given, memo)]);
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			let before = *chain.header(&block.header.before).unwrap();
+			let proof = stamped
+				.make(chain.outputs(), chain.names(), &before, &block.body, None)
+				.unwrap();
+			assert_eq!(chain.take_block(&id, block.body.clone(), proof), Ok(true));
+			block
+		};
+		let give = |chain: &mut Chain, from: &Chain, block: &Block| {
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			chain.take_packed(&id, &from.block(&id).unwrap())
+		};
+		let (mut ours, mut whole, mut side) = (proven(), proven(), proven());
+		let first = grow(&mut whole, 1);
+		assert_eq!(give(&mut ours, &whole, &first), Ok(true));
+		assert_eq!(give(&mut side, &whole, &first), Ok(true));
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		// The chain is at a block that the others do not have.
+		let left = grow(&mut side, 9);
+		assert_eq!(give(&mut ours, &side, &left), Ok(true));
+		// Four blocks of a chain of more work, the first of which comes
+		// last.
+		let blocks: Vec<Block> = (2..=5).map(|memo| grow(&mut whole, memo)).collect();
+		let ids: Vec<Digest> = (blocks.iter())
+			.map(|block| ours.take_header(&block.header, due(12)).unwrap())
+			.collect();
+		for at in [3, 2, 1] {
+			assert_eq!(give(&mut ours, &whole, &blocks[at]), Ok(false));
+		}
+		(ours.mind_most, ours.mind_stop) = (1, usize::MAX);
+		assert_eq!(give(&mut ours, &whole, &blocks[0]), Ok(true));
+		// (The second is of the same work as the block left: the third is
+		// the first of more.)
+		assert_eq!((ours.height(), ours.best()), (3, ids[1]));
+		for (height, id) in [(4, ids[2]), (5, ids[3])] {
+			assert!(ours.go_on());
+			assert_eq!((ours.height(), ours.best()), (height, id));
+		}
+		assert!(!ours.go_on());
+		let (had, have) = (ours.outputs(), whole.outputs());
+		assert_eq!((had.root(), had.next()), (have.root(), have.next()));
+		drop(stored);
+		let _ = fs::remove_dir_all(&dir);
 	}
 
 	#[test]

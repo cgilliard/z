@@ -660,9 +660,13 @@ impl Routed {
 		let most = match kind {
 			way::OPEN => crate::onion::HELLO_LEN,
 			way::OPENED => crate::onion::ANSWER_LEN,
-			_ => way::MAX_STEP,
+			way::FORWARD | way::BACK => way::MAX_STEP,
+			_ => 0,
 		};
-		let fits = length as usize <= most && length > 0;
+		// (Of a way that goes through this node, or is its own, by that
+		// neighbour: nothing is kept of a step of any other, and none is
+		// asked for.)
+		let fits = length as usize <= most && length > 0 && self.known(from, circuit, kind);
 		// (What came whole already, in its parts, is not asked for.)
 		let had = self.had.contains(&(from, hash));
 		let of = self.coming_of.get(&from).copied().unwrap_or(0);
@@ -1867,6 +1871,9 @@ mod test {
 			assert_eq!(there.gathered(at(1), of, &part.bytes, T), None);
 		}
 		let hash = crate::blake3::hash(&whole.bytes);
+		for from in [1, 3] {
+			there.relayed.hold_blank((at(from), 7), T);
+		}
 		assert!(!there.told(at(1), of, (hash, 5000), T));
 		assert!(there.told(at(3), of, (hash, 5000), T));
 		// A part lost: nothing comes of the others. It is told of, once.
@@ -2618,10 +2625,19 @@ mod test {
 		// than a share of the whole: one that tells of what never comes is
 		// asked for no more, and another is.
 		let mut routed = Routed::new(1);
+		for from in [1, 2] {
+			routed.relayed.hold_blank((at(from), 7), T);
+		}
 		let hash = |count: u64| crate::blake3::hash(&count.to_le_bytes());
 		let told = |routed: &mut Routed, from: u8, count: u64| {
 			routed.told(at(from), (7, way::FORWARD, count), (hash(count), 2000), T)
 		};
+		// Not of a way that does not go through it from that neighbour,
+		// nor of a kind of step that is never told of.
+		let other = (hash(999), 2000);
+		assert!(!routed.told(at(3), (7, way::FORWARD, 0), other, T));
+		assert!(!routed.told(at(1), (8, way::FORWARD, 0), other, T));
+		assert!(!routed.told(at(1), (7, 99, 0), other, T));
 		let each = super::COMING_EACH as u64;
 		for count in 0..each {
 			assert!(told(&mut routed, 1, count), "{}", count);

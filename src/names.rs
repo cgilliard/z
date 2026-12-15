@@ -364,6 +364,9 @@ impl Names {
 
 	/// The same, where `ahead` is what was read ahead from under.
 	pub fn revealed_in(&self, ahead: &Ahead<Record>, record: &Record) -> Result<(), Refused> {
+		if record.serial() != 0 {
+			return Err(Refused::Serial);
+		}
 		match self.at_in(ahead, record.name.place()) {
 			Some(_) => Err(Refused::Taken),
 			None => Ok(()),
@@ -388,6 +391,9 @@ impl Names {
 		}
 		if old.owner == record.owner {
 			return Err(Refused::SameOwner);
+		}
+		if old.serial().checked_add(1) != Some(record.serial()) {
+			return Err(Refused::Serial);
 		}
 		Ok(old)
 	}
@@ -500,7 +506,7 @@ mod test {
 			name: Name::new(name).unwrap(),
 			owner: [owner; 32],
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		}
 	}
 
@@ -607,7 +613,7 @@ mod test {
 		assert_eq!(over.range(0, u128::MAX).len(), 2);
 		// A block that reveals one name and updates another: what it
 		// did is in mind, and no more.
-		let later = record("alice", 9);
+		let later = record("alice", 9).with_serial(1);
 		let operations = [
 			Op::Reveal {
 				record: carol,
@@ -639,7 +645,7 @@ mod test {
 		assert_eq!(over.range(0, u128::MAX).len(), 3);
 		assert_eq!(over.minded().0.len(), 2);
 		assert!(over.in_mind() > 2 * 100 && over.in_mind() <= 2 + 2 * 129);
-		assert_eq!(over.updated(&alice), Ok(later));
+		assert_eq!(over.updated(&alice.with_serial(2)), Ok(later));
 		assert_eq!(over.revealed(&carol), Err(Refused::Taken));
 		// Taken back, they are as they were: and the name that was
 		// revealed is kept as none, where what is under may have it.
@@ -687,7 +693,16 @@ mod test {
 		assert_eq!(names.revealed(&alice), Err(Refused::Taken));
 		assert_eq!(names.revealed(&record("alice", 2)), Err(Refused::Taken));
 		assert_eq!(names.updated(&alice), Err(Refused::SameOwner));
-		assert_eq!(names.updated(&record("alice", 2)), Ok(alice));
+		assert_eq!(names.updated(&record("alice", 2).with_serial(1)), Ok(alice));
+		// Nor to a record of any number but the next.
+		for serial in [0, 2, u32::MAX] {
+			let other = record("alice", 2).with_serial(serial);
+			assert_eq!(names.updated(&other), Err(Refused::Serial));
+		}
+		assert_eq!(
+			names.revealed(&record("bob", 1).with_serial(1)),
+			Err(Refused::Serial)
+		);
 		assert_eq!(names.revealed(&record("bob", 1)), Ok(()));
 		assert_eq!(
 			names.updated(&record("bob", 2)),
@@ -700,7 +715,7 @@ mod test {
 		// What is kept of the tree, a thing done at a time: the root
 		// that the change leaves, and the hash of all that was done.
 		let mut names = Names::new();
-		let (alice, later) = (record("alice", 1), record("alice", 2));
+		let (alice, later) = (record("alice", 1), record("alice", 2).with_serial(1));
 		let place = alice.name.place();
 		let began = super::Kept::begin(names.root());
 		assert_eq!((began.number, began.done), (0, [0; 32]));

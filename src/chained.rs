@@ -1081,12 +1081,13 @@ mod test {
 			name: Name::new("alice").unwrap(),
 			owner: owner.hash(),
 			value: [3; 32],
-			memo: [4; 32],
+			memo: crate::name::unnumbered([4; 32]),
 		};
 		let later = Record {
 			owner: [9; 32],
 			..alice
-		};
+		}
+		.with_serial(1);
 		let (salt, memo) = ([8; 32], [6; 20]);
 		let blocks = [
 			vec![Op::Commit {

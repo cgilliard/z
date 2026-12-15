@@ -305,6 +305,9 @@ struct Through {
 	/// back.
 	out_left: Allowance,
 	back_left: Allowance,
+	/// Whether the relay it went on to was told to open it, and has not
+	/// answered: it answers once.
+	extending: bool,
 }
 
 impl Through {
@@ -451,6 +454,26 @@ impl Relayed {
 		}
 	}
 
+	/// Holds a way known by who is `before` the relay on it, of keys of
+	/// nothing, which goes on to nobody: for the tests of what passes.
+	#[cfg(test)]
+	pub(crate) fn hold_blank(&mut self, before: (SocketAddr, u64), now: u64) {
+		self.hold(Through {
+			before,
+			after: None,
+			hop: crate::onion::Hop::blank(),
+			pending: None,
+			out: 0,
+			window: 1,
+			passed: VecDeque::new(),
+			said: 0,
+			seen: now,
+			out_left: Allowance::full(&self.limits, now),
+			back_left: Allowance::full(&self.limits, now),
+			extending: false,
+		});
+	}
+
 	/// Holds the way `through`.
 	fn hold(&mut self, through: Through) {
 		let before = through.before;
@@ -588,6 +611,7 @@ impl Relayed {
 			seen: now,
 			out_left: Allowance::full(&self.limits, now),
 			back_left: Allowance::full(&self.limits, now),
+			extending: false,
 		});
 		Some(Step {
 			to: from,
@@ -695,6 +719,7 @@ impl Relayed {
 					return Out::Nothing;
 				}
 				way.after = Some((to, fresh));
+				way.extending = true;
 				self.onward.insert((to, fresh), (from, circuit));
 				Out::Step(Step {
 					to,
@@ -713,7 +738,10 @@ impl Relayed {
 	}
 
 	/// The relay that this one went on to, at `from` on `circuit`, has
-	/// answered the opening: its answer, said back along the way.
+	/// answered the opening: its answer, said back along the way. Once,
+	/// for each time it was told to open it, and as what comes back is
+	/// ([`Relayed::back`]): what that relay says of itself is not said
+	/// back as often as it likes.
 	pub fn opened(
 		&mut self,
 		from: SocketAddr,
@@ -721,7 +749,12 @@ impl Relayed {
 		answer: &[u8],
 		now: u64,
 	) -> Option<Step> {
+		let limits = self.limits;
 		let way = self.of_after(&(from, circuit))?;
+		if !way.extending || !way.back_left.passes(&limits, MIDDLE, now) {
+			return None;
+		}
+		way.extending = false;
 		let mut said = Vec::with_capacity(1 + answer.len());
 		said.push(SAID_EXTENDED);
 		said.extend_from_slice(answer);
@@ -1403,6 +1436,12 @@ mod test {
 			world.relays.iter().map(Relayed::len).collect::<Vec<_>>(),
 			[1, 1, 1]
 		);
+		// The relay that each went on to answered the opening once: an
+		// answer said again is not said back.
+		for relay in &mut world.relays[..2] {
+			let after = *relay.onward.keys().next().unwrap();
+			assert!(relay.opened(after.0, after.1, &[0; 10], 0).is_none());
+		}
 		assert_eq!(world.relays[2].bind_of(&(at(2), world.fresh + 9)), None);
 		let secret = b"what is said to the node the wallet is reached at";
 		world.given.iter_mut().for_each(Vec::clear);

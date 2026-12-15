@@ -35,7 +35,7 @@ use crate::slate::Slate;
 use crate::subname;
 use crate::terminal::Prompt;
 use crate::wallet::{Fee, Given, Kind, Payee, Row, Stage, State, Unable, Wallet};
-use std::io::{BufRead, Write};
+use std::io::{BufRead, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -1069,7 +1069,7 @@ impl Console {
 		};
 		let (back, left) = (transaction.outputs[0].amount, transaction.fee());
 		let line = self.replaced(&mut wallet, transaction)?;
-		let number = wallet.rows().len();
+		let number = wallet.rows().last().map_or(0, |row| row.number);
 		Ok(format!(
 			"Row {} taken back, by row {}: {} back to this wallet, leaving {}\n{}",
 			row.number,
@@ -1088,7 +1088,7 @@ impl Console {
 		let transaction = wallet.bump(row.number, fee).map_err(unable)?;
 		let left = transaction.fee();
 		let line = self.replaced(&mut wallet, transaction)?;
-		let number = wallet.rows().len();
+		let number = wallet.rows().last().map_or(0, |row| row.number);
 		Ok(format!(
 			"Row {} sped up, by row {}: leaving {}, where it left {}\n{}",
 			row.number,
@@ -1499,7 +1499,9 @@ impl Console {
 		}
 		let mut told = String::new();
 		for (number, payment) in wallet.payments() {
-			let row = wallet.rows()[*number as usize - 1];
+			let Some(row) = wallet.row_of(*number) else {
+				continue;
+			};
 			let proof = &payment.proof;
 			let (kind, whom) = match &proof.claim {
 				Claim::Payment { receipt, name, .. } => {
@@ -1515,10 +1517,7 @@ impl Console {
 			// Of one in no block: whether it was taken back.
 			let taken_back = match row.stage {
 				Stage::Cancelled => true,
-				Stage::Replaced(by) => wallet
-					.rows()
-					.get(by as usize - 1)
-					.is_some_and(|by| by.kind == Kind::Cancel),
+				Stage::Replaced(by) => wallet.row_of(by).is_some_and(|by| by.kind == Kind::Cancel),
 				_ => false,
 			};
 			let state = match (payment.landed, payment.proven) {
@@ -2654,15 +2653,28 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 			Ok(_) => {}
 		}
 		let reply = match console.run(&line) {
-			// What is asked for is read as any line is: where the line is
-			// not edited here, it cannot be hidden either.
+			// What is asked for is read as any line is: not shown, where
+			// it is typed at a terminal that this knows how to set.
 			Reply::Ask(asking) => {
+				let terminal = std::io::stdin().is_terminal();
+				let hides = crate::platform::terminal::HIDES && terminal;
+				// (Whoever types at a terminal where it cannot be hidden is
+				// told so first.)
+				if terminal && !hides {
+					let _ = writeln!(output, "{}", crate::terminal::SHOWN_AS_TYPED);
+				}
 				let mut read = |asking: &str| {
 					write!(output, "{}", asking)
 						.and_then(|()| output.flush())
 						.ok()?;
+					let hidden = hides.then(crate::platform::terminal::Raw::hidden);
 					let mut typed = String::new();
-					match input.read_line(&mut typed) {
+					let read = input.read_line(&mut typed);
+					drop(hidden);
+					if hides {
+						let _ = writeln!(output);
+					}
+					match read {
 						Ok(0) | Err(_) => None,
 						Ok(_) => Some(String::from(typed.trim_end_matches(['\n', '\r']))),
 					}
@@ -2762,6 +2774,7 @@ mod test {
 			handshakes: None,
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
+			asked_most: crate::server::ASKED_A_MINUTE,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
