@@ -341,6 +341,25 @@ fn scenario_caught_up_by_proof() {
 		stood
 	);
 	assert!(took < Duration::from_secs(60), "took {:?}", took);
+	// Each of what he took is told of as it begins and when it is done,
+	// with how long it took: the headers, the state, and the blocks
+	// after it. In that order.
+	let told = log();
+	let at = |line: &str| {
+		told.find(line)
+			.unwrap_or_else(|| panic!("no '{}':\n{}", line, told))
+	};
+	let order = [
+		"] Header sync started: from block ",
+		"] Header sync complete: ",
+		"] State sync started: as of block ",
+		"] State sync complete: as of block ",
+		"] Block sync complete: ",
+	];
+	let places: Vec<usize> = order.iter().map(|line| at(line)).collect();
+	assert!(places.is_sorted(), "{:?}\n{}", places, told);
+	assert!(at("] Block sync started: from block ") < places[4]);
+	assert!(!told.contains("stopped short"), "{}", told);
 	let known = || !said(&bob, "consensus").contains("Not known");
 	assert!(until(known), "{}", said(&bob, "consensus"));
 	bob_as_he_was(&bob);

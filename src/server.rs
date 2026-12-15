@@ -1565,6 +1565,51 @@ fn look_up(
 
 /// What is told of how far a node that is behind has come
 /// ([`sync::Progress`]): a line for each of what it is waiting on.
+/// What is told of the taking of the headers, the state or the blocks
+/// begun or ended ([`sync::Phase`]): a line, with how long it took.
+fn phase_line(phase: &sync::Phase) -> String {
+	let commas = |count: u32| display::commas(u64::from(count));
+	let name = |taking: &sync::Taking| match taking {
+		sync::Taking::Headers => "Header",
+		sync::Taking::State => "State",
+		sync::Taking::Blocks => "Block",
+	};
+	match phase {
+		sync::Phase::Begun(sync::Taking::State, _, height) => {
+			format!("State sync started: as of block {}", commas(*height))
+		}
+		sync::Phase::Begun(taking, from, to) => format!(
+			"{} sync started: from block {} to {}",
+			name(taking),
+			commas(*from),
+			commas(*to)
+		),
+		sync::Phase::Ended {
+			taking,
+			from,
+			to,
+			took,
+			whole,
+		} => {
+			let secs = *took as f64 / 1000.0;
+			let of = match taking {
+				sync::Taking::State => format!("as of block {}", commas(*to)),
+				sync::Taking::Headers => format!("{} headers", commas(to.saturating_sub(*from))),
+				sync::Taking::Blocks => format!("{} blocks", commas(to.saturating_sub(*from))),
+			};
+			match whole {
+				true => format!("{} sync complete: {}, in {:.1} s", name(taking), of, secs),
+				false => format!(
+					"{} sync stopped short: {}, after {:.1} s",
+					name(taking),
+					of,
+					secs
+				),
+			}
+		}
+	}
+}
+
 fn progress_lines(progress: &sync::Progress) -> Vec<String> {
 	let commas = |count: u32| display::commas(u64::from(count));
 	let mut lines = Vec::new();
@@ -3699,6 +3744,9 @@ impl Listener {
 				chain.worked(done);
 				sync.worked(ids);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
+				for phase in sync.phases(chain, now) {
+					self.main_log.log(&phase_line(&phase));
+				}
 				// A consensus file that came whole is held; a step of a way
 				// is the way's; and what wallets say through the node is
 				// the relay's and the wallet's.
@@ -3802,6 +3850,9 @@ impl Listener {
 					self.rebase(chain);
 					self.staged(sync);
 					let mut taken = sync.whole(chain, &reachable, read, now);
+					for phase in sync.phases(chain, now) {
+						self.main_log.log(&phase_line(&phase));
+					}
 					let begun = self.keep(&mut taken);
 					unverified.extend(chain.unverified());
 					(taken, begun)
@@ -6294,6 +6345,9 @@ impl Listener {
 				// so often: the headers, and the outputs that it is to
 				// begin from, may be long in coming, with no block
 				// taken meanwhile to tell of.
+				for phase in sync.phases(chain, now) {
+					self.main_log.log(&phase_line(&phase));
+				}
 				if let Some(progress) = sync.progress(chain, now) {
 					for told in progress_lines(&progress) {
 						self.main_log.log(&told);
@@ -9007,6 +9061,37 @@ mod test {
 		assert_eq!(
 			super::progress_lines(&asked),
 			["Syncing state: as of block 177, asked for"]
+		);
+		// And when the taking of each begins and is done, with how long
+		// it took: or that it stopped short.
+		use crate::sync::{Phase, Taking};
+		let ended = |taking, whole| Phase::Ended {
+			taking,
+			from: 1_200,
+			to: 50_123,
+			took: 61_250,
+			whole,
+		};
+		let lines = [
+			Phase::Begun(Taking::Headers, 1_200, 50_123),
+			Phase::Begun(Taking::State, 49_979, 49_979),
+			Phase::Begun(Taking::Blocks, 49_979, 50_123),
+			ended(Taking::Headers, true),
+			ended(Taking::State, true),
+			ended(Taking::Blocks, true),
+			ended(Taking::Headers, false),
+		];
+		assert_eq!(
+			lines.map(|phase| super::phase_line(&phase)),
+			[
+				"Header sync started: from block 1,200 to 50,123",
+				"State sync started: as of block 49,979",
+				"Block sync started: from block 49,979 to 50,123",
+				"Header sync complete: 48,923 headers, in 61.2 s",
+				"State sync complete: as of block 50,123, in 61.2 s",
+				"Block sync complete: 48,923 blocks, in 61.2 s",
+				"Header sync stopped short: 48,923 headers, after 61.2 s",
+			]
 		);
 	}
 

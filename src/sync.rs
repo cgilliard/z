@@ -1057,6 +1057,22 @@ struct Ask {
 	again: u8,
 }
 
+impl Ask {
+	/// Whether all of the run from `from` up to `until` has come of it,
+	/// before its turn, and waits for that: it is then waited on for
+	/// nothing more, and takes none of its peer's room.
+	fn whole(&self, from: u32, until: u32) -> bool {
+		let mut at = from;
+		for (first, headers) in self.early.range(from..) {
+			if *first != at {
+				break;
+			}
+			at += headers.len() as u32;
+		}
+		at >= until && until > from
+	}
+}
+
 impl Climb {
 	/// Up from the height `next`.
 	fn new(next: u32) -> Self {
@@ -1084,11 +1100,33 @@ impl Climb {
 	/// How many runs are being asked of `peer` that have not run out of
 	/// time: which are those that take of its room.
 	fn busy(&self, peer: &SocketAddr) -> usize {
-		let of = |range: &Range| {
-			let asks = range.asks.iter();
-			asks.filter(|ask| ask.peer == *peer && !ask.late).count()
+		// (Nor those all of which has come, and waits for its turn: the
+		// peer has done what it was asked.)
+		let of = |(until, range): (&u32, &Range)| {
+			let from = range.from.max(self.next);
+			let waited = |ask: &&Ask| ask.peer == *peer && !ask.late && !ask.whole(from, *until);
+			range.asks.iter().filter(waited).count()
 		};
-		self.ranges.values().map(of).sum()
+		self.ranges.iter().map(of).sum()
+	}
+
+	/// Whether the first run, which is the next to be taken, is held
+	/// up: nothing of it has come whole, of the one peer that is asked
+	/// for it, while a run after it has, of another. That peer is slow,
+	/// or loses much, or sends nothing, and what the others have sent
+	/// waits on it: so it is asked of another as well, at once, and not
+	/// when its time has run out.
+	fn held_up(&self) -> bool {
+		let mut ranges = self.ranges.iter();
+		let Some((until, first)) = ranges.next() else {
+			return false;
+		};
+		let from = first.from.max(self.next);
+		let come = |(until, range): (&u32, &Range)| {
+			let from = range.from.max(self.next);
+			range.asks.iter().any(|ask| ask.whole(from, *until))
+		};
+		first.asks.len() == 1 && !come((until, first)) && ranges.any(come) && from < *until
 	}
 
 	/// How many runs `peer` is asked for at once.
@@ -1133,6 +1171,12 @@ impl Climb {
 			let asked = |other: &SocketAddr| range.asks.iter().any(|ask| ask.peer == *other);
 			members.any(|(other, _)| other != peer && reaches(other, range) && !asked(other))
 		};
+		// (The first, if it is held up, of one that is not asked for it.)
+		let first = self.ranges.iter().next();
+		let first = first.filter(|(_, first)| !held(first) && reaches(peer, first));
+		if let Some((until, _)) = first.filter(|_| self.held_up()) {
+			return Some((*until, false));
+		}
 		let again = self.ranges.iter().find(|(_, range)| {
 			live(range) == 0 && reaches(peer, range) && !(held(range) && others(range))
 		});
@@ -1965,6 +2009,32 @@ pub struct Progress {
 	pub blocks: Option<(u32, u32)>,
 }
 
+/// What a node that was behind was taking, each of which is told of when
+/// it begins and when it is done ([`Sync::phases`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taking {
+	Headers,
+	State,
+	Blocks,
+}
+
+/// The taking of something begun, or ended ([`Sync::phases`]): of the
+/// headers and of the blocks, from which height up to which; of the
+/// state, as of the block of which height. And of what ended, how long it
+/// took, in milliseconds, and whether all of it came: it may have stopped
+/// short, as the headers of a peer that told of more than it has do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+	Begun(Taking, u32, u32),
+	Ended {
+		taking: Taking,
+		from: u32,
+		to: u32,
+		took: u64,
+		whole: bool,
+	},
+}
+
 /// Whether a node is behind ([`Sync::behind`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Behind {
@@ -2210,6 +2280,10 @@ pub struct Sync {
 	/// How far the node had come when that was last told of, and when
 	/// ([`Sync::progress`]).
 	progressed: Option<(Progress, u64)>,
+	/// What the node is taking, of the headers, the state and the blocks
+	/// ([`Taking`]): when each began, from which height, and up to which
+	/// as far as was last known ([`Sync::phases`]).
+	phased: [Option<(u64, u32, u32)>; 3],
 	/// The bytes of the block that was last asked for, with their
 	/// hash: so that they are not made again for each run of parts.
 	served: Option<(Digest, Check, Vec<u8>)>,
@@ -2752,8 +2826,13 @@ impl Sync {
 				let live: usize = climb.crew.peers().iter().map(|peer| climb.busy(peer)).sum();
 				let fits = live == 0 || (live + 1) * HEADERS_EACH <= budget;
 				let full = climb.busy(&peer) >= climb.room(&peer) || !fits;
+				// (The run that is next to be taken is asked for whatever
+				// room the peer has, where nobody is asked for it in
+				// time: all else waits on it.)
+				let head = |until: &u32| climb.ranges.keys().next() == Some(until);
+				let picked = climb.pick(&peer, tips);
 				let Some((until, again)) =
-					climb.pick(&peer, tips).filter(|(_, again)| *again || !full)
+					picked.filter(|(until, again)| *again || !full || head(until))
 				else {
 					continue;
 				};
@@ -5179,6 +5258,77 @@ impl Sync {
 		outcome
 	}
 
+	/// What the node has begun to take, or is done taking, since this
+	/// was last asked, at the time `now`: the headers of a chain ahead,
+	/// the state that it is to begin from, and the blocks. So that
+	/// whoever runs it sees when each began and how long it took. Not of
+	/// a header or a block by itself, as each new one of the chain is:
+	/// of two or more.
+	pub fn phases(&mut self, chain: &Chain, now: u64) -> Vec<Phase> {
+		let told = self.tips.values().max().copied().unwrap_or(0);
+		// (Each: from where and up to where it is now, if it is being
+		// taken; and whether what was being taken has all come.)
+		let headers = (self.climb.as_ref())
+			.map(|climb| (climb.next.saturating_sub(1), told))
+			.filter(|(taken, told)| taken + 1 < *told);
+		let state = self.quick_to.as_ref().map(|quick| {
+			let height = chain.header(&quick.target);
+			let height = height.map_or(0, |header| header.height);
+			(height, height)
+		});
+		let blocks = match self.behind(chain, now) {
+			Behind::Blocks { height, .. } if !(state.is_some() && chain.fresh()) => {
+				Some((chain.height(), height))
+			}
+			Behind::Blocks { .. } | Behind::State | Behind::No => None,
+		};
+		// (How high the headers that are known go: those of the climb,
+		// while there is one, and after it those of the chain of the
+		// most work that is known.)
+		let heaviest = || {
+			let best = chain.heaviest(&HashSet::new());
+			best.map_or(chain.height(), |(_, height)| height)
+		};
+		let known = match &self.climb {
+			Some(climb) => climb.next.saturating_sub(1),
+			None => heaviest(),
+		};
+		let now_at = [
+			(Taking::Headers, headers, known),
+			(Taking::State, state, chain.begun()),
+			(Taking::Blocks, blocks, chain.height()),
+		];
+		let mut phases = Vec::new();
+		for (at, (taking, now_is, came)) in now_at.into_iter().enumerate() {
+			match (self.phased[at], now_is) {
+				(None, Some((from, to))) => {
+					self.phased[at] = Some((now, from, to));
+					phases.push(Phase::Begun(taking, from, to));
+				}
+				// (Up to wherever it is to go by now: a chain grows while
+				// it is taken.)
+				(Some((began, from, _)), Some((_, to))) => {
+					self.phased[at] = Some((began, from, to));
+				}
+				(Some((began, from, to)), None) => {
+					self.phased[at] = None;
+					phases.push(Phase::Ended {
+						taking,
+						from,
+						to,
+						took: now.saturating_sub(began),
+						// (To within one of the last: a header or a block
+						// by itself is not waited on here, as none is
+						// when it begins.)
+						whole: came.saturating_add(u32::from(taking != Taking::State)) >= to,
+					});
+				}
+				(None, None) => {}
+			}
+		}
+		phases
+	}
+
 	/// How far a node that is behind has come, at the time `now`, if it
 	/// is to be told of: it is behind, and has come further than when
 	/// that was last told, which is not less than a while ago
@@ -5536,7 +5686,8 @@ impl Sync {
 		for (until, range) in climb.ranges.iter_mut() {
 			let from = range.from.max(next);
 			for ask in &mut range.asks {
-				if ask.late || now < ask.due {
+				// (Nor one all of which has come, and waits for its turn.)
+				if ask.late || now < ask.due || ask.whole(from, *until) {
 					continue;
 				}
 				let reached = echo(peers, &ask.peer).filter(|_| ask.heard && ask.again < RUN_AGAIN);
@@ -11428,9 +11579,11 @@ mod test {
 		// peers, by ways of several round trips: with all of them good,
 		// and with two of them silent, slow, losing much, or answering
 		// each asking with the first of it and no more. How long it
-		// takes, and how many headers a second that is. (Printed, with
-		// --nocapture. The work of the headers is not counted here: it
-		// is the node's own, whatever the way.)
+		// takes, and how many headers a second that is: with two that
+		// are not good, no more than three times as long as with none,
+		// as the six that are good give what the two do not. (Printed,
+		// with --nocapture. The work of the headers is not counted
+		// here: it is the node's own, whatever the way.)
 		const HEADERS: u32 = 4000;
 		type Meddle = Box<dyn FnMut(usize, usize, &Message, u64) -> Option<u64>>;
 		type Case = (&'static str, fn() -> Option<Meddle>);
@@ -11481,6 +11634,7 @@ mod test {
 			}),
 		];
 		for lag in [10u64, 50, 150, 300] {
+			let mut good = None;
 			for (name, meddle) in &cases {
 				let mut net = chain_held_by(9, HEADERS);
 				net.lag = vec![lag; 9];
@@ -11514,7 +11668,9 @@ mod test {
 					came.map(|came| came.unwrap_or(0)),
 					rate
 				);
-				assert!(took.is_some(), "{} at {} ms: never", name, lag);
+				let took = took.unwrap_or_else(|| panic!("{} at {} ms: never", name, lag));
+				let good = *good.get_or_insert(took);
+				assert!(took <= 3 * good, "{} at {} ms: {} ms", name, lag, took);
 			}
 		}
 	}

@@ -33,7 +33,7 @@
 //! ([`Tree::rebase`]).
 
 use crate::hash::{Digest, Domain, hash_in};
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
@@ -69,6 +69,44 @@ pub fn climb(domain: Domain, leaf: &Digest, place: u128, beside: &[Digest]) -> D
 	below
 }
 
+/// Where a part of a tree is, as the parts in mind are kept by it: its
+/// level, and its place among the parts of that level, in seventeen
+/// bytes that lie one after another with nothing between.
+type At = [u8; 17];
+
+fn at_of(level: usize, place: u128) -> At {
+	let mut at = [0; 17];
+	at[0] = level as u8;
+	at[1..].copy_from_slice(&place.to_be_bytes());
+	at
+}
+
+fn of_at(at: &At) -> (usize, u128) {
+	let place = u128::from_be_bytes(at[1..].try_into().expect("sixteen bytes"));
+	(usize::from(at[0]), place)
+}
+
+/// A part that is in mind: its hash, and when it was put, as bytes, so
+/// that it too lies with nothing after it.
+#[derive(Clone, Copy)]
+struct Part {
+	hash: Digest,
+	stamp: [u8; 8],
+}
+
+impl Part {
+	fn new(hash: Digest, stamp: u64) -> Self {
+		Self {
+			hash,
+			stamp: stamp.to_le_bytes(),
+		}
+	}
+
+	fn stamp(&self) -> u64 {
+		u64::from_le_bytes(self.stamp)
+	}
+}
+
 /// A tree, kept as the hashes of its parts that are not empty.
 #[derive(Clone)]
 pub struct Tree {
@@ -76,10 +114,17 @@ pub struct Tree {
 	domain: Domain,
 	/// The hash of each part that is in mind, with when it was put: by
 	/// its level, a leaf's being nothing, and by its place among the
-	/// parts of that level. (Shared with the copies of the tree, until
-	/// one of them is put to: so that a copy is no more to make, or to
-	/// keep, than the name of it, however much is in mind.)
-	parts: Arc<BTreeMap<(usize, u128), (Digest, u64)>>,
+	/// parts of that level ([`At`], [`Part`]). (Shared with the copies
+	/// of the tree, until one of them is put to: so that a copy is no
+	/// more to make, or to keep, than the name of it, however much is in
+	/// mind.)
+	///
+	/// They are in one table, which is one piece of memory however many
+	/// they are, and not a piece to each few of them: a full block puts
+	/// some hundreds of thousands, and what gives out memory keeps for
+	/// itself what many small pieces leave behind when they are let go,
+	/// and gives one large piece back.
+	parts: Arc<HashMap<At, Part>>,
 	/// The hash of an empty part of each height.
 	empty: Vec<Digest>,
 	/// What the tree is over, if it is not all in mind.
@@ -285,7 +330,7 @@ impl Tree {
 		self.stamp = stamp;
 		Arc::make_mut(&mut self.parts)
 			.values_mut()
-			.for_each(|part| part.1 = stamp);
+			.for_each(|part| *part = Part::new(part.hash, stamp));
 	}
 
 	/// Sets the tree over `under`, which has all that was put in this
@@ -293,14 +338,16 @@ impl Tree {
 	/// and is read from under.
 	pub fn rebase(&mut self, under: Arc<dyn Nodes>, upto: u64) {
 		(self.under, self.marks) = (Some(under), true);
-		// (Where a copy shares them, those that are kept are copied, and
-		// not all of them first.)
-		match Arc::get_mut(&mut self.parts) {
-			Some(parts) => parts.retain(|_, part| part.1 > upto),
-			None => {
-				let kept = self.parts.iter().filter(|(_, part)| part.1 > upto);
-				self.parts = Arc::new(kept.map(|(at, part)| (*at, *part)).collect());
-			}
+		// (Those that are kept, in a table of their own that is as large
+		// as they are, and no larger: the one that held them all is let
+		// go, and given back. Not made, where none is let go.)
+		let kept = |part: &&Part| part.stamp() > upto;
+		let count = self.parts.values().filter(kept).count();
+		if count < self.parts.len() {
+			let mut parts = HashMap::with_capacity(count);
+			let kept = self.parts.iter().filter(|(_, part)| part.stamp() > upto);
+			parts.extend(kept.map(|(at, part)| (*at, *part)));
+			self.parts = Arc::new(parts);
 		}
 	}
 
@@ -313,13 +360,19 @@ impl Tree {
 	/// Every part that is in mind, with its level and its place: its
 	/// hash, or nothing for one that is empty.
 	pub fn minded(&self) -> impl Iterator<Item = ((usize, u128), Option<Digest>)> + '_ {
-		let full = |((level, place), (hash, _)): (&(usize, u128), &(Digest, u64))| {
+		// (By their levels, and their places in each: as they are kept
+		// in no order.)
+		let mut all: Vec<((usize, u128), Digest)> = (self.parts.iter())
+			.map(|(at, part)| (of_at(at), part.hash))
+			.collect();
+		all.sort_unstable_by_key(|(at, _)| *at);
+		let full = |((level, place), hash): ((usize, u128), Digest)| {
 			(
-				(*level, *place),
-				Some(*hash).filter(|hash| *hash != self.empty[*level]),
+				(level, place),
+				Some(hash).filter(|hash| *hash != self.empty[level]),
 			)
 		};
-		self.parts.iter().map(full)
+		all.into_iter().map(full)
 	}
 
 	/// How many levels the tree has.
@@ -334,8 +387,8 @@ impl Tree {
 
 	/// The hash of the part at `place` of the level `level`.
 	fn part(&self, level: usize, place: u128) -> Digest {
-		if let Some((hash, _)) = self.parts.get(&(level, place)) {
-			return *hash;
+		if let Some(part) = self.parts.get(&at_of(level, place)) {
+			return part.hash;
 		}
 		let under = self
 			.under
@@ -376,7 +429,7 @@ impl Tree {
 		// What is under gives the whole way at once, if it can: and what
 		// is in mind is put in its stead. (Not asked, where all of it is
 		// in mind.)
-		let minded = |level: usize| self.parts.contains_key(&(level, (place >> level) ^ 1));
+		let minded = |level: usize| self.parts.contains_key(&at_of(level, (place >> level) ^ 1));
 		let wanted = self
 			.under
 			.as_ref()
@@ -386,8 +439,8 @@ impl Tree {
 		let under = read.or(asked.as_deref());
 		let other = |level: usize| {
 			let at = (place >> level) ^ 1;
-			match (self.parts.get(&(level, at)), under) {
-				(Some((hash, _)), _) => *hash,
+			match (self.parts.get(&at_of(level, at)), under) {
+				(Some(part), _) => part.hash,
 				(None, Some(under)) => under[level],
 				(None, None) => self.part(level, at),
 			}
@@ -436,8 +489,11 @@ impl Tree {
 			// What is empty is not kept: unless it is to be known as
 			// empty, where what is under may have it otherwise.
 			match below == self.empty[level] && !self.marks {
-				true => Arc::make_mut(&mut self.parts).remove(&(level, at)),
-				false => Arc::make_mut(&mut self.parts).insert((level, at), (below, self.stamp)),
+				true => Arc::make_mut(&mut self.parts).remove(&at_of(level, at)),
+				false => {
+					let part = Part::new(below, self.stamp);
+					Arc::make_mut(&mut self.parts).insert(at_of(level, at), part)
+				}
 			};
 			if level < self.height {
 				let other = match beside {
@@ -484,7 +540,7 @@ impl Tree {
 		tree.parts = Arc::new(
 			parts
 				.into_iter()
-				.map(|(at, hash)| (at, (hash, 0)))
+				.map(|((level, place), hash)| (at_of(level, place), Part::new(hash, 0)))
 				.collect(),
 		);
 		tree
