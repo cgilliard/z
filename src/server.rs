@@ -3744,9 +3744,6 @@ impl Listener {
 				chain.worked(done);
 				sync.worked(ids);
 				let mut outcome = sync.handle(chain, pool, &reachable, from, message, now);
-				for phase in sync.phases(chain, now) {
-					self.main_log.log(&phase_line(&phase));
-				}
 				// A consensus file that came whole is held; a step of a way
 				// is the way's; and what wallets say through the node is
 				// the relay's and the wallet's.
@@ -3850,9 +3847,6 @@ impl Listener {
 					self.rebase(chain);
 					self.staged(sync);
 					let mut taken = sync.whole(chain, &reachable, read, now);
-					for phase in sync.phases(chain, now) {
-						self.main_log.log(&phase_line(&phase));
-					}
 					let begun = self.keep(&mut taken);
 					unverified.extend(chain.unverified());
 					(taken, begun)
@@ -5118,6 +5112,21 @@ impl Listener {
 		if outcome.moved {
 			self.moved(reachable, now);
 		}
+		// What the node has begun to take, or is done taking, of the
+		// headers, the state and the blocks: told after the blocks that
+		// the chain came to by this are, so that it is not said to be
+		// done before the last of them is told of.
+		let Some(shared) = self.chain.clone() else {
+			return;
+		};
+		let phases = {
+			let mut guard = chained(&shared);
+			let Chained { chain, sync, .. } = &mut *guard;
+			sync.phases(chain, now)
+		};
+		for phase in phases {
+			self.main_log.log(&phase_line(&phase));
+		}
 	}
 
 	/// Tells `reachable` of the last block of the chain, which is
@@ -6355,9 +6364,6 @@ impl Listener {
 				// so often: the headers, and the outputs that it is to
 				// begin from, may be long in coming, with no block
 				// taken meanwhile to tell of.
-				for phase in sync.phases(chain, now) {
-					self.main_log.log(&phase_line(&phase));
-				}
 				if let Some(progress) = sync.progress(chain, now) {
 					for told in progress_lines(&progress) {
 						self.main_log.log(&told);
