@@ -3410,14 +3410,20 @@ impl Sync {
 	/// for that block no more while another can be, and for no block
 	/// for a while, if others are there to ask.
 	fn wronged(&mut self, id: &Digest, peer: SocketAddr, now: u64) {
-		let wrong = self.wrong.entry(*id).or_default();
-		if !wrong.contains(&peer) {
-			wrong.push(peer);
-		}
+		self.wrong_of(id, peer);
 		if self.crew.bad(&peer, false, now) {
 			for key in self.fetches.of_peer(&peer) {
 				self.fetches.remove(key);
 			}
+		}
+	}
+
+	/// The peer `peer` sent, for the block `id`, what did not hold: it
+	/// is asked for that block no more while another can be.
+	fn wrong_of(&mut self, id: &Digest, peer: SocketAddr) {
+		let wrong = self.wrong.entry(*id).or_default();
+		if !wrong.contains(&peer) {
+			wrong.push(peer);
 		}
 	}
 
@@ -4480,12 +4486,20 @@ impl Sync {
 	/// failed.
 	///
 	/// A block that the chain forgot did not hold of itself: those before
-	/// it held. Whoever sent it sent what no honest peer sends.
+	/// it held. But whoever sent it is not struck for it, nor passed
+	/// over for other blocks: a block whose header's work is done, and
+	/// that is what its header says, is passed on before its proof is
+	/// checked ([`Chain::held`]), and an honest peer may have sent one
+	/// that it had not yet found not to hold. It is asked for that
+	/// block no more while another can be.
 	fn forget(&mut self, chain: &mut Chain, now: u64, outcome: &mut Outcome) {
 		for id in chain.forgotten() {
 			if let Some(peer) = self.bodied.remove(&id) {
-				outcome.strikes.push(peer);
-				self.wronged(&id, peer, now);
+				self.wrong_of(&id, peer);
+			}
+			// (Nor is it given any more.)
+			if self.served.as_ref().is_some_and(|served| served.0 == id) {
+				self.served = None;
 			}
 			self.fail(chain, &id, now);
 			outcome.keep.push(Keep::Forget(id));
@@ -4684,15 +4698,14 @@ impl Sync {
 					return outcome;
 				};
 				if self.served.as_ref().is_none_or(|served| served.0 != id) {
-					// A block: or a transaction of the pool, as the body
-					// of a block that has it alone.
+					// A block, though its proof is not checked yet
+					// ([`Chain::held`]): or a transaction of the pool, as
+					// the body of a block that has it alone.
 					let loose = || {
 						pool.get(&id)
 							.map(|transaction| body::encode(std::slice::from_ref(transaction)))
 					};
-					let block = Some(()).filter(|()| !chain.awaits(&id));
-					let block = block.and_then(|()| chain.block(&id));
-					let Some(bytes) = block.or_else(loose) else {
+					let Some(bytes) = chain.block(&id).or_else(loose) else {
 						return outcome;
 					};
 					self.served = Some((id, check_of(&bytes), bytes));
@@ -4942,7 +4955,7 @@ impl Sync {
 			return self.wholes.push(whole);
 		}
 		let read = whole.read();
-		self.whole_taken(chain, read, now, outcome);
+		self.whole_taken(chain, peers, read, now, outcome);
 	}
 
 	/// The blocks whose parts have all come, put by: each to be read
@@ -4964,7 +4977,7 @@ impl Sync {
 	) -> Outcome {
 		let resumed = chain.go_on();
 		let mut outcome = Outcome::default();
-		self.whole_taken(chain, read, now, &mut outcome);
+		self.whole_taken(chain, peers, read, now, &mut outcome);
 		outcome.moved |= resumed;
 		self.begin(chain, now, &mut outcome);
 		self.pursue(chain, peers, now, &mut outcome);
@@ -4973,8 +4986,16 @@ impl Sync {
 	}
 
 	/// The block `read`, which came whole and was read, is the chain's
-	/// to take.
-	fn whole_taken(&mut self, chain: &mut Chain, read: Read, now: u64, outcome: &mut Outcome) {
+	/// to take. `peers` are told of it, if it is the next block of the
+	/// chain and waits for its proof to be checked.
+	fn whole_taken(
+		&mut self,
+		chain: &mut Chain,
+		peers: &[(SocketAddr, Cookie)],
+		read: Read,
+		now: u64,
+		outcome: &mut Outcome,
+	) {
 		let Read {
 			id,
 			from,
@@ -5031,8 +5052,25 @@ impl Sync {
 		match chain.has(&id) {
 			// Its proof is to be checked first, by whoever has the
 			// chain: it is kept when that is done, if it holds
-			// ([`Sync::verified`]).
-			true if chain.awaits(&id) => {}
+			// ([`Sync::verified`]). But its header's work is done, and
+			// it is what its header says that it spends and makes: so
+			// the peers are told of it now, as the chain would be at
+			// it, and those that ask for it have it the while
+			// ([`Chain::held`]). Of a block that comes after the next,
+			// as when the node is far behind, they are not: so many
+			// would come of it, and they have it already.
+			true if chain.awaits(&id) => {
+				let header = chain.header(&id).copied();
+				let next = header.filter(|header| header.before == chain.best());
+				if let Some(header) = next {
+					let others = peers.iter().filter(|(peer, _)| *peer != from);
+					let tip = |(peer, echo): &(SocketAddr, Cookie)| {
+						let echo = *echo;
+						(*peer, Message::Tip { echo, header })
+					};
+					outcome.send.extend(others.map(tip));
+				}
+			}
 			true => {
 				outcome.keep.push(Keep::Body(id, bytes));
 				self.source.remove(&id);
@@ -6053,6 +6091,9 @@ mod test {
 		/// The node whose chain and state this one answers from, as if
 		/// they were its own, if any: it asks for nothing itself.
 		mirror: Option<usize>,
+		/// The blocks whose proofs wait to be checked until the test
+		/// says ([`Net::check`]), where they are not checked at once.
+		later: Option<Vec<crate::chain::Unverified>>,
 	}
 
 	impl Node {
@@ -6200,6 +6241,7 @@ mod test {
 				state: begun_state(),
 				served: VecDeque::new(),
 				mirror: None,
+				later: None,
 			};
 			Self {
 				nodes: (0..nodes).map(node).collect(),
@@ -6389,8 +6431,25 @@ mod test {
 			// The proofs of blocks that wait to be checked apart
 			// from the chain are checked, as whoever has the chain
 			// checks them when it has let it go.
-			let waiting = node.chain.unverified();
+			let mut waiting = node.chain.unverified();
+			if let Some(later) = node.later.as_mut() {
+				later.append(&mut waiting);
+			}
 			self.act(to, outcome);
+			self.check_these(to, waiting);
+		}
+
+		/// The node `at` checks the proofs of the blocks that waited for
+		/// the test to say ([`Node::later`]).
+		fn check(&mut self, at: usize) {
+			let waiting = self.nodes[at].later.as_mut().map(std::mem::take);
+			self.check_these(at, waiting.unwrap_or_default());
+		}
+
+		/// The node `to` checks the proofs of `waiting`, as whoever has
+		/// the chain checks them when it has let it go.
+		fn check_these(&mut self, to: usize, waiting: Vec<crate::chain::Unverified>) {
+			let peers = self.peers(to);
 			for (id, header, _, proof) in waiting {
 				let node = &mut self.nodes[to];
 				let proofs = node.chain.proofs().expect("proofs, where one waits");
@@ -8340,8 +8399,9 @@ mod test {
 	fn sync_wrong_proofs() {
 		// A peer that sends each block as it is, with a proof that
 		// does not hold: which is not seen until the proof is checked.
-		// It is struck, and the block is asked of another, and not of
-		// it again: nothing is passed over.
+		// The block is asked of another, and not of it again: nothing
+		// is passed over. It is not struck: an honest peer passes on a
+		// block before its proof is checked ([`Chain::held`]).
 		let mut net = Net::new(3);
 		let stated: Vec<Arc<Stated>> = (0..2).map(|_| Arc::new(Stated::default())).collect();
 		for (node, stated) in net.nodes.iter_mut().zip(&stated) {
@@ -8386,8 +8446,106 @@ mod test {
 		let (took, _) = taken_among(&mut net, 2..3, forged, 60_000);
 		eprintln!("wrong proofs: {took:?} ms, struck {:?}", net.struck);
 		assert!(took.is_some_and(|took| took <= 3_000), "{took:?}");
-		assert!(net.struck.contains(&(1, addr(2))));
+		assert!(!net.struck.contains(&(1, addr(2))));
 		assert!(net.nodes[1].sync.spurned.is_empty());
+	}
+
+	#[test]
+	fn sync_passes_on_before_checked() {
+		// A block whose header's work is done, and that is what its
+		// header says, is passed on while its proof is checked: and is
+		// given no more when that proof is found not to hold. Whoever
+		// passed it on is not struck for it, and the next block, which
+		// holds, is passed on by the same node as any is.
+		//
+		// The first makes blocks whose proofs hold; the fourth one
+		// whose proof does not. The second is between: the third and
+		// the fourth hear only it, and the first and the third do not
+		// hear each other.
+		let mut net = Net::new(4);
+		for node in &mut net.nodes {
+			node.chain = Chain::new(network()).proven_by(Arc::new(Stated::default()));
+			node.chain.defer_proofs();
+		}
+		let make = |net: &mut Net, at: usize, holds: bool| -> Digest {
+			let chain = &mut net.nodes[at].chain;
+			let block = mined(chain, vec![reward(at as u8 + 10 * chain.height() as u8)]);
+			let id = chain.take_header(&block.header, NOW / 1000).unwrap();
+			let proof = match holds {
+				true => block.header.statement.to_vec(),
+				false => vec![9; 32],
+			};
+			assert_eq!(chain.take_block(&id, block.body, proof.clone()), Ok(false));
+			assert_eq!(chain.verified(&id, &proof, true), Ok(true));
+			chain.changes();
+			id
+		};
+		net.meddle = Some(Box::new(|from, to, _, _| {
+			let pair = (from.min(to), from.max(to));
+			(!matches!(pair, (0, 2) | (0, 3) | (2, 3))).then_some(0)
+		}));
+		let first = make(&mut net, 0, true);
+		net.announce(0);
+		for _ in 0..10 {
+			net.deliver();
+			net.tick();
+		}
+		assert!(net.nodes.iter().all(|node| node.chain.best() == first));
+		// The fourth's block, whose proof does not hold: the second has
+		// it, and checks its proof later. It tells the others of it at
+		// once, and gives it to the third, which asks for it.
+		net.nodes[1].later = Some(Vec::new());
+		let wrong = make(&mut net, 3, false);
+		net.announce(3);
+		net.deliver();
+		let ours = &net.nodes[1].chain;
+		assert!(ours.awaits(&wrong) && ours.held(&wrong).is_some());
+		assert_eq!(ours.best(), first);
+		let asked = |net: &Net, at: usize, of: usize, block: Digest| {
+			let asked = |(by, to, message): &&(usize, usize, Message)| {
+				let parts = matches!(message, Message::GetParts { id, .. } if *id == block);
+				*by == at && *to == of && parts
+			};
+			net.asked.iter().any(|asking| asked(&asking))
+		};
+		assert!(asked(&net, 2, 1, wrong));
+		// The third found that its proof does not hold, and keeps to the
+		// chain that it had: the second is not struck for it.
+		assert_eq!(net.nodes[2].chain.best(), first);
+		assert!(!net.nodes[2].chain.has(&wrong));
+		assert!(net.struck.is_empty(), "{:?}", net.struck);
+		// The second finds so too: it has the block no longer, and gives
+		// none of it.
+		net.check(1);
+		let ours = &net.nodes[1].chain;
+		assert!(!ours.has(&wrong) && ours.held(&wrong).is_none());
+		assert_eq!(ours.best(), first);
+		let parts = Message::GetParts {
+			echo: [2; 16],
+			id: wrong,
+			tag: 1,
+			runs: vec![(0, 1)],
+		};
+		assert!(answered(&mut net, 1, 2, parts).is_empty());
+		assert!(net.struck.is_empty(), "{:?}", net.struck);
+		// The first's next block holds: the third has it of the second,
+		// and the one after it; and every node but the fourth is at it.
+		net.nodes[1].later = None;
+		net.away[3] = true;
+		let next = make(&mut net, 0, true);
+		net.announce(0);
+		net.deliver();
+		assert!(asked(&net, 2, 1, next));
+		let last = make(&mut net, 0, true);
+		net.announce(0);
+		for _ in 0..10 {
+			net.deliver();
+			net.tick();
+		}
+		for node in &net.nodes[..3] {
+			assert_eq!((node.chain.height(), node.chain.best()), (3, last));
+		}
+		assert!(net.struck.is_empty(), "{:?}", net.struck);
 	}
 
 	#[test]

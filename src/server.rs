@@ -158,6 +158,12 @@ impl Served {
 		Some(whole)
 	}
 
+	/// Forgets what is known by `id`, if it is kept.
+	fn forget(&self, id: &Digest) {
+		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
+		served.retain(|(of, _)| of != id);
+	}
+
 	fn put(&self, id: Digest, bytes: Vec<u8>) -> Whole {
 		let whole = (sync::check_of(&bytes), Arc::new(bytes));
 		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
@@ -3253,8 +3259,8 @@ impl Server {
 		let serving = Arc::new(Serving {
 			serve: Mutex::new(Serve::new(
 				self.config.serve_chunks_per_second,
-				self.config.serve_queue,
-				self.config.serve_queue_per_peer,
+				(self.config.serve_queue, self.config.serve_queue_per_peer),
+				self.config.serve_peers_at_once,
 			)),
 		});
 		let timer = Arc::new(Timer::default());
@@ -3352,7 +3358,7 @@ impl Server {
 			start_until_quit("miner", &stopped, log()?, move || {
 				#[cfg(any(test, feature = "dev"))]
 				if let Some((fill, plan)) = full {
-					miner.mine_full(fill, plan, most);
+					miner.mine_full(fill, plan, (most, pace.1));
 					return Ok(());
 				}
 				miner.mine(to, &table, leaves, (most, pace));
@@ -3470,6 +3476,10 @@ impl Server {
 			(
 				"serve_queue_per_peer",
 				display::commas(c.serve_queue_per_peer as u64),
+			),
+			(
+				"serve_peers_at_once",
+				display::commas(c.serve_peers_at_once as u64),
 			),
 			("data_path", quoted(&self.data_path)),
 			("no_mine", c.no_mine.to_string()),
@@ -4240,6 +4250,11 @@ impl Listener {
 			if let Keep::State(change) = &keep {
 				begun = begun.or(change.anew.then_some(change.to));
 			}
+			// A block that did not hold, which was given while its proof
+			// was checked, is given no more.
+			if let Keep::Forget(id) = &keep {
+				self.served.forget(id);
+			}
 			self.updates.keep(keep);
 		}
 		begun
@@ -4444,7 +4459,7 @@ impl Listener {
 						.serve
 						.lock()
 						.unwrap_or_else(PoisonError::into_inner)
-						.offer(to, tag, datagram.clone());
+						.offer_part(to, tag, (check, index, tag >> 16), datagram.clone());
 					if !taken {
 						self.log_debug(|| format!("PART to {} not sent: too much waits", to));
 						self.timer.waits();
@@ -7153,7 +7168,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 90);
+		assert_eq!(lines.len(), 91);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -7178,9 +7193,9 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[89], "-".repeat(100));
+		assert_eq!(lines[90], "-".repeat(100));
 		assert!(
-			lines[69].ends_with("] no_password:             false"),
+			lines[70].ends_with("] no_password:             false"),
 			"{}",
 			s
 		);
@@ -7952,10 +7967,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[42].contains("] no_mine: "), "{}", s);
+		assert!(lines[43].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:               '{}'", table.display());
-		assert!(lines[43].ends_with(&table), "{}", s);
+		assert!(lines[44].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -7964,43 +7979,43 @@ mod test {
 			s
 		);
 		assert!(
-			lines[44].ends_with("] sync_point:              144"),
+			lines[45].ends_with("] sync_point:              144"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[45].ends_with("] sync_behind:             288"),
+			lines[46].ends_with("] sync_behind:             288"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[46].ends_with("] max_undo_blocks:         1,008"),
+			lines[47].ends_with("] max_undo_blocks:         1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[47].ends_with("] keep_blocks:             1,040"),
+			lines[48].ends_with("] keep_blocks:             1,040"),
 			"{}",
 			s
 		);
-		assert!(lines[48].ends_with("] max_block_leaves:        4"), "{}", s);
+		assert!(lines[49].ends_with("] max_block_leaves:        4"), "{}", s);
 		assert!(
-			lines[49].ends_with("] max_tx_size:             256 KiB"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[65].ends_with("] no_prompt:               false"),
+			lines[50].ends_with("] max_tx_size:             256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[66].ends_with("] no_wallet:               true"),
+			lines[66].ends_with("] no_prompt:               false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[67].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[89..92], all);
+		assert_eq!(lines[90..93], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -8020,7 +8035,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[92], "-".repeat(100));
+		assert_eq!(lines[93], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -11105,6 +11120,13 @@ mod test {
 		served.put(a, vec![1; 10]);
 		assert!(served.get(&a).is_some() && served.get(&b).is_none());
 		assert!(served.get(&[3; 32]).is_none());
+		// A block that did not hold is forgotten: and nothing else.
+		served.forget(&a);
+		assert!(served.get(&a).is_none());
+		served.put(a, vec![1; 10]);
+		served.put(b, vec![2; 10]);
+		served.forget(&a);
+		assert!(served.get(&a).is_none() && served.get(&b).is_some());
 		// A host that had much read for it of late has no more read, on
 		// any port, until it is made up for: and other hosts have.
 		let at = |host: u8, port: u16| SocketAddr::from(([10, 0, 0, host], port));

@@ -4338,21 +4338,29 @@ a strike against it ([`Peers::strike`](../src/peers.rs)):
   last part;
 - a block, transaction, consensus file or sealed message that is not
   the bytes of the hash it was asked for by;
-- a block that is no block or longer than any may be, or whose proof
-  is checked and does not hold;
+- a block that is no block or longer than any may be;
 - a piece of the state that does not agree with its root;
 - a transaction that is unsigned, not whole, or pays out other than
   it takes in. A transaction that merely holds no longer, or not yet,
   is no strike: an honest peer may send one;
 - leaves that are not those of their block's header;
-- a block that is found not to hold once it is applied, after waiting
-  for those before it or for its proof to be checked: whoever sent it
-  is remembered until the chain goes by it;
 - an announcement that is forged (not signed by the keys in it, or with
   a certificate of another wallet), or that is not of the wallet, number
   or way that the peer said it was. One that has run out, or of a name
   that stands for another key now, is no strike: an honest peer may
   give that.
+
+A block whose proof does not hold, or that does not hold once it is
+applied, is no strike: a block whose header's work is done, and that
+is what its header says it spends and makes, is passed on before its
+proof is checked and before it is applied, and its peers are told of
+it then, if it is the next block of the chain
+([`Chain::held`](../src/chain.rs)). So it is on its way to the peers
+of each node in the time it takes to send, and not that time and the
+time to check it and to apply it besides. An honest peer may so pass on
+a block that it then finds does not hold: it gives it no more, and
+whoever had it of that peer does not ask that peer for that block
+again, while another can be asked.
 
 What fails before a peer has shown its cookie is not struck against
 it, as anyone may send that in another's name. A host whose strikes
@@ -4374,6 +4382,16 @@ peer) are one job. No more than `--serve-queue` (256) jobs wait in all,
 what is asked for past that is not answered, and is asked for again as
 a lost part is. So one peer that asks for much gets no more than its
 turn, and the node sends no faster for it.
+
+Not every host that waits has its turn at once: only the first
+`--serve-peers-at-once` (8), in the order they began to ask, each until
+it has had 2,048 parts (about a block) while others wait, or has nothing
+more to be sent, and then the next. A host whose line is done keeps its
+place for a second, as it may ask for what follows. Where 240 peers ask
+a node for the same full block, a node that sent a part to each in turn
+would have all of them get it together, after some fifty seconds, and
+none could pass it on before; this way eight have it in about two
+seconds, and send it on while the rest wait.
 
 **Not mining while behind.** A block made on a chain about to be
 replaced is work thrown away. So the miner waits while the outputs it

@@ -192,12 +192,26 @@ impl Listener {
 	/// ([`crate::outputs::Outputs::apply_body`]), for its header: and it
 	/// is then given to the chain, which applies it as any. How long each
 	/// took is told of, with what the block is.
-	pub(super) fn mine_full(mut self, fill: Fill, plan: (usize, usize), most: Option<u32>) {
+	/// None sooner than `every` milliseconds after the last that it mined,
+	/// if that is said.
+	pub(super) fn mine_full(
+		mut self,
+		fill: Fill,
+		plan: (usize, usize),
+		(most, every): (Option<u32>, Option<u64>),
+	) {
 		let Some(shared) = self.chain.clone() else {
 			return;
 		};
 		let mut last_told = false;
+		let mut mined: Option<Instant> = None;
 		while !self.quit.load(Ordering::Relaxed) {
+			let soon =
+				|at: Instant| every.is_some_and(|ms| at.elapsed() < Duration::from_millis(ms));
+			if mined.is_some_and(soon) {
+				thread::sleep(Duration::from_millis(100));
+				continue;
+			}
 			let tip = {
 				let mut guard = chained(&shared);
 				guard.idle = !guard.mining;
@@ -298,6 +312,7 @@ impl Listener {
 			};
 			match taken {
 				Ok((id, moved)) => {
+					mined = Some(Instant::now());
 					let height = display::commas(u64::from(height));
 					let told = format!("Mined block {}: {}", height, display::hex(&id[..8]));
 					self.main_log.log(&told);

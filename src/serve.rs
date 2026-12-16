@@ -9,6 +9,15 @@
 //! peer that asks for much has the node send no faster, and takes no more
 //! of what it sends than its turn, however much it asks.
 //!
+//! Not every host that waits has its turn at once, but a few, in the
+//! order that they began to ask ([`DEFAULT_AT_ONCE`]); and each of those until
+//! it has had a share ([`SHARE`]), or has nothing more to be sent, and
+//! then the next. Where many ask for the same block at once, a few have
+//! it soon and can send it on, where all would else have it late and
+//! together. A host whose line is done keeps its place for a moment
+//! ([`HOLD`]), as it may ask for what follows; one that has had its
+//! share while others wait goes to the back.
+//!
 //! What waits is held to so many jobs in all, so many of one host, and so
 //! many parts of one host. What is asked for past that is not sent: it
 //! is not answered at all, and whoever asked asks again, as for a part
@@ -20,9 +29,9 @@
 //! given ([`Serve::offer`]), and taken at a time, in microseconds, when
 //! it is due.
 
-use std::collections::{BTreeMap, VecDeque};
+use crate::message::Check;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::ops::Bound;
 
 /// How many parts are sent a second, unless the node is told otherwise.
 pub const DEFAULT_RATE: usize = 8192;
@@ -34,6 +43,14 @@ pub const DEFAULT_QUEUE_EACH: usize = 32;
 pub const PARTS_EACH: usize = 4096;
 /// How many parts may go out at once, after a while that none did.
 const BURST: u64 = 32;
+/// How many hosts are served at once, at the most, unless the node is
+/// told otherwise: the others wait.
+pub const DEFAULT_AT_ONCE: usize = 8;
+/// How many parts a host is sent in its place before it goes to the
+/// back, if others wait: about a block's worth.
+pub const SHARE: usize = 2048;
+/// How long a host whose line is done keeps its place, in microseconds.
+pub const HOLD: u64 = 1_000_000;
 
 /// What a host is: its address, of no port; or, of the machine itself,
 /// where every node is at one address, the address and its port.
@@ -44,34 +61,51 @@ pub(crate) fn host(addr: &SocketAddr) -> SocketAddr {
 	}
 }
 
+/// Which part a part is: of what, by the first bytes of its hash; its
+/// number; and of which fetch, by its tag but for the number of the
+/// asking, which is the last two bytes ([`crate::sync`]). A peer takes
+/// a part of any asking of a fetch, and none of another.
+pub type Key = (Check, u16, u64);
+
 /// What one asking is answered with: to where, under which tag, and
-/// the parts, as bytes, that wait.
+/// the parts, as bytes, that wait, each with which it is.
 struct Job {
 	to: SocketAddr,
 	tag: u64,
-	parts: VecDeque<Vec<u8>>,
+	parts: VecDeque<(Option<Key>, Vec<u8>)>,
 }
 
-/// The jobs of a host, the first first, and how many parts they have.
-#[derive(Default)]
+/// The jobs of a host, the first first, how many parts they have, and
+/// which; its place among the hosts, how many parts it was sent there,
+/// and since when its line was done, if it is.
 struct Line {
 	jobs: VecDeque<Job>,
 	parts: usize,
+	keys: HashSet<Key>,
+	place: u64,
+	sent: usize,
+	done: Option<u64>,
 }
 
 /// The parts that wait to be sent.
 pub struct Serve {
 	/// How long a part takes, in microseconds; how many jobs may wait, in
-	/// all and of one host.
+	/// all and of one host; how many hosts are served at once.
 	cost: u64,
 	most: usize,
 	each: usize,
-	/// The lines, a host each.
+	at_once: usize,
+	/// The places of those served now, as found for each part.
+	first: Vec<u64>,
+	/// The lines, a host each; and the hosts by their places, the first
+	/// first.
 	lines: BTreeMap<SocketAddr, Line>,
+	places: BTreeMap<u64, SocketAddr>,
+	place: u64,
 	jobs: usize,
 	waiting: usize,
-	/// The host whose turn it last was.
-	turn: Option<SocketAddr>,
+	/// The place of the host whose turn it last was.
+	turn: Option<u64>,
 	/// When the next part is due, in microseconds.
 	due: u64,
 	/// How many parts were not taken, there being no room.
@@ -80,13 +114,17 @@ pub struct Serve {
 
 impl Serve {
 	/// Parts to be sent at `rate` a second, of `most` jobs waiting at the
-	/// most, `each` of one host.
-	pub fn new(rate: usize, most: usize, each: usize) -> Self {
+	/// most, `each` of one host, to `at_once` hosts at once.
+	pub fn new(rate: usize, (most, each): (usize, usize), at_once: usize) -> Self {
 		Self {
 			cost: (1_000_000 / rate.max(1) as u64).max(1),
 			most,
 			each: each.min(most),
+			at_once: at_once.max(1),
+			first: Vec::new(),
 			lines: BTreeMap::new(),
+			places: BTreeMap::new(),
+			place: 0,
 			jobs: 0,
 			waiting: 0,
 			turn: None,
@@ -100,14 +138,43 @@ impl Serve {
 	/// part of the job that is last in its host's line goes with it; any
 	/// other begins a job.
 	pub fn offer(&mut self, to: SocketAddr, tag: u64, bytes: Vec<u8>) -> bool {
+		self.offer_as(to, tag, None, bytes)
+	}
+
+	/// The same, of the part `key`: which waits only once for a host,
+	/// however often it is asked for. A peer that is not served yet asks
+	/// again for what it asked for, and would else have it twice, when
+	/// its turn comes, for every time it asked.
+	pub fn offer_part(&mut self, to: SocketAddr, tag: u64, key: Key, bytes: Vec<u8>) -> bool {
+		self.offer_as(to, tag, Some(key), bytes)
+	}
+
+	fn offer_as(&mut self, to: SocketAddr, tag: u64, key: Option<Key>, bytes: Vec<u8>) -> bool {
 		let host = host(&to);
+		let line = self.lines.get(&host);
+		if key.is_some_and(|key| line.is_some_and(|line| line.keys.contains(&key))) {
+			return true;
+		}
 		let (same, jobs, room) = self.room(&to, tag);
 		let room = room && (same || self.jobs < self.most || self.make_room(&host, jobs));
 		if !room {
 			self.refused += 1;
 			return false;
 		}
-		let line = self.lines.entry(host).or_default();
+		let place = &mut self.place;
+		let line = self.lines.entry(host).or_insert_with(|| {
+			*place += 1;
+			Line {
+				jobs: VecDeque::new(),
+				parts: 0,
+				keys: HashSet::new(),
+				place: *place,
+				sent: 0,
+				done: None,
+			}
+		});
+		self.places.insert(line.place, host);
+		line.done = None;
 		if !same {
 			line.jobs.push_back(Job {
 				to,
@@ -117,7 +184,8 @@ impl Serve {
 			self.jobs += 1;
 		}
 		let job = line.jobs.back_mut().expect("a job");
-		job.parts.push_back(bytes);
+		job.parts.push_back((key, bytes));
+		line.keys.extend(key);
 		line.parts += 1;
 		self.waiting += 1;
 		true
@@ -162,6 +230,11 @@ impl Serve {
 		}
 		let line = self.lines.get_mut(&other).expect("a line that was found");
 		let gone = line.jobs.pop_back().expect("a line has a job");
+		for (key, _) in &gone.parts {
+			if let Some(key) = key {
+				line.keys.remove(key);
+			}
+		}
 		line.parts -= gone.parts.len();
 		self.jobs -= 1;
 		self.waiting -= gone.parts.len();
@@ -170,7 +243,8 @@ impl Serve {
 	}
 
 	/// What is next to be sent, at `now` (in microseconds), if anything
-	/// is and its time has come: of the host whose turn is next. A part
+	/// is and its time has come: of the host whose turn is next, of the
+	/// first few that have something to be sent. A part
 	/// goes out each so often, and after a while that none did, no more
 	/// than a few at once.
 	pub fn next(&mut self, now: u64) -> Option<(SocketAddr, Vec<u8>)> {
@@ -181,25 +255,59 @@ impl Serve {
 		if self.due > now {
 			return None;
 		}
-		let after = match self.turn {
-			Some(turn) => (Bound::Excluded(turn), Bound::Unbounded),
-			None => (Bound::Unbounded, Bound::Unbounded),
-		};
-		let host = (self.lines.range(after).next())
-			.or_else(|| self.lines.iter().next())
-			.map(|(host, _)| *host)?;
+		// The first few with something to be sent, and whether any other
+		// has: of those whose lines are done, any that have kept their
+		// places long enough are let go of.
+		let mut first = std::mem::take(&mut self.first);
+		first.clear();
+		let mut others = false;
+		let mut gone = None;
+		for (&place, host) in &self.places {
+			let line = &self.lines[host];
+			match line.done {
+				Some(since) if now.saturating_sub(since) >= HOLD => gone = gone.or(Some(place)),
+				Some(_) => {}
+				None if first.len() < self.at_once => first.push(place),
+				None => {
+					others = true;
+					break;
+				}
+			}
+		}
+		// (One at a time: those let go of are few, and nothing waits on it.)
+		if let Some(place) = gone {
+			let host = self.places.remove(&place).expect("a place that was found");
+			self.lines.remove(&host);
+		}
+		let after = |turn: u64| first.iter().find(|place| **place > turn);
+		let place = self.turn.and_then(after).or(first.first()).copied();
+		self.first = first;
+		let place = place?;
+		let host = self.places[&place];
 		let line = self.lines.get_mut(&host).expect("a line that was found");
 		let job = line.jobs.front_mut().expect("a line has a job");
-		let (to, part) = (job.to, job.parts.pop_front().expect("a job has a part"));
+		let (key, part) = job.parts.pop_front().expect("a job has a part");
+		let to = job.to;
+		if let Some(key) = key {
+			line.keys.remove(&key);
+		}
 		if job.parts.is_empty() {
 			line.jobs.pop_front();
 			self.jobs -= 1;
 		}
 		line.parts -= 1;
+		line.sent += 1;
 		if line.jobs.is_empty() {
-			self.lines.remove(&host);
+			line.done = Some(now);
 		}
-		self.turn = Some(host);
+		// Its share had, while others wait: to the back.
+		if line.sent >= SHARE && others {
+			self.places.remove(&place);
+			self.place += 1;
+			(line.place, line.sent) = (self.place, 0);
+			self.places.insert(line.place, host);
+		}
+		self.turn = Some(place);
 		self.waiting -= 1;
 		self.due += self.cost;
 		Some((to, part))
@@ -224,7 +332,9 @@ impl Serve {
 
 #[cfg(test)]
 mod test {
-	use crate::serve::{BURST, PARTS_EACH, Serve};
+	use crate::serve::{BURST, HOLD, PARTS_EACH, SHARE, Serve};
+
+	const AT_ONCE: usize = 8;
 	use std::net::SocketAddr;
 
 	fn at(host: u8, port: u16) -> SocketAddr {
@@ -235,7 +345,7 @@ mod test {
 	fn serve_paced() {
 		// At a thousand a second: a part each millisecond, and after a
 		// while of none, a few at once.
-		let mut serve = Serve::new(1000, 100, 100);
+		let mut serve = Serve::new(1000, (100, 100), AT_ONCE);
 		for n in 0..50u8 {
 			assert!(serve.offer(at(1, 1), 7, vec![n]));
 		}
@@ -259,7 +369,7 @@ mod test {
 		// Each host has its turn, a part of its first job, and each job
 		// its parts in the order they were given: two ports of one host
 		// are one host.
-		let mut serve = Serve::new(1_000_000, 100, 100);
+		let mut serve = Serve::new(1_000_000, (100, 100), AT_ONCE);
 		for n in 0..3u8 {
 			serve.offer(at(1, 1), 1, vec![10 + n]);
 			serve.offer(at(2, 1), 1, vec![30 + n]);
@@ -278,10 +388,36 @@ mod test {
 	}
 
 	#[test]
+	fn serve_once() {
+		// A part that waits for a host is not had to wait again, of
+		// another asking of the same fetch: it is sent once. But it is,
+		// of another fetch, or to another host; and again once it went.
+		let mut serve = Serve::new(1_000_000, (100, 10), AT_ONCE);
+		let key = |index: u16, fetch: u64| ([7; 8], index, fetch);
+		for index in 0..3 {
+			assert!(serve.offer_part(at(1, 1), 1 << 16, key(index, 1), vec![index as u8]));
+		}
+		for index in 0..4 {
+			assert!(serve.offer_part(at(1, 1), 1 << 16 | 1, key(index, 1), vec![index as u8]));
+		}
+		assert_eq!(serve.waiting(), (4, 2));
+		assert!(serve.offer_part(at(1, 1), 2 << 16, key(0, 2), vec![9]));
+		assert!(serve.offer_part(at(2, 1), 1 << 16, key(0, 1), vec![8]));
+		assert_eq!(serve.waiting(), (6, 4));
+		let sent: Vec<u8> = (0..6)
+			.filter_map(|_| serve.next(1_000_000))
+			.map(|(_, part)| part[0])
+			.collect();
+		assert_eq!(sent, [0, 8, 1, 2, 3, 9]);
+		assert!(serve.offer_part(at(1, 1), 1 << 16, key(0, 1), vec![0]));
+		assert_eq!(serve.waiting(), (1, 1));
+	}
+
+	#[test]
 	fn serve_full() {
 		// No more jobs wait than there is room for: in all, and of a
 		// host. A part of a job that waits goes with it.
-		let mut serve = Serve::new(1000, 3, 2);
+		let mut serve = Serve::new(1000, (3, 2), AT_ONCE);
 		assert!(serve.offer(at(1, 1), 1, vec![1]));
 		assert!(serve.offer(at(1, 1), 1, vec![1]));
 		assert!(serve.offer(at(1, 1), 2, vec![1]));
@@ -308,11 +444,111 @@ mod test {
 		assert_eq!(serve.waiting(), (1, 1));
 		assert!(serve.offer(at(4, 1), 1, vec![4]));
 		// No more parts of a host than so many.
-		let mut serve = Serve::new(1000, 10, 10);
+		let mut serve = Serve::new(1000, (10, 10), AT_ONCE);
 		for _ in 0..PARTS_EACH {
 			assert!(serve.offer(at(1, 1), 1, vec![1]));
 		}
 		assert!(!serve.offer(at(1, 1), 1, vec![1]));
 		assert!(serve.offer(at(2, 1), 1, vec![1]));
+	}
+
+	#[test]
+	fn serve_few_at_once() {
+		// Of twenty hosts that ask for a hundred parts each, the first
+		// few have all of theirs before any other has one: each of those
+		// in turn.
+		let mut serve = Serve::new(1_000_000, (100, 10), AT_ONCE);
+		for host in 1..=20u8 {
+			for n in 0..100u8 {
+				assert!(serve.offer(at(host, 1), 1, vec![host, n]));
+			}
+		}
+		let mut now = 1_000_000;
+		let mut sent = Vec::new();
+		while sent.len() < 2000 {
+			match serve.next(now) {
+				Some((to, part)) => sent.push((to, part)),
+				None => now += 1000,
+			}
+		}
+		let first = &sent[..AT_ONCE * 100];
+		assert!(
+			first
+				.iter()
+				.all(|(to, _)| to.ip() <= at(AT_ONCE as u8, 1).ip())
+		);
+		let hosts: Vec<u8> = first[..AT_ONCE].iter().map(|(_, part)| part[0]).collect();
+		assert_eq!(hosts, (1..=AT_ONCE as u8).collect::<Vec<_>>());
+		// And every host has its parts in order.
+		for host in 1..=20u8 {
+			let of: Vec<u8> = (sent.iter().filter(|(_, part)| part[0] == host))
+				.map(|(_, part)| part[1])
+				.collect();
+			assert_eq!(of, (0..100).collect::<Vec<_>>());
+		}
+	}
+
+	#[test]
+	fn serve_share() {
+		// A host that has had its share, while others wait, goes to the
+		// back: and one that has nothing more keeps its place a moment.
+		let mut serve = Serve::new(1_000_000, (100, 10), AT_ONCE);
+		let fill = |serve: &mut Serve, host: u8, parts: usize| {
+			for _ in 0..parts {
+				assert!(serve.offer(at(host, 1), 1, vec![host]));
+			}
+		};
+		for host in 1..=AT_ONCE as u8 + 1 {
+			fill(&mut serve, host, PARTS_EACH);
+		}
+		let mut now = 1_000_000;
+		let mut take = |serve: &mut Serve, count: usize| -> Vec<u8> {
+			let mut sent = Vec::new();
+			while sent.len() < count {
+				match serve.next(now) {
+					Some((_, part)) => sent.push(part[0]),
+					None => now += 1000,
+				}
+			}
+			sent
+		};
+		// The last waits while the first few have their shares.
+		let sent = take(&mut serve, AT_ONCE * SHARE);
+		assert!(sent.iter().all(|host| *host <= AT_ONCE as u8));
+		// Then it is among those served: each of the others went to the
+		// back as it had its share, so the last of them to go waits.
+		let sent = take(&mut serve, AT_ONCE * 100);
+		assert!(sent.contains(&(AT_ONCE as u8 + 1)) && sent.contains(&1));
+		assert!(!sent.contains(&(AT_ONCE as u8)));
+		// One whose line is done and asks again soon is served before
+		// those after it; but one that asks after a while waits.
+		let mut serve = Serve::new(1_000_000, (100, 10), AT_ONCE);
+		fill(&mut serve, 1, 1);
+		for host in 2..=AT_ONCE as u8 + 1 {
+			fill(&mut serve, host, 100);
+		}
+		assert_eq!(serve.next(1_000_000).map(|(_, part)| part[0]), Some(1));
+		serve.next(1_000_000);
+		fill(&mut serve, 1, 1);
+		let later = 1_000_000 + HOLD / 2;
+		let sent: Vec<u8> = (0..AT_ONCE)
+			.filter_map(|_| serve.next(later))
+			.map(|(_, part)| part[0])
+			.collect();
+		assert!(sent.contains(&1) && !sent.contains(&(AT_ONCE as u8 + 1)));
+		let mut serve = Serve::new(1_000_000, (100, 10), AT_ONCE);
+		fill(&mut serve, 1, 1);
+		for host in 2..=AT_ONCE as u8 + 1 {
+			fill(&mut serve, host, 100);
+		}
+		serve.next(1_000_000);
+		let later = 1_000_000 + HOLD;
+		serve.next(later);
+		fill(&mut serve, 1, 1);
+		let sent: Vec<u8> = (0..AT_ONCE)
+			.filter_map(|_| serve.next(later))
+			.map(|(_, part)| part[0])
+			.collect();
+		assert!(!sent.contains(&1) && sent.contains(&(AT_ONCE as u8 + 1)));
 	}
 }

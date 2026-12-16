@@ -3,9 +3,9 @@
 # 180,000,000 unspent outputs (somewhat more than Bitcoin's), full blocks
 # of two million bytes applied on it, a new node that takes it from the
 # one that has it, a node sent fifty signed transactions a second by
-# another (each of the two with the state), and a year of headers taken.
-# Each test is a task of its
-# own, and prints what it measured as SCALE lines, which are shown where
+# another (each of the two with the state), a node that serves each block
+# it mines to as many peers as it has room for (on Linux), and a year of
+# headers taken. Each test is a task of its own, and prints what it measured as SCALE lines, which are shown where
 # the run is looked at: the last of them what the machine had left, of
 # disk and of memory. The same at 2,000,000 outputs is run on every push
 # (ci.yml).
@@ -61,6 +61,14 @@ jobs:
           - a_fresh_node_fast_syncs_a_large_state
           - a_fresh_node_takes_a_years_headers
           - a_node_takes_a_full_load_of_transactions
+          - a_seed_serves_its_blocks_to_many_peers
+        # The swarm of peers, each of an address of its own, is only had
+        # on Linux, where every address of 127.0.0.0/8 is the machine's.
+        exclude:
+          - system: { name: macos arm64, os: macos-latest }
+            test: a_seed_serves_its_blocks_to_many_peers
+          - system: { name: windows x64, os: windows-2025 }
+            test: a_seed_serves_its_blocks_to_many_peers
     env:
       TABMINER_SCALE_OUTPUTS: ${{ github.event.inputs.outputs || '180000000' }}
       # What a node is said to need, in megabytes: no node of these tests
@@ -68,8 +76,10 @@ jobs:
       # much it has.
       TABMINER_SCALE_MEMORY_MOST: 1000
       # Of the test of the pool: for how long blocks are mined of what it
-      # is sent, after three minutes of none, in seconds.
+      # is sent, after its pool has been full a while, in seconds. And of
+      # the test of a seed: of how many blocks it serves to its peers.
       TABMINER_SCALE_LOAD_SECONDS: 600
+      TABMINER_SCALE_SERVED_BLOCKS: 6
     steps:
       # The repository names its objects by SHA-256, which the checkout
       # action cannot fetch: it is fetched by hand. The ends of lines are

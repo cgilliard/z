@@ -147,7 +147,8 @@ jobs:
   # full blocks of two million bytes made and applied on it, a new node
   # that takes it from the one that has it, a node sent fifty signed
   # transactions a second (its pool filled, then blocks mined of them),
-  # and a year of headers taken, each header's work done in full. They are of the dev networks, and so
+  # a node that serves each block it mines to 240 peers, and a year of
+  # headers taken, each header's work done in full. They are of the dev networks, and so
   # are built with the dev feature, which no other task builds: and for
   # speed. What each needed is printed as SCALE lines, which are shown
   # where the run is looked at. The same at 180,000,000 outputs, on each

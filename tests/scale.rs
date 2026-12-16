@@ -27,6 +27,16 @@
 //! how long each takes to reach it, what the pool comes to and lets go
 //! of, and what both nodes need.
 //!
+//! And one is of a node that many peers ask for each block that it mines,
+//! as a seed of a network is: as many peers as it has room for, each of an
+//! address of its own on this machine, made by the test itself (a
+//! "swarm", [`Swarm`]): each greets the node as a node does, is told of
+//! its blocks, and asks for each whole, but keeps nothing and tells
+//! nothing, so that each comes from the node alone. What is measured is
+//! how long every peer took to have each block, and what the node needed
+//! to serve them. Only on Linux, where every address of 127.0.0.0/8 is
+//! this machine's own.
+//!
 //! A third test is of the chain's length, not the state's size: a chain
 //! of a year of blocks (`TABMINER_SCALE_BLOCKS`, or 144 x 365 = 52,560)
 //! is made at once (`--debug-blocks`), of empty blocks, and a new node
@@ -1063,4 +1073,399 @@ fn a_node_takes_a_full_load_of_transactions() {
 	);
 	// And every one that it took went into a block.
 	assert_eq!(counts.iter().sum::<u64>(), taken, "{:?}", counts);
+}
+
+/// What a peer of a [`Swarm`] calls itself, and the cookie that it gives:
+/// its own, of its number.
+fn swarm_id(index: usize) -> ([u8; 32], [u8; 16]) {
+	let mut id = [0x5a; 32];
+	id[..8].copy_from_slice(&(index as u64).to_le_bytes());
+	let mut cookie = [0xc0; 16];
+	cookie[..8].copy_from_slice(&(index as u64).to_le_bytes());
+	(id, cookie)
+}
+
+/// The address of the peer of a [`Swarm`] of the number `index`: one of
+/// its own, of loopback, as a peer on another machine has.
+fn swarm_ip(index: usize) -> std::net::Ipv4Addr {
+	std::net::Ipv4Addr::new(127, 1 + (index / 250) as u8, 1 + (index % 250) as u8, 1)
+}
+
+/// The runs of parts that `have` has not, from the first, of so many in
+/// all as a GET_PARTS asks for at the most, in so many runs.
+fn missing(have: &[bool]) -> Vec<(u16, u16)> {
+	let mut runs: Vec<(u16, u16)> = Vec::new();
+	let mut asked = 0;
+	for (index, had) in have.iter().enumerate() {
+		if *had || asked >= 512 {
+			continue;
+		}
+		let goes_on = runs
+			.last()
+			.is_some_and(|(first, count)| usize::from(*first) + usize::from(*count) == index);
+		if goes_on {
+			runs.last_mut().expect("a run").1 += 1;
+		} else if runs.len() < 16 {
+			runs.push((index as u16, 1));
+		} else {
+			break;
+		}
+		asked += 1;
+	}
+	runs
+}
+
+/// A block that a peer of a [`Swarm`] is taking: of its id and height,
+/// the parts that it has, and when it was told of it.
+struct Taking {
+	id: [u8; 32],
+	height: u32,
+	have: Vec<bool>,
+	got: usize,
+	told: Instant,
+	/// When a part last came, or it was asked for again; and how long
+	/// it waits, from then, to ask again.
+	last: Instant,
+	wait: Duration,
+}
+
+/// One peer of a swarm, on its own thread: it greets the node at `node`,
+/// stays its peer, and takes every block that it is told of, until it is
+/// told to stop. What it took, and how long after it was told of it, it
+/// sends to `done`; the bytes that came, it counts in `bytes`.
+fn swarm_peer(
+	index: usize,
+	node: std::net::SocketAddr,
+	stop: Arc<std::sync::atomic::AtomicBool>,
+	done: std::sync::mpsc::Sender<(usize, u32, Duration)>,
+	bytes: Arc<AtomicU64>,
+) {
+	use tabminer::message::{self, Message};
+	let Ok(socket) = UdpSocket::bind((swarm_ip(index), 0)) else {
+		return;
+	};
+	let _ = socket.set_read_timeout(Some(Duration::from_millis(100)));
+	let (id, own) = swarm_id(index);
+	let send = |message: &Message| {
+		let _ = socket.send_to(&message.encode(), node);
+	};
+	let mut buf = vec![0u8; 2048];
+	// The node's cookie, as it last gave it; and whether it has had this
+	// peer as its own.
+	let mut theirs: Option<[u8; 16]> = None;
+	let mut live = false;
+	let mut greeted = Instant::now() - Duration::from_secs(10);
+	let mut pinged = Instant::now();
+	let mut taking: Option<Taking> = None;
+	let mut had = 0u32;
+	let mut tag = (index as u64) << 32;
+	while !stop.load(Ordering::Relaxed) {
+		// Greeted again until it is the node's peer; pinged every while
+		// after, as a node does, to stay so.
+		if !live && greeted.elapsed() > Duration::from_secs(2) {
+			send(&Message::Hello { id, cookie: own });
+			greeted = Instant::now();
+		}
+		if let (true, Some(echo)) = (live, theirs)
+			&& pinged.elapsed() > Duration::from_secs(20)
+		{
+			send(&Message::Ping { cookie: own, echo });
+			pinged = Instant::now();
+		}
+		// What is missing of the block it takes is asked for again, where
+		// nothing has come for a while: twice as long each time that
+		// nothing came, up to half a minute, as a node waits for one that
+		// serves others first.
+		if let (Some(echo), Some(block)) = (theirs, taking.as_mut())
+			&& block.last.elapsed() > block.wait
+		{
+			let runs = match block.have.is_empty() {
+				true => vec![(0, 512)],
+				false => missing(&block.have),
+			};
+			block.wait = (block.wait * 2).min(Duration::from_secs(30));
+			tag += 1;
+			send(&Message::GetParts {
+				echo,
+				id: block.id,
+				tag,
+				runs,
+			});
+			block.last = Instant::now();
+		}
+		let Ok((len, _)) = socket.recv_from(&mut buf) else {
+			continue;
+		};
+		bytes.fetch_add(len as u64, Ordering::Relaxed);
+		let Ok(message) = Message::decode(&buf[..len]) else {
+			continue;
+		};
+		match message {
+			Message::HelloAck { cookie, .. } => {
+				theirs = Some(cookie);
+				send(&Message::GetPeers {
+					id,
+					echo: cookie,
+					cookie: own,
+				});
+			}
+			Message::Peers { .. } => live = true,
+			Message::Ping { cookie, .. } => {
+				theirs = Some(cookie);
+				send(&Message::Pong {
+					echo: cookie,
+					cookie: own,
+				});
+			}
+			Message::Pong { cookie, .. } => theirs = Some(cookie),
+			Message::Hello { cookie, .. } => {
+				send(&Message::HelloAck {
+					id,
+					echo: cookie,
+					cookie: own,
+				});
+			}
+			Message::GetPeers { cookie, .. } => {
+				send(&Message::Peers {
+					echo: cookie,
+					peers: Vec::new(),
+				});
+			}
+			Message::Tip { header, .. } => {
+				live = true;
+				let newer = taking.as_ref().map_or(had, |block| block.height.max(had));
+				if header.height > newer
+					&& let Some(echo) = theirs
+				{
+					let block_id = header.id();
+					tag += 1;
+					send(&Message::GetParts {
+						echo,
+						id: block_id,
+						tag,
+						runs: vec![(0, 512)],
+					});
+					taking = Some(Taking {
+						id: block_id,
+						height: header.height,
+						have: Vec::new(),
+						got: 0,
+						told: Instant::now(),
+						last: Instant::now(),
+						wait: Duration::from_millis(1500),
+					});
+				}
+			}
+			Message::Part {
+				tag: of,
+				length,
+				index: at,
+				..
+			} => {
+				let Some(block) = taking.as_mut().filter(|_| of >> 32 == index as u64) else {
+					continue;
+				};
+				if block.have.is_empty() {
+					block.have = vec![false; message::parts(length) as usize];
+				}
+				let fresh = block.have.get(usize::from(at)).is_some_and(|had| !*had);
+				if fresh {
+					block.have[usize::from(at)] = true;
+					block.got += 1;
+				}
+				(block.last, block.wait) = (Instant::now(), Duration::from_millis(1500));
+				// The rest asked for, once what was asked has come.
+				if fresh
+					&& block.got.is_multiple_of(512)
+					&& block.got < block.have.len()
+					&& let Some(echo) = theirs
+				{
+					tag += 1;
+					send(&Message::GetParts {
+						echo,
+						id: block.id,
+						tag,
+						runs: missing(&block.have),
+					});
+				}
+				if block.got == block.have.len() {
+					let _ = done.send((index, block.height, block.told.elapsed()));
+					had = block.height;
+					taking = None;
+				}
+			}
+			_ => {}
+		}
+	}
+}
+
+/// Peers made by the test, each on a thread of its own ([`swarm_peer`]):
+/// what each took, and the bytes that came to them all.
+struct Swarm {
+	stop: Arc<std::sync::atomic::AtomicBool>,
+	done: std::sync::mpsc::Receiver<(usize, u32, Duration)>,
+	bytes: Arc<AtomicU64>,
+	threads: Vec<thread::JoinHandle<()>>,
+}
+
+impl Swarm {
+	/// `count` peers of the node at `node`.
+	fn start(count: usize, node: std::net::SocketAddr) -> Swarm {
+		let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let (tell, done) = std::sync::mpsc::channel();
+		let bytes = Arc::new(AtomicU64::new(0));
+		let threads = (0..count)
+			.map(|index| {
+				let (stop, tell, bytes) = (Arc::clone(&stop), tell.clone(), Arc::clone(&bytes));
+				thread::spawn(move || swarm_peer(index, node, stop, tell, bytes))
+			})
+			.collect();
+		Swarm {
+			stop,
+			done,
+			bytes,
+			threads,
+		}
+	}
+
+	/// What its peers have taken so far: by height, how long each took.
+	fn taken(&self, all: &mut std::collections::BTreeMap<u32, Vec<Duration>>) {
+		while let Ok((_, height, took)) = self.done.try_recv() {
+			all.entry(height).or_default().push(took);
+		}
+	}
+}
+
+impl Drop for Swarm {
+	fn drop(&mut self) {
+		self.stop.store(true, Ordering::Relaxed);
+		for thread in self.threads.drain(..) {
+			let _ = thread.join();
+		}
+	}
+}
+
+/// A node with a state of `TABMINER_SCALE_OUTPUTS` mines full blocks, each
+/// of two million bytes, a minute and a half apart, and as many peers as
+/// it has room for (`TABMINER_SCALE_PEERS`, or 240: the 256 that a node
+/// has at the most, but the 16 it keeps for those it reaches itself) ask
+/// it for each, none of them having it from another: how long it took
+/// every peer to have each block, and what the node needed to serve them.
+/// It serves a few at once, and the first few are to have each block
+/// within seconds, to send it on, as peers that are nodes would.
+/// (Its peers are each of an address of its own, as peers on other
+/// machines are, which only Linux has without being told to.)
+#[test]
+#[ignore = "slow: run by .github/workflows/ci.yml, and nightly at full size by scale.yml"]
+fn a_seed_serves_its_blocks_to_many_peers() {
+	const T: &str = "serve";
+	const EVERY: u64 = 90;
+	if !cfg!(target_os = "linux") {
+		println!(
+			"SCALE {} skipped: only Linux has an address of its own for each peer",
+			T
+		);
+		return;
+	}
+	let n = outputs();
+	let peers = number("TABMINER_SCALE_PEERS", 240) as usize;
+	let blocks = number("TABMINER_SCALE_SERVED_BLOCKS", 4) as u32;
+	let within = scaled(n);
+	// The first block is mined as soon as the node is ready, before its
+	// peers have come: those after it are what is measured.
+	let (state, most, every) = (
+		format!("{},{}", n, spacing()),
+		(blocks + 1).to_string(),
+		format!("{}s", EVERY),
+	);
+	let args = [
+		"--debug-fill-outputs",
+		&state,
+		"--debug-fill",
+		FULL,
+		"--blocks",
+		&most,
+		"--debug-block-every",
+		&every,
+	];
+	let mut node = Node::start("dev", "seed", T, &args);
+	node.wait("Server is ready!", 1, within);
+	let at: std::net::SocketAddr = node.listen.parse().unwrap();
+	let swarm = Swarm::start(peers, at);
+	let (cpu, from) = (node.cpu_now(), Instant::now());
+	report(T, "outputs", n);
+	report(T, "peers", peers);
+	let mut taken = std::collections::BTreeMap::new();
+	let measured = 2..=blocks + 1;
+	let every_peer = |taken: &std::collections::BTreeMap<u32, Vec<Duration>>| {
+		measured.clone().all(|height| {
+			taken
+				.get(&height)
+				.is_some_and(|took: &Vec<Duration>| took.len() >= peers)
+		})
+	};
+	// Until every peer has every block, or for long enough after the last
+	// is mined that each could have.
+	let limit = Duration::from_secs(EVERY * u64::from(blocks + 1) + 300);
+	while !every_peer(&taken) && from.elapsed() < limit {
+		swarm.taken(&mut taken);
+		node.show();
+		thread::sleep(Duration::from_secs(1));
+	}
+	let spent = from.elapsed().as_secs_f64();
+	if let (Some(before), Some(now)) = (cpu, node.cpu_now()) {
+		report(
+			T,
+			"node_cpu_percent_of_a_core",
+			format!("{:.1}", (now - before) / spent * 100.0),
+		);
+	}
+	let mb = swarm.bytes.load(Ordering::Relaxed) / 1_000_000;
+	report(T, "served_mb", mb);
+	report(T, "served_mb_a_second", format!("{:.1}", mb as f64 / spent));
+	let (mut slowest, mut soonest) = (Duration::ZERO, Duration::ZERO);
+	for height in measured.clone() {
+		let mut took = taken.get(&height).cloned().unwrap_or_default();
+		took.sort();
+		let at = |share: f64| {
+			took.get(((took.len() as f64 * share) as usize).min(took.len().saturating_sub(1)))
+		};
+		let secs =
+			|took: Option<&Duration>| format!("{:.1}", took.map_or(0.0, Duration::as_secs_f64));
+		report(T, &format!("block_{}_peers", height), took.len());
+		report(
+			T,
+			&format!("block_{}_first_secs", height),
+			secs(took.first()),
+		);
+		report(T, &format!("block_{}_median_secs", height), secs(at(0.5)));
+		report(T, &format!("block_{}_p90_secs", height), secs(at(0.9)));
+		report(T, &format!("block_{}_last_secs", height), secs(took.last()));
+		slowest = slowest.max(took.last().copied().unwrap_or(Duration::MAX));
+		soonest = soonest.max(took.first().copied().unwrap_or(Duration::MAX));
+		if took.len() < peers {
+			slowest = Duration::MAX;
+		}
+	}
+	drop(swarm);
+	node.show();
+	node.report(T, "node");
+	report_left(T);
+	// Every peer had every block: within a block's time of it being told.
+	assert!(
+		slowest < Duration::from_secs(EVERY),
+		"not every peer had every block within {} s: {:?}",
+		EVERY,
+		taken
+			.iter()
+			.map(|(height, took)| (height, took.len()))
+			.collect::<Vec<_>>()
+	);
+	// And the first had each within seconds: a node that served every
+	// peer in turn would have them all have it together, at the end.
+	assert!(
+		soonest < Duration::from_secs(10),
+		"the first peer had a block only after {:.1} s",
+		soonest.as_secs_f64()
+	);
 }

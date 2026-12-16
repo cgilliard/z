@@ -1189,16 +1189,16 @@ impl Chain {
 
 	/// Where the block of the header `id` is to be had from, as
 	/// [`Chain::block`] gives it: for whoever would not keep the chain
-	/// waiting while it is read. Nothing, too, for a block whose
-	/// proof is not checked yet.
+	/// waiting while it is read. A block whose proof is not checked
+	/// yet is had too: its header's work is done, and it is what its
+	/// header says that it spends and makes, so it is passed on while
+	/// its proof is checked; and is had no longer if that does not
+	/// hold ([`Chain::verified`]).
 	pub fn held(&self, id: &Digest) -> Option<Held> {
 		let Some(known) = self.known.get(id) else {
 			let kept = self.blocks.as_ref().filter(|blocks| blocks.has(id))?;
 			return Some(Held::Kept(Arc::clone(kept)));
 		};
-		if self.awaits(id) {
-			return None;
-		}
 		if let Some(body) = &known.body {
 			return Some(Held::Bytes(body::pack(body, &known.proof)));
 		}
@@ -6448,12 +6448,12 @@ pub(crate) mod test {
 		);
 		chain.defer_proofs();
 		let ids: Vec<Digest> = blocks.iter().map(|block| block.header.id()).collect();
-		// Given: had, and waiting. The chain is where it was, and
-		// the block is not to be had of it by others.
+		// Given: had, and waiting. The chain is where it was, but the
+		// block is to be had of it by others the while.
 		assert_eq!(give(&mut chain, &blocks[1], proof(&blocks[1])), Ok(false));
 		assert!(chain.has(&ids[1]) && chain.awaits(&ids[1]) && !chain.awaits(&ids[0]));
 		assert_eq!(chain.height(), 1);
-		assert!(chain.held(&ids[1]).is_none() && chain.held(&ids[0]).is_some());
+		assert!(chain.held(&ids[1]).is_some() && chain.held(&ids[0]).is_some());
 		assert!(chain.wanted(8, &HashSet::new()).is_empty());
 		// It is told of, once, with its header and its proof.
 		let waiting = chain.unverified();
@@ -6484,11 +6484,14 @@ pub(crate) mod test {
 		// is wanted again, as a block is that did not hold.
 		assert_eq!(give(&mut chain, &blocks[3], vec![9; 32]), Ok(false));
 		assert_eq!(chain.unverified().len(), 1);
+		assert!(chain.held(&ids[3]).is_some() && chain.block(&ids[3]).is_some());
 		assert_eq!(
 			chain.verified(&ids[3], &[9; 32], false),
 			Err(Invalid::Proof)
 		);
 		assert!(!chain.has(&ids[3]) && !chain.awaits(&ids[3]));
+		// And is to be had of it no more.
+		assert!(chain.held(&ids[3]).is_none() && chain.block(&ids[3]).is_none());
 		assert_eq!((chain.height(), chain.forgotten()), (3, vec![ids[3]]));
 		chain
 			.take_header(&blocks[4].header, blocks[4].header.time)

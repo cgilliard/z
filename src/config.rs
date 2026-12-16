@@ -246,7 +246,8 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--ban-strikes"
 		| "--serve-chunks-per-second"
 		| "--serve-queue"
-		| "--serve-queue-per-peer" => "a whole number from 1 to 1,048,576",
+		| "--serve-queue-per-peer"
+		| "--serve-peers-at-once" => "a whole number from 1 to 1,048,576",
 		"--min-confirmations" => "a whole number from 1 to 1,008",
 		"--max-outbound-peers" | "--max-stored-peers" | "--max-unconfirmed-peers" => {
 			"a whole number, 1,048,576 at the most"
@@ -391,11 +392,12 @@ pub struct NodeConfig {
 	pub ban_strikes: u32,
 	pub ban_seconds: u64,
 	/// How many parts of what peers ask for are sent a second, and how
-	/// many wait to be sent at the most, in all and for one host
-	/// ([`crate::serve`]).
+	/// many wait to be sent at the most, in all and for one host; and to
+	/// how many hosts at once ([`crate::serve`]).
 	pub serve_chunks_per_second: usize,
 	pub serve_queue: usize,
 	pub serve_queue_per_peer: usize,
+	pub serve_peers_at_once: usize,
 	/// The directory that what the node keeps goes in; `None` when the
 	/// command line does not say.
 	pub data_path: Option<PathBuf>,
@@ -578,6 +580,7 @@ impl Default for NodeConfig {
 			serve_chunks_per_second: crate::serve::DEFAULT_RATE,
 			serve_queue: crate::serve::DEFAULT_QUEUE,
 			serve_queue_per_peer: crate::serve::DEFAULT_QUEUE_EACH,
+			serve_peers_at_once: crate::serve::DEFAULT_AT_ONCE,
 			data_path: None,
 			no_mine: false,
 			#[cfg(test)]
@@ -1024,6 +1027,9 @@ impl NodeConfig {
 				Some("--serve-queue-per-peer") => {
 					config.serve_queue_per_peer = count(a, "--serve-queue-per-peer", 1, MAX_COUNT)?
 				}
+				Some("--serve-peers-at-once") => {
+					config.serve_peers_at_once = count(a, "--serve-peers-at-once", 1, MAX_COUNT)?
+				}
 				Some("--ban-seconds") => {
 					config.ban_seconds = time(a, "--ban-seconds", 1000)? / 1000
 				}
@@ -1456,6 +1462,7 @@ pub fn help() -> String {
 	let serve_rate = display::commas(crate::serve::DEFAULT_RATE as u64);
 	let serve_queue = display::commas(crate::serve::DEFAULT_QUEUE as u64);
 	let serve_each = display::commas(crate::serve::DEFAULT_QUEUE_EACH as u64);
+	let serve_once = display::commas(crate::serve::DEFAULT_AT_ONCE as u64);
 	let confirms = DEFAULT_MIN_CONFIRMATIONS;
 	let live = display::commas(DEFAULT_MAX_LIVE_PEERS as u64);
 	let outbound = display::commas(DEFAULT_MAX_OUTBOUND_PEERS as u64);
@@ -1512,6 +1519,7 @@ Networking options:
   --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: {serve_rate}]
   --serve-queue <n>               Most askings waiting to be served [default: {serve_queue}]
   --serve-queue-per-peer <n>      Most of those of one host [default: {serve_each}]
+  --serve-peers-at-once <n>       Peers served at once; the others wait [default: {serve_once}]
 
 Pool and fee options:
   --pool-size <size>              Transactions held for blocks; 8m at the least [default: {pool_size}]
@@ -2357,6 +2365,13 @@ mod test {
 			"{}",
 			"  --serve-queue-per-peer <n>      Most of those of one host [default: 32]"
 		);
+		assert!(
+			has(
+				"  --serve-peers-at-once <n>       Peers served at once; the others wait [default: 8]"
+			),
+			"{}",
+			"  --serve-peers-at-once <n>       Peers served at once; the others wait [default: 8]"
+		);
 		assert!(has(""), "{}", "");
 		assert!(has("Debugging options:"), "{}", "Debugging options:");
 		assert!(
@@ -2533,7 +2548,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 108 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 109 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2686,7 +2701,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 90 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 91 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');
