@@ -49,7 +49,7 @@ const BURST: u64 = 32;
 /// as Windows' does, some sixteen milliseconds at a time. Else such a
 /// node sends a few parts each time that it wakes, and so a fourth of
 /// what it is to send a second.
-const CATCH_UP: u64 = 0;
+const CATCH_UP: u64 = 20_000;
 /// How many hosts are served at once, at the most, unless the node is
 /// told otherwise: the others wait.
 pub const DEFAULT_AT_ONCE: usize = 8;
