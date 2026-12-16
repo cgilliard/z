@@ -8018,9 +8018,10 @@ mod test {
 		);
 		// The peer has none of them: each is asked for a few times,
 		// and then no more, and those that waited are asked for in
-		// their turn.
+		// their turn; and each of them so again, after the rest, so many
+		// times ([`LOOSE_AGAIN`]).
 		let mut asked = 0;
-		for _ in 0..40 {
+		for _ in 0..120 {
 			net.now += ASK_AGAIN;
 			let peers = net.peers(1);
 			let node = &mut net.nodes[1];
@@ -8031,7 +8032,8 @@ mod test {
 				.filter(|(_, message)| message.name() == "GET_PARTS")
 				.count();
 		}
-		assert_eq!(asked as u32, 12 * TRIES + (12 - LOOSE_EACH as u32));
+		let fetches = 12 * (1 + u32::from(super::LOOSE_AGAIN));
+		assert_eq!(asked as u32, fetches * (1 + TRIES) - LOOSE_EACH as u32);
 		let sync = &net.nodes[1].sync;
 		assert!(sync.loose.is_empty() && sync.waiting.is_empty());
 		assert!(net.nodes[1].pool.is_empty());
@@ -8154,12 +8156,16 @@ mod test {
 				.collect();
 			assert!(net.nodes[1].sync.flow.window >= most, "round {round}");
 		}
-		// Asked for as long as anything is, and then no longer.
-		let over = began + OVER_MOST + (top as u64 + 1) * super::OBJECT_PART;
-		net.now = net.now.max(over);
-		let peers = net.peers(1);
-		let node = &mut net.nodes[1];
-		node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
+		// Asked for as long as anything is, and then no longer: but for
+		// being asked for again so many times, each as long ([`LOOSE_AGAIN`]).
+		let over = OVER_MOST + (top as u64 + 1) * super::OBJECT_PART;
+		net.now = net.now.max(began + over);
+		for _ in 0..=super::LOOSE_AGAIN {
+			let peers = net.peers(1);
+			let node = &mut net.nodes[1];
+			node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
+			net.now += over;
+		}
 		assert!(net.nodes[1].sync.loose.is_empty());
 	}
 

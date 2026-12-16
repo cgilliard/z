@@ -4,7 +4,7 @@
 # of two million bytes applied on it, a new node that takes it from the
 # one that has it, a node sent fifty signed transactions a second by
 # another (each of the two with the state), a node that serves each block
-# it mines to as many peers as it has room for (on Linux), and a year of
+# it mines to as many peers as it has room for, and a year of
 # headers taken. Each test is a task of its own, and prints what it measured as SCALE lines, which are shown where
 # the run is looked at: the last of them what the machine had left, of
 # disk and of memory. The same at 2,000,000 outputs is run on every push
@@ -20,7 +20,11 @@ name: scale
 
 on:
   schedule:
-    - cron: "0 3 * * *"
+    # (At midnight in California, 08:00 UTC, as the cron of GitHub is
+    # in UTC: when its macOS runners are most to be had. The fuzzing
+    # begins an hour after, so that the two do not ask for them at
+    # once.)
+    - cron: "0 8 * * *"
   workflow_dispatch:
     inputs:
       outputs:

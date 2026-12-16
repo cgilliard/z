@@ -15,7 +15,8 @@ name: fuzz
 
 on:
   schedule:
-    - cron: "0 4 * * *"
+    # (An hour after the scale tests: scale.yml.)
+    - cron: "0 9 * * *"
   workflow_dispatch:
     inputs:
       scale:
