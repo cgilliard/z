@@ -574,8 +574,56 @@ pub mod memory {
 	}
 }
 
+/// The same, on macOS. Its allocator keeps what a thread lets go of, to
+/// give it out again, and gives it back to the system only now and
+/// then, or when the system is short: and the system counts what it
+/// keeps so as the process's own. A node that has a few hundred
+/// megabytes in use is so counted as having some hundreds more than on
+/// other systems. It is asked to give back what it keeps, every few
+/// seconds, by a thread that does nothing else ([`RELIEVE_EVERY`]).
+///
+/// What is unsafe is that one call, which the standard library has
+/// none for.
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub mod memory {
+	use std::time::Duration;
+
+	unsafe extern "C" {
+		fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+	}
+
+	/// How often the allocator is asked to give back what it keeps.
+	pub const RELIEVE_EVERY: Duration = Duration::from_secs(5);
+
+	/// Begins the thread that asks the allocator to give back what it
+	/// keeps, every so often, for as long as the node runs: to be done
+	/// as the node starts. That it could not be begun changes nothing but
+	/// what the system counts the node's.
+	pub fn spare() {
+		let relieving = std::thread::Builder::new().name(String::from("memory"));
+		let _ = relieving.spawn(|| {
+			loop {
+				std::thread::sleep(RELIEVE_EVERY);
+				relieve();
+			}
+		});
+	}
+
+	/// Asks the allocator to give back to the system all that it keeps
+	/// and has no use for now: how many bytes it gave back.
+	pub fn relieve() -> usize {
+		// SAFETY: a call of the system's library that takes no pointer
+		// to anything of ours: no zone (a null pointer, which it takes
+		// as every zone) and how much to give back (none said, which it
+		// takes as all that it can). It takes the allocator's own locks,
+		// as any allocation does, and may be made from any thread.
+		unsafe { malloc_zone_pressure_relief(std::ptr::null_mut(), 0) }
+	}
+}
+
 /// The same, on a system whose library is another: nothing is changed.
-#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+#[cfg(not(any(all(target_os = "linux", target_env = "gnu"), target_os = "macos")))]
 pub mod memory {
 	pub fn spare() {}
 }
@@ -586,6 +634,17 @@ mod test {
 	use std::ffi::{OsStr, OsString};
 	use std::fs::{self, OpenOptions};
 	use std::io::ErrorKind;
+
+	#[test]
+	#[cfg(target_os = "macos")]
+	fn platform_relieve() {
+		// What was let go of is given back, when the allocator is asked:
+		// some of it, of many small things, all let go of.
+		let many: Vec<Vec<u8>> = (0..65_536).map(|n| vec![n as u8; 1000]).collect();
+		drop(many);
+		let given = platform::memory::relieve();
+		assert!(given > 0, "{}", given);
+	}
 
 	#[test]
 	fn platform_file_at() {

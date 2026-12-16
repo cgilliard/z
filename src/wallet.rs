@@ -175,9 +175,25 @@ const PAYMENTS: &str = "payments";
 const NOTES: &str = "notes";
 const LANDED: &str = "landed";
 const INVOICES: &str = "invoices";
-const TABLES: [&str; 16] = [
-	ONE, KEYS, TRAIL_OF, OUTPUTS, BEGUN, NAMES, ANSWERED, SENDING, ROWS, UNNAMED, GIVEN, HELD,
-	PAYMENTS, NOTES, LANDED, INVOICES,
+const PAID_INVOICES: &str = "paid invoices";
+const TABLES: [&str; 17] = [
+	ONE,
+	KEYS,
+	TRAIL_OF,
+	OUTPUTS,
+	BEGUN,
+	NAMES,
+	ANSWERED,
+	SENDING,
+	ROWS,
+	UNNAMED,
+	GIVEN,
+	HELD,
+	PAYMENTS,
+	NOTES,
+	LANDED,
+	INVOICES,
+	PAID_INVOICES,
 ];
 
 /// What the wallet's store holds, or is to: each table's keys and their
@@ -912,6 +928,10 @@ pub struct Row {
 	pub stage: Stage,
 	/// Of a payment begun online: whom it was to.
 	pub to: Option<Payee>,
+	/// Of a payment: whether it pays an invoice, whose number is then its
+	/// slate's id. (Kept in a table of its own, of the rows that do:
+	/// [`PAID_INVOICES`].)
+	pub invoice: bool,
 }
 
 /// What a transaction that the wallet signs is to be kept as.
@@ -1252,6 +1272,7 @@ fn read_row(left: &mut &[u8]) -> Option<Row> {
 		of,
 		stage,
 		to,
+		invoice: false,
 	})
 }
 
@@ -2590,6 +2611,7 @@ impl Wallet {
 				of: None,
 				stage,
 				to: None,
+				invoice: false,
 			},
 		);
 		number
@@ -2656,7 +2678,7 @@ impl Wallet {
 		note: &[u8],
 		name: &[u8],
 	) -> Result<Slate, Unable> {
-		self.begin_as(None, amount, fee, note, name)
+		self.begin_as(None, amount, fee, note, name, false)
 	}
 
 	/// [`Wallet::begin`], to pay the invoice of the number `number`
@@ -2675,11 +2697,12 @@ impl Wallet {
 		if self.begun.contains_key(&number) || self.rows.values().any(paying) {
 			return Err(Unable::Paying);
 		}
-		self.begin_as(Some(number), amount, fee, b"", b"")
+		self.begin_as(Some(number), amount, fee, b"", b"", true)
 	}
 
 	/// [`Wallet::begin`], of the id `id` if one is given, else of one drawn
-	/// of the system's chance.
+	/// of the system's chance: and its row marked as paying the invoice of
+	/// that number, if `invoice`.
 	fn begin_as(
 		&mut self,
 		id: Option<[u8; 16]>,
@@ -2687,6 +2710,7 @@ impl Wallet {
 		fee: Fee,
 		note: &[u8],
 		name: &[u8],
+		invoice: bool,
 	) -> Result<Slate, Unable> {
 		if amount == 0 {
 			return Err(Unable::Amount);
@@ -2713,7 +2737,8 @@ impl Wallet {
 		};
 		self.begun.insert(id, begun);
 		let row = self.row(Kind::Sent, amount, fee, Stage::Begun);
-		self.rows.get_mut(&row).expect("a row that is there").slate = Some(id);
+		let made = self.rows.get_mut(&row).expect("a row that is there");
+		(made.slate, made.invoice) = (Some(id), invoice);
 		if !note.is_empty() {
 			self.notes.insert(row, note.to_vec());
 		}
@@ -4439,6 +4464,9 @@ impl Wallet {
 			let mut value = Vec::new();
 			row_bytes(&mut value, row);
 			put(ROWS, &row.number.to_be_bytes(), value);
+			if row.invoice {
+				put(PAID_INVOICES, &row.number.to_be_bytes(), Vec::new());
+			}
 		}
 		records
 	}
@@ -4683,6 +4711,15 @@ impl Wallet {
 				return None;
 			}
 			wallet.rows.insert(row.number, row);
+		}
+		// (A wallet kept before there were any has none.)
+		for (key, value) in of(PAID_INVOICES) {
+			let number = u32::from_be_bytes(key.try_into().ok()?);
+			let row = wallet.rows.get_mut(&number)?;
+			if !value.is_empty() || row.kind != Kind::Sent || row.slate.is_none() {
+				return None;
+			}
+			row.invoice = true;
 		}
 		(!wallet.keys.is_empty()).then_some(wallet)
 	}
@@ -5956,6 +5993,23 @@ mod test {
 			payer.pay_invoice(number, 700, Fee::Total(5)).err(),
 			Some(Unable::Paying)
 		);
+		// Its row says that it pays an invoice, whose number is its slate's
+		// id: kept so in the payer's file. One that pays no invoice says
+		// not.
+		let paying = |wallet: &Wallet| {
+			let rows = wallet
+				.rows()
+				.into_iter()
+				.filter(|row| row.kind == Kind::Sent);
+			rows.map(|row| (row.slate, row.invoice)).collect::<Vec<_>>()
+		};
+		assert_eq!(paying(&payer), [(Some(number), true)]);
+		let kept = Wallet::from_records(&payer.records()).unwrap();
+		assert_eq!(paying(&kept), [(Some(number), true)]);
+		let mut plain = Wallet::from_records(&payer.records()).unwrap();
+		let other = plain.begin(300, Fee::Total(5), b"", b"").unwrap();
+		let rows = paying(&plain);
+		assert_eq!(rows[1], (Some(other.id), false));
 		// Not for another amount, nor once its time is past.
 		let other = Slate {
 			amount: 699,

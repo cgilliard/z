@@ -198,6 +198,30 @@ fn memory_of(_: u32) -> Option<(u64, u64)> {
 	None
 }
 
+/// On macOS, how the heap of the process `id` is, as `vmmap` says it:
+/// the lines of its summary of what the system holds the process to
+/// account for, and of each zone of the allocator (what is in them, and
+/// how much of that is free and held). So it is seen whether the memory
+/// that macOS counts a node's, past what other systems do, is in use or
+/// is held by the allocator after it was freed. Elsewhere, nothing.
+fn heap_of(id: u32) -> Option<String> {
+	if !cfg!(target_os = "macos") {
+		return None;
+	}
+	let out = Command::new("vmmap")
+		.args(["-summary", &id.to_string()])
+		.output()
+		.ok()?;
+	let said = String::from_utf8_lossy(&out.stdout);
+	let wanted = |line: &&str| {
+		["footprint", "MALLOC", "Malloc", "TOTAL", "FRAG", "ZONE"]
+			.iter()
+			.any(|word| line.contains(word))
+	};
+	let lines: Vec<&str> = said.lines().filter(wanted).collect();
+	(!lines.is_empty()).then(|| lines.join("\n"))
+}
+
 /// The seconds of a processor that the process `id` has had, all its
 /// threads together, as the system says it: on Linux, in its file, in
 /// ticks of the clock (as `getconf CLK_TCK` says them); on macOS, as `ps`
@@ -340,6 +364,9 @@ struct Node {
 	/// system says them ([`memory_of`]).
 	resident: Arc<AtomicU64>,
 	own: Arc<AtomicU64>,
+	/// On macOS, how its heap was, near the most memory that it was seen
+	/// to have ([`heap_of`]).
+	heap: Arc<Mutex<String>>,
 	/// How many lines of its main log have been shown.
 	shown: usize,
 }
@@ -416,10 +443,22 @@ impl Node {
 		let (resident, own) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
 		let (all, anon) = (Arc::clone(&resident), Arc::clone(&own));
 		let id = child.id();
+		let heap = Arc::new(Mutex::new(String::new()));
+		let at_most = Arc::clone(&heap);
 		thread::spawn(move || {
+			let mut looked = 0;
 			while let Some((resident, own)) = memory_of(id) {
 				all.fetch_max(resident, Ordering::Relaxed);
 				anon.fetch_max(own, Ordering::Relaxed);
+				// (And on macOS, how its heap is, each time that it has had
+				// fifty megabytes more than when that was last looked at:
+				// so that what is said is of about the most it had.)
+				if own >= looked + 50
+					&& let Some(said) = heap_of(id)
+				{
+					looked = own;
+					*at_most.lock().unwrap() = said;
+				}
 				let pause = if cfg!(target_os = "linux") { 1 } else { 2 };
 				thread::sleep(Duration::from_secs(pause));
 			}
@@ -431,6 +470,7 @@ impl Node {
 			listen,
 			resident,
 			own,
+			heap,
 			shown: 0,
 		}
 	}
@@ -558,6 +598,9 @@ impl Node {
 				"{}: the {} node had {} MB of memory of its own, and is to have {} at the most",
 				test, who, own, most
 			);
+		}
+		for line in self.heap.lock().unwrap().lines() {
+			println!("HEAP {} {} | {}", test, who, line);
 		}
 		let mb = |bytes: u64| bytes / 1_000_000;
 		report(test, &format!("{}_disk_mb", who), mb(dir_size(&self.dir)));

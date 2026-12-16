@@ -2545,8 +2545,10 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 		.to
 		.map_or_else(String::new, |to| format!(", to {}", whom(to)));
 	// (An invoice's number, whole: what whoever made it knows what was
-	// paid by.)
-	let invoice = row.slate.filter(|_| row.kind == Kind::Invoice);
+	// paid by; and whoever paid it, what it paid.)
+	let invoice = row
+		.slate
+		.filter(|_| row.kind == Kind::Invoice || row.invoice);
 	let to = match invoice {
 		Some(number) => format!("{}, invoice {}", to, display::hex(&number)),
 		None => to,
@@ -4905,6 +4907,7 @@ mod test {
 			of: None,
 			stage,
 			to: None,
+			invoice: false,
 		};
 		let kinds = [
 			(Kind::Sent, "sent"),
@@ -4988,6 +4991,17 @@ mod test {
 		let line = row_line(&to(name, label), Some(b"two loaves"), false, false);
 		let ends = format!(", to till@shop ({}), for \"two loaves\"\n", at);
 		assert!(line.ends_with(&ends), "{}", line);
+		// One that paid an invoice: its number, whole, which its slate is,
+		// and no slate besides.
+		let paid = Row {
+			invoice: true,
+			..to(None, None)
+		};
+		let ends = format!(", to {}, invoice {}\n", at, display::hex(&[9; 16]));
+		let line = row_line(&paid, None, false, false);
+		assert!(line.ends_with(&ends), "{}", line);
+		let whole = row_line(&paid, None, false, true);
+		assert!(!whole.contains("slate"), "{}", whole);
 		// The whole of it.
 		let whole = row_line(&row(Kind::Sent, Stage::Cancelled), None, false, true);
 		let lines: Vec<&str> = whole.lines().collect();
