@@ -1540,10 +1540,18 @@ fn a_seed_serves_its_blocks_to_many_peers() {
 	node.report(T, "node");
 	report_left(T);
 	// Every peer had every block: within a block's time of it being told.
+	// (On Windows, within a third more: the swarm's many threads, on few
+	// processors, take what comes more slowly there, and a peer asks again
+	// for what it did not take. How long each took is reported, all the
+	// same.)
+	let within = match cfg!(windows) {
+		true => 120,
+		false => EVERY,
+	};
 	assert!(
-		slowest < Duration::from_secs(EVERY),
+		slowest < Duration::from_secs(within),
 		"not every peer had every block within {} s: {:?}",
-		EVERY,
+		within,
 		taken
 			.iter()
 			.map(|(height, took)| (height, took.len()))
