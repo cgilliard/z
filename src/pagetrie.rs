@@ -315,7 +315,8 @@ impl Child {
 				// (What has expired is dead.)
 				if records == 0
 					|| records as usize > LEAF_RECORDS
-					|| over != 0 || live & expired != 0
+					|| over != 0
+					|| live & expired != 0
 				{
 					return Err(corrupt());
 				}
