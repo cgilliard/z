@@ -413,6 +413,10 @@ pub struct Pool {
 	shelf: VecDeque<Entry>,
 	shelved: usize,
 	returned: Vec<Digest>,
+	/// How many it let go of to make room for others that paid more; and
+	/// how many it did not take, having no room for them.
+	evicted: u64,
+	full: u64,
 }
 
 /// How many transactions the shelf holds at the most; and, of the pool's
@@ -581,6 +585,8 @@ impl Pool {
 			shelf: VecDeque::new(),
 			shelved: 0,
 			returned: Vec::new(),
+			evicted: 0,
+			full: 0,
 		}
 	}
 
@@ -600,6 +606,13 @@ impl Pool {
 	/// Their bytes.
 	pub fn bytes(&self) -> usize {
 		self.bytes
+	}
+
+	/// How many it let go of to make room for others that paid more, and
+	/// how many it did not take, having no room for them: since it was
+	/// made.
+	pub fn crowded(&self) -> (u64, u64) {
+		(self.evicted, self.full)
 	}
 
 	/// The transaction of the id `id`, if the pool holds it.
@@ -885,14 +898,17 @@ impl Pool {
 				break;
 			}
 			if entry.rate() >= paying {
+				self.full += 1;
 				return Err(Unwanted::Full);
 			}
 			room += entry.size;
 			out.push((entry.id, entry.rate()));
 		}
 		if room < size {
+			self.full += 1;
 			return Err(Unwanted::Full);
 		}
+		self.evicted += out.len() as u64;
 		self.settle_rolling(now);
 		let more = u128::from(self.policy.replacement_per_unit) << 16;
 		for (id, rate) in out {

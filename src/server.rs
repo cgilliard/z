@@ -3311,6 +3311,22 @@ impl Server {
 			let mut taker = taker.lock().unwrap_or_else(PoisonError::into_inner);
 			taker.submit(transaction)
 		});
+		// On a dev network, transactions made at a pace by a thread of
+		// their own, if the node is to make them, and given to the node as
+		// the wallet's are.
+		#[cfg(any(test, feature = "dev"))]
+		{
+			let dev = &self.config.dev;
+			let fill = dev.fill_outputs.or(dev.genesis_outputs);
+			if let (Some(rate), Some(fill)) = (dev.load, fill) {
+				let loader = link(String::from("load"), self.config.threads + 3)?;
+				let submit = Arc::clone(&submit);
+				start_until_quit("load", &stopped, log()?, move || {
+					loader.load(fill, rate, submit);
+					Ok(())
+				})?;
+			}
+		}
 		let _ = self.submit.set(submit);
 		if !self.config.no_mine {
 			let to = self.config.mine_to();
@@ -3328,13 +3344,18 @@ impl Server {
 			};
 			#[cfg(not(any(test, feature = "dev")))]
 			let most = None;
+			// (And, on a dev network, at a pace, if it is told one.)
+			#[cfg(any(test, feature = "dev"))]
+			let pace = (self.config.dev.blocks_after, self.config.dev.block_every);
+			#[cfg(not(any(test, feature = "dev")))]
+			let pace = (None, None);
 			start_until_quit("miner", &stopped, log()?, move || {
 				#[cfg(any(test, feature = "dev"))]
 				if let Some((fill, plan)) = full {
 					miner.mine_full(fill, plan, most);
 					return Ok(());
 				}
-				miner.mine(to, &table, leaves, most);
+				miner.mine(to, &table, leaves, (most, pace));
 				Ok(())
 			})?;
 		}
@@ -4999,9 +5020,13 @@ impl Listener {
 						self.send(*to, message);
 					}
 					self.wallet_events(shared, reachable, more);
+					let of = match invoiced {
+						true => format!(", for invoice {}", display::hex(&asked.slate.id)),
+						false => String::new(),
+					};
 					let told = format!(
-						"Payment {} received: {} to this wallet, unverified until a block has it",
-						payment, paid
+						"Payment {} received: {} to this wallet{}, unverified until a block has it",
+						payment, paid, of
 					);
 					self.tell(&told);
 				}
@@ -5615,6 +5640,12 @@ impl Listener {
 					console::coins(amount),
 					display::commas(u64::from(height))
 				),
+				wallet::Settled::Invoiced(number, amount, height) => format!(
+					"Received {} to this wallet, for invoice {}: in block {}",
+					console::coins(amount),
+					display::hex(&number),
+					display::commas(u64::from(height))
+				),
 				wallet::Settled::Sent(id, paid, height) => format!(
 					"Sent {}: transaction {} is in block {}",
 					console::coins(paid),
@@ -6053,7 +6084,29 @@ impl Listener {
 	/// is to take, and no rule of what a block may be.
 	///
 	/// It mines no block above the height `most`, if it is given.
-	fn mine(mut self, to: Option<[u8; 32]>, kept: &Path, leaves: usize, most: Option<u32>) {
+	/// Mines, to the key `to`, with the table of the work kept at `kept`,
+	/// blocks of `leaves` leaves at the most: none above the height `most`,
+	/// if one is said, and, of `pace`, none until so many milliseconds
+	/// after the pool first holds a transaction, and none sooner than so
+	/// many after the last that it mined, if those are said.
+	#[allow(clippy::type_complexity)]
+	fn mine(
+		mut self,
+		to: Option<[u8; 32]>,
+		kept: &Path,
+		leaves: usize,
+		(most, pace): (Option<u32>, (Option<u64>, Option<u64>)),
+	) {
+		let began = Instant::now();
+		let (mut mined, mut first): (Option<Instant>, Option<Instant>) = (None, None);
+		let (after, every) = pace;
+		let soon = |since: Instant, ms: Option<u64>| {
+			ms.is_some_and(|ms| since.elapsed() < Duration::from_millis(ms))
+		};
+		// (A miner that keeps a pace says what its pool holds, every ten
+		// seconds: for whoever measures what the pool does as blocks come
+		// and do not.)
+		let mut pool_told = began;
 		let Some(shared) = self.chain.clone() else {
 			return;
 		};
@@ -6072,6 +6125,22 @@ impl Listener {
 		while !self.quit.load(Ordering::Relaxed) {
 			// A thread of the node does not end: while it is not to
 			// mine, it waits, and says that it does.
+			if (after.is_some() || every.is_some())
+				&& pool_told.elapsed() >= Duration::from_secs(10)
+			{
+				let (count, bytes, (evicted, full)) = {
+					let guard = chained(&shared);
+					(guard.pool.len(), guard.pool.bytes(), guard.pool.crowded())
+				};
+				self.main_log.log(&format!(
+					"Pool: {} transactions, {} bytes; {} let go for room, {} not taken for want of it",
+					display::commas(count as u64),
+					display::commas(bytes as u64),
+					display::commas(evicted),
+					display::commas(full)
+				));
+				pool_told = Instant::now();
+			}
 			let (behind, own) = {
 				let mut guard = chained(&shared);
 				guard.idle = !guard.mines();
@@ -6082,8 +6151,14 @@ impl Listener {
 					thread::sleep(Duration::from_secs(1));
 					continue;
 				}
-				// Nor above the height that it is to mine to.
-				if most.is_some_and(|most| guard.chain.height() >= most) {
+				// Nor above the height that it is to mine to; nor sooner
+				// than it is to.
+				if first.is_none() && !guard.pool.is_empty() {
+					first = Some(Instant::now());
+				}
+				let waits = after.is_some() && first.is_none_or(|at| soon(at, after));
+				let early = waits || mined.is_some_and(|at| soon(at, every));
+				if early || most.is_some_and(|most| guard.chain.height() >= most) {
 					drop(guard);
 					thread::sleep(Duration::from_millis(100));
 					continue;
@@ -6344,6 +6419,7 @@ impl Listener {
 			};
 			match taken {
 				Ok((id, moved)) => {
+					mined = Some(Instant::now());
 					let height = display::commas(u64::from(block.header.height));
 					let mut told = format!("Mined block {}: {}", height, display::hex(&id[..8]));
 					let count = block.body.len().saturating_sub(1);

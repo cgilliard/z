@@ -742,6 +742,8 @@ pub enum Settled {
 	/// A slate that the wallet answered was paid, so much, by the block
 	/// of this height.
 	Received(u64, u32),
+	/// The same, of the invoice of this number ([`Wallet::invoice`]).
+	Invoiced([u8; 16], u64, u32),
 	/// A transaction of the wallet's, of this id, which paid so much to
 	/// others, is in the block of this height.
 	Sent(Digest, u64, u32),
@@ -2013,15 +2015,21 @@ impl Wallet {
 			return;
 		}
 		self.answered.remove(&key);
-		let (told, stage) = match recoverable {
-			true => (Settled::Received(amount, height), Stage::Confirmed(height)),
-			false => (Settled::Otherwise(amount, height), Stage::Otherwise(height)),
-		};
-		self.settled.push(told);
 		// (Or of a block taken back, paid again.)
 		let waits = |row: &&Row| matches!(row.stage, Stage::Begun | Stage::Orphaned);
 		let row = (self.rows.values().rev()).find(|row| row.key == Some(key) && waits(row));
-		if let Some(row) = row.map(|row| row.number) {
+		let invoice = row.and_then(|row| row.slate.filter(|_| row.kind == Kind::Invoice));
+		let row = row.map(|row| row.number);
+		let (told, stage) = match (recoverable, invoice) {
+			(true, Some(number)) => (
+				Settled::Invoiced(number, amount, height),
+				Stage::Confirmed(height),
+			),
+			(true, None) => (Settled::Received(amount, height), Stage::Confirmed(height)),
+			(false, _) => (Settled::Otherwise(amount, height), Stage::Otherwise(height)),
+		};
+		self.settled.push(told);
+		if let Some(row) = row {
 			self.staged(row, stage);
 		}
 	}
@@ -5908,6 +5916,9 @@ mod test {
 			paid.row_of(row).unwrap().stage,
 			Stage::Confirmed(_)
 		));
+		let told = paid.take_settled();
+		let invoiced = matches!(told[..], [Settled::Invoiced(of, 700, _)] if of == number);
+		assert!(invoiced, "{told:?}");
 		assert_eq!(paid.balance().spendable + paid.balance().pending, 700);
 		// One that asks for no amount is paid what the one who pays says.
 		let (any, row) = paid.invoice(0, b"", 2_000).unwrap();

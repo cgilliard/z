@@ -2,7 +2,9 @@
 # night on each system that a node is run on (tests/scale.rs): a state of
 # 180,000,000 unspent outputs (somewhat more than Bitcoin's), full blocks
 # of two million bytes applied on it, a new node that takes it from the
-# one that has it, and a year of headers taken. Each test is a task of its
+# one that has it, a node sent fifty signed transactions a second by
+# another (each of the two with the state), and a year of headers taken.
+# Each test is a task of its
 # own, and prints what it measured as SCALE lines, which are shown where
 # the run is looked at: the last of them what the machine had left, of
 # disk and of memory. The same at 2,000,000 outputs is run on every push
@@ -58,12 +60,16 @@ jobs:
           - a_full_block_applies_on_a_large_state
           - a_fresh_node_fast_syncs_a_large_state
           - a_fresh_node_takes_a_years_headers
+          - a_node_takes_a_full_load_of_transactions
     env:
       TABMINER_SCALE_OUTPUTS: ${{ github.event.inputs.outputs || '180000000' }}
       # What a node is said to need, in megabytes: no node of these tests
       # is to have more memory of its own, on any system that says how
       # much it has.
       TABMINER_SCALE_MEMORY_MOST: 1000
+      # Of the test of the pool: for how long blocks are mined of what it
+      # is sent, after three minutes of none, in seconds.
+      TABMINER_SCALE_LOAD_SECONDS: 600
     steps:
       # The repository names its objects by SHA-256, which the checkout
       # action cannot fetch: it is fetched by hand. The ends of lines are

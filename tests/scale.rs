@@ -17,6 +17,16 @@
 //! runs it at 2,000,000 outputs; every night, at 180,000,000, somewhat
 //! more than Bitcoin's (`.github/workflows/scale.yml`).
 //!
+//! Another is of the pool, at the pace of a network of full blocks and
+//! more: a node with that state is sent transactions, made and signed by
+//! a second node as fast as `TABMINER_SCALE_LOAD` a second (50, where
+//! nothing is said), each spending an output that the chain began with
+//! (`--debug-load`). For a while no block is mined, and the pool fills
+//! and has no room; then a block is mined each minute, of what it holds.
+//! What is measured is whether the node takes them as fast as they come,
+//! how long each takes to reach it, what the pool comes to and lets go
+//! of, and what both nodes need.
+//!
 //! A third test is of the chain's length, not the state's size: a chain
 //! of a year of blocks (`TABMINER_SCALE_BLOCKS`, or 144 x 365 = 52,560)
 //! is made at once (`--debug-blocks`), of empty blocks, and a new node
@@ -384,7 +394,10 @@ impl Node {
 					let name = rest.split(':').next().unwrap_or("");
 					!name.is_empty() && name.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
 				});
-			if !setting && !line.starts_with("---") {
+			// (Nor a line for each transaction, of which there are many a
+			// second where the pool is tried.)
+			let each = line.contains("] Transaction ");
+			if !setting && !each && !line.starts_with("---") {
 				println!("{:>6} | {}", self.name, line);
 			}
 		}
@@ -761,5 +774,212 @@ fn a_fresh_node_takes_a_years_headers() {
 		"the node took {:.1} s to begin again, more than {:.1} s",
 		again.as_secs_f64(),
 		most
+	);
+}
+
+/// What a log line says its time is, in milliseconds of the day: as
+/// `[2026-12-16 05:25:15:830] …`.
+fn logged_at(line: &str) -> Option<u64> {
+	let time = line.strip_prefix('[')?.split(']').next()?;
+	let clock = time.split(' ').nth(1)?;
+	let parts: Vec<u64> = clock
+		.split(':')
+		.filter_map(|part| part.parse().ok())
+		.collect();
+	match parts[..] {
+		[h, m, s, ms] => Some(((h * 60 + m) * 60 + s) * 1000 + ms),
+		_ => None,
+	}
+}
+
+/// A node with a state of `TABMINER_SCALE_OUTPUTS` is sent transactions as
+/// fast as a network of full blocks has them, and more: `TABMINER_SCALE_LOAD`
+/// a second (50, where nothing is said), made and signed by a second node,
+/// each spending an output that the chain began with. For three minutes no
+/// block is mined, and its pool, which has room for a block and a half of
+/// them, fills; then for `TABMINER_SCALE_LOAD_SECONDS` (180) a block is
+/// mined every minute, of what the pool holds. Whether the node takes them
+/// as fast as they come, how long each took to reach it, what its pool
+/// held and let go of, and what both nodes needed.
+#[test]
+#[ignore = "slow: run by .github/workflows/ci.yml, and nightly at full size by scale.yml"]
+fn a_node_takes_a_full_load_of_transactions() {
+	const T: &str = "load";
+	const EVERY: u64 = 60;
+	const QUIET: u64 = 3 * EVERY;
+	/// What a transaction of an input and two outputs holds of a pool's
+	/// room, about.
+	const POOLED: u64 = 2_800;
+	let n = outputs();
+	let rate = number("TABMINER_SCALE_LOAD", 50);
+	let mined = number("TABMINER_SCALE_LOAD_SECONDS", 180);
+	let load = rate * (QUIET + mined);
+	let state = format!("{},{},{}", n, spacing(), load);
+	// Room for what comes in a block's time and half of one more: so that
+	// what comes while no block is mined is more than it has room for,
+	// and what comes between blocks is not.
+	let room = (rate * EVERY * POOLED * 3 / 2).div_ceil(1 << 20).max(8);
+	let (room, quiet, every) = (
+		format!("{}m", room),
+		format!("{}s", QUIET),
+		format!("{}s", EVERY),
+	);
+	let rate_said = rate.to_string();
+	let within = scaled(n);
+	let began = Instant::now();
+	// The node, which mines on a pace, as many transactions a block as fit
+	// (its blocks have no proofs to make, of however many leaves).
+	let args = [
+		"--debug-fill-outputs",
+		&state,
+		"--max-block-leaves",
+		"100000",
+		"--debug-blocks-after",
+		&quiet,
+		"--debug-block-every",
+		&every,
+		"--pool-size",
+		&room,
+	];
+	let mut node = Node::start("dev", "node", T, &args);
+	// And the one that makes the transactions, which mines none, and has
+	// room for all it makes.
+	let args = [
+		"--debug-fill-outputs",
+		&state,
+		"--no-mine",
+		"--pool-size",
+		"1g",
+		"--peer",
+		&node.listen,
+		"--debug-load",
+		&rate_said,
+	];
+	let mut loader = Node::start("dev", "load", T, &args);
+	node.wait("Server is ready!", 1, within);
+	loader.wait("Server is ready!", 1, within);
+	report(T, "outputs", n);
+	report(T, "rate", rate);
+	report(T, "transactions", load);
+	report(T, "pool_room", &room);
+	report(
+		T,
+		"ready_secs",
+		format!("{:.1}", began.elapsed().as_secs_f64()),
+	);
+	let pace = Duration::from_secs(QUIET + mined + 600);
+	let done = loader.wait("Load done: ", 1, pace);
+	// Then a block more, of what the pool has left.
+	let blocks = node.lines("Mined block ").len();
+	node.wait("Mined block ", blocks + 1, Duration::from_secs(3 * EVERY));
+	node.show();
+	loader.show();
+
+	// What was made, and what of it its own node did not take.
+	let made = before(&done[0], " made").unwrap_or(0);
+	let refused = before(&done[0], " of them not taken").unwrap_or(u64::MAX);
+	report(T, "made", made);
+	report(T, "not_taken_by_maker", refused);
+	// When each was made, and when the node took it.
+	let sent: std::collections::HashMap<String, u64> = loader
+		.lines("] Transaction ")
+		.iter()
+		.filter(|line| line.contains(" taken: spends "))
+		.filter_map(|line| {
+			let id = line.split("] Transaction ").nth(1)?.split(' ').next()?;
+			Some((id.to_string(), logged_at(line)?))
+		})
+		.collect();
+	let mut delays = Vec::new();
+	let mut taken = 0u64;
+	for line in node.lines(" taken from ") {
+		let id = line
+			.split("] Transaction ")
+			.nth(1)
+			.and_then(|rest| rest.split(' ').next());
+		let at = logged_at(&line);
+		taken += 1;
+		if let (Some(id), Some(at)) = (id, at)
+			&& let Some(made) = sent.get(id)
+		{
+			// (Across midnight, a day later. The node that made one tells
+			// of it once it is sent, and the other may have taken it in
+			// the same millisecond or two: that is no delay.)
+			let day = 86_400_000;
+			let delay = (at + day - made) % day;
+			delays.push(if delay > day / 2 { 0 } else { delay });
+		}
+	}
+	delays.sort_unstable();
+	let at = |share: f64| {
+		delays.get(((delays.len() as f64 * share) as usize).min(delays.len().saturating_sub(1)))
+	};
+	report(T, "taken", taken);
+	report(T, "delay_median_ms", at(0.5).copied().unwrap_or(0));
+	report(T, "delay_p99_ms", at(0.99).copied().unwrap_or(0));
+	report(T, "delay_max_ms", delays.last().copied().unwrap_or(0));
+	// What the pool held, at the most, and let go of or had no room for.
+	let pooled: Vec<(u64, u64, u64, u64)> = node
+		.lines("] Pool: ")
+		.iter()
+		.filter_map(|line| {
+			let rest = line.split("] Pool: ").nth(1)?;
+			Some((
+				before(rest, " transactions")?,
+				before(rest, " bytes")?,
+				before(rest, " let go for room")?,
+				before(rest, " not taken for want of it")?,
+			))
+		})
+		.collect();
+	let most = |of: fn(&(u64, u64, u64, u64)) -> u64| pooled.iter().map(of).max().unwrap_or(0);
+	report(T, "pool_most_transactions", most(|p| p.0));
+	report(T, "pool_most_bytes", most(|p| p.1));
+	let (evicted, full) = (most(|p| p.2), most(|p| p.3));
+	report(T, "pool_let_go", evicted);
+	report(T, "pool_no_room", full);
+	// The blocks, and what they had.
+	let mined_lines = node.lines("Mined block ");
+	let counts: Vec<u64> = mined_lines
+		.iter()
+		.map(|line| before(line, " transactions").unwrap_or(0))
+		.collect();
+	report(T, "blocks", counts.len());
+	report(
+		T,
+		"block_most_transactions",
+		counts.iter().max().copied().unwrap_or(0),
+	);
+	report(T, "in_blocks", counts.iter().sum::<u64>());
+	node.report(T, "node");
+	loader.report(T, "load");
+	report_left(T);
+	// Every one that was made was taken by its own node; and the node took
+	// each that came, or had no room for it: none was lost on the way, or
+	// refused for anything else. Each came within seconds.
+	assert_eq!(
+		(made, refused),
+		(load, 0),
+		"made, and not taken by its own node"
+	);
+	assert!(
+		taken + full >= made,
+		"{} taken and {} with no room, of {} made",
+		taken,
+		full,
+		made
+	);
+	let p99 = at(0.99).copied().unwrap_or(u64::MAX);
+	assert!(
+		p99 < 5_000,
+		"a hundredth of them took {} ms and more to come",
+		p99
+	);
+	// And while blocks were mined, the pool had room: what was taken then
+	// went into them.
+	assert!(
+		counts.iter().sum::<u64>() + full >= taken.saturating_sub(rate * EVERY),
+		"{:?}",
+		counts
 	);
 }

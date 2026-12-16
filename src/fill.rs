@@ -14,6 +14,16 @@
 //! It is made a piece at a time ([`crate::sync::PIECE`]), and put in the
 //! state as a node that takes the state from another has it come
 //! ([`crate::pagereceive`]): never all of it in mind.
+//!
+//! # Outputs to be spent
+//!
+//! Those outputs are paid to no key: their keys are hashes of their
+//! numbers, which nothing signs for. So after them, one after another,
+//! there may be `load` more that are paid to keys that can sign: keys of
+//! [`LOAD_LEAVES`] one-time keys each, made from their numbers too
+//! ([`load_key`]), an output to each one-time key. They are for a node
+//! that is to make transactions as fast as a network of full blocks has
+//! them (`--debug-load`): each spends one.
 
 use crate::backend::Backend;
 use crate::error::Error;
@@ -24,31 +34,77 @@ use crate::pagereceive::{Receiving, Target};
 use crate::pagestate::State;
 use crate::par;
 use crate::payment::{self, MEMO};
+use crate::signature::Secret;
 use crate::sync::{self, PIECE};
 
 /// What each output made so is of: so that a block may spend some and
 /// make as many, and what it gives and takes come out even.
 pub const AMOUNT: u64 = 1_000_000;
 
-/// A state of `n` outputs, one each `spacing` positions.
+/// What each output that is to be spent is of ([`Fill::load`]): enough
+/// to pay a fee and make two outputs.
+pub const LOAD_AMOUNT: u64 = 100_000_000;
+
+/// How many levels the keys of those outputs have: so that each key has
+/// [`LOAD_LEAVES`] one-time keys.
+pub const LOAD_HEIGHT: usize = 12;
+pub const LOAD_LEAVES: u64 = 1 << LOAD_HEIGHT;
+
+/// A state of `n` outputs, one each `spacing` positions; and after them,
+/// one after another, `load` outputs that are to be spent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Fill {
 	pub n: u64,
 	pub spacing: u64,
+	pub load: u64,
+}
+
+/// The key of the outputs to be spent of the number `number` divided by
+/// [`LOAD_LEAVES`]: of whose one-time keys, by the remainder, each signs.
+/// Made of its number alone, as the outputs are.
+pub fn load_key(key: u64) -> Secret {
+	let from = hash_in(Domain::Fill, &[b"load", &key.to_le_bytes()]);
+	Secret::new(&from, LOAD_HEIGHT)
+}
+
+/// The hashes of the first `count` keys of the outputs to be spent
+/// ([`load_key`]): made once, on as many threads as there are, and kept.
+fn load_hashes(count: u64) -> Vec<Digest> {
+	use std::sync::Mutex;
+	static MADE: Mutex<Vec<Digest>> = Mutex::new(Vec::new());
+	let mut made = MADE
+		.lock()
+		.unwrap_or_else(std::sync::PoisonError::into_inner);
+	let had = made.len() as u64;
+	if had < count {
+		let more = (count - had) as usize;
+		let hash = |at: usize| load_key(had + at as u64).public().hash();
+		made.extend(par::made(more, 1, hash));
+	}
+	made[..count as usize].to_vec()
 }
 
 impl Fill {
 	/// The next position, after the last output: what the network's first
 	/// header says it is.
 	pub fn next(&self) -> u64 {
+		self.loaded().saturating_add(self.load)
+	}
+
+	/// The position of the first output that is to be spent: after the
+	/// rest.
+	pub fn loaded(&self) -> u64 {
 		self.n.saturating_mul(self.spacing.max(1))
 	}
 
 	/// The output at `position`, if there is one there: made of its number
 	/// alone.
 	pub fn record(&self, position: u64) -> Option<Record> {
+		if position >= self.loaded() {
+			return self.load_record(position, &load_hashes(self.keys()));
+		}
 		let spacing = self.spacing.max(1);
-		if position >= self.next() || !position.is_multiple_of(spacing) {
+		if !position.is_multiple_of(spacing) {
 			return None;
 		}
 		let number = position / spacing;
@@ -61,16 +117,40 @@ impl Fill {
 		})
 	}
 
+	/// How many keys the outputs that are to be spent are paid to.
+	fn keys(&self) -> u64 {
+		self.load.div_ceil(LOAD_LEAVES)
+	}
+
+	/// The output to be spent at `position`, which is one of theirs, of
+	/// the keys whose hashes are `hashes`.
+	fn load_record(&self, position: u64, hashes: &[Digest]) -> Option<Record> {
+		let number = position.checked_sub(self.loaded())?;
+		let key = hashes.get(usize::try_from(number / LOAD_LEAVES).ok()?)?;
+		(number < self.load).then(|| Record {
+			commitment: payment::commitment(key, LOAD_AMOUNT),
+			memo: [0; MEMO],
+			amount: LOAD_AMOUNT,
+			made: 0,
+		})
+	}
+
 	/// The outputs of the piece `piece`, in the order of their positions.
 	fn piece(&self, piece: u64) -> Vec<(u64, Record)> {
 		let size = 1u64 << PIECE;
 		let (from, until) = (piece * size, ((piece + 1) * size).min(self.next()));
 		let spacing = self.spacing.max(1);
 		let first = from.div_ceil(spacing) * spacing;
-		(first..until)
-			.step_by(spacing as usize)
+		let filled = (first..until.min(self.loaded())).step_by(spacing as usize);
+		let mut records: Vec<(u64, Record)> = filled
 			.filter_map(|position| Some((position, self.record(position)?)))
-			.collect()
+			.collect();
+		if until > self.loaded() {
+			let hashes = load_hashes(self.keys());
+			let load = from.max(self.loaded())..until;
+			records.extend(load.filter_map(|at| Some((at, self.load_record(at, &hashes)?))));
+		}
+		records
 	}
 
 	/// How many pieces the outputs are in.
@@ -165,6 +245,60 @@ mod test {
 	use std::time::{Duration, Instant};
 
 	#[test]
+	fn fill_loaded() {
+		// The outputs to be spent come after the rest, one after another,
+		// paid to keys that sign: and a transaction that spends one, as a
+		// node that makes them does, holds on the state that has them.
+		let dir = crate::testing::scratch("fill_loaded");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let fill = Fill {
+			n: 3_000,
+			spacing: 5,
+			load: 20,
+		};
+		let plain = Fill { load: 0, ..fill };
+		assert_eq!((fill.loaded(), fill.next()), (15_000, 15_020));
+		assert_ne!(made(&fill), made(&plain));
+		let key = super::load_key(0);
+		let record = fill.record(15_007).unwrap();
+		let paid = crate::payment::commitment(&key.public().hash(), super::LOAD_AMOUNT);
+		assert_eq!(
+			(record.commitment, record.amount),
+			(paid, super::LOAD_AMOUNT)
+		);
+		assert_eq!(
+			(fill.record(15_001), fill.record(15_020)),
+			(fill.record(15_001), None)
+		);
+		assert!(fill.record(15_001).is_some() && plain.record(15_007).is_none());
+		let network = Network {
+			start: Some((made(&fill), fill.next())),
+			..chain::test::network()
+		};
+		let first = network.beginning().id();
+		let backend = FileBackend::open(&dir.join(STATE_FILE)).unwrap();
+		let (state, root) = write(backend, &fill, &first, chain::UNDO).unwrap();
+		assert_eq!(Some((root, fill.next())), network.start);
+		drop(state);
+		let store = Store::open(&dir.join("store")).unwrap();
+		let kept = kept::open(&dir, first, chain::UNDO).unwrap();
+		let proofs: Arc<dyn chain::Proofs> = chain::test::Stamped::new(true);
+		let loaded = chain::load(&store, kept.state(), network, Some(proofs)).unwrap();
+		let chain = &loaded.chain;
+		let spend = crate::dev::load_spend(&fill, 7, &key, crate::dev::LOAD_FEE);
+		let state = (chain.outputs(), chain.names());
+		assert_eq!(crate::pool::holds(&spend, state, 1), Ok(()));
+		assert!(spend.fee() >= 7 * crate::pool::MIN_FEE_PER_UNIT);
+		// Not with a signature of anything else.
+		let mut forged = spend.clone();
+		forged.inputs[0].signature = key.sign(8, &[9; 32]);
+		assert!(crate::pool::holds(&forged, state, 1).is_err());
+		drop(loaded);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn fill_written() {
 		// A state that a fill is written to is of a chain at the
 		// beginning of the network whose first header says its root:
@@ -175,6 +309,7 @@ mod test {
 		let fill = Fill {
 			n: 3_000,
 			spacing: 5,
+			load: 0,
 		};
 		let network = Network {
 			start: Some((made(&fill), fill.next())),
@@ -248,6 +383,7 @@ mod test {
 		let fill = Fill {
 			n: var("FILL_OUTPUTS").unwrap_or(1_000_000),
 			spacing: 1,
+			load: 0,
 		};
 		let latency = Duration::from_micros(var("FILL_LATENCY").unwrap_or(0));
 		let took = |what: &str, since: Instant| {
@@ -347,6 +483,7 @@ mod test {
 		let fill = Fill {
 			n: 3000,
 			spacing: 5,
+			load: 0,
 		};
 		assert_eq!(fill.next(), 15_000);
 		assert!(fill.record(10).is_some() && fill.record(11).is_none());

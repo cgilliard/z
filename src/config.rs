@@ -285,6 +285,10 @@ fn expected(flag: &str) -> Option<&'static str> {
 		"--debug-fill" => "a count of outputs and one of spends, as 100000,100000, or one count for both",
 		#[cfg(any(test, feature = "dev"))]
 		"--debug-blocks" | "--blocks" => "a height from 1 to 2,147,483,647",
+		#[cfg(any(test, feature = "dev"))]
+		"--debug-load" => "a whole number of transactions a second, from 1 to 10,000",
+		#[cfg(any(test, feature = "dev"))]
+		"--debug-block-every" | "--debug-blocks-after" => "a time, as 0, 90, 90s, 60m, 12h or 14d",
 		_ => return None,
 	})
 }
@@ -691,6 +695,16 @@ fn node_addr(
 	}
 }
 
+/// The units that a time may be said in: and how many milliseconds each
+/// is.
+const UNITS: [(&str, u64); 5] = [
+	("ms", 1),
+	("s", 1000),
+	("m", 60_000),
+	("h", 3_600_000),
+	("d", 86_400_000),
+];
+
 /// What `text` comes to, a whole number (with commas or not) and one of
 /// `units` after it, or none: of `bare` each, with none.
 fn with_unit(text: &str, units: &[(&str, u64)], bare: u64) -> Option<u64> {
@@ -713,13 +727,6 @@ fn time(
 	name: &'static str,
 	least: u64,
 ) -> Result<u64, Usage> {
-	const UNITS: [(&str, u64); 5] = [
-		("ms", 1),
-		("s", 1000),
-		("m", 60_000),
-		("h", 3_600_000),
-		("d", 86_400_000),
-	];
 	let v = value(args, name)?;
 	let ms = v.to_str().and_then(|text| with_unit(text, &UNITS, 1000));
 	ms.filter(|ms| *ms >= least)
@@ -790,9 +797,18 @@ fn dev_flag(
 		};
 		Some((first.parse().ok()?, second))
 	};
+	// The outputs, one each so many positions (five, if that is not
+	// said), and as many to be spent after them as are said (none, if
+	// that is not).
 	let fill = || {
-		let (n, spacing) = pair(Some(5))?;
-		Some(Fill { n, spacing }).filter(dev::sound)
+		let mut numbers = text.split(',');
+		let n = numbers.next()?.parse().ok()?;
+		let spacing = numbers.next().map_or(Some(5), |said| said.parse().ok())?;
+		let load = numbers.next().map_or(Some(0), |said| said.parse().ok())?;
+		if numbers.next().is_some() {
+			return None;
+		}
+		Some(Fill { n, spacing, load }).filter(dev::sound)
 	};
 	let height = || {
 		text.parse()
@@ -811,6 +827,20 @@ fn dev_flag(
 		}
 		"--debug-blocks" => dev.debug_blocks = Some(height().ok_or_else(bad)?),
 		"--blocks" => dev.blocks = Some(height().ok_or_else(bad)?),
+		"--debug-load" => {
+			let rate = text.replace(',', "").parse().ok();
+			dev.load = Some(
+				rate.filter(|rate| (1..=10_000).contains(rate))
+					.ok_or_else(bad)?,
+			)
+		}
+		"--debug-block-every" | "--debug-blocks-after" => {
+			let ms = with_unit(text, &UNITS, 1000).ok_or_else(bad)?;
+			match name {
+				"--debug-block-every" => dev.block_every = Some(ms),
+				_ => dev.blocks_after = Some(ms),
+			}
+		}
 		_ => dev.network = Some(Dev::named(text).ok_or_else(bad)?),
 	}
 	Ok(())
@@ -1557,11 +1587,17 @@ fn dev_help() -> &'static str {
 	"
 Development options (a build with the dev feature; for no network anybody uses):
   --network <name>                A dev network: dev, or dev-main-work, of the main network's work
-  --debug-fill-outputs <n[,k]>    Begin the chain with n outputs, one each k positions [k: 5]
-  --debug-genesis-outputs <n[,k]> The same chain without its outputs, to take them from a peer
+  --debug-fill-outputs <n[,k[,l]]>
+                                  Begin the chain with n outputs, one each k positions [k: 5],
+                                  and l after them to be spent, of keys that sign [l: 0]
+  --debug-genesis-outputs <n[,k[,l]]>
+                                  The same chain without its outputs, to take them from a peer
   --debug-fill <n[,s]>            Mine full blocks: n outputs, s spends of the state's, as fit
   --debug-blocks <n>              First make the chain n empty blocks long, ten minutes apart
   --blocks <n>                    Mine no block above the height n
+  --debug-load <n>                Make n transactions a second, each spending one of the l outputs
+  --debug-block-every <time>      Mine a block no sooner than this after the last
+  --debug-blocks-after <time>     Mine no block until this long after the pool first holds one
 "
 }
 
@@ -2552,6 +2588,7 @@ mod test {
 		let fill = Fill {
 			n: 2_000_000,
 			spacing: 7,
+			load: 0,
 		};
 		assert_eq!(c.dev.fill_outputs, Some(fill));
 		assert_eq!((c.dev.fill, c.dev.blocks), (Some((100_000, 50)), Some(12)));
@@ -2560,7 +2597,14 @@ mod test {
 		// one number is given.
 		let c = parse(&["--network", "dev-main-work", "--debug-genesis-outputs", "9"]).unwrap();
 		assert_eq!(c.dev.network, Some(Dev::MainWork));
-		assert_eq!(c.dev.genesis_outputs, Some(Fill { n: 9, spacing: 5 }));
+		assert_eq!(
+			c.dev.genesis_outputs,
+			Some(Fill {
+				n: 9,
+				spacing: 5,
+				load: 0
+			})
+		);
 		let c = parse(&["--debug-fill", "30"]).unwrap();
 		assert_eq!(c.dev.fill, Some((30, 30)));
 		for (flag, value) in [

@@ -44,7 +44,8 @@ use crate::kept::STATE_FILE;
 use crate::logic::CAPACITY;
 use crate::names::Names;
 use crate::outputs::Outputs;
-use crate::payment::{MEMO, Output, Transaction};
+use crate::payment::{self, Input, MEMO, Output, Transaction};
+use crate::signature::Secret;
 use crate::sync;
 use crate::target::{Schedule, Target};
 use crate::work::Params;
@@ -71,13 +72,16 @@ pub const QUICK: Params = Params {
 
 /// The flags that only a node of a dev network may be given, each with
 /// a value.
-pub const FLAGS: [&str; 6] = [
+pub const FLAGS: [&str; 9] = [
 	"--network",
 	"--debug-fill-outputs",
 	"--debug-genesis-outputs",
 	"--debug-fill",
 	"--debug-blocks",
 	"--blocks",
+	"--debug-load",
+	"--debug-block-every",
+	"--debug-blocks-after",
 ];
 
 /// The file in the directory of the data that the root of the state
@@ -163,6 +167,15 @@ pub struct Settings {
 	pub debug_blocks: Option<u32>,
 	/// The height above which no block is mined here (`--blocks`).
 	pub blocks: Option<u32>,
+	/// How many transactions a second the node makes, each spending an
+	/// output of those to be spent ([`Fill::load`]) that the chain began
+	/// with, and tells its peers of, as a node's own are (`--debug-load`).
+	pub load: Option<u64>,
+	/// How long, in milliseconds, after the last block one is mined here,
+	/// at the least (`--debug-block-every`); and after the pool first
+	/// holds a transaction, before the first is (`--debug-blocks-after`).
+	pub block_every: Option<u64>,
+	pub blocks_after: Option<u64>,
 }
 
 impl Settings {
@@ -175,6 +188,9 @@ impl Settings {
 			"--debug-fill" => self.fill.is_some(),
 			"--debug-blocks" => self.debug_blocks.is_some(),
 			"--blocks" => self.blocks.is_some(),
+			"--debug-load" => self.load.is_some(),
+			"--debug-block-every" => self.block_every.is_some(),
+			"--debug-blocks-after" => self.blocks_after.is_some(),
 			_ => false,
 		}
 	}
@@ -232,12 +248,15 @@ impl Proofs for Stamps {
 }
 
 /// The root of the outputs of `fill`, if it was kept in the directory
-/// `dir` ([`ROOT_FILE`]): as `n spacing root`.
+/// `dir` ([`ROOT_FILE`]): as `n spacing load root`.
 fn kept_root(dir: &Path, fill: &Fill) -> Option<Digest> {
 	let text = fs::read_to_string(dir.join(ROOT_FILE)).ok()?;
 	let mut words = text.split_whitespace();
-	let (n, spacing, root) = (words.next()?, words.next()?, words.next()?);
-	let same = n.parse() == Ok(fill.n) && spacing.parse() == Ok(fill.spacing);
+	let (n, spacing) = (words.next()?, words.next()?);
+	let (load, root) = (words.next()?, words.next()?);
+	let same = n.parse() == Ok(fill.n)
+		&& spacing.parse() == Ok(fill.spacing)
+		&& load.parse() == Ok(fill.load);
 	let digit = |at: usize| u8::from_str_radix(root.get(2 * at..2 * at + 2)?, 16).ok();
 	let bytes: Vec<u8> = (0..32).map_while(digit).collect();
 	let root: Digest = bytes.try_into().ok()?;
@@ -246,7 +265,13 @@ fn kept_root(dir: &Path, fill: &Fill) -> Option<Digest> {
 
 /// Keeps the root `root` of the outputs of `fill` in the directory `dir`.
 fn keep_root(dir: &Path, fill: &Fill, root: &Digest) -> Result<(), Error> {
-	let text = format!("{} {} {}\n", fill.n, fill.spacing, display::hex(root));
+	let text = format!(
+		"{} {} {} {}\n",
+		fill.n,
+		fill.spacing,
+		fill.load,
+		display::hex(root)
+	);
 	fs::write(dir.join(ROOT_FILE), text)?;
 	Ok(())
 }
@@ -380,12 +405,54 @@ pub fn body(fill: &Fill, (outputs, spends): (usize, usize), height: u32) -> Body
 
 /// Whether the outputs of `fill` can be: some, and no more positions than
 /// the tree of the outputs has.
+/// What a transaction that spends an output to be spent ([`Fill::load`])
+/// leaves for whoever mines it: for ten units of weight, at four times
+/// the least a unit. (One of an input and two outputs weighs seven, by a
+/// node's weights unless it is told otherwise.)
+pub const LOAD_FEE: u64 = 10 * 4 * crate::pool::MIN_FEE_PER_UNIT;
+
+/// The transaction that spends the output to be spent of the number
+/// `number` of `fill` ([`Fill::load`]), signed by the one-time key of
+/// `key` that it was paid to, `key` being the key of that number divided
+/// by [`fill::LOAD_LEAVES`] ([`fill::load_key`]): as a payment of one
+/// input and two outputs is, to keys that nobody has, leaving `fee`.
+pub fn load_spend(fill: &Fill, number: u64, key: &Secret, fee: u64) -> Transaction {
+	let public = key.public();
+	let position = fill.loaded() + number;
+	let half = (fill::LOAD_AMOUNT - fee) / 2;
+	let to = |which: u8| Output {
+		key: hash_in(Domain::Fill, &[b"paid", &number.to_le_bytes(), &[which]]),
+		amount: half,
+		memo: [0; MEMO],
+	};
+	let outputs = vec![to(0), to(1)];
+	let left = fill::LOAD_AMOUNT - 2 * half;
+	debug_assert!(left >= fee);
+	let spent = [(
+		payment::commitment(&public.hash(), fill::LOAD_AMOUNT),
+		position,
+	)];
+	let id = Transaction::id_with(&spent, &outputs, &[]);
+	let leaf = (number % fill::LOAD_LEAVES) as u32;
+	Transaction {
+		inputs: vec![Input {
+			key: public,
+			amount: fill::LOAD_AMOUNT,
+			position,
+			signature: key.sign(leaf, &id),
+		}],
+		outputs,
+		..Transaction::default()
+	}
+}
+
 pub fn sound(fill: &Fill) -> bool {
 	fill.n > 0
 		&& fill.spacing > 0
 		&& fill
 			.n
 			.checked_mul(fill.spacing)
+			.and_then(|all| all.checked_add(fill.load))
 			.is_some_and(|all| all <= CAPACITY)
 }
 
@@ -463,6 +530,7 @@ mod test {
 		let fill = Fill {
 			n: 200_000,
 			spacing: 5,
+			load: 0,
 		};
 		let full = body(&fill, (outputs, spends), 1);
 		assert!(
@@ -479,6 +547,7 @@ mod test {
 		let small = Fill {
 			n: 1_000,
 			spacing: 3,
+			load: 0,
 		};
 		let mut seen = HashSet::new();
 		for height in 1..=12 {
@@ -495,11 +564,26 @@ mod test {
 			}
 		}
 		assert_eq!(seen.len(), 1_000);
-		assert!(sound(&fill) && !sound(&Fill { n: 0, spacing: 1 }));
+		assert!(
+			sound(&fill)
+				&& !sound(&Fill {
+					n: 0,
+					spacing: 1,
+					load: 0
+				})
+		);
 		assert!(!sound(&Fill {
 			n: 1 << 40,
-			spacing: 4
+			spacing: 4,
+			load: 0,
 		}));
+		// (Those to be spent are of the room there is too.)
+		let full = Fill {
+			n: crate::logic::CAPACITY / 4,
+			spacing: 4,
+			load: 0,
+		};
+		assert!(sound(&full) && !sound(&Fill { load: 1, ..full }));
 	}
 
 	#[test]
@@ -507,12 +591,26 @@ mod test {
 		let dir = crate::testing::scratch("dev_root_kept");
 		let _ = fs::remove_dir_all(&dir);
 		fs::create_dir_all(&dir).unwrap();
-		let fill = Fill { n: 10, spacing: 2 };
+		let fill = Fill {
+			n: 10,
+			spacing: 2,
+			load: 0,
+		};
 		assert_eq!(kept_root(&dir, &fill), None);
 		keep_root(&dir, &fill, &[7; 32]).unwrap();
 		assert_eq!(kept_root(&dir, &fill), Some([7; 32]));
 		// Of another fill, it is not that fill's.
-		assert_eq!(kept_root(&dir, &Fill { n: 11, spacing: 2 }), None);
+		assert_eq!(
+			kept_root(
+				&dir,
+				&Fill {
+					n: 11,
+					spacing: 2,
+					load: 0
+				}
+			),
+			None
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 }

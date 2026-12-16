@@ -8,7 +8,7 @@
 //! of it is built without the `dev` feature, and none of it is done but
 //! by a node that was told that it is of a dev network.
 
-use super::{Chained, Listener, MainLog, Server, chained};
+use super::{Chained, Listener, MainLog, Server, Submit, chained};
 use crate::backend::FileBackend;
 use crate::body::{self, Body};
 use crate::chain::{self, AHEAD, Chain, Proofs, Stored};
@@ -16,11 +16,12 @@ use crate::config::NodeConfig;
 use crate::dev::{self, Stamps};
 use crate::display;
 use crate::error::{Code, Error};
-use crate::fill::Fill;
+use crate::fill::{self, Fill};
 use crate::hash::Digest;
 use crate::header::Header;
 use crate::kept::Kept;
 use crate::pagewindow;
+use crate::signature::Secret;
 use crate::store::Store;
 use crate::sync::{self, Keep, Outcome};
 use crate::time;
@@ -361,6 +362,76 @@ impl Listener {
 
 	/// The height of the chain, on a dev network: as it is before what
 	/// comes from a peer is taken, for [`Listener::told_applied`].
+	/// Makes `rate` transactions a second, each spending one of the outputs
+	/// to be spent that the chain of `fill` began with ([`Fill::load`]), in
+	/// their order, until all are spent or the node stops: each given to the
+	/// node by `submit`, as the wallet's are, which tells the peers of it.
+	/// It begins once the node has a peer; and tells what it has made
+	/// every ten seconds, and once it is done.
+	pub(super) fn load(mut self, fill: Fill, rate: u64, submit: Submit) {
+		// The keys first: each a tree of thousands of one-time keys, on a
+		// thread of its own.
+		let made = Instant::now();
+		let count = fill.load.div_ceil(fill::LOAD_LEAVES);
+		let keys: Vec<Secret> = thread::scope(|scope| {
+			let each: Vec<_> = (0..count)
+				.map(|key| scope.spawn(move || fill::load_key(key)))
+				.collect();
+			let made = each.into_iter().map(|made| made.join());
+			made.map(|key| key.expect("a key is made")).collect()
+		});
+		self.main_log.log(&format!(
+			"Load: {} keys made in {:.1} s, to spend {} outputs, {} a second",
+			keys.len(),
+			made.elapsed().as_secs_f64(),
+			display::commas(fill.load),
+			display::commas(rate)
+		));
+		while self.peers.reachable().is_empty() {
+			if self.quit.load(Ordering::Relaxed) {
+				return;
+			}
+			thread::sleep(Duration::from_millis(100));
+		}
+		let began = Instant::now();
+		let (mut sent, mut refused, mut told) = (0u64, 0u64, began);
+		let say = |sent: u64, refused: u64, done: &str| {
+			format!(
+				"Load{}: {} made, {} of them not taken, in {:.1} s",
+				done,
+				display::commas(sent + refused),
+				display::commas(refused),
+				began.elapsed().as_secs_f64()
+			)
+		};
+		for number in 0..fill.load {
+			if self.quit.load(Ordering::Relaxed) {
+				return;
+			}
+			// Each at its time: as many a second as said, however long
+			// one took to make.
+			let due = began + Duration::from_micros(number.saturating_mul(1_000_000) / rate);
+			if let Some(wait) = due.checked_duration_since(Instant::now()) {
+				thread::sleep(wait);
+			}
+			let key = &keys[(number / fill::LOAD_LEAVES) as usize];
+			let spend = dev::load_spend(&fill, number, key, dev::LOAD_FEE);
+			match submit(spend) {
+				Ok(_) => sent += 1,
+				Err(_) => refused += 1,
+			}
+			if told.elapsed() >= Duration::from_secs(10) {
+				self.main_log.log(&say(sent, refused, ""));
+				told = Instant::now();
+			}
+		}
+		self.main_log.log(&say(sent, refused, " done"));
+		// (A thread of the node does not end before the node does.)
+		while !self.quit.load(Ordering::Relaxed) {
+			thread::sleep(Duration::from_millis(200));
+		}
+	}
+
 	pub(super) fn height_now(&self) -> Option<u32> {
 		let guard = chained(self.chain.as_ref()?);
 		dev::of(guard.chain.network()).then(|| guard.chain.height())
@@ -431,6 +502,7 @@ mod test {
 		let fill = Fill {
 			n: 3_000,
 			spacing: 5,
+			load: 0,
 		};
 		let miner = Settings {
 			network: Some(Dev::Quick),

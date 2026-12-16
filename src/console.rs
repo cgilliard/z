@@ -2544,6 +2544,13 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 	let to = row
 		.to
 		.map_or_else(String::new, |to| format!(", to {}", whom(to)));
+	// (An invoice's number, whole: what whoever made it knows what was
+	// paid by.)
+	let invoice = row.slate.filter(|_| row.kind == Kind::Invoice);
+	let to = match invoice {
+		Some(number) => format!("{}, invoice {}", to, display::hex(&number)),
+		None => to,
+	};
 	let to = match note {
 		Some(note) => format!("{}, for \"{}\"", to, display::plain(note)),
 		None => to,
@@ -2559,7 +2566,7 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 		to
 	);
 	if whole {
-		if let Some(slate) = row.slate {
+		if let Some(slate) = row.slate.filter(|_| invoice.is_none()) {
 			told += &format!("      slate {}\n", display::hex(&slate));
 		}
 		if let Some(id) = row.transaction {
@@ -3673,8 +3680,20 @@ mod test {
 				&& head.ends_with("row 1: 5, for \"order 7\", open for 7 days"),
 			"{head}"
 		);
-		assert!(said(&console, "txs 1").contains("invoice"));
-		assert!(said(&console, "txs 1").contains("open, not paid"));
+		// Its row says its number, whole, by which it is found too.
+		let number = head.split(' ').nth(1).unwrap();
+		let line = said(&console, "txs");
+		assert!(
+			line.contains(&format!(
+				"open, not paid, invoice {number}, for \"order 7\""
+			)),
+			"{line}"
+		);
+		assert_eq!(
+			said(&console, &format!("txs {}", &number[..8])),
+			said(&console, "txs 1")
+		);
+		assert!(!said(&console, "txs 1").contains("slate"));
 		// Paid: as it says, or for what it says and no other amount.
 		let to = invoice.encode();
 		let asks = Asking::Pay(invoice, Some(5 * COIN), None);

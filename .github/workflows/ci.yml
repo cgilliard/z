@@ -145,8 +145,9 @@ jobs:
   # The node at the size of a chain that has run for years, in small
   # (tests/scale.rs): a state of 2,000,000 unspent outputs made at once,
   # full blocks of two million bytes made and applied on it, a new node
-  # that takes it from the one that has it, and a year of headers taken,
-  # each header's work done in full. They are of the dev networks, and so
+  # that takes it from the one that has it, a node sent fifty signed
+  # transactions a second (its pool filled, then blocks mined of them),
+  # and a year of headers taken, each header's work done in full. They are of the dev networks, and so
   # are built with the dev feature, which no other task builds: and for
   # speed. What each needed is printed as SCALE lines, which are shown
   # where the run is looked at. The same at 180,000,000 outputs, on each
