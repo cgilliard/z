@@ -188,6 +188,62 @@ fn memory_of(_: u32) -> Option<(u64, u64)> {
 	None
 }
 
+/// The seconds of a processor that the process `id` has had, all its
+/// threads together, as the system says it: on Linux, in its file, in
+/// ticks of the clock (as `getconf CLK_TCK` says them); on macOS, as `ps`
+/// says it, as `m:ss.cc` or `h:mm:ss.cc`; on Windows, as the system says
+/// it of a process. None, where it does not.
+fn cpu_of(id: u32) -> Option<f64> {
+	#[cfg(target_os = "linux")]
+	{
+		static TICKS: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+		let ticks = *TICKS.get_or_init(|| {
+			let out = Command::new("getconf").arg("CLK_TCK").output();
+			let said = out
+				.ok()
+				.map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+			said.and_then(|said| said.parse().ok()).unwrap_or(100.0)
+		});
+		let stat = fs::read_to_string(format!("/proc/{}/stat", id)).ok()?;
+		// (After the name, which is between brackets and may have spaces.)
+		let rest = stat.rsplit_once(')')?.1;
+		let fields: Vec<&str> = rest.split_whitespace().collect();
+		let (user, system): (f64, f64) =
+			(fields.get(11)?.parse().ok()?, fields.get(12)?.parse().ok()?);
+		Some((user + system) / ticks)
+	}
+	#[cfg(target_os = "macos")]
+	{
+		let out = Command::new("ps")
+			.args(["-o", "cputime=", "-p", &id.to_string()])
+			.output()
+			.ok()?;
+		let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+		let parts: Vec<f64> = said
+			.split(':')
+			.filter_map(|part| part.parse().ok())
+			.collect();
+		parts
+			.iter()
+			.copied()
+			.reduce(|so_far, next| so_far * 60.0 + next)
+	}
+	#[cfg(windows)]
+	{
+		let ask = format!("(Get-Process -Id {}).TotalProcessorTime.TotalSeconds", id);
+		let out = Command::new("powershell")
+			.args(["-NoProfile", "-Command", &ask])
+			.output()
+			.ok()?;
+		String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+	}
+	#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+	{
+		let _ = id;
+		None
+	}
+}
+
 /// A port of [`PORTS`] that nothing listens on, and that no other node of
 /// these tests was given.
 fn free_port() -> u16 {
@@ -461,6 +517,11 @@ impl Node {
 	/// The memory that is its own now, in megabytes.
 	fn own_now(&self) -> Option<u64> {
 		memory_of(self.child.id()).map(|(_, own)| own)
+	}
+
+	/// The seconds of a processor that it has had so far ([`cpu_of`]).
+	fn cpu_now(&self) -> Option<f64> {
+		cpu_of(self.child.id())
 	}
 
 	/// Says what the node used: memory, and disk.
@@ -795,35 +856,32 @@ fn logged_at(line: &str) -> Option<u64> {
 /// A node with a state of `TABMINER_SCALE_OUTPUTS` is sent transactions as
 /// fast as a network of full blocks has them, and more: `TABMINER_SCALE_LOAD`
 /// a second (50, where nothing is said), made and signed by a second node,
-/// each spending an output that the chain began with. For three minutes no
-/// block is mined, and its pool, which has room for a block and a half of
-/// them, fills; then for `TABMINER_SCALE_LOAD_SECONDS` (180) a block is
-/// mined every minute, of what the pool holds. Whether the node takes them
-/// as fast as they come, how long each took to reach it, what its pool
-/// held and let go of, and what both nodes needed.
+/// each spending an output that the chain began with. No block is mined
+/// until its pool, of the room that a node has unless it is told otherwise,
+/// has been full for a while (ten minutes, at 50 a second); then for
+/// `TABMINER_SCALE_LOAD_SECONDS` (180) a block is mined every minute, of
+/// what the pool holds. Whether the node takes them as fast as they come,
+/// how long each that it had room for took to reach it, what its pool held
+/// and had no room for, and what both nodes needed.
 #[test]
 #[ignore = "slow: run by .github/workflows/ci.yml, and nightly at full size by scale.yml"]
 fn a_node_takes_a_full_load_of_transactions() {
 	const T: &str = "load";
 	const EVERY: u64 = 60;
-	const QUIET: u64 = 3 * EVERY;
 	/// What a transaction of an input and two outputs holds of a pool's
-	/// room, about.
+	/// room, about; and the room of a node's pool unless it is told
+	/// otherwise.
 	const POOLED: u64 = 2_800;
+	const ROOM: u64 = 64 << 20;
 	let n = outputs();
 	let rate = number("TABMINER_SCALE_LOAD", 50);
 	let mined = number("TABMINER_SCALE_LOAD_SECONDS", 180);
-	let load = rate * (QUIET + mined);
+	// Until the pool has been full for a quarter of the time it took to
+	// fill, in whole minutes.
+	let quiet = (ROOM * 5 / 4 / (rate * POOLED)).div_ceil(EVERY) * EVERY;
+	let load = rate * (quiet + mined);
 	let state = format!("{},{},{}", n, spacing(), load);
-	// Room for what comes in a block's time and half of one more: so that
-	// what comes while no block is mined is more than it has room for,
-	// and what comes between blocks is not.
-	let room = (rate * EVERY * POOLED * 3 / 2).div_ceil(1 << 20).max(8);
-	let (room, quiet, every) = (
-		format!("{}m", room),
-		format!("{}s", QUIET),
-		format!("{}s", EVERY),
-	);
+	let (quiet_said, every) = (format!("{}s", quiet), format!("{}s", EVERY));
 	let rate_said = rate.to_string();
 	let within = scaled(n);
 	let began = Instant::now();
@@ -835,11 +893,9 @@ fn a_node_takes_a_full_load_of_transactions() {
 		"--max-block-leaves",
 		"100000",
 		"--debug-blocks-after",
-		&quiet,
+		&quiet_said,
 		"--debug-block-every",
 		&every,
-		"--pool-size",
-		&room,
 	];
 	let mut node = Node::start("dev", "node", T, &args);
 	// And the one that makes the transactions, which mines none, and has
@@ -861,14 +917,31 @@ fn a_node_takes_a_full_load_of_transactions() {
 	report(T, "outputs", n);
 	report(T, "rate", rate);
 	report(T, "transactions", load);
-	report(T, "pool_room", &room);
+	report(T, "quiet_secs", quiet);
 	report(
 		T,
 		"ready_secs",
 		format!("{:.1}", began.elapsed().as_secs_f64()),
 	);
-	let pace = Duration::from_secs(QUIET + mined + 600);
+	// What of a processor each has from here, while the load comes: as
+	// a share of one, on average.
+	let (node_cpu, loader_cpu, cpu_from) = (node.cpu_now(), loader.cpu_now(), Instant::now());
+	let pace = Duration::from_secs(quiet + mined + 600);
 	let done = loader.wait("Load done: ", 1, pace);
+	let spent = cpu_from.elapsed().as_secs_f64();
+	for (who, before, now) in [
+		("node", node_cpu, node.cpu_now()),
+		("load", loader_cpu, loader.cpu_now()),
+	] {
+		if let (Some(before), Some(now)) = (before, now) {
+			let share = (now - before) / spent * 100.0;
+			report(
+				T,
+				&format!("{}_cpu_percent_of_a_core", who),
+				format!("{:.1}", share),
+			);
+		}
+	}
 	// Then a block more, of what the pool has left.
 	let blocks = node.lines("Mined block ").len();
 	node.wait("Mined block ", blocks + 1, Duration::from_secs(3 * EVERY));
@@ -890,17 +963,29 @@ fn a_node_takes_a_full_load_of_transactions() {
 			Some((id.to_string(), logged_at(line)?))
 		})
 		.collect();
+	// Those that the node had no room for when they came, as its pool
+	// was full of what paid as much: which it does not take, as it is to
+	// do. Whatever came of them after is not of how long one takes to
+	// come.
+	let id_of = |line: &str| {
+		let rest = line.split("] Transaction ").nth(1)?;
+		Some(rest.split(' ').next()?.to_string())
+	};
+	let crowded: std::collections::HashSet<String> = node
+		.lines(" not taken: the pool has no room for it")
+		.iter()
+		.filter_map(|line| id_of(line))
+		.collect();
+	report(T, "no_room", crowded.len());
 	let mut delays = Vec::new();
 	let mut taken = 0u64;
 	for line in node.lines(" taken from ") {
-		let id = line
-			.split("] Transaction ")
-			.nth(1)
-			.and_then(|rest| rest.split(' ').next());
+		let id = id_of(&line);
 		let at = logged_at(&line);
 		taken += 1;
 		if let (Some(id), Some(at)) = (id, at)
-			&& let Some(made) = sent.get(id)
+			&& !crowded.contains(&id)
+			&& let Some(made) = sent.get(&id)
 		{
 			// (Across midnight, a day later. The node that made one tells
 			// of it once it is sent, and the other may have taken it in
@@ -935,9 +1020,8 @@ fn a_node_takes_a_full_load_of_transactions() {
 	let most = |of: fn(&(u64, u64, u64, u64)) -> u64| pooled.iter().map(of).max().unwrap_or(0);
 	report(T, "pool_most_transactions", most(|p| p.0));
 	report(T, "pool_most_bytes", most(|p| p.1));
-	let (evicted, full) = (most(|p| p.2), most(|p| p.3));
-	report(T, "pool_let_go", evicted);
-	report(T, "pool_no_room", full);
+	report(T, "pool_let_go", most(|p| p.2));
+	let full = crowded.len() as u64;
 	// The blocks, and what they had.
 	let mined_lines = node.lines("Mined block ");
 	let counts: Vec<u64> = mined_lines
@@ -956,7 +1040,9 @@ fn a_node_takes_a_full_load_of_transactions() {
 	report_left(T);
 	// Every one that was made was taken by its own node; and the node took
 	// each that came, or had no room for it: none was lost on the way, or
-	// refused for anything else. Each came within seconds.
+	// refused for anything else. Each that it had room for came within
+	// seconds. (What it had no room for is not told of to it again: its
+	// maker may pay more for it, or take it back.)
 	assert_eq!(
 		(made, refused),
 		(load, 0),
@@ -975,11 +1061,6 @@ fn a_node_takes_a_full_load_of_transactions() {
 		"a hundredth of them took {} ms and more to come",
 		p99
 	);
-	// And while blocks were mined, the pool had room: what was taken then
-	// went into them.
-	assert!(
-		counts.iter().sum::<u64>() + full >= taken.saturating_sub(rate * EVERY),
-		"{:?}",
-		counts
-	);
+	// And every one that it took went into a block.
+	assert_eq!(counts.iter().sum::<u64>(), taken, "{:?}", counts);
 }

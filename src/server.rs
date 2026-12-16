@@ -4162,10 +4162,19 @@ impl Listener {
 						(checked, seconds),
 					)
 				};
-				// One that is in the pool is told of.
+				// One that is in the pool is told of; and one that the
+				// pool had no room for.
 				for id in &outcome.pooled {
 					let id = display::hex(&id[..8]);
 					let told = format!("Transaction {} taken from {}", id, peer);
+					self.main_log.log(&told);
+				}
+				for id in &outcome.crowded {
+					let id = display::hex(&id[..8]);
+					let told = format!(
+						"Transaction {} from {} not taken: the pool has no room for it",
+						id, peer
+					);
 					self.main_log.log(&told);
 				}
 				self.follow(None, outcome, &reachable, now);

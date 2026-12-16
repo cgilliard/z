@@ -855,8 +855,11 @@ pub struct Outcome {
 	/// Whether the chain that is kept to is another than it was: the
 	/// peers are then to be told of it ([`Sync::announce`]).
 	pub moved: bool,
-	/// The transactions that were taken into the pool, by their ids.
+	/// The transactions that were taken into the pool, by their ids; and
+	/// those that were not, the pool having no room for them that they
+	/// paid enough to be given.
 	pub pooled: Vec<Digest>,
+	pub crowded: Vec<Digest>,
 	/// The transactions that have come whole of a peer, each with
 	/// the peer: to be held to the rules by whoever has the chain,
 	/// with the chain let go, before the pool has them
@@ -5227,9 +5230,13 @@ impl Sync {
 				pool.take(transaction, state, chain.height() + 1, seconds)
 			}
 		};
-		if taken.is_ok() {
-			outcome.pooled.push(id);
-			outcome.send.extend(self.have(&[id], peers, Some(from)));
+		match taken {
+			Ok(_) => {
+				outcome.pooled.push(id);
+				outcome.send.extend(self.have(&[id], peers, Some(from)));
+			}
+			Err(crate::pool::Unwanted::Full) => outcome.crowded.push(id),
+			Err(_) => {}
 		}
 		outcome
 	}
