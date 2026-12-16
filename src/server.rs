@@ -11247,6 +11247,279 @@ mod test {
 		assert!(!waiting.may_make(&at(2, 1)));
 	}
 
+	/// A thread of a node that listens, as the node makes one, whose
+	/// chain has a block after the first: the directory of its logs, the
+	/// thread, and that block. It logs each datagram, where `debug`.
+	fn listening(test: &str, debug: bool) -> (PathBuf, Listener, chain::Block) {
+		let dir = fresh(test);
+		let began = time::now() / 1000;
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		server.network = Some(network(began));
+		let mut opened = server.open().unwrap();
+		let block = grown(&mut opened.chain, began);
+		let shared = Arc::new(Mutex::new(Chained {
+			chain: opened.chain,
+			sync: Sync::new(),
+			pool: Pool::new(),
+			mining: false,
+			idle: true,
+			aux: crate::auxiliary::Aux::new(crate::auxiliary::NONE),
+			consensus: crate::consensus::Consensus::new(Vec::new()),
+			relay: None,
+			online: None,
+			seeds: Vec::new(),
+			routed: crate::routed::Routed::new(0),
+			relay_key: None,
+			handshakes: None,
+			aside: Vec::new(),
+			asked: std::collections::VecDeque::new(),
+			asked_most: crate::server::ASKED_A_MINUTE,
+			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
+			auto_receive: true,
+			resolved: std::collections::HashMap::new(),
+			publishing: std::collections::HashMap::new(),
+			max_names: crate::subname::DEFAULT_MAX_NAMES,
+			naming: std::collections::HashMap::new(),
+			pool_file: None,
+			pool_kept: (0, (0, 0, 0)),
+			told: (0, [0; 32]),
+			mine_until: None,
+		}));
+		let (updates, _) = updates(100);
+		let (requests, _) = request::channel(100);
+		let listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: server.main_log.take().unwrap(),
+			chain: Some(shared),
+			debug,
+			wallet: None,
+			served: Arc::default(),
+			aloud: Arc::default(),
+			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
+		};
+		(dir, listener, block)
+	}
+
+	#[test]
+	fn server_parts_paced() {
+		// A block that is not kept already is read for a peer that asks
+		// for parts of it only where its host has not had too much read
+		// for it of late, and where there is room for what it asks to be
+		// sent: else it is not read at all, and the peer asks again.
+		use crate::serve::{self, Serve};
+		let (dir, mut listener, block) = listening("server_parts_paced", false);
+		let shared = listener.chain.clone().unwrap();
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = sender.local_addr().unwrap();
+		let reachable = [(from, [5; 16])];
+		let id = block.header.id();
+		let asked = |listener: &mut Listener| {
+			let mut request = Request::new(0, from, 0);
+			let runs = [(0, 1)];
+			listener.parts(&shared, &reachable, from, (&id, 1, &runs), &mut request);
+			request.sent[0].kind
+		};
+		// Of a host that had much read for it of late: nothing.
+		listener
+			.served
+			.read(&from, 4 * READ_BURST as usize, time::now());
+		assert_eq!(asked(&mut listener), None);
+		assert!(listener.served.get(&id).is_none(), "read too often");
+		// The same host, that had nothing read for it: the block is read,
+		// and the part sent.
+		listener.served = Arc::default();
+		assert_eq!(asked(&mut listener), Some("PART"));
+		assert!(listener.served.get(&id).is_some());
+		// Where what waits to be sent leaves no room for what it asks:
+		// nothing is read either.
+		listener.served = Arc::default();
+		let mut serve = Serve::new(serve::DEFAULT_RATE, (1, 1), 1);
+		assert!(serve.offer(from, 9, vec![0; 10]));
+		assert!(!serve.takes(&from, 1));
+		let serve = Mutex::new(serve);
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		assert_eq!(asked(&mut listener), None);
+		assert!(listener.served.get(&id).is_none(), "read with no room");
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_tick_unbound() {
+		// A relay holds a session of a name under a name while the name
+		// stands for the key that signed its certificate: and lets go of
+		// it in the tick that finds it no longer does. Here the name is
+		// registered to nobody, the chain having no names.
+		use crate::relay::{Heard, Relay};
+		use crate::{mlkem, sealed, slhdsa, subname};
+		let (dir, mut listener, _) = listening("server_tick_unbound", false);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let (carol, bob) = (slhdsa::keygen(&[3; 32]), slhdsa::keygen(&[2; 32]));
+		let (carol_id, bob_id) = (
+			sealed::id_of(carol.public_key()),
+			sealed::id_of(bob.public_key()),
+		);
+		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		let point = subname::point(&label, &shop);
+		let values = |name: &Name| (*name == shop).then_some(carol_id);
+		let expires = now / 1000 + 100;
+		let cert = subname::certify(&carol, (&label, &shop), &bob_id, (1, expires));
+		let sealing = mlkem::keygen(&[2; 64]);
+		let kyber = sealing.public_key().try_into().unwrap();
+		let bytes = [sealed::announce(&bob, kyber, (1, expires), 0), cert].concat();
+		let hash = sealed::announce_hash(&bytes);
+		let at = SocketAddr::from(([10, 0, 0, 2], 1));
+		let mut relay = Relay::new(10);
+		assert!(relay.said(at, (point, 1, hash), now).1.is_some());
+		assert_eq!(relay.announced(at, &hash, bytes, &values, now), Heard::Held);
+		// (In time, it is held still: it is not old, nor run out.)
+		relay.tick(now + 1000);
+		assert!(relay.session(&point).is_some());
+		chained(&shared).relay = Some(relay);
+		listener.tick(now + 1000);
+		let guard = chained(&shared);
+		let relay = guard.relay.as_ref().unwrap();
+		assert!(relay.session(&point).is_none(), "held after the tick");
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_views_not_made() {
+		// A state as it was after a block that there is none of, for the
+		// host that asked, is not counted against it: it may ask of
+		// another block at once, and have that made. Nor against all.
+		let dir = fresh("server_views_not_made");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let tried = std::cell::Cell::new(0);
+		let at = |host: u8| SocketAddr::from(([10, 0, 0, host], 1));
+		for block in 0..2 * sync::VIEWS as u8 {
+			let made = updates.past(&[block; 32], &at(1), |_| {
+				tried.set(tried.get() + 1);
+				None
+			});
+			assert!(made.is_none());
+			assert_eq!(tried.get(), usize::from(block) + 1, "block {}", block);
+		}
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_loose_unwanted() {
+		// A transaction that comes of a peer, which the pool would not
+		// take whether it held or not, is not held to the rules: so a
+		// peer does not have its signatures checked for nothing. Here it
+		// pays out more than it takes in, as no transaction of anyone's
+		// does, and would be a strike against the peer if it were looked
+		// at: it takes in nothing, which the pool asks of every one.
+		let (dir, mut listener, _) = listening("server_loose_unwanted", true);
+		let shared = listener.chain.clone().unwrap();
+		let transaction = Transaction {
+			outputs: vec![Output {
+				key: [1; 32],
+				amount: 1,
+				memo: [0; MEMO],
+			}],
+			..Transaction::default()
+		};
+		let id = transaction.id();
+		{
+			let mut guard = chained(&shared);
+			let tip = guard.chain.tip();
+			let holds = crate::pool::holds(&transaction, (tip.outputs(), tip.names()), 2);
+			assert!(holds.is_err_and(|refused| super::condemns_transaction(&refused)));
+			let seconds = time::now() / 1000;
+			assert_eq!(
+				guard.pool.would_take(&transaction, seconds),
+				Err(Unwanted::NoInput)
+			);
+		}
+		// A peer, which tells of it, is asked for it, and sends it.
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender.set_read_timeout(Some(PATIENCE)).unwrap();
+		let from = sender.local_addr().unwrap();
+		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [5; 16],
+		};
+		listener.take(&mut Request::new(0, from, 0), &ack.encode());
+		assert_eq!(listener.peers.len(), 1);
+		let received = || {
+			let mut datagram = [0u8; 1500];
+			let (len, _) = sender.recv_from(&mut datagram).unwrap();
+			Message::decode(&datagram[..len]).unwrap()
+		};
+		let mut ours = None;
+		for _ in 0..2 {
+			if let Message::GetPeers { cookie, .. } = received() {
+				ours = Some(cookie);
+			}
+		}
+		let ours = ours.expect("a GET_PEERS");
+		let have = Message::Have {
+			echo: ours,
+			ids: vec![id],
+		};
+		listener.take(&mut Request::new(0, from, 0), &have.encode());
+		let tag = loop {
+			if let Message::GetParts { tag, id: of, .. } = received()
+				&& of == id
+			{
+				break tag;
+			}
+		};
+		let bytes = body::encode(std::slice::from_ref(&transaction));
+		let part = Message::Part {
+			echo: ours,
+			tag,
+			check: sync::check_of(&bytes),
+			length: bytes.len() as u32,
+			index: 0,
+			bytes,
+		};
+		let mut request = Request::new(0, from, 0);
+		listener.take(&mut request, &part.encode());
+		assert!(request.whole.is_some(), "it did not come whole");
+		// Not looked at: no strike, and not in the pool.
+		let s = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(!s.contains("Strike against"), "{}", s);
+		assert!(chained(&shared).pool.get(&id).is_none());
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_slates_per_minute() {
+		// How many slates are answered in a minute is the node's to be
+		// told: and what it is told is what it answers by.
+		let dir = fresh("server_slates_per_minute");
+		let (server, _running, _) = node_with(&dir, &[], |config| {
+			config.max_slates_per_minute = 7;
+		});
+		assert_ne!(super::ASKED_A_MINUTE, 7);
+		assert_eq!(chained(&server.chain().unwrap()).asked_most, 7);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
 	#[test]
 	fn server_chain_named() {
 		// A name through a node: a transaction that commits to it is

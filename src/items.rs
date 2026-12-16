@@ -3628,7 +3628,8 @@ mod test {
 	use crate::hash::{Digest, Domain};
 	use crate::header::Header;
 	use crate::items::{
-		Doing, Item, Kind, Logic, Naming, Parted, Rooted, SIGNED, Values, parted, rooted, words,
+		Doing, Item, Kind, Logic, Naming, Parted, Rooted, SERIAL_WORD, SIGNED, Values, parted,
+		rooted, words,
 	};
 	use crate::logic::{PUT, Refused, Registers, TAKEN, WORDS};
 	use crate::name::{Name, Op, Record};
@@ -5299,6 +5300,49 @@ mod test {
 			let (sends, receives) = table.traffic();
 			assert!(sends.iter().chain(&receives).all(|list| list[0].0 == 0));
 		}
+	}
+
+	#[test]
+	fn items_serials() {
+		// A record's number is held by the proof, and not by the node
+		// alone: a prover who gives a record of another number than it
+		// may have, and all else as it was, has a row that does not
+		// hold. (What it then says on the bus, of the record's hash, it
+		// could make good: so the rule is the row's own.)
+		let fails =
+			|kind: usize, change: &dyn Fn(&mut Values)| operation_with(kind, change).is_none();
+		let serial = |name: &'static str, to: u32| {
+			move |values: &mut Values| values.get_mut(name).unwrap()[SERIAL_WORD] = to
+		};
+		let (logic, _, _, _) = operated();
+		assert_eq!(logic.rows[4][0]["bytes"][SERIAL_WORD], 0);
+		assert_eq!(logic.rows[5][0]["bytes were"][SERIAL_WORD], 0);
+		assert_eq!(logic.rows[5][0]["bytes"][SERIAL_WORD], 1);
+		// A reveal: of the number nothing, and no other.
+		assert!(!fails(1, &serial("bytes", 0)));
+		for to in [1, 2, 1 << 31, u32::MAX] {
+			assert!(fails(1, &serial("bytes", to)), "revealed as {}", to);
+		}
+		// An update: of one more than the record that the name had, and
+		// no other; not the same, nor less, nor further on.
+		for to in [0, 2, 3, u32::MAX] {
+			assert!(fails(2, &serial("bytes", to)), "updated to {}", to);
+		}
+		for was in [1, 2, u32::MAX - 1] {
+			assert!(fails(2, &serial("bytes were", was)), "updated from {}", was);
+		}
+		let from = |was: u32, to: u32| {
+			move |values: &mut Values| {
+				values.get_mut("bytes were").unwrap()[SERIAL_WORD] = was;
+				values.get_mut("bytes").unwrap()[SERIAL_WORD] = to;
+			}
+		};
+		assert!(!fails(2, &from(5, 6)));
+		assert!(!fails(2, &from(0x7fff_ffff, 1 << 31)));
+		assert!(!fails(2, &from(u32::MAX - 1, u32::MAX)));
+		assert!(fails(2, &from(6, 6)) && fails(2, &from(6, 5)));
+		// Nor does the number go round, past the last, to come again.
+		assert!(fails(2, &from(u32::MAX, 0)));
 	}
 
 	/// Where the block's counts of commits and reveals are among the

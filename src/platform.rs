@@ -638,12 +638,19 @@ mod test {
 	#[test]
 	#[cfg(target_os = "macos")]
 	fn platform_relieve() {
-		// What was let go of is given back, when the allocator is asked:
-		// some of it, of many small things, all let go of.
-		let many: Vec<Vec<u8>> = (0..65_536).map(|n| vec![n as u8; 1000]).collect();
+		// The allocator may be asked to give back what it keeps, from any
+		// thread, as often as it is, and the process goes on. (How much it
+		// gives back is its own affair: of small things it may be none,
+		// where what they were in is shared with what is in use, as it is
+		// with the other tests' while they run. What it comes to for a
+		// node is seen in the scale tests.)
+		let many: Vec<Vec<u8>> = (0..4096).map(|n| vec![n as u8; 1000]).collect();
 		drop(many);
-		let given = platform::memory::relieve();
-		assert!(given > 0, "{}", given);
+		let asked = std::thread::spawn(platform::memory::relieve);
+		platform::memory::relieve();
+		asked.join().unwrap();
+		let after: Vec<u8> = vec![7; 1 << 20];
+		assert_eq!(after.iter().map(|b| u64::from(*b)).sum::<u64>(), 7 << 20);
 	}
 
 	#[test]

@@ -1032,10 +1032,14 @@ fn a_node_takes_a_full_load_of_transactions() {
 	report(T, "no_room", crowded.len());
 	let mut delays = Vec::new();
 	let mut taken = 0u64;
+	let mut took = std::collections::HashMap::new();
 	for line in node.lines(" taken from ") {
 		let id = id_of(&line);
 		let at = logged_at(&line);
 		taken += 1;
+		if let (Some(id), Some(at)) = (&id, at) {
+			took.entry(id.clone()).or_insert(at);
+		}
 		if let (Some(id), Some(at)) = (id, at)
 			&& !crowded.contains(&id)
 			&& let Some(made) = sent.get(&id)
@@ -1101,6 +1105,36 @@ fn a_node_takes_a_full_load_of_transactions() {
 		(load, 0),
 		"made, and not taken by its own node"
 	);
+	// Of those made that the node neither took nor had no room for, and
+	// of those that it took long after they were made: how many, and what
+	// each node's log says of a few, so that where they were lost is seen.
+	let missing: Vec<&String> = (sent.keys())
+		.filter(|id| !took.contains_key(*id) && !crowded.contains(*id))
+		.collect();
+	report(T, "missing", missing.len());
+	let late: Vec<&String> = (sent.iter())
+		.filter(|(id, made)| {
+			let at = took.get(*id).filter(|_| !crowded.contains(*id));
+			at.is_some_and(|at| at.saturating_sub(**made) > 10_000)
+		})
+		.map(|(id, _)| id)
+		.take(5)
+		.collect();
+	if !missing.is_empty() || !late.is_empty() {
+		let (ours, theirs) = (node.log(), loader.log());
+		for id in missing.iter().take(5).chain(&late) {
+			let of = |log: &str| -> Vec<String> {
+				let lines = log.lines().filter(|line| line.contains(id.as_str()));
+				lines.take(6).map(str::to_string).collect()
+			};
+			for line in of(&ours) {
+				println!("WHERE {} node | {}", id, line);
+			}
+			for line in of(&theirs) {
+				println!("WHERE {} load | {}", id, line);
+			}
+		}
+	}
 	assert!(
 		taken + full >= made,
 		"{} taken and {} with no room, of {} made",

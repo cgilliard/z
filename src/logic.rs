@@ -1206,4 +1206,55 @@ mod test {
 		assert_eq!((next.commits, next.reveals), (1, 1));
 		assert_eq!(next.commit(&commit, &memo).err(), Some(Refused::Commits));
 	}
+
+	#[test]
+	fn logic_serials() {
+		// A record's number: nothing, of one that a name is revealed as,
+		// and one more than the last with each update. A record of any
+		// other number is refused, though all else of it is as it may be:
+		// so no update that was signed for can be done again.
+		let (salt, memo) = ([8; 32], [6; 20]);
+		let begun = Registers::begin(400, 100, 1001, [7; 32]).unwrap();
+		let head = begun.head([0, 0, 0, 3, 0], [9; 32], &EMPTY).unwrap();
+		let alice = record("alice", 1);
+		let (revealed, _) = head.reveal(&alice, &salt, &memo, 394, 55).unwrap();
+		for serial in [1, 2, u32::MAX] {
+			let numbered = alice.with_serial(serial);
+			assert_eq!(
+				head.reveal(&numbered, &salt, &memo, 394, 55).err(),
+				Some(Refused::Serial),
+				"revealed as {}",
+				serial
+			);
+		}
+		// An update, from the record of the number nothing.
+		let later = record("alice", 2);
+		assert!(revealed.update(&later.with_serial(1), &alice).is_ok());
+		for serial in [0, 2, u32::MAX] {
+			assert_eq!(
+				revealed.update(&later.with_serial(serial), &alice).err(),
+				Some(Refused::Serial),
+				"updated to {}",
+				serial
+			);
+		}
+		// And from one of another number: the record that it had before
+		// is not what it may be given again, nor one further on.
+		let was = alice.with_serial(7);
+		assert!(revealed.update(&later.with_serial(8), &was).is_ok());
+		for serial in [0, 7, 9] {
+			assert_eq!(
+				revealed.update(&later.with_serial(serial), &was).err(),
+				Some(Refused::Serial),
+				"updated from 7 to {}",
+				serial
+			);
+		}
+		// Nor does the number go round, past the last.
+		let last = alice.with_serial(u32::MAX);
+		assert_eq!(
+			revealed.update(&later.with_serial(0), &last).err(),
+			Some(Refused::Serial)
+		);
+	}
 }

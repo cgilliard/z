@@ -333,6 +333,14 @@ pub const LOOSE_EACH: usize = 4;
 const WAITING_MOST: usize = 1024;
 const WAITING_EACH: usize = 64;
 const SEEN_MOST: usize = 4096;
+/// How many times more a transaction is asked for of the peer that told
+/// of it, after an asking of it came to nothing: as the parts of it, or
+/// the asking, may have been lost on the way. Else one that was lost is
+/// not had until another peer tells of it, or the same one does after
+/// it has asked of so many others since that this one is forgotten
+/// ([`SEEN_MOST`]): which, where the node has one peer that tells of
+/// transactions, may be many minutes, or never.
+const LOOSE_AGAIN: u8 = 2;
 /// The most bytes that a transaction is, as it is asked for, unless
 /// the node is told otherwise ([`Sync::loose_most`]).
 pub const LOOSE_MOST: u32 = 1 << 18;
@@ -2386,6 +2394,9 @@ pub struct Sync {
 	/// they were asked for, likewise.
 	tried: HashSet<(Digest, SocketAddr)>,
 	tried_in: VecDeque<(Digest, SocketAddr)>,
+	/// How many times the asking of each transaction that is being asked
+	/// for, or waits to be, came to nothing ([`LOOSE_AGAIN`]).
+	again: HashMap<Digest, u8>,
 	/// How many blocks under the best header the block is that the
 	/// node begins from, when it begins from the chain's proof:
 	/// nothing, if it never does.
@@ -3446,6 +3457,22 @@ impl Sync {
 				self.tried.remove(&oldest);
 			}
 			self.ask_loose(peers, &id, now, outcome);
+		}
+	}
+
+	/// The asking of the transaction `id` came to nothing: it is asked for
+	/// again of the same peer, after those that wait, if it has not been
+	/// so often already ([`LOOSE_AGAIN`]), and there is room.
+	fn loose_failed(&mut self, id: &Digest) {
+		let Some(fetch) = self.loose.remove(id) else {
+			return;
+		};
+		let again = self.again.entry(*id).or_default();
+		*again += 1;
+		if *again <= LOOSE_AGAIN && self.waiting.len() < WAITING_MOST {
+			self.waiting.push_back((*id, fetch.peer));
+		} else {
+			self.again.remove(id);
 		}
 	}
 
@@ -5760,19 +5787,31 @@ impl Sync {
 				}
 			}
 		}
-		// And transactions: one that does not come is asked for no
-		// more, until it is told of again by a peer that this node has
+		// And transactions: one that does not come is asked for again of
+		// the same peer, a few times, after the others that wait; and then
+		// no more, until it is told of again by a peer that this node has
 		// not asked.
 		for (id, _, came) in self.overdue(&self.loose, now) {
 			let fetch = self.loose.get_mut(&id).expect("a fetch that was found");
 			match Self::fell_short((&mut self.links, None), fetch, came) {
-				true => drop(self.loose.remove(&id)),
+				true => self.loose_failed(&id),
 				false => self.ask_loose(peers, &id, now, outcome),
 			}
 		}
 		// Nor one that has been too long in coming, though something of it
 		// comes each time.
-		self.loose.retain(|_, fetch| now < Self::object_over(fetch));
+		let over: Vec<Digest> = (self.loose.iter())
+			.filter(|(_, fetch)| now >= Self::object_over(fetch))
+			.map(|(id, _)| *id)
+			.collect();
+		for id in over {
+			self.loose_failed(&id);
+		}
+		// (What is asked for of none any more, nor waits to be, is not
+		// counted.)
+		let waits: HashSet<Digest> = self.waiting.iter().map(|(id, _)| *id).collect();
+		(self.again).retain(|id, _| self.loose.contains_key(id) || waits.contains(id));
+		self.pursue_loose(peers, now, outcome);
 		// And things asked for by their hashes, likewise: one that does
 		// not come of a peer is asked of the next when it is next
 		// wanted.
@@ -7867,6 +7906,71 @@ mod test {
 	}
 
 	#[test]
+	fn sync_relay_lost() {
+		// A transaction whose parts are lost on the way, each time it is
+		// asked for, is asked for again of the peer that told of it, a few
+		// times, though it would not be asked for of that peer again for
+		// being told of it again: and is had once they come.
+		let mut net = settled(2);
+		let lost = std::rc::Rc::new(std::cell::Cell::new(true));
+		let losing = std::rc::Rc::clone(&lost);
+		net.meddle = Some(Box::new(move |_, _, message, _| {
+			let part = matches!(message, Message::Part { .. });
+			(!(part && losing.get())).then_some(0)
+		}));
+		let spend = spending(&[1]);
+		let id = net.submit(0, spend.clone()).unwrap();
+		net.deliver();
+		assert!(net.nodes[1].pool.is_empty());
+		// Until its asking comes to nothing: then it waits to be asked
+		// for again.
+		let mut waited = 0;
+		while !net.nodes[1].sync.again.contains_key(&id) {
+			net.now += 1000;
+			net.tick();
+			net.deliver();
+			waited += 1;
+			assert!(waited < 60, "never given up");
+		}
+		lost.set(false);
+		for _ in 0..10 {
+			net.now += 1000;
+			net.tick();
+			net.deliver();
+		}
+		assert_eq!(net.nodes[1].pool.get(&id), Some(&spend));
+		let sync = &net.nodes[1].sync;
+		assert!(sync.loose.is_empty() && sync.waiting.is_empty() && sync.again.is_empty());
+		// But no more than so many times: one that never comes is given
+		// up, and nothing of it is kept.
+		let mut net = settled(2);
+		net.meddle = Some(Box::new(|_, _, message, _| {
+			(!matches!(message, Message::Part { .. })).then_some(0)
+		}));
+		let id = net.submit(0, spending(&[1])).unwrap();
+		net.deliver();
+		let asked = |net: &Net| {
+			let of = |(_, _, message): &&(usize, usize, Message)| matches!(message, Message::GetParts { id: of, .. } if *of == id);
+			net.asked.iter().filter(of).count()
+		};
+		for _ in 0..300 {
+			net.now += 1000;
+			net.tick();
+			net.deliver();
+		}
+		let sync = &net.nodes[1].sync;
+		assert!(sync.loose.is_empty() && sync.waiting.is_empty() && sync.again.is_empty());
+		assert!(net.nodes[1].pool.is_empty());
+		let fetches = asked(&net);
+		for _ in 0..60 {
+			net.now += 1000;
+			net.tick();
+			net.deliver();
+		}
+		assert_eq!(asked(&net), fetches);
+	}
+
+	#[test]
 	fn sync_relays_late() {
 		// A peer that was not told of a transaction when it came is
 		// told of it later, with the last header.
@@ -8057,6 +8161,76 @@ mod test {
 		let node = &mut net.nodes[1];
 		node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
 		assert!(net.nodes[1].sync.loose.is_empty());
+	}
+
+	#[test]
+	fn sync_objects_flow() {
+		// The same, of things asked for by their hashes: a peer that
+		// tells of steps of ways, and sends a part of each at a time of a
+		// length that is long, has what is asked of it cut, and not what
+		// is asked of every peer.
+		use super::Object;
+		let mut net = settled(2);
+		let most = net.nodes[1].sync.flow.window;
+		let peers = net.peers(1);
+		let mut asked = Vec::new();
+		for at in 1..=4u8 {
+			let hash = Object::Step.hash(&[at; 32]);
+			let node = &mut net.nodes[1];
+			let outcome =
+				node.sync
+					.fetch_object(&peers, (Object::Step, &hash), Some(addr(0)), net.now);
+			asked.extend(outcome.send.into_iter().map(|(_, message)| message));
+		}
+		assert_eq!(asked.len(), 4);
+		let length = crate::way::MAX_STEP as u32 - 1;
+		let top = (length as usize).div_ceil(crate::message::PART_LEN) as u16 - 1;
+		let mut shorted = 0;
+		for round in 0..40 {
+			let peers = net.peers(1);
+			for message in std::mem::take(&mut asked) {
+				let Message::GetParts { tag, runs, .. } = message else {
+					continue;
+				};
+				// (The last that was asked for.)
+				let Some(&(first, count)) = runs.last() else {
+					continue;
+				};
+				let index = (first + count - 1).min(top);
+				shorted += usize::from(first > 0 || count > 1);
+				let part = Message::Part {
+					echo: [0; 16],
+					tag,
+					check: [1; 8],
+					length,
+					index,
+					bytes: vec![0; crate::message::part_len(length, index)],
+				};
+				let node = &mut net.nodes[1];
+				let outcome = (node.sync).handle(
+					&mut node.chain,
+					&mut node.pool,
+					&peers,
+					addr(0),
+					part,
+					net.now,
+				);
+				assert!(outcome.strikes.is_empty());
+			}
+			net.now += ASK_AGAIN;
+			let node = &mut net.nodes[1];
+			let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
+			let parts = |(_, message): &(SocketAddr, Message)| message.name() == "GET_PARTS";
+			asked = outcome
+				.send
+				.into_iter()
+				.filter(parts)
+				.map(|(_, message)| message)
+				.collect();
+			assert!(net.nodes[1].sync.flow.window >= most, "round {round}");
+		}
+		// (Each was asked for more than came of it, time after time.)
+		assert!(shorted > 40, "{}", shorted);
 	}
 
 	#[test]
