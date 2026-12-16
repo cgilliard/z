@@ -46,10 +46,10 @@ const BURST: u64 = 32;
 /// How long, in microseconds, the sending of parts may be behind, while
 /// there are parts to be sent, and still catch up: more than a thread
 /// sleeps past what it asked for on a system whose clock ticks slowly,
-/// as Windows' does, some sixteen milliseconds at a time. Else such a
-/// node sends a few parts each time that it wakes, and so a fourth of
-/// what it is to send a second.
-const CATCH_UP: u64 = 20_000;
+/// as Windows' does, some sixteen milliseconds at a time, and often two
+/// of them. Else such a node sends a few parts each time that it wakes,
+/// and so a fourth or a half of what it is to send a second.
+const CATCH_UP: u64 = 50_000;
 /// How many hosts are served at once, at the most, unless the node is
 /// told otherwise: the others wait.
 pub const DEFAULT_AT_ONCE: usize = 8;
@@ -412,6 +412,19 @@ mod test {
 			"{}",
 			sent
 		);
+		// And woken every two of its ticks, as it often is.
+		for n in 0..4096u32 {
+			assert!(serve.offer(at(1, 1), 9, n.to_le_bytes().to_vec()));
+			assert!(serve.offer(at(2, 1), 9, n.to_le_bytes().to_vec()));
+		}
+		let (until, mut sent) = (now + 1_000_000, 0);
+		while now < until {
+			while serve.next(now).is_some() {
+				sent += 1;
+			}
+			now += 31_250;
+		}
+		assert!(sent >= 8192 * 95 / 100, "{}", sent);
 		// But after a while that none waited, no more than a few at once.
 		while serve.next(now).is_some() {}
 		assert_eq!(serve.waiting(), (0, 0));
