@@ -412,7 +412,13 @@ mod test {
 			"{}",
 			sent
 		);
-		// And woken every two of its ticks, as it often is.
+		// And woken every two of its ticks, as it often is: once what is
+		// left of the first has gone, as no more of a host waits than so
+		// many ([`PARTS_EACH`]).
+		while serve.waiting().0 > 0 {
+			serve.next(now);
+			now += 1000;
+		}
 		for n in 0..4096u32 {
 			assert!(serve.offer(at(1, 1), 9, n.to_le_bytes().to_vec()));
 			assert!(serve.offer(at(2, 1), 9, n.to_le_bytes().to_vec()));
