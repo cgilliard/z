@@ -4170,12 +4170,18 @@ impl Listener {
 				// (Not one that the pool would not take whether it held or
 				// not, as one that pays too little: whether it holds is most
 				// of the work, and a peer would else have it done for
-				// nothing, and as often as it liked.)
-				if chained(&shared)
-					.pool
-					.would_take(&transaction, now / 1000)
-					.is_err()
-				{
+				// nothing, and as often as it liked. One that it has no room
+				// for is told of, as it is when that is found after.)
+				let would = chained(&shared).pool.would_take(&transaction, now / 1000);
+				if let Err(unwanted) = would {
+					if unwanted == pool::Unwanted::Full {
+						let id = display::hex(&transaction.id()[..8]);
+						let told = format!(
+							"Transaction {} from {} not taken: the pool has no room for it",
+							id, peer
+						);
+						self.main_log.log(&told);
+					}
 					continue;
 				}
 				let state = (tip.outputs(), tip.names());

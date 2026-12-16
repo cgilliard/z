@@ -43,6 +43,13 @@ pub const DEFAULT_QUEUE_EACH: usize = 32;
 pub const PARTS_EACH: usize = 4096;
 /// How many parts may go out at once, after a while that none did.
 const BURST: u64 = 32;
+/// How long, in microseconds, the sending of parts may be behind, while
+/// there are parts to be sent, and still catch up: more than a thread
+/// sleeps past what it asked for on a system whose clock ticks slowly,
+/// as Windows' does, some sixteen milliseconds at a time. Else such a
+/// node sends a few parts each time that it wakes, and so a fourth of
+/// what it is to send a second.
+const CATCH_UP: u64 = 0;
 /// How many hosts are served at once, at the most, unless the node is
 /// told otherwise: the others wait.
 pub const DEFAULT_AT_ONCE: usize = 8;
@@ -107,8 +114,11 @@ pub struct Serve {
 	waiting: usize,
 	/// The place of the host whose turn it last was.
 	turn: Option<u64>,
-	/// When the next part is due, in microseconds.
+	/// When the next part is due, in microseconds; and whether parts
+	/// were being sent then, one after another (and not after a while that
+	/// none waited).
 	due: u64,
+	busy: bool,
 	/// How many parts were not taken, there being no room.
 	refused: u64,
 }
@@ -130,6 +140,7 @@ impl Serve {
 			waiting: 0,
 			turn: None,
 			due: 0,
+			busy: false,
 			refused: 0,
 		}
 	}
@@ -253,12 +264,20 @@ impl Serve {
 	/// is and its time has come: of the host whose turn is next, of the
 	/// first few that have something to be sent. A part
 	/// goes out each so often, and after a while that none did, no more
-	/// than a few at once.
+	/// than a few at once. While parts are being sent one after another,
+	/// those that were due while it slept go out at once: so a slow clock
+	/// sends no fewer ([`CATCH_UP`]).
 	pub fn next(&mut self, now: u64) -> Option<(SocketAddr, Vec<u8>)> {
 		if self.waiting == 0 {
+			self.busy = false;
 			return None;
 		}
-		self.due = self.due.max(now.saturating_sub((BURST - 1) * self.cost));
+		let behind = match self.busy {
+			true => CATCH_UP.max((BURST - 1) * self.cost),
+			false => (BURST - 1) * self.cost,
+		};
+		self.due = self.due.max(now.saturating_sub(behind));
+		self.busy = true;
 		if self.due > now {
 			return None;
 		}
@@ -369,6 +388,43 @@ mod test {
 		assert_eq!(serve.next(now).map(|sent| sent.1), Some(vec![32]));
 		assert!(serve.next(now).is_none());
 		assert_eq!(serve.waiting(), (50 - 33, 1));
+	}
+
+	#[test]
+	fn serve_slow_clock() {
+		// At 8,192 a second, woken only every sixteen milliseconds, as on
+		// a system whose clock ticks slowly: as many are sent in a second
+		// as are to be, near enough, and not a few each time it wakes.
+		let mut serve = Serve::new(8192, (100, 100), AT_ONCE);
+		for n in 0..4096u32 {
+			assert!(serve.offer(at(1, 1), 7, n.to_le_bytes().to_vec()));
+			assert!(serve.offer(at(2, 1), 7, n.to_le_bytes().to_vec()));
+		}
+		let (mut now, mut sent) = (1_000_000, 0);
+		while now < 2_000_000 {
+			while serve.next(now).is_some() {
+				sent += 1;
+			}
+			now += 15_625;
+		}
+		assert!(
+			sent >= 8192 * 95 / 100 && sent <= 8192 + BURST as usize,
+			"{}",
+			sent
+		);
+		// But after a while that none waited, no more than a few at once.
+		while serve.next(now).is_some() {}
+		assert_eq!(serve.waiting(), (0, 0));
+		assert!(serve.next(now + 1_000_000).is_none());
+		now += 2_000_000;
+		for n in 0..100u8 {
+			assert!(serve.offer(at(1, 1), 8, vec![n]));
+		}
+		let mut at_once = 0;
+		while serve.next(now).is_some() {
+			at_once += 1;
+		}
+		assert_eq!(at_once, BURST as usize);
 	}
 
 	#[test]
