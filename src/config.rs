@@ -265,6 +265,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 		"--ban-seconds"
 		| "--fee-half-life"
 		| "--pool-expiry"
+		| "--invoice-expiry"
 		| "--ping-after"
 		| "--peer-drop"
 		| "--pass-over"
@@ -501,6 +502,12 @@ pub struct NodeConfig {
 	/// How many payments asked of the wallet it answers in a minute, at
 	/// the most: each answer is signed, which is long to do.
 	pub max_slates_per_minute: usize,
+	/// Whether the wallet answers only the payments asked of it that are
+	/// of its invoices: none that any other who knows its address asks.
+	pub no_auto_receive: bool,
+	/// How long an invoice that the wallet makes is open, in milliseconds
+	/// ([`crate::wallet::DEFAULT_INVOICE_FOR`]).
+	pub invoice_expiry: u64,
 	/// Whether the wallet is to be made again from its phrase, which is
 	/// asked for at the terminal ([`crate::phrase`]): there being none.
 	pub restore: bool,
@@ -600,6 +607,8 @@ impl Default for NodeConfig {
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			max_unpaid: crate::wallet::DEFAULT_UNPAID_MOST,
 			max_slates_per_minute: crate::server::ASKED_A_MINUTE,
+			no_auto_receive: false,
+			invoice_expiry: crate::wallet::DEFAULT_INVOICE_FOR * 1000,
 			restore: false,
 			password_file: None,
 			no_password: false,
@@ -1068,6 +1077,10 @@ impl NodeConfig {
 				}
 				Some("--max-names") => config.max_names = count(a, "--max-names", 1, MAX_COUNT)?,
 				Some("--max-unpaid") => config.max_unpaid = count(a, "--max-unpaid", 1, MAX_COUNT)?,
+				Some("--no-auto-receive") => config.no_auto_receive = true,
+				Some("--invoice-expiry") => {
+					config.invoice_expiry = time(a, "--invoice-expiry", 1000)?
+				}
 				Some("--max-slates-per-minute") => {
 					config.max_slates_per_minute =
 						count(a, "--max-slates-per-minute", 1, MAX_COUNT)?
@@ -1392,6 +1405,7 @@ pub fn help() -> String {
 	let names = crate::subname::DEFAULT_MAX_NAMES;
 	let unpaid = display::commas(crate::wallet::DEFAULT_UNPAID_MOST as u64);
 	let slates = crate::server::ASKED_A_MINUTE;
+	let invoices = format!("{}d", crate::wallet::DEFAULT_INVOICE_FOR / 86_400);
 	let l0 = display::commas(relay::EACH_HOST as u64);
 	let l1 = display::commas(relay::EACH_WAY as u64);
 	let l2 = display::commas(relay::MOST_HELD as u64);
@@ -1510,6 +1524,8 @@ General node configuration options:
   --min-confirmations <n>         Blocks that what the wallet spends is to be in [default: {confirms}]
   --max-unpaid <n>                Most unpaid payments asked of the wallet kept [default: {unpaid}]
   --max-slates-per-minute <n>     Most payments asked of the wallet answered a minute [default: {slates}]
+  --no-auto-receive               Answer only payments of the wallet's invoices, and no others
+  --invoice-expiry <time>         How long an invoice is open to be paid [default: {invoices}]
   --relay                         Stand between wallets: hold their sessions, pass on what they seal
   --max-sessions <n>              With --relay: most wallets held a session for [default: {sessions}]
   --max-names <n>                 Most names under names the wallet is reached by [default: {names}]
@@ -2481,7 +2497,7 @@ mod test {
 		);
 		// (And the section of the options of a dev network, in a build that
 		// has them.)
-		assert_eq!(lines.len(), 106 + super::dev_help().lines().count());
+		assert_eq!(lines.len(), 108 + super::dev_help().lines().count());
 		assert!(
 			has(
 				"  --peer-store-interval <time>    Write peers to the store this often at the most [default: 1 min]"
@@ -2626,7 +2642,7 @@ mod test {
 			.filter(|line| line.starts_with("  --"))
 			.map(|line| line.split_whitespace().take(2).collect())
 			.collect();
-		assert_eq!(flags.len(), 88 + crate::dev::FLAGS.len());
+		assert_eq!(flags.len(), 90 + crate::dev::FLAGS.len());
 		for flag in flags {
 			// A long flag with a short one has a comma after it.
 			let name = flag[0].trim_end_matches(',');

@@ -32,7 +32,7 @@
 //! ```text
 //! node page := height (1) | children (1) | child ...
 //! child     := slot (1) | kind, span and flags (1) | hash (32) | page (6) | leaf's
-//! leaf's    := records (1) | live (8) | last death (4)
+//! leaf's    := records (1) | live (8) | expired (8)
 //! leaf page := records (1) | record ...
 //! record    := distance from the key before (varint) | the tree's record
 //! ```
@@ -43,10 +43,16 @@
 //! above (`live`). A record that dies has its bit cleared, and the hashes
 //! above it change: the nodes on the way are written anew, as they must
 //! be, and the page of records is left as it is. A dead record is still
-//! there to be had, and comes back with its bit. Beside a leaf the node
-//! keeps the height of the latest death in it (`last death`), so that a
-//! sweep ([`sweep`]) can tell without reading the page when all that is
-//! dead in it is old enough to be let go.
+//! there to be had, and comes back with its bit.
+//!
+//! A dead record that nothing will want back again is said to be expired,
+//! by a bit of its own beside the leaf (`expired`): as the state's are
+//! once the block that spent them is one that can no longer be undone
+//! ([`Edits::expire`]). That too is a change to the node above alone, and
+//! one that changes no hash. A sweep ([`sweep`]) tells by the bits,
+//! without reading the page, when so much of a leaf has expired that it
+//! is to be written anew without it ([`SHED`]): each record is let go
+//! once its own time is past, however lately others of its leaf died.
 //!
 //! # Changes
 //!
@@ -90,6 +96,11 @@ const NODE_BYTES: usize = 2 + FANOUT * (1 + CHILD_BYTES);
 const _: () = assert!(Extent::units_for(NODE_BYTES) <= LEAF_UNITS);
 /// A pass with fewer keys to change than this stays on one thread.
 pub const SPLIT: usize = 512;
+/// A leaf is written anew without what has expired in it once that is
+/// this share of it or more: one in eight. Each rewrite of a page is so
+/// many records let go, and what is kept that has expired is under a
+/// seventh of what is live.
+pub const SHED: u32 = 8;
 /// Leaves whose records together number no more than this are made one
 /// when a pass is by: well under a full page, so that the one leaf does
 /// not at once become several again.
@@ -197,16 +208,16 @@ pub enum Child {
 		records: u8,
 		/// Which of them are live, the first the lowest bit.
 		live: u64,
-		/// The height of the latest of them to die, or nothing if none of
-		/// them is dead.
-		last_death: u32,
+		/// Which of them are dead and expired: none of those that are
+		/// live.
+		expired: u64,
 		/// It covers `2^span` of its node's slots, from its own.
 		span: u8,
 	},
 }
 
 /// How many bytes a child is, less its slot: the longest, a leaf's.
-pub const CHILD_BYTES: usize = 1 + 32 + 6 + 13;
+pub const CHILD_BYTES: usize = 1 + 32 + 6 + 17;
 const KIND: u8 = 0x0f;
 const SPAN: u8 = 0x30;
 /// The flag of a child with nothing live under it, whose hash is none.
@@ -265,13 +276,13 @@ impl Child {
 		if let Child::Leaf {
 			records,
 			live,
-			last_death,
+			expired,
 			..
 		} = self
 		{
 			out.push(*records);
 			out.extend_from_slice(&live.to_le_bytes());
-			out.extend_from_slice(&last_death.to_le_bytes());
+			out.extend_from_slice(&expired.to_le_bytes());
 		}
 	}
 
@@ -296,24 +307,28 @@ impl Child {
 		match kind {
 			1 if span == 0 => Ok((Child::Node { page, part }, b)),
 			2 => {
-				let (tail, b) = b.split_at_checked(13).ok_or_else(corrupt)?;
+				let (tail, b) = b.split_at_checked(17).ok_or_else(corrupt)?;
 				let records = tail[0];
 				let live = u64::from_le_bytes(tail[1..9].try_into().unwrap());
-				let over = live.checked_shr(records as u32).unwrap_or(0);
-				if records == 0 || records as usize > LEAF_RECORDS || over != 0 {
+				let expired = u64::from_le_bytes(tail[9..].try_into().unwrap());
+				let over = (live | expired).checked_shr(records as u32).unwrap_or(0);
+				// (What has expired is dead.)
+				if records == 0
+					|| records as usize > LEAF_RECORDS
+					|| over != 0 || live & expired != 0
+				{
 					return Err(corrupt());
 				}
 				// A leaf with nothing live has no hash, and one with has.
 				if (live == 0) != part.is_none() {
 					return Err(corrupt());
 				}
-				let last_death = u32::from_le_bytes(tail[9..].try_into().unwrap());
 				let leaf = Child::Leaf {
 					page,
 					part,
 					records,
 					live,
-					last_death,
+					expired,
 					span,
 				};
 				Ok((leaf, b))
@@ -453,12 +468,26 @@ fn node_part<T: Tree>(children: &[Child; FANOUT], height: u32, base: u128) -> Op
 	levels.at(height - below(height)).first().map(|p| p.1)
 }
 
-/// A record of a leaf, with its key and whether it is live.
+/// A record of a leaf, with its key, whether it is live, and whether,
+/// dead, it has expired.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Slot<R> {
 	pub key: u128,
 	pub record: R,
 	pub live: bool,
+	pub expired: bool,
+}
+
+impl<R> Slot<R> {
+	/// A live record at `key`.
+	fn live(key: u128, record: R) -> Self {
+		Slot {
+			key,
+			record,
+			live: true,
+			expired: false,
+		}
+	}
 }
 
 fn put_varint(out: &mut Vec<u8>, mut x: u128) {
@@ -490,13 +519,14 @@ fn get_varint(b: &[u8]) -> Option<(u128, &[u8])> {
 }
 
 /// A leaf page's records, put after what `out` has: those of the leaf
-/// whose part of `height` levels begins at `base`.
+/// whose part of `height` levels begins at `base`, which are live and
+/// expired as the bits `(live, expired)` say.
 pub fn read_leaf<T: Tree>(
 	payload: &[u8],
 	base: u128,
 	height: u32,
 	records: u8,
-	live: u64,
+	(live, expired): (u64, u64),
 	out: &mut Vec<Slot<T::Record>>,
 ) -> Result<(), Error> {
 	let (&count, mut b) = payload.split_first().ok_or_else(corrupt)?;
@@ -520,6 +550,7 @@ pub fn read_leaf<T: Tree>(
 			key,
 			record,
 			live: live >> i & 1 == 1,
+			expired: expired >> i & 1 == 1,
 		});
 		b = rest;
 	}
@@ -575,11 +606,19 @@ fn live_bits<R>(slots: &[Slot<R>]) -> u64 {
 		.fold(0, |bits, (i, s)| bits | (s.live as u64) << i)
 }
 
+fn expired_bits<R>(slots: &[Slot<R>]) -> u64 {
+	slots
+		.iter()
+		.enumerate()
+		.fold(0, |bits, (i, s)| bits | (s.expired as u64) << i)
+}
+
 /// What one pass changes. Each list is in key order, each key in it
 /// once, and it is cut down to a part's keys as the pass goes down, at
 /// no cost. In a leaf the changes are made in this order: what is after
-/// `truncate` taken away, then `removes`, `puts`, the `run`, `dead` and
-/// `back`; so a record put may die in the same pass.
+/// `truncate` taken away, then `removes`, `puts`, the `run`, `dead`,
+/// `back` and `expire`; so a record put may die in the same pass, and one
+/// that dies may expire in it.
 pub struct Edits<'a, T: Tree> {
 	/// Keys whose records are taken away.
 	pub removes: &'a [T::Key],
@@ -595,6 +634,9 @@ pub struct Edits<'a, T: Tree> {
 	pub dead: &'a [T::Key],
 	/// Keys whose dead records come back.
 	pub back: &'a [T::Key],
+	/// Keys whose dead records expire: nothing will want them back, and
+	/// the sweep is to let them go. No hash changes by it.
+	pub expire: &'a [T::Key],
 	/// Every record at this key or after it is taken away.
 	pub truncate: Option<u128>,
 }
@@ -617,6 +659,7 @@ impl<'a, T: Tree> Edits<'a, T> {
 			run_from: 0,
 			dead: &[],
 			back: &[],
+			expire: &[],
 			truncate: None,
 		}
 	}
@@ -642,13 +685,24 @@ impl<'a, T: Tree> Edits<'a, T> {
 			run_from: lo,
 			dead: cut(self.dead),
 			back: cut(self.back),
+			expire: cut(self.expire),
 			truncate: self.truncate,
 		}
 	}
 
 	/// How much there is to do: how many keys it names.
 	fn weight(&self) -> usize {
-		self.removes.len() + self.puts.len() + self.run.len() + self.dead.len() + self.back.len()
+		self.removes.len()
+			+ self.puts.len()
+			+ self.run.len()
+			+ self.dead.len()
+			+ self.back.len()
+			+ self.expire.len()
+	}
+
+	/// Whether it changes no hash: it only has records expire.
+	fn hashless(&self) -> bool {
+		self.weight() == self.expire.len() && self.truncate.is_none()
 	}
 
 	/// Whether there is nothing to do under `child`, of `height` levels
@@ -660,7 +714,8 @@ impl<'a, T: Tree> Edits<'a, T> {
 	}
 
 	/// The keys it names, as the places of the parts at `level` that they
-	/// fall in: ascending, each once.
+	/// fall in: ascending, each once. (Not those that only expire: no
+	/// part's hash changes by them.)
 	fn touched(&self, level: u32) -> Vec<u128> {
 		let keys = self.removes.iter().chain(self.dead).chain(self.back);
 		let mut touched: Vec<u128> = keys.map(|k| shr((*k).into(), level)).collect();
@@ -695,6 +750,9 @@ impl<'a, T: Tree> Edits<'a, T> {
 		ascend(&mut self.puts.iter().map(|p| p.0.into()))?;
 		ascend(&mut self.dead.iter().map(|k| (*k).into()))?;
 		ascend(&mut self.back.iter().map(|k| (*k).into()))?;
+		// (What expires is named by the store, not by whoever asks for a
+		// change: so what is wrong with it is the store's fault.)
+		ascend(&mut self.expire.iter().map(|k| (*k).into())).map_err(|_| corrupt())?;
 		if !self.run.is_empty() {
 			let end = self.run_from.checked_add(self.run.len() as u128 - 1);
 			if end.is_none_or(|end| end > last) {
@@ -756,9 +814,6 @@ struct Sweep {
 	ended: bool,
 	/// How many records it may still look at.
 	budget: usize,
-	/// A leaf whose last death is below this height has nothing dead
-	/// that may still be wanted back.
-	horizon: u32,
 }
 
 impl Sweep {
@@ -789,9 +844,6 @@ struct Placed {
 /// One pass over the trie, inside a transaction.
 struct Pass<'t, 'f, T: Tree, B: Backend> {
 	txn: &'t Txn<'f, B>,
-	/// The height of the batch that the pass makes: what a record that
-	/// dies in it dies at.
-	height: u32,
 	split: usize,
 	/// The change in the number of live records.
 	count: i64,
@@ -812,10 +864,9 @@ struct Pass<'t, 'f, T: Tree, B: Backend> {
 type Made<R> = ((i64, u128, usize), Vec<(u128, Option<Digest>)>, Vec<R>);
 
 impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
-	fn new(txn: &'t Txn<'f, B>, height: u32, split: usize, capture: Option<u32>) -> Self {
+	fn new(txn: &'t Txn<'f, B>, split: usize, capture: Option<u32>) -> Self {
 		Pass {
 			txn,
-			height,
 			split,
 			count: 0,
 			weight: 0,
@@ -829,7 +880,7 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 
 	/// What a worker of this pass is: the same, with nothing counted.
 	fn worker(&self) -> Self {
-		Pass::new(self.txn, self.height, self.split, self.capture)
+		Pass::new(self.txn, self.split, self.capture)
 	}
 
 	/// Takes in what a worker counted and kept.
@@ -926,7 +977,12 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		if children.iter().all(|c| *c == Child::Empty) {
 			return Ok(Child::Empty);
 		}
-		self.write_node(&children, height, base)
+		// (Where records only expired, the hash is as it was, and is not
+		// made again.)
+		match edits.hashless() {
+			true => self.write_node_as(&children, height, child.part()),
+			false => self.write_node(&children, height, base),
+		}
 	}
 
 	/// Updates each child of a node that `edits` reach. Returns which
@@ -1047,26 +1103,30 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		}
 		let mut slots = std::mem::take(&mut self.slots);
 		let done = (|| {
+			let was = children[k].part();
 			let old = self.gather(children[k], covers, at, &mut slots)?;
-			self.keep_before(&slots, covers, children[k].part(), edits);
-			let (rewrite, last_death) = self.edit(&mut slots, old.map_or(0, |o| o.1), edits)?;
-			if let (Some((page, _)), false) = (old, rewrite) {
+			self.keep_before(&slots, covers, was, edits);
+			let rewrite = self.edit(&mut slots, edits)?;
+			if let (Some(page), false) = (old, rewrite) {
 				// Only bits changed: the page stands.
 				children[k] = Child::Leaf {
 					page,
-					part: leaf_part::<T>(&slots, covers),
+					part: match edits.hashless() {
+						true => was,
+						false => leaf_part::<T>(&slots, covers),
+					},
 					records: slots.len() as u8,
 					live: live_bits(&slots),
-					last_death,
+					expired: expired_bits(&slots),
 					span: span as u8,
 				};
 				return Ok(false);
 			}
-			if let Some((page, _)) = old {
+			if let Some(page) = old {
 				self.txn.free(page);
 			}
 			children[k] = Child::Empty;
-			self.place(children, k, span, &slots, height, base, last_death, threads)?;
+			self.place(children, k, span, &slots, height, base, threads)?;
 			Ok(true)
 		})();
 		self.slots = slots;
@@ -1074,21 +1134,21 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 	}
 
 	/// The records of the leaf `child` (of `height` levels from `base`)
-	/// into `slots`, which is emptied first; and its page and last death,
-	/// if it is a leaf.
+	/// into `slots`, which is emptied first; and its page, if it is a
+	/// leaf.
 	fn gather(
 		&mut self,
 		child: Child,
 		height: u32,
 		base: u128,
 		slots: &mut Vec<Slot<T::Record>>,
-	) -> Result<Option<(Extent, u32)>, Error> {
+	) -> Result<Option<Extent>, Error> {
 		slots.clear();
 		let Child::Leaf {
 			page,
 			records,
 			live,
-			last_death,
+			expired,
 			..
 		} = child
 		else {
@@ -1100,10 +1160,10 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 			base,
 			height,
 			records,
-			live,
+			(live, expired),
 			slots,
 		)?;
-		Ok(Some((page, last_death)))
+		Ok(Some(page))
 	}
 
 	fn write_node(
@@ -1112,12 +1172,21 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		height: u32,
 		base: u128,
 	) -> Result<Child, Error> {
+		let part = node_part::<T>(children, height, base);
+		self.write_node_as(children, height, part)
+	}
+
+	/// Writes the node of `children`, of `height` levels, whose hash is
+	/// known to be `part`.
+	fn write_node_as(
+		&mut self,
+		children: &[Child; FANOUT],
+		height: u32,
+		part: Option<Digest>,
+	) -> Result<Child, Error> {
 		write_node(children, height, &mut self.out);
 		let page = self.txn.write(&self.out)?;
-		Ok(Child::Node {
-			page,
-			part: node_part::<T>(children, height, base),
-		})
+		Ok(Child::Node { page, part })
 	}
 
 	/// A leaf that is the whole of its part (the root's), or an empty
@@ -1134,35 +1203,36 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		let done = (|| {
 			let old = self.gather(child, height, base, &mut slots)?;
 			self.keep_before(&slots, height, child.part(), edits);
-			let (rewrite, last_death) = self.edit(&mut slots, old.map_or(0, |o| o.1), edits)?;
-			if let (Some((page, _)), false) = (old, rewrite) {
+			let rewrite = self.edit(&mut slots, edits)?;
+			if let (Some(page), false) = (old, rewrite) {
 				return Ok(Child::Leaf {
 					page,
-					part: leaf_part::<T>(&slots, height),
+					part: match edits.hashless() {
+						true => child.part(),
+						false => leaf_part::<T>(&slots, height),
+					},
 					records: slots.len() as u8,
 					live: live_bits(&slots),
-					last_death,
+					expired: expired_bits(&slots),
 					span: 0,
 				});
 			}
-			if let Some((page, _)) = old {
+			if let Some(page) = old {
 				self.txn.free(page);
 			}
-			self.build(&slots, height, base, last_death, threads)
+			self.build(&slots, height, base, threads)
 		})();
 		self.slots = slots;
 		done
 	}
 
 	/// Makes `edits` to the records of one leaf. Returns whether its page
-	/// is to be written anew (anything but bits changed), and its last
-	/// death after them.
+	/// is to be written anew: anything but bits changed.
 	fn edit(
 		&mut self,
 		slots: &mut Vec<Slot<T::Record>>,
-		mut last_death: u32,
 		edits: Edits<'_, T>,
-	) -> Result<(bool, u32), Error> {
+	) -> Result<bool, Error> {
 		let mut rewrite = false;
 		if let Some(truncate) = edits.truncate {
 			let keep = slots.partition_point(|s| s.key < truncate);
@@ -1185,19 +1255,10 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 			match (slots.binary_search_by_key(&key, |s| s.key), replace) {
 				(Ok(i), true) => {
 					self.count += !slots[i].live as i64;
-					slots[i] = Slot {
-						key,
-						record: *record,
-						live: true,
-					};
+					slots[i] = Slot::live(key, *record);
 				}
 				(Err(i), false) => {
-					let slot = Slot {
-						key,
-						record: *record,
-						live: true,
-					};
-					slots.insert(i, slot);
+					slots.insert(i, Slot::live(key, *record));
 					self.count += 1;
 				}
 				(Ok(_), false) => return Err(T::refuse(key, Fault::Present)),
@@ -1209,11 +1270,10 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 			if slots.last().is_some_and(|s| s.key >= edits.run_from) {
 				return Err(T::refuse(edits.run_from, Fault::Order));
 			}
-			slots.extend(edits.run.iter().enumerate().map(|(i, r)| Slot {
-				key: edits.run_from + i as u128,
-				record: *r,
-				live: true,
-			}));
+			let from = edits.run_from;
+			slots.extend(
+				(edits.run.iter().enumerate()).map(|(i, r)| Slot::live(from + i as u128, *r)),
+			);
 			self.count += edits.run.len() as i64;
 			rewrite = true;
 		}
@@ -1228,26 +1288,26 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 				_ => return Err(T::refuse(key, Fault::NotLive)),
 			}
 		}
+		// (One that has expired is wanted back by nothing, and does not
+		// come back.)
 		for k in edits.back {
 			let key: u128 = (*k).into();
 			match slots.binary_search_by_key(&key, |s| s.key) {
-				Ok(i) if !slots[i].live => {
+				Ok(i) if !slots[i].live && !slots[i].expired => {
 					slots[i].live = true;
 					self.count += 1;
 				}
 				_ => return Err(T::refuse(key, Fault::NotDead)),
 			}
 		}
-		if !edits.dead.is_empty() {
-			last_death = self.height;
-		} else if !edits.back.is_empty() {
-			last_death = last_death.min(self.height);
+		for k in edits.expire {
+			let key: u128 = (*k).into();
+			match slots.binary_search_by_key(&key, |s| s.key) {
+				Ok(i) if !slots[i].live && !slots[i].expired => slots[i].expired = true,
+				_ => return Err(corrupt()),
+			}
 		}
-		// Only a leaf with something dead has a last death.
-		if slots.iter().all(|s| s.live) {
-			last_death = 0;
-		}
-		Ok((rewrite, last_death))
+		Ok(rewrite)
 	}
 
 	/// Writes a leaf of `slots`, which fit one, covering `2^span` slots.
@@ -1256,22 +1316,28 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		slots: &[Slot<T::Record>],
 		height: u32,
 		base: u128,
-		last_death: u32,
 		span: u32,
+	) -> Result<Child, Error> {
+		self.write_leaf_as(slots, base, span, leaf_part::<T>(slots, height))
+	}
+
+	/// Writes a leaf of `slots`, as [`Pass::write_leaf`] does, whose hash
+	/// is known to be `part`.
+	fn write_leaf_as(
+		&mut self,
+		slots: &[Slot<T::Record>],
+		base: u128,
+		span: u32,
+		part: Option<Digest>,
 	) -> Result<Child, Error> {
 		write_leaf::<T>(slots, base, &mut self.out);
 		let page = self.txn.write(&self.out)?;
-		let last_death = if slots.iter().all(|s| s.live) {
-			0
-		} else {
-			last_death
-		};
 		Ok(Child::Leaf {
 			page,
-			part: leaf_part::<T>(slots, height),
+			part,
 			records: slots.len() as u8,
 			live: live_bits(slots),
-			last_death,
+			expired: expired_bits(slots),
 			span: span as u8,
 		})
 	}
@@ -1331,7 +1397,6 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		slots: &[Slot<T::Record>],
 		height: u32,
 		base: u128,
-		last_death: u32,
 		threads: usize,
 	) -> Result<(), Error> {
 		let mut plan = Vec::new();
@@ -1340,9 +1405,9 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		let make = |pass: &mut Self, p: &Placed, threads: usize| -> Result<Child, Error> {
 			let (part, at) = (&slots[p.from..p.to], base + ((p.slot as u128) << low));
 			if fits::<T>(part, at) {
-				pass.write_leaf(part, low + p.span, at, last_death, p.span)
+				pass.write_leaf(part, low + p.span, at, p.span)
 			} else {
-				pass.build(part, low, at, last_death, threads)
+				pass.build(part, low, at, threads)
 			}
 		};
 		if threads >= 2 && plan.len() >= 2 && slots.len() >= 8 * self.split {
@@ -1393,14 +1458,13 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		slots: &[Slot<T::Record>],
 		height: u32,
 		base: u128,
-		last_death: u32,
 		threads: usize,
 	) -> Result<Child, Error> {
 		if slots.is_empty() {
 			return Ok(Child::Empty);
 		}
 		if fits::<T>(slots, base) {
-			return self.write_leaf(slots, height, base, last_death, 0);
+			return self.write_leaf(slots, height, base, 0);
 		}
 		// Keys differ, so a part of one key always fits.
 		assert!(height > 0, "records of one key do not fit a page");
@@ -1412,31 +1476,13 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		let mid = slots.partition_point(|s| s.key < base + ((half as u128) << low));
 		if top == 1 {
 			// A node of two slots: each is a node or a leaf of its own.
-			children[0] = self.build(&slots[..mid], low, base, last_death, threads)?;
+			children[0] = self.build(&slots[..mid], low, base, threads)?;
 			let at = base + (1u128 << low);
-			children[1] = self.build(&slots[mid..], low, at, last_death, threads)?;
+			children[1] = self.build(&slots[mid..], low, at, threads)?;
 		} else {
 			let (lower, upper) = slots.split_at(mid);
-			self.place(
-				&mut children,
-				0,
-				top - 1,
-				lower,
-				height,
-				base,
-				last_death,
-				threads,
-			)?;
-			self.place(
-				&mut children,
-				half,
-				top - 1,
-				upper,
-				height,
-				base,
-				last_death,
-				threads,
-			)?;
+			self.place(&mut children, 0, top - 1, lower, height, base, threads)?;
+			self.place(&mut children, half, top - 1, upper, height, base, threads)?;
 		}
 		self.write_node(&children, height, base)
 	}
@@ -1476,7 +1522,6 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		if !blocked && records <= MERGE && (leaves >= 2 || (leaves == 1 && span == top)) {
 			// Their records, in key order.
 			let mut all: Vec<Slot<T::Record>> = Vec::with_capacity(records);
-			let mut last_death = 0;
 			let mut buf = [0u8; PAGE];
 			let mut k = slot;
 			while k < run.end {
@@ -1485,15 +1530,15 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 					page,
 					records,
 					live,
-					last_death: died,
+					expired,
 					span: s,
 					..
 				} = child
 				{
 					let leaf_at = base + ((k as u128) << low);
 					let payload = self.txn.read(page, &mut buf)?;
-					read_leaf::<T>(payload, leaf_at, low + s as u32, records, live, &mut all)?;
-					last_death = last_death.max(died);
+					let (covers, bits) = (low + s as u32, (live, expired));
+					read_leaf::<T>(payload, leaf_at, covers, records, bits, &mut all)?;
 				}
 				k += 1 << span_of(child);
 			}
@@ -1505,9 +1550,9 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 					*c = Child::Empty;
 				}
 				if span == top {
-					return self.write_leaf(&all, height, base, last_death, 0).map(Some);
+					return self.write_leaf(&all, height, base, 0).map(Some);
 				}
-				children[slot] = self.write_leaf(&all, low + span, at, last_death, span)?;
+				children[slot] = self.write_leaf(&all, low + span, at, span)?;
 				return Ok(None);
 			}
 		}
@@ -1546,7 +1591,10 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 			// A leaf with no node above it.
 			Child::Leaf { .. } => match self.sweep_leaf(child, height, base, sweep)? {
 				Some(slots) => {
-					let built = self.build(&slots, height, base, 0, 1);
+					let built = match fits::<T>(&slots, base) && !slots.is_empty() {
+						true => self.write_leaf_as(&slots, base, 0, child.part()),
+						false => self.build(&slots, height, base, 1),
+					};
 					self.slots = slots;
 					built
 				}
@@ -1565,8 +1613,18 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 						Child::Leaf { .. } => {
 							if let Some(slots) = self.sweep_leaf(c, low + span, at, sweep)? {
 								children[k] = Child::Empty;
-								let placed =
-									self.place(&mut children, k, span, &slots, height, base, 0, 1);
+								// (Where what is left is one leaf in the same
+								// place, its hash is the one it had.)
+								let placed = match fits::<T>(&slots, at) && !slots.is_empty() {
+									true => {
+										self.write_leaf_as(&slots, at, span, c.part()).map(|leaf| {
+											children[k] = leaf;
+										})
+									}
+									false => {
+										self.place(&mut children, k, span, &slots, height, base, 1)
+									}
+								};
 								self.slots = slots;
 								placed?;
 								touched |= 1 << k;
@@ -1605,9 +1663,9 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 	}
 
 	/// Looks at one leaf (of `height` levels from `base`) for the sweep.
-	/// If what is dead in it is to be let go, its page is freed and its
-	/// live records are returned (none, if nothing in it is live), to be
-	/// written anew by the caller; else none, and the leaf stands.
+	/// If what has expired in it is to be let go, its page is freed and
+	/// the rest of its records are returned (none, if there is no rest),
+	/// to be written anew by the caller; else none, and the leaf stands.
 	fn sweep_leaf(
 		&mut self,
 		child: Child,
@@ -1619,7 +1677,7 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 			page,
 			records,
 			live,
-			last_death,
+			expired,
 			..
 		} = child
 		else {
@@ -1631,41 +1689,38 @@ impl<'t, 'f, T: Tree, B: Backend> Pass<'t, 'f, T, B> {
 		}
 		sweep.budget = sweep.budget.saturating_sub(records as usize);
 		sweep.reach(last);
-		let dead = records as u32 - live.count_ones();
-		// Everything dead here died before the horizon, and there is
-		// enough of it to be worth a page.
-		if dead == 0 || last_death >= sweep.horizon || (live != 0 && dead * 4 < records as u32) {
+		// Enough has expired to be worth a page: or all of it has.
+		let gone = expired.count_ones();
+		if gone == 0 || (gone * SHED < records as u32 && gone < records as u32) {
 			return Ok(None);
 		}
 		let mut slots = std::mem::take(&mut self.slots);
 		slots.clear();
-		if live != 0 {
+		if gone < records as u32 {
 			let mut buf = [0u8; PAGE];
 			read_leaf::<T>(
 				self.txn.read(page, &mut buf)?,
 				base,
 				height,
 				records,
-				live,
+				(live, expired),
 				&mut slots,
 			)?;
-			slots.retain(|s| s.live);
+			slots.retain(|s| !s.expired);
 		}
 		self.txn.free(page);
 		Ok(Some(slots))
 	}
 }
 
-/// The trie of root `root` after `edits`, made at the height `height`
-/// (what a record that dies in it dies at), as [`Options::default`] has
+/// The trie of root `root` after `edits`, as [`Options::default`] has
 /// it.
 pub fn update<T: Tree, B: Backend>(
 	txn: &Txn<'_, B>,
 	root: Child,
-	height: u32,
 	edits: Edits<'_, T>,
 ) -> Result<Updated, Error> {
-	update_with(txn, root, height, edits, Options::default())
+	update_with(txn, root, edits, Options::default())
 }
 
 /// [`update`], made as `options` say. What it makes does not go by how
@@ -1674,7 +1729,6 @@ pub fn update<T: Tree, B: Backend>(
 pub fn update_with<T: Tree, B: Backend>(
 	txn: &Txn<'_, B>,
 	root: Child,
-	height: u32,
 	edits: Edits<'_, T>,
 	options: Options,
 ) -> Result<Updated, Error> {
@@ -1689,7 +1743,7 @@ pub fn update_with<T: Tree, B: Backend>(
 			"a pass that takes a tail away keeps nothing"
 		);
 	}
-	let mut pass = Pass::<T, B>::new(txn, height, options.split.max(1), options.keep);
+	let mut pass = Pass::<T, B>::new(txn, options.split.max(1), options.keep);
 	let edits = edits.within(0, T::HEIGHT);
 	let root = pass.update(root, T::HEIGHT, 0, edits, options.threads.max(1))?;
 	let mut before = pass.before;
@@ -1704,24 +1758,22 @@ pub fn update_with<T: Tree, B: Backend>(
 }
 
 /// Sweeps part of the trie: from the key `from`, looks at leaves that
-/// hold up to `budget` records in all, and lets go of what is dead in
-/// them if all of it died before `horizon` and it is a quarter of the
-/// leaf or more; and where leaves have thinned, makes fewer of them.
-/// Returns the root, whose hash is as it was, and the key to go on from:
-/// none once the end is reached.
+/// hold up to `budget` records in all, and lets go of what has expired in
+/// them if it is an eighth of the leaf or more ([`SHED`]); and where
+/// leaves have thinned, makes fewer of them. Returns the root, whose hash
+/// is as it was, and the key to go on from: none once the end is
+/// reached.
 pub fn sweep<T: Tree, B: Backend>(
 	txn: &Txn<'_, B>,
 	root: Child,
 	from: u128,
 	budget: usize,
-	horizon: u32,
 ) -> Result<(Child, Option<u128>), Error> {
-	let mut pass = Pass::<T, B>::new(txn, 0, SPLIT, None);
+	let mut pass = Pass::<T, B>::new(txn, SPLIT, None);
 	let mut state = Sweep {
 		from,
 		ended: false,
 		budget,
-		horizon,
 	};
 	let swept = pass.sweep(root, T::HEIGHT, 0, &mut state)?;
 	debug_assert_eq!(swept.part(), root.part(), "a sweep changes no hash");
@@ -1751,6 +1803,7 @@ pub fn load_leaf<T: Tree>(
 		page,
 		records,
 		live,
+		expired,
 		..
 	} = child
 	else {
@@ -1763,7 +1816,7 @@ pub fn load_leaf<T: Tree>(
 		base,
 		height,
 		records,
-		live,
+		(live, expired),
 		&mut slots,
 	)?;
 	Ok(slots)
@@ -2080,9 +2133,14 @@ fn go_down<T: Tree>(
 		}
 		// As in [`path`], but the leaf's hashes are made once, and each
 		// level's lifted once, for all of its keys.
-		Child::Leaf { records, live, .. } => {
+		Child::Leaf {
+			records,
+			live,
+			expired,
+			..
+		} => {
 			slots.clear();
-			read_leaf::<T>(going.page, base, height, records, live, slots)?;
+			read_leaf::<T>(going.page, base, height, records, (live, expired), slots)?;
 			for (key, read) in under.iter().zip(going.found.iter_mut()) {
 				let at = slots.binary_search_by_key(key, |slot| slot.key).ok();
 				*read = at.map(|at| (slots[at].record, slots[at].live));
@@ -2578,12 +2636,11 @@ mod test {
 	/// A pass of `edits` over the trie of `file`, committed.
 	fn commit<T: Tree, B: Backend>(
 		file: &PageFile<B>,
-		height: u32,
 		edits: Edits<'_, T>,
 		options: Options,
 	) -> Result<Updated, Error> {
 		let txn = file.begin()?;
-		let done = update_with::<T, B>(&txn, root_of(file)?, height, edits, options)?;
+		let done = update_with::<T, B>(&txn, root_of(file)?, edits, options)?;
 		let mut out = Vec::new();
 		done.root.write(&mut out);
 		assert!(out.len() <= CHILD_BYTES);
@@ -2758,7 +2815,7 @@ mod test {
 				part: Some([4; 32]),
 				records: 64,
 				live: u64::MAX,
-				last_death: 0,
+				expired: 0,
 				span: 3,
 			},
 			Child::Leaf {
@@ -2766,8 +2823,16 @@ mod test {
 				part: None,
 				records: 5,
 				live: 0,
-				last_death: 9,
+				expired: 0b10110,
 				span: 0,
+			},
+			Child::Leaf {
+				page,
+				part: Some([5; 32]),
+				records: 64,
+				live: 1,
+				expired: u64::MAX - 1,
+				span: 1,
 			},
 		];
 		for child in children {
@@ -2837,7 +2902,7 @@ mod test {
 				puts: &puts,
 				..Edits::none()
 			};
-			let done = commit::<OutputTree, _>(&file, 1, edits, one()).unwrap();
+			let done = commit::<OutputTree, _>(&file, edits, one()).unwrap();
 			assert_eq!(done.count, model.len() as i64);
 			// A tenth of them spent.
 			let dead: Vec<u64> = model
@@ -2849,7 +2914,7 @@ mod test {
 				dead: &dead,
 				..Edits::none()
 			};
-			let done = commit::<OutputTree, _>(&file, 2, edits, one()).unwrap();
+			let done = commit::<OutputTree, _>(&file, edits, one()).unwrap();
 			let mut weight = 0;
 			for key in &dead {
 				let entry = model.get_mut(&u128::from(*key)).unwrap();
@@ -2979,7 +3044,7 @@ mod test {
 			puts: &puts,
 			..Edits::none()
 		};
-		commit::<NameTree, _>(&file, 0, edits, one()).unwrap();
+		commit::<NameTree, _>(&file, edits, one()).unwrap();
 		check::<NameTree, _>(&file, &model, &names.root());
 		let root = root_of(&file).unwrap();
 		assert!(
@@ -3038,6 +3103,8 @@ mod test {
 		let mut model: Model<T::Record> = Model::new();
 		let mut tree = tree::Tree::new(T::HEIGHT as usize, T::DOMAIN);
 		let (mut refused, mut swept, mut splits) = (0, 0, 0);
+		// Which of the dead have expired.
+		let mut expired: BTreeSet<u128> = BTreeSet::new();
 		for height in 1..=steps {
 			let roll = match height % 12 {
 				3 | 10 => 0,
@@ -3080,7 +3147,7 @@ mod test {
 					back: &back,
 					..Edits::none()
 				};
-				let err = commit::<T, _>(&file, height, edits, one()).err();
+				let err = commit::<T, _>(&file, edits, one()).err();
 				assert_eq!(err.map(|err| err.code()), Some(Code::Fault));
 				assert_eq!((root_of(&file).unwrap(), file.space()), before);
 				refused += 1;
@@ -3094,7 +3161,7 @@ mod test {
 					truncate: Some(cut),
 					..Edits::none()
 				};
-				let done = commit::<T, _>(&file, height, edits, one()).unwrap();
+				let done = commit::<T, _>(&file, edits, one()).unwrap();
 				let gone = model.split_off(&cut);
 				let live = gone.values().filter(|(_, live)| *live).count() as i64;
 				assert_eq!(done.count, -live);
@@ -3108,13 +3175,14 @@ mod test {
 			}
 			if roll == 2 {
 				// Swept, in pieces: the hash is as it was, the live records
-				// too, and dead ones are let go.
+				// too, and the dead that have not expired; and some of what
+				// has expired is let go.
 				let mut from = Some(0u128);
 				let mut root = root_of(&file).unwrap();
 				while let Some(at) = from {
 					let txn = file.begin().unwrap();
 					let budget = 1 + rng.next_u64() as usize % 200;
-					let (after, next) = sweep::<T, _>(&txn, root, at, budget, height).unwrap();
+					let (after, next) = sweep::<T, _>(&txn, root, at, budget).unwrap();
 					assert_eq!(root_hash::<T>(&after), root_hash::<T>(&root));
 					let mut out = Vec::new();
 					after.write(&mut out);
@@ -3131,22 +3199,28 @@ mod test {
 				};
 				assert_eq!(kept(&now), kept(&model));
 				assert!(now.iter().all(|(k, v)| model.get(k) == Some(v)));
+				let stays = |k: &u128| now.contains_key(k) || expired.contains(k);
+				assert!(model.keys().all(stays), "only what expired is let go");
 				swept += model.len() - now.len();
+				expired.retain(|k| now.contains_key(k));
 				model = now;
 				check::<T, _>(&file, &model, &tree.root());
 				continue;
 			}
 			// A batch of everything.
 			let (mut removes, mut puts, mut dead, mut back) = (vec![], vec![], vec![], vec![]);
+			let mut expire = vec![];
 			for (k, (_, live)) in &model {
 				let r = rng.next_u64() % 100;
+				let gone = expired.contains(k);
 				match (live, r) {
 					(true, 0..6) => dead.push(*k),
 					(true, 6..9) => removes.push(*k),
 					(true, 9..11) => puts.push((*k, fresh(&mut rng).1, true)),
-					(false, 0..20) => back.push(*k),
+					(false, 0..20) if !gone => back.push(*k),
 					(false, 20..30) => removes.push(*k),
 					(false, 30..33) => puts.push((*k, fresh(&mut rng).1, true)),
+					(false, 33..60) if !gone => expire.push(*k),
 					_ => {}
 				}
 			}
@@ -3192,6 +3266,7 @@ mod test {
 			let live_before = model.values().filter(|(_, live)| *live).count() as i64;
 			let typed = |keys: &[u128]| keys.iter().map(|k| key(*k)).collect::<Vec<_>>();
 			let (t_removes, t_dead, t_back) = (typed(&removes), typed(&dead), typed(&back));
+			let t_expire = typed(&expire);
 			let t_puts: Vec<(T::Key, T::Record, bool)> =
 				puts.iter().map(|(k, r, b)| (key(*k), *r, *b)).collect();
 			let edits = Edits {
@@ -3201,6 +3276,7 @@ mod test {
 				run_from: from,
 				dead: &t_dead,
 				back: &t_back,
+				expire: &t_expire,
 				truncate: None,
 			};
 			let threads = 1 + rng.next_u64() as usize % 3;
@@ -3209,7 +3285,7 @@ mod test {
 				split: 1 + rng.next_u64() as usize % 64,
 				keep: Some(level),
 			};
-			let done = commit::<T, _>(&file, height, edits, options).unwrap();
+			let done = commit::<T, _>(&file, edits, options).unwrap();
 			splits += done.splits;
 			// The model, as the batch's order has it.
 			let mut weight = 0;
@@ -3230,6 +3306,10 @@ mod test {
 			for k in &back {
 				model.get_mut(k).unwrap().1 = true;
 			}
+			for k in removes.iter().chain(puts.iter().map(|p| &p.0)) {
+				expired.remove(k);
+			}
+			expired.extend(&expire);
 			let changed = removes
 				.iter()
 				.chain(&dead)
@@ -3323,7 +3403,7 @@ mod test {
 				run: &run,
 				..Edits::none()
 			};
-			let first = commit::<OutputTree, _>(&file, 1, placed, options).unwrap();
+			let first = commit::<OutputTree, _>(&file, placed, options).unwrap();
 			let batch = Edits {
 				puts: &puts,
 				dead: &dead,
@@ -3332,7 +3412,6 @@ mod test {
 			};
 			let second = commit::<OutputTree, _>(
 				&file,
-				2,
 				batch,
 				Options {
 					keep: Some(8),
@@ -3381,6 +3460,7 @@ mod test {
 		run_from: u128,
 		dead: Vec<u64>,
 		back: Vec<u64>,
+		expire: Vec<u64>,
 		removes: Vec<u64>,
 	}
 
@@ -3393,6 +3473,7 @@ mod test {
 				run_from: self.run_from,
 				dead: &self.dead,
 				back: &self.back,
+				expire: &self.expire,
 				truncate: None,
 			}
 		}
@@ -3501,7 +3582,7 @@ mod test {
 		let (batches, states) = batches(scale);
 		let file = PageFile::create(MemBackend::new()).unwrap();
 		for (i, batch) in batches.iter().enumerate() {
-			commit::<OutputTree, _>(&file, i as u32 + 1, batch.edits(), one()).unwrap();
+			commit::<OutputTree, _>(&file, batch.edits(), one()).unwrap();
 			let (model, hash) = &states[i + 1];
 			check::<OutputTree, _>(&file, model, hash);
 		}
@@ -3515,7 +3596,7 @@ mod test {
 			let file = PageFile::create(backend).unwrap();
 			let mut committed = 0;
 			for (i, batch) in batches.iter().enumerate() {
-				match commit::<OutputTree, _>(&file, i as u32 + 1, batch.edits(), one()) {
+				match commit::<OutputTree, _>(&file, batch.edits(), one()) {
 					Ok(_) => committed = i + 1,
 					Err(_) => break,
 				}
@@ -3547,9 +3628,8 @@ mod test {
 				if n > 0 || seq == batches.len() {
 					continue;
 				}
-				for (i, batch) in batches.iter().enumerate().take(next).skip(seq) {
-					commit::<OutputTree, _>(&opened, i as u32 + 1, batch.edits(), one())
-						.expect(&what);
+				for batch in batches.iter().take(next).skip(seq) {
+					commit::<OutputTree, _>(&opened, batch.edits(), one()).expect(&what);
 				}
 				let (model, hash) = &states[next];
 				check::<OutputTree, _>(&opened, model, hash);
@@ -3587,7 +3667,7 @@ mod test {
 			puts: &ends,
 			..Edits::none()
 		};
-		commit::<OutputTree, _>(&file, 1, edits, one()).unwrap();
+		commit::<OutputTree, _>(&file, edits, one()).unwrap();
 		for (k, r, _) in ends {
 			model.insert(u128::from(k), (r, true));
 		}
@@ -3618,7 +3698,7 @@ mod test {
 			puts: &puts,
 			..Edits::none()
 		};
-		commit::<OutputTree, _>(&file, 2, edits, one()).unwrap();
+		commit::<OutputTree, _>(&file, edits, one()).unwrap();
 		for (k, r, _) in &puts {
 			model.insert(u128::from(*k), (*r, true));
 		}
@@ -3638,7 +3718,7 @@ mod test {
 			puts: &past,
 			..Edits::none()
 		};
-		let refused = commit::<OutputTree, _>(&file, 3, edits, one()).err();
+		let refused = commit::<OutputTree, _>(&file, edits, one()).err();
 		assert_eq!(refused.map(|err| err.code()), Some(Code::Fault));
 		assert!(path::<OutputTree>(&file, root, 1 << 41).is_err());
 		assert!(get::<OutputTree>(&file, root, 1 << 41).is_err());
@@ -3653,7 +3733,7 @@ mod test {
 				run_from: u128::from(last) - 1,
 				..Edits::none()
 			};
-			assert_eq!(commit::<OutputTree, _>(&fresh, 1, edits, one()).is_ok(), ok);
+			assert_eq!(commit::<OutputTree, _>(&fresh, edits, one()).is_ok(), ok);
 		}
 		let got = get::<OutputTree>(&fresh, root_of(&fresh).unwrap(), u128::from(last)).unwrap();
 		assert_eq!(got, Some((three[1], true)));
@@ -3691,7 +3771,7 @@ mod test {
 		assert_eq!(next_key::<OutputTree>(&file, root, 0).unwrap(), None);
 		assert!(contents::<NameTree>(&file, root).is_empty());
 		// Nothing done to nothing: nothing written.
-		let done = commit::<OutputTree, _>(&file, 1, Edits::none(), one()).unwrap();
+		let done = commit::<OutputTree, _>(&file, Edits::none(), one()).unwrap();
 		assert_eq!(
 			(done.root, done.count, file.space().0),
 			(Child::Empty, 0, HEADER_UNITS)
@@ -3701,7 +3781,7 @@ mod test {
 			dead: &none,
 			..Edits::none()
 		};
-		let refused = commit::<OutputTree, _>(&file, 2, edits, one()).err();
+		let refused = commit::<OutputTree, _>(&file, edits, one()).err();
 		assert_eq!(refused.map(|err| err.code()), Some(Code::Fault));
 		// Put, and taken away: nothing again.
 		let mut rng = Rng::new(0xe3);
@@ -3712,12 +3792,12 @@ mod test {
 			puts: &puts,
 			..Edits::none()
 		};
-		commit::<OutputTree, _>(&file, 3, edits, one()).unwrap();
+		commit::<OutputTree, _>(&file, edits, one()).unwrap();
 		let edits = Edits {
 			removes: &keys,
 			..Edits::none()
 		};
-		let done = commit::<OutputTree, _>(&file, 4, edits, one()).unwrap();
+		let done = commit::<OutputTree, _>(&file, edits, one()).unwrap();
 		assert_eq!(
 			(done.root, done.count, file.space().0),
 			(Child::Empty, -200, HEADER_UNITS)
@@ -3727,20 +3807,28 @@ mod test {
 			puts: &puts,
 			..Edits::none()
 		};
-		commit::<OutputTree, _>(&file, 5, edits, one()).unwrap();
+		commit::<OutputTree, _>(&file, edits, one()).unwrap();
 		let edits = Edits {
 			dead: &keys,
 			..Edits::none()
 		};
-		let done = commit::<OutputTree, _>(&file, 6, edits, one()).unwrap();
+		let done = commit::<OutputTree, _>(&file, edits, one()).unwrap();
 		assert_eq!(
 			(done.root.part(), root_hash::<OutputTree>(&done.root)),
 			(None, outputs.root())
 		);
 		let txn = file.begin().unwrap();
-		let early = sweep::<OutputTree, _>(&txn, done.root, 0, usize::MAX, 6).unwrap();
-		assert_eq!(early, (done.root, None), "not before the horizon");
-		let (swept, next) = sweep::<OutputTree, _>(&txn, done.root, 0, usize::MAX, 7).unwrap();
+		let early = sweep::<OutputTree, _>(&txn, done.root, 0, usize::MAX).unwrap();
+		assert_eq!(early, (done.root, None), "not before it has expired");
+		drop(txn);
+		let edits = Edits {
+			expire: &keys,
+			..Edits::none()
+		};
+		let done = commit::<OutputTree, _>(&file, edits, one()).unwrap();
+		assert_eq!((done.root.part(), done.count), (None, 0));
+		let txn = file.begin().unwrap();
+		let (swept, next) = sweep::<OutputTree, _>(&txn, done.root, 0, usize::MAX).unwrap();
 		assert_eq!((swept, next), (Child::Empty, None));
 		txn.commit(&[0]).unwrap();
 		assert_eq!(file.space().0, HEADER_UNITS);
@@ -3758,7 +3846,7 @@ mod test {
 			puts: &put,
 			..Edits::none()
 		};
-		commit::<NameTree, _>(&file, 1, edits, one()).unwrap();
+		commit::<NameTree, _>(&file, edits, one()).unwrap();
 		let mut names = Names::new();
 		names.put(record);
 		let root = root_of(&file).unwrap();
@@ -3788,7 +3876,7 @@ mod test {
 			dead: &one_key,
 			..Edits::none()
 		};
-		let done = commit::<NameTree, _>(&file, 2, edits, one()).unwrap();
+		let done = commit::<NameTree, _>(&file, edits, one()).unwrap();
 		assert_eq!(
 			(done.root.page(), done.root.part(), done.count),
 			(Some(page), None, -1)
@@ -3802,7 +3890,7 @@ mod test {
 			back: &one_key,
 			..Edits::none()
 		};
-		let done = commit::<NameTree, _>(&file, 3, edits, one()).unwrap();
+		let done = commit::<NameTree, _>(&file, edits, one()).unwrap();
 		assert_eq!(
 			(done.root.page(), root_hash::<NameTree>(&done.root)),
 			(Some(page), names.root())
@@ -3814,7 +3902,7 @@ mod test {
 			puts: &put,
 			..Edits::none()
 		};
-		let done = commit::<NameTree, _>(&file, 4, edits, one()).unwrap();
+		let done = commit::<NameTree, _>(&file, edits, one()).unwrap();
 		assert_ne!(done.root.page(), Some(page));
 		assert_eq!(done.count, 0);
 		let tree = tree_of::<NameTree>(&[(key, (other, true))].into());
@@ -3837,7 +3925,7 @@ mod test {
 				run_from: next,
 				..Edits::none()
 			};
-			commit::<OutputTree, _>(&file, 1, edits, one()).unwrap();
+			commit::<OutputTree, _>(&file, edits, one()).unwrap();
 			for (i, r) in run.iter().enumerate() {
 				model.insert(next + i as u128, (*r, true));
 			}
@@ -3876,7 +3964,7 @@ mod test {
 				removes: &removes,
 				..Edits::none()
 			};
-			commit::<OutputTree, _>(&file, 2, edits, one()).unwrap();
+			commit::<OutputTree, _>(&file, edits, one()).unwrap();
 			for k in &removes {
 				model.remove(&u128::from(*k));
 			}
@@ -3902,7 +3990,7 @@ mod test {
 			puts: &puts,
 			..Edits::none()
 		};
-		commit::<NameTree, _>(&file, 1, edits, one()).unwrap();
+		commit::<NameTree, _>(&file, edits, one()).unwrap();
 		let all = leaves::<NameTree>(&file, root_of(&file).unwrap());
 		assert!(
 			all.len() >= 4 && all.iter().all(|(_, n)| (1..=40).contains(n)),

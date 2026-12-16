@@ -8,8 +8,8 @@
 //! ```text
 //! root record := kind (1) | height (4) | tip (32) | tries | window (6) | sweep (8)
 //!                | begun (4)
-//! tries       := outputs (52) | next (8) | live (8) | names (52) | named (8)
-//!                | commitments (52)
+//! tries       := outputs (56) | next (8) | live (8) | names (56) | named (8)
+//!                | commitments (56)
 //! ```
 //!
 //! A trie's root is a child as a node has it ([`Child::write`]), filled
@@ -32,10 +32,15 @@
 //! what it spent, takes away what it made, and puts back what the names
 //! had.
 //!
-//! The records that died are let go by a sweep that goes a little way
-//! round the trie with each block, once the block that spent them has
-//! left the window: no block that can be undone, and no state as of a
-//! block of the window, wants them after that.
+//! A record that died is wanted until the block that spent it has left
+//! the window: no block that can be undone, and no state as of a block
+//! of the window, wants it after that. So as a block leaves the window,
+//! what it spent expires, in the pass that applies the block that
+//! pushes it out ([`pagetrie::Edits::expire`]); and a sweep that goes a
+//! little way round the trie with each block lets go of what has
+//! expired, a page at a time, once it is an eighth of the page
+//! ([`pagetrie::SHED`]). Each record is let go after its own time, and
+//! not only when all that died in its page has left the window.
 //!
 //! # Readers
 //!
@@ -61,7 +66,7 @@ use crate::hash::{Digest, Domain};
 use crate::name;
 use crate::names;
 use crate::outputs::{self, Record};
-use crate::pagefile::{Extent, Held, PageFile, Root};
+use crate::pagefile::{Extent, Held, PageFile, Root, Txn};
 use crate::pagereceive::Receiving;
 use crate::pagetrie::{
 	self, CHILD_BYTES, Child, Edits, NameTree, Options, OutputTree, Tree, root_hash,
@@ -591,25 +596,21 @@ impl<B: Backend + 'static> State<B> {
 			keep: Some(PIECE),
 			..Options::default()
 		};
+		let expire = self.expiring(&txn, &window, change)?;
 		let edits = Edits {
 			run: &made,
 			run_from: u128::from(tries.next),
 			dead: change.spent,
+			expire: &expire,
 			..Edits::none()
 		};
-		let outputs = pagetrie::update_with::<OutputTree, B>(
-			&txn,
-			tries.outputs,
-			change.height,
-			edits,
-			options,
-		)?;
+		let outputs = pagetrie::update_with::<OutputTree, B>(&txn, tries.outputs, edits, options)?;
 		let edits = Edits {
 			removes: &removes,
 			puts: &puts,
 			..Edits::none()
 		};
-		let names = pagetrie::update::<NameTree, B>(&txn, tries.names, change.height, edits)?;
+		let names = pagetrie::update::<NameTree, B>(&txn, tries.names, edits)?;
 		// The index: the commitments spent leave it, and those made come
 		// in.
 		let gone: Vec<u64> = commits.iter().map(|c| c.0).collect();
@@ -624,7 +625,7 @@ impl<B: Backend + 'static> State<B> {
 			puts: &come,
 			..Edits::none()
 		};
-		let index = pagetrie::update::<CommitTree, B>(&txn, tries.commits, change.height, edits)?;
+		let index = pagetrie::update::<CommitTree, B>(&txn, tries.commits, edits)?;
 		let undo = Undo {
 			height: change.height,
 			id: change.id,
@@ -642,17 +643,10 @@ impl<B: Backend + 'static> State<B> {
 				.collect(),
 		};
 		window.push(&txn, &undo, self.keep)?;
-		// What died before the oldest block of the window is let go, a
-		// little at a time.
-		let horizon = (change.height + 1).saturating_sub(self.keep as u32);
+		// What has expired is let go, a little at a time.
 		let budget = SWEEP_LEAST.max(SWEEP_RATE * change.spent.len());
-		let (swept, reached) = pagetrie::sweep::<OutputTree, B>(
-			&txn,
-			outputs.root,
-			u128::from(meta.sweep),
-			budget,
-			horizon,
-		)?;
+		let from = u128::from(meta.sweep);
+		let (swept, reached) = pagetrie::sweep::<OutputTree, B>(&txn, outputs.root, from, budget)?;
 		let counted = |n: u64, by: i64| n.checked_add_signed(by).ok_or_else(corrupt);
 		let after = Meta {
 			height: change.height,
@@ -676,6 +670,32 @@ impl<B: Backend + 'static> State<B> {
 			window,
 		};
 		Ok(root)
+	}
+
+	/// What expires as the block of `change` is applied: what was spent by
+	/// the blocks that the window lets go of with it, which can no longer
+	/// be undone; and, where the window keeps none, what it spends itself.
+	/// In order.
+	fn expiring(
+		&self,
+		txn: &Txn<'_, B>,
+		window: &Window,
+		change: &Change<'_>,
+	) -> Result<Vec<u64>, Error> {
+		let gone = (window.len() + usize::from(self.keep > 0)).saturating_sub(self.keep);
+		let mut expire = Vec::new();
+		if let Some(oldest) = window.oldest() {
+			for height in oldest..oldest + gone as u32 {
+				let undo = window.get(txn, height)?.ok_or_else(corrupt)?;
+				expire.extend(undo.spent);
+			}
+		}
+		if self.keep == 0 {
+			expire.extend(change.spent);
+		}
+		// (Each block's in order, and no position spent twice.)
+		expire.sort_unstable();
+		Ok(expire)
 	}
 
 	/// Undoes the tip: the state is again the one after the block before
@@ -703,7 +723,7 @@ impl<B: Backend + 'static> State<B> {
 			..Edits::none()
 		};
 		let height = undo.height.checked_sub(1).ok_or_else(corrupt)?;
-		let outputs = pagetrie::update::<OutputTree, B>(&txn, tries.outputs, height, edits)?;
+		let outputs = pagetrie::update::<OutputTree, B>(&txn, tries.outputs, edits)?;
 		let (mut removes, mut puts) = (Vec::new(), Vec::new());
 		for (place, before) in &undo.named {
 			let now = pagetrie::get::<NameTree>(&txn, tries.names, *place)?.map(|(r, _)| r);
@@ -719,7 +739,7 @@ impl<B: Backend + 'static> State<B> {
 			puts: &puts,
 			..Edits::none()
 		};
-		let names = pagetrie::update::<NameTree, B>(&txn, tries.names, height, edits)?;
+		let names = pagetrie::update::<NameTree, B>(&txn, tries.names, edits)?;
 		let made = pagetrie::next_key::<CommitTree>(&txn, tries.commits, u128::from(undo.first))?;
 		let back: Vec<(u64, u32, bool)> =
 			undo.commits.iter().map(|(p, h)| (*p, *h, false)).collect();
@@ -728,7 +748,7 @@ impl<B: Backend + 'static> State<B> {
 			truncate: made.map(|_| u128::from(undo.first)),
 			..Edits::none()
 		};
-		let index = pagetrie::update::<CommitTree, B>(&txn, tries.commits, height, edits)?;
+		let index = pagetrie::update::<CommitTree, B>(&txn, tries.commits, edits)?;
 		let counted = |n: u64, by: i64| n.checked_add_signed(by).ok_or_else(corrupt);
 		let after = Meta {
 			height,
@@ -1358,7 +1378,18 @@ pub(crate) mod test {
 				let j = i + (rng.next_u64() as usize) % (live.len() - i);
 				live.swap(i, j);
 			}
-			let mut spent = live[..spends].to_vec();
+			self.block_of(rng, live[..spends].to_vec(), makes, naming)
+		}
+
+		/// A block after the tip that spends the outputs at `spent`, which
+		/// are unspent, and is otherwise as [`Model::block`] makes one.
+		pub(crate) fn block_of(
+			&mut self,
+			rng: &mut Rng,
+			mut spent: Vec<u64>,
+			makes: usize,
+			naming: usize,
+		) -> Block {
 			spent.sort_unstable();
 			let made: Vec<Output> = (0..makes)
 				.map(|i| Output {
@@ -1712,6 +1743,107 @@ pub(crate) mod test {
 			assert_eq!(sync::part_root(*part, &named), *hash);
 		}
 		assert_eq!(past.names_piece(parts.len() as u32).unwrap(), None);
+	}
+
+	/// What the trie of the outputs of `state` is: how many units its
+	/// pages take, and how many records it holds, live, and expired.
+	fn trie_of(state: &State<MemBackend>) -> (u64, u64, u64, u64) {
+		use crate::pagetrie::{Child, below, load_node};
+		fn under(
+			pages: &impl crate::pagefile::ReadPages,
+			child: Child,
+			height: u32,
+			counts: &mut (u64, u64, u64, u64),
+		) {
+			if let Some(page) = child.page() {
+				counts.0 += page.units as u64;
+			}
+			match child {
+				Child::Node { page, .. } => {
+					for c in load_node(pages, page, height).unwrap() {
+						under(pages, c, below(height), counts);
+					}
+				}
+				Child::Leaf {
+					records,
+					live,
+					expired,
+					..
+				} => {
+					counts.1 += records as u64;
+					counts.2 += live.count_ones() as u64;
+					counts.3 += expired.count_ones() as u64;
+				}
+				Child::Empty => {}
+			}
+		}
+		let snapshot = state.snapshot();
+		let mut counts = (0, 0, 0, 0);
+		let root = snapshot.meta.tries.outputs;
+		under(&snapshot.held, root, outputs::HEIGHT as u32, &mut counts);
+		counts
+	}
+
+	/// Outputs spent and made for a long time, as many as each other: at
+	/// random, or (`survivors`) each block's all but two of them some
+	/// blocks after. The outputs then take little more room than a state
+	/// of as many made at once, and the file little more than they do:
+	/// what is dead and kept is what the window may want back, and an
+	/// eighth more at the most of what has expired; and the gaps between
+	/// pages are few, as they are filled again by pages that fit them.
+	/// (In a file as small as this, the pages that the last block freed,
+	/// which are not yet to be used again, are much of the gaps: in a
+	/// larger one they are less.)
+	#[test]
+	fn pagestate_churn_stays_small() {
+		let keep = 100;
+		for survivors in [false, true] {
+			let mut rng = Rng::new(0xc4u64 + survivors as u64);
+			let (state, mut model) = begun(keep, 4000, &mut rng);
+			let mut spent: Vec<usize> = Vec::new();
+			for height in 2..2000u64 {
+				let block = match survivors {
+					false => model.block(&mut rng, 6, 6, 0),
+					true => {
+						// Those of the block made fifty before, but two.
+						let made = |b: u64| (b - 1) * 30 + 4000 - 30;
+						let gone: Vec<u64> = match height > 52 {
+							true => (made(height - 50) + 2..made(height - 49)).collect(),
+							false => Vec::new(),
+						};
+						let gone = gone
+							.into_iter()
+							.filter(|p| model.outputs.record(*p).is_some());
+						model.block_of(&mut rng, gone.collect(), 30, 0)
+					}
+				};
+				spent.push(block.spent.len());
+				state.apply(&block.change()).unwrap();
+			}
+			let (units, records, live, expired) = trie_of(&state);
+			assert_eq!(live, model.outputs.records().len() as u64);
+			// What is dead and has not expired is what the window spent.
+			let window: usize = spent.iter().rev().take(keep).sum();
+			assert_eq!(records - live - expired, window as u64);
+			let mut fresh_rng = Rng::new(0x7e5);
+			let (fresh, _) = begun(keep, live as usize, &mut fresh_rng);
+			let (fresh_units, ..) = trie_of(&fresh);
+			let (used, end) = state.file().space();
+			println!(
+				"churn {survivors}: {live} live, {} dead in the window, {expired} expired; \
+				 the trie {units} units, as many made at once {fresh_units}; \
+				 the file {end} units, {used} of them used",
+				window
+			);
+			// What has expired and is kept is an eighth more at the most,
+			// and the gaps a fifth of the file.
+			assert!(expired * 7 <= live + window as u64, "{expired} expired");
+			assert!((end - used) * 5 <= end, "{} of {end} in gaps", end - used);
+			// The live and those the window wants, in no more room than a
+			// state of as many made anew, and a third.
+			let wanted = |units: u64| units * (live + window as u64) / live;
+			assert!(units * 3 <= wanted(fresh_units) * 4, "{units} units");
+		}
 	}
 
 	/// Dead records are let go once the block that spent them has left

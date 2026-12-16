@@ -265,6 +265,13 @@ pub(crate) struct Chained {
 	/// is a sixth of a second and more of work.
 	pub(crate) asked: VecDeque<u64>,
 	pub(crate) asked_most: usize,
+	/// How long an invoice that the wallet makes is open, in seconds
+	/// ([`crate::wallet::DEFAULT_INVOICE_FOR`], unless the node is told
+	/// otherwise); and whether a slate that is of no invoice of the
+	/// wallet's is answered, as any payment asked of it (unless it is told
+	/// not to be: then only invoices are).
+	pub(crate) invoice_for: u64,
+	pub(crate) auto_receive: bool,
 	/// What the names of relays that are no addresses were looked up as:
 	/// none, of one that could not be; and when they were last looked up
 	/// (in milliseconds), to be looked up again ([`RESOLVE_AGAIN`]).
@@ -1786,6 +1793,46 @@ fn progress_lines(progress: &sync::Progress) -> Vec<String> {
 /// the most: the rest are not, and whoever sent one sends it again.
 pub(crate) const ASKED_A_MINUTE: usize = 30;
 
+/// Why a payment asked of the wallet is not answered, before the wallet
+/// is asked: it is of no invoice of the wallet's, where only invoices
+/// are answered; or more than so many came in the last minute.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Turned {
+	Uninvoiced,
+	Many(usize),
+}
+
+/// Whether a payment asked of the wallet at `now` (in milliseconds) is
+/// answered, of `invoiced` (whether it is of an invoice of the wallet's),
+/// where those of none are answered (`auto`) at `most` a minute, and
+/// `of_late` are when those of the last minute were. One of an invoice
+/// is answered, whatever came; and is not counted, none being able to
+/// send one but whom the invoice was given to.
+fn answers(
+	of_late: &mut VecDeque<u64>,
+	(most, auto): (usize, bool),
+	invoiced: bool,
+	now: u64,
+) -> Result<(), Turned> {
+	if invoiced {
+		return Ok(());
+	}
+	if !auto {
+		return Err(Turned::Uninvoiced);
+	}
+	while of_late
+		.front()
+		.is_some_and(|at| now.saturating_sub(*at) >= 60_000)
+	{
+		of_late.pop_front();
+	}
+	if of_late.len() >= most {
+		return Err(Turned::Many(most));
+	}
+	of_late.push_back(now);
+	Ok(())
+}
+
 /// In how long a node makes no more views of the state as it was after
 /// a block than it keeps ([`sync::VIEWS`]): each is long to make, of a
 /// state of many outputs, and is made for whoever asks.
@@ -3025,6 +3072,8 @@ impl Server {
 			aside: Vec::new(),
 			asked: VecDeque::new(),
 			asked_most: self.config.max_slates_per_minute,
+			invoice_for: self.config.invoice_expiry / 1000,
+			auto_receive: !self.config.no_auto_receive,
 			resolved: HashMap::new(),
 			publishing: HashMap::new(),
 			max_names: self.config.max_names,
@@ -3363,6 +3412,8 @@ impl Server {
 				"max_slates_per_minute",
 				display::commas(c.max_slates_per_minute as u64),
 			),
+			("no_auto_receive", c.no_auto_receive.to_string()),
+			("invoice_expiry", display::age(c.invoice_expiry)),
 			// Those that the store has from the last time the node ran.
 			("known_peers", display::commas(known as u64)),
 			("peer_max_age", max_age(c.peer_max_age)),
@@ -4842,32 +4893,45 @@ impl Listener {
 			match event {
 				Event::Asked(asked) => {
 					// A slate that the wallet has answered is not answered
-					// again, of whoever sends it again: nor are more in a
-					// minute than so many. Each is two signatures, a key and
-					// a writing of the wallet's file, for whoever knows the
-					// wallet's address and cares to send one.
+					// again, of whoever sends it again.
 					if purse(&wallet).answered_slate(&asked.slate.id) {
 						self.log_debug(|| String::from("A slate that was answered came again"));
 						continue;
 					}
-					let (room, most) = {
+					// One of an invoice that the wallet made is answered as
+					// that invoice, or refused: none can be of one but who
+					// was given it. One of none is answered as any payment
+					// asked of the wallet, unless only invoices are; and no
+					// more are in a minute than so many. Each is two
+					// signatures, a key and a writing of the wallet's file,
+					// for whoever knows the wallet's address and cares to
+					// send one.
+					let invoiced = purse(&wallet).invoice_of(&asked.slate.id).is_some();
+					let answers = {
 						let mut guard = chained(shared);
-						let of_late = |at: &u64| now.saturating_sub(*at) < 60_000;
-						while guard.asked.front().is_some_and(|at| !of_late(at)) {
-							guard.asked.pop_front();
-						}
-						let room = guard.asked.len() < guard.asked_most;
-						if room {
-							guard.asked.push_back(now);
-						}
-						(room, guard.asked_most)
+						let Chained {
+							asked: of_late,
+							asked_most,
+							auto_receive,
+							..
+						} = &mut *guard;
+						answers(of_late, (*asked_most, *auto_receive), invoiced, now)
 					};
-					if !room {
+					let why = match answers {
+						Ok(()) => None,
+						Err(Turned::Uninvoiced) => Some(String::from(
+							"it is of no invoice of this wallet's, and only invoices are",
+						)),
+						Err(Turned::Many(most)) => {
+							Some(format!("more than {} came in a minute", most))
+						}
+					};
+					if let Some(why) = why {
 						let told = format!(
-							"Payment {} of {} came, and was not answered: more than {} came in a minute",
+							"Payment {} of {} came, and was not answered: {}",
 							payment(&asked.slate),
 							console::coins(asked.slate.amount),
-							most
+							why
 						);
 						self.main_log.log(&told);
 						continue;
@@ -5489,6 +5553,9 @@ impl Listener {
 		let (height, trail) = wallet.trail();
 		let seen = chained(&shared).chain.seen(height, &trail);
 		let mut changed = wallet.follow(&seen);
+		// Invoices whose time is past, that no slate answered, are given
+		// up. (And kept, as they are given up.)
+		let expired = wallet.expire_invoices(time::now() / 1000);
 		// A payment's proof that is not made of the chain as it is, its
 		// output being spent already: of the outputs and names as they
 		// were after the block that made it, if that is not too long ago
@@ -5526,6 +5593,13 @@ impl Listener {
 		if let Err(err) = kept {
 			self.main_log
 				.log(&format!("Cannot write the wallet: {}", err));
+		}
+		for row in expired {
+			let told = format!(
+				"The invoice of row {} is given up: no one paid it in time",
+				row
+			);
+			self.main_log.log(&told);
 		}
 		// What the blocks settled of the wallet's is told of in the main
 		// log alone, and never at the prompt: whoever is there was told
@@ -6922,6 +6996,33 @@ mod test {
 	}
 
 	#[test]
+	fn server_answers() {
+		// Of payments asked of the wallet: those of its invoices are
+		// answered, however many came, and not counted; those of none,
+		// so many a minute, and none where only invoices are.
+		use super::{Turned, answers};
+		let mut of_late = std::collections::VecDeque::new();
+		for at in 0..3 {
+			assert_eq!(answers(&mut of_late, (3, true), false, at * 1000), Ok(()));
+		}
+		assert_eq!(
+			answers(&mut of_late, (3, true), false, 59_999),
+			Err(Turned::Many(3))
+		);
+		assert_eq!(answers(&mut of_late, (3, true), true, 59_999), Ok(()));
+		assert_eq!(of_late.len(), 3);
+		// A minute after the first, there is room again.
+		assert_eq!(answers(&mut of_late, (3, true), false, 60_000), Ok(()));
+		let mut none = std::collections::VecDeque::new();
+		assert_eq!(
+			answers(&mut none, (3, false), false, 0),
+			Err(Turned::Uninvoiced)
+		);
+		assert_eq!(answers(&mut none, (3, false), true, 0), Ok(()));
+		assert!(none.is_empty());
+	}
+
+	#[test]
 	fn server_new() {
 		let config = NodeConfig {
 			no_mine: true,
@@ -6967,7 +7068,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 88);
+		assert_eq!(lines.len(), 90);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -6992,9 +7093,9 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[87], "-".repeat(100));
+		assert_eq!(lines[89], "-".repeat(100));
 		assert!(
-			lines[67].ends_with("] no_password:             false"),
+			lines[69].ends_with("] no_password:             false"),
 			"{}",
 			s
 		);
@@ -7766,10 +7867,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[40].contains("] no_mine: "), "{}", s);
+		assert!(lines[42].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:               '{}'", table.display());
-		assert!(lines[41].ends_with(&table), "{}", s);
+		assert!(lines[43].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -7778,43 +7879,43 @@ mod test {
 			s
 		);
 		assert!(
-			lines[42].ends_with("] sync_point:              144"),
+			lines[44].ends_with("] sync_point:              144"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[43].ends_with("] sync_behind:             288"),
+			lines[45].ends_with("] sync_behind:             288"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[44].ends_with("] max_undo_blocks:         1,008"),
+			lines[46].ends_with("] max_undo_blocks:         1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[45].ends_with("] keep_blocks:             1,040"),
+			lines[47].ends_with("] keep_blocks:             1,040"),
 			"{}",
 			s
 		);
-		assert!(lines[46].ends_with("] max_block_leaves:        4"), "{}", s);
+		assert!(lines[48].ends_with("] max_block_leaves:        4"), "{}", s);
 		assert!(
-			lines[47].ends_with("] max_tx_size:             256 KiB"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[63].ends_with("] no_prompt:               false"),
+			lines[49].ends_with("] max_tx_size:             256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[64].ends_with("] no_wallet:               true"),
+			lines[65].ends_with("] no_prompt:               false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[66].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[87..90], all);
+		assert_eq!(lines[89..92], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -7834,7 +7935,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[90], "-".repeat(100));
+		assert_eq!(lines[92], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -11461,6 +11562,8 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
+			auto_receive: true,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,

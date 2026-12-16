@@ -419,7 +419,6 @@ impl<B: Backend + 'static> Receiving<B> {
 			let outputs = pagetrie::update::<OutputTree, B>(
 				&txn,
 				tries.outputs,
-				0,
 				Edits {
 					removes: &removes,
 					..Edits::none()
@@ -428,7 +427,6 @@ impl<B: Backend + 'static> Receiving<B> {
 			let names = pagetrie::update::<NameTree, B>(
 				&txn,
 				tries.names,
-				0,
 				Edits {
 					removes: &names,
 					..Edits::none()
@@ -437,7 +435,6 @@ impl<B: Backend + 'static> Receiving<B> {
 			let commits = pagetrie::update::<CommitTree, B>(
 				&txn,
 				tries.commits,
-				0,
 				Edits {
 					removes: &index,
 					..Edits::none()
@@ -557,13 +554,13 @@ impl<B: Backend + 'static> Receiving<B> {
 			puts: &puts,
 			..Edits::none()
 		};
-		let outputs = pagetrie::update::<OutputTree, B>(&txn, tries.outputs, 0, edits)?;
+		let outputs = pagetrie::update::<OutputTree, B>(&txn, tries.outputs, edits)?;
 		let edits = Edits {
 			removes: &gone,
 			puts: &come,
 			..Edits::none()
 		};
-		let commits = pagetrie::update::<CommitTree, B>(&txn, tries.commits, 0, edits)?;
+		let commits = pagetrie::update::<CommitTree, B>(&txn, tries.commits, edits)?;
 		let after = Tries {
 			outputs: outputs.root,
 			live: counted(tries.live, outputs.count)?,
@@ -629,7 +626,7 @@ impl<B: Backend + 'static> Receiving<B> {
 			puts: &puts,
 			..Edits::none()
 		};
-		let names = pagetrie::update::<NameTree, B>(&txn, tries.names, 0, edits)?;
+		let names = pagetrie::update::<NameTree, B>(&txn, tries.names, edits)?;
 		let after = Tries {
 			names: names.root,
 			named: counted(tries.named, names.count)?,

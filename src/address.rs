@@ -8,16 +8,30 @@
 //! place. There is no version, and no other prefix: 62 characters in
 //! all, as `tab1qqq…`. It is written in small letters; one written all
 //! in capitals is read the same, and one of both is none.
+//!
+//! # An invoice
+//!
+//! An invoice ([`Invoice`]) is written the same way after the letters
+//! `tabi`: the wallet's id, the amount asked for (nothing, where the one
+//! who pays is to say it) and the invoice's own number, 56 bytes in all,
+//! 101 characters. That is more than the 90 within which the check is
+//! sure to find any four characters written wrongly: it still finds
+//! nearly all that are, and any one written wrongly.
 
 use crate::hash::Digest;
 
 /// What an address begins with, before the stroke.
 pub const PREFIX: &str = "tab";
+/// And an invoice.
+pub const INVOICE_PREFIX: &str = "tabi";
 /// How many characters of an address are of the id, and how many of
 /// the check: and the whole.
 const DATA: usize = 52;
 const CHECK: usize = 6;
 pub const LEN: usize = PREFIX.len() + 1 + DATA + CHECK;
+/// How many bytes an invoice says, and how many characters it is.
+const INVOICE_BYTES: usize = 32 + 8 + 16;
+pub const INVOICE_LEN: usize = INVOICE_PREFIX.len() + 1 + (INVOICE_BYTES * 8).div_ceil(5) + CHECK;
 
 /// The alphabet: a character for each five bits.
 const CHARSET: &[u8; 32] = b"qpzry9x8gf2tvdw0s3jn54khce6mua7l";
@@ -47,41 +61,42 @@ fn polymod(values: impl Iterator<Item = u8>) -> u32 {
 	check
 }
 
-/// The prefix as the check takes it in: the high bits of each letter,
-/// a nought, and their low bits.
-fn prefix_values() -> impl Iterator<Item = u8> {
-	let high = PREFIX.bytes().map(|byte| byte >> 5);
-	let low = PREFIX.bytes().map(|byte| byte & 31);
+/// The prefix `prefix` as the check takes it in: the high bits of each
+/// letter, a nought, and their low bits.
+fn prefix_values(prefix: &str) -> impl Iterator<Item = u8> + '_ {
+	let high = prefix.bytes().map(|byte| byte >> 5);
+	let low = prefix.bytes().map(|byte| byte & 31);
 	high.chain([0]).chain(low)
 }
 
-/// The 32 bytes of `id`, five bits at a time, the first first: the last
-/// filled out with noughts.
-fn fives(id: &Digest) -> [u8; DATA] {
-	let mut out = [0u8; DATA];
-	let (mut acc, mut bits, mut at) = (0u32, 0u32, 0);
-	for byte in id {
-		acc = acc << 8 | u32::from(*byte);
+/// `bytes`, five bits at a time, the first first: the last filled out
+/// with noughts.
+fn fives(bytes: &[u8]) -> Vec<u8> {
+	let mut out = Vec::with_capacity((bytes.len() * 8).div_ceil(5));
+	let (mut acc, mut bits) = (0u32, 0u32);
+	for byte in bytes {
+		acc = (acc << 8 | u32::from(*byte)) & 0xfff;
 		bits += 8;
 		while bits >= 5 {
 			bits -= 5;
-			out[at] = (acc >> bits & 31) as u8;
-			at += 1;
+			out.push((acc >> bits & 31) as u8);
 		}
 	}
 	if bits > 0 {
-		out[at] = (acc << (5 - bits) & 31) as u8;
+		out.push((acc << (5 - bits) & 31) as u8);
 	}
 	out
 }
 
-/// The address of the wallet whose id is `id`.
-pub fn encode(id: &Digest) -> String {
-	let data = fives(id);
-	let values = prefix_values().chain(data).chain([0; CHECK]);
+/// `bytes` written after `prefix` and the stroke, with the check.
+fn write(prefix: &str, bytes: &[u8]) -> String {
+	let data = fives(bytes);
+	let values = prefix_values(prefix)
+		.chain(data.iter().copied())
+		.chain([0; CHECK]);
 	let check = polymod(values) ^ BECH32M;
-	let mut out = String::with_capacity(LEN);
-	out.push_str(PREFIX);
+	let mut out = String::with_capacity(prefix.len() + 1 + data.len() + CHECK);
+	out.push_str(prefix);
 	out.push('1');
 	for value in data {
 		out.push(char::from(CHARSET[usize::from(value)]));
@@ -93,10 +108,11 @@ pub fn encode(id: &Digest) -> String {
 	out
 }
 
-/// The id that `text` is the address of: none, if it is no address, whole
-/// and as it was written.
-pub fn decode(text: &str) -> Option<Digest> {
-	if text.len() != LEN || !text.is_ascii() {
+/// The `N` bytes that `text` says after `prefix` and the stroke: none, if
+/// it is not so many, whole and with its check, as it was written.
+fn read<const N: usize>(prefix: &str, text: &str) -> Option<[u8; N]> {
+	let data = (N * 8).div_ceil(5);
+	if text.len() != prefix.len() + 1 + data + CHECK || !text.is_ascii() {
 		return None;
 	}
 	let lower = text.bytes().any(|byte| byte.is_ascii_lowercase());
@@ -105,26 +121,70 @@ pub fn decode(text: &str) -> Option<Digest> {
 		return None;
 	}
 	let text = text.to_ascii_lowercase();
-	let rest = text.strip_prefix(PREFIX)?.strip_prefix('1')?;
+	let rest = text.strip_prefix(prefix)?.strip_prefix('1')?;
 	let value = |byte: u8| CHARSET.iter().position(|c| *c == byte).map(|at| at as u8);
 	let values: Vec<u8> = rest.bytes().map(value).collect::<Option<_>>()?;
-	if polymod(prefix_values().chain(values.iter().copied())) != BECH32M {
+	if polymod(prefix_values(prefix).chain(values.iter().copied())) != BECH32M {
 		return None;
 	}
 	// The five bits at a time back to bytes: what is left over is no
 	// more than four bits, and noughts.
-	let mut id = [0u8; 32];
+	let mut out = [0u8; N];
 	let (mut acc, mut bits, mut at) = (0u32, 0u32, 0);
-	for five in &values[..DATA] {
-		acc = acc << 5 | u32::from(*five);
+	for five in &values[..data] {
+		acc = (acc << 5 | u32::from(*five)) & 0xfff;
 		bits += 5;
 		if bits >= 8 {
 			bits -= 8;
-			id[at] = (acc >> bits & 0xff) as u8;
+			out[at] = (acc >> bits & 0xff) as u8;
 			at += 1;
 		}
 	}
-	(bits < 5 && acc & ((1 << bits) - 1) == 0).then_some(id)
+	(bits < 5 && acc & ((1 << bits) - 1) == 0).then_some(out)
+}
+
+/// The address of the wallet whose id is `id`.
+pub fn encode(id: &Digest) -> String {
+	write(PREFIX, id)
+}
+
+/// The id that `text` is the address of: none, if it is no address, whole
+/// and as it was written.
+pub fn decode(text: &str) -> Option<Digest> {
+	read::<32>(PREFIX, text)
+}
+
+/// What a wallet asks to be paid, as it is written to be handed to whoever
+/// is to pay: to the wallet of `id`, `amount` (or, if nothing, what the
+/// one who pays says), for the invoice of the number `number`, by which
+/// the wallet knows what it is paid for ([`crate::slate::Slate::id`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invoice {
+	pub id: Digest,
+	pub amount: u64,
+	pub number: [u8; 16],
+}
+
+impl Invoice {
+	/// The invoice as it is written: `tabi1…`.
+	pub fn encode(&self) -> String {
+		let mut bytes = [0u8; INVOICE_BYTES];
+		bytes[..32].copy_from_slice(&self.id);
+		bytes[32..40].copy_from_slice(&self.amount.to_le_bytes());
+		bytes[40..].copy_from_slice(&self.number);
+		write(INVOICE_PREFIX, &bytes)
+	}
+
+	/// The invoice that `text` is: none, if it is none, whole and as it
+	/// was written.
+	pub fn decode(text: &str) -> Option<Self> {
+		let bytes = read::<INVOICE_BYTES>(INVOICE_PREFIX, text)?;
+		Some(Self {
+			id: bytes[..32].try_into().ok()?,
+			amount: u64::from_le_bytes(bytes[32..40].try_into().ok()?),
+			number: bytes[40..].try_into().ok()?,
+		})
+	}
 }
 
 /// The id that `text` says: an address, or the id as 64 digits of base
@@ -142,7 +202,7 @@ pub fn short(id: &Digest) -> String {
 
 #[cfg(test)]
 mod test {
-	use crate::address::{LEN, decode, encode, id_of, short};
+	use crate::address::{INVOICE_LEN, Invoice, LEN, decode, encode, id_of, short};
 	use crate::display;
 
 	#[test]
@@ -169,6 +229,47 @@ mod test {
 			(decode(none), decode(all)),
 			(Some([0; 32]), Some([0xff; 32]))
 		);
+	}
+
+	#[test]
+	fn address_invoice() {
+		// An invoice is written and read back, of its length; it is no
+		// address, and an address is no invoice.
+		for seed in 0..=40u8 {
+			let invoice = Invoice {
+				id: crate::blake3::hash(&[seed]),
+				amount: u64::from(seed) * 1_000_003 + u64::from(seed == 40) * u64::MAX / 2,
+				number: [seed; 16],
+			};
+			let written = invoice.encode();
+			assert_eq!(written.len(), INVOICE_LEN);
+			assert!(written.starts_with("tabi1"));
+			assert_eq!(Invoice::decode(&written), Some(invoice));
+			assert_eq!(
+				Invoice::decode(&written.to_ascii_uppercase()),
+				Some(invoice)
+			);
+			assert_eq!(decode(&written), None);
+			assert_eq!(Invoice::decode(&encode(&invoice.id)), None);
+			// A character written wrongly anywhere, or two out of place.
+			let bytes = written.as_bytes();
+			for at in 5..INVOICE_LEN {
+				let mut wrong = bytes.to_vec();
+				wrong[at] = if wrong[at] == b'q' { b'p' } else { b'q' };
+				let wrong = std::str::from_utf8(&wrong).unwrap();
+				assert_eq!(Invoice::decode(wrong), None, "{at}");
+			}
+			let mut swapped = bytes.to_vec();
+			swapped.swap(20, 21);
+			if swapped != bytes {
+				let swapped = std::str::from_utf8(&swapped).unwrap();
+				assert_eq!(Invoice::decode(swapped), None);
+			}
+			// Of another length, with its check made right: none.
+			let other = super::write("tabi", &[seed; 55]);
+			assert_eq!(Invoice::decode(&other), None);
+		}
+		assert_eq!(INVOICE_LEN, 101);
 	}
 
 	#[test]

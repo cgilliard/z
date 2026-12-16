@@ -174,9 +174,10 @@ const HELD: &str = "held";
 const PAYMENTS: &str = "payments";
 const NOTES: &str = "notes";
 const LANDED: &str = "landed";
-const TABLES: [&str; 15] = [
+const INVOICES: &str = "invoices";
+const TABLES: [&str; 16] = [
 	ONE, KEYS, TRAIL_OF, OUTPUTS, BEGUN, NAMES, ANSWERED, SENDING, ROWS, UNNAMED, GIVEN, HELD,
-	PAYMENTS, NOTES, LANDED,
+	PAYMENTS, NOTES, LANDED, INVOICES,
 ];
 
 /// What the wallet's store holds, or is to: each table's keys and their
@@ -337,6 +338,17 @@ pub const ANSWERED_FOR: u32 = UNDO as u32;
 /// same to one let go of is found, by its memo, as any output of the
 /// wallet's is: [`Wallet::by_memo`].)
 pub const DEFAULT_UNPAID_MOST: usize = 1000;
+
+/// How long an invoice is open, in seconds, unless the wallet is told
+/// otherwise: a week. One that no slate has answered by then is given
+/// up ([`Wallet::expire_invoices`]).
+pub const DEFAULT_INVOICE_FOR: u64 = 7 * 86_400;
+
+/// How long after its time an invoice is kept, in seconds, once it is
+/// paid or given up: thirty days. Until then a slate of its number that
+/// comes again is refused as that invoice's; after, it is a slate as any
+/// other is.
+pub const INVOICES_KEPT: u64 = 30 * 86_400;
 
 /// What the salt of a commitment to a name is made from, with the
 /// seed, the name and the hash of the key that is to own it: so that a
@@ -677,6 +689,23 @@ pub enum Unable {
 	/// wallet made again from its seed finds, which is not to be swept.
 	NotOwned,
 	Recoverable,
+	/// A slate of the number of an invoice that is answered already, or
+	/// given up, or whose time is past ([`Wallet::invoice`]): or, of the
+	/// wallet that pays, one of the number of an invoice that it is
+	/// paying already.
+	Invoiced,
+	Expired,
+	Paying,
+}
+
+/// An invoice that the wallet made ([`Wallet::invoice`]): the amount
+/// that it asked for (nothing, where the one who pays is to say it),
+/// when it is to be paid by, in seconds of the clock, and its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Invoiced {
+	pub amount: u64,
+	pub until: u64,
+	pub row: u32,
 }
 
 /// What the wallet has, in sum.
@@ -801,6 +830,11 @@ pub enum Kind {
 	/// Coins burned: paid to the key that no key is, to someone's
 	/// credit ([`crate::proofs::Burn`]).
 	Burn,
+	/// A payment to this one that it asked for by an invoice
+	/// ([`Wallet::invoice`]): of the amount asked for (nothing, where
+	/// the one who pays is to say it), until a slate of the invoice's
+	/// number is answered.
+	Invoice,
 }
 
 /// How a row stands.
@@ -953,6 +987,10 @@ pub struct Wallet {
 	/// yet: by the key that each is to be paid to, with its amount and
 	/// the height that the wallet had come to when it answered.
 	answered: BTreeMap<u32, (u64, u32)>,
+	/// The invoices that it made, by their numbers ([`Invoiced`]), until
+	/// they are let go of a while after their time ([`INVOICES_KEPT`]):
+	/// a slate of one of them is answered as that invoice, once.
+	invoices: BTreeMap<[u8; 16], Invoiced>,
 	/// The names under names that it gave, and the certificates of those
 	/// that it holds: by their points.
 	given: BTreeMap<Digest, Given>,
@@ -1115,7 +1153,7 @@ fn with_memo(memo: &[u8; MEMO], rest: &Digest) -> Digest {
 }
 
 /// The kinds of rows, in the order of their numbers in the file.
-const KINDS: [Kind; 10] = [
+const KINDS: [Kind; 11] = [
 	Kind::Sent,
 	Kind::Received,
 	Kind::Commit,
@@ -1126,6 +1164,7 @@ const KINDS: [Kind; 10] = [
 	Kind::Cancel,
 	Kind::Bump,
 	Kind::Burn,
+	Kind::Invoice,
 ];
 
 /// The row that `left` begins with, as [`row_bytes`] writes it: and
@@ -1251,6 +1290,7 @@ impl Wallet {
 			notes: BTreeMap::new(),
 			names: BTreeMap::new(),
 			answered: BTreeMap::new(),
+			invoices: BTreeMap::new(),
 			given: BTreeMap::new(),
 			held: BTreeMap::new(),
 			sending: BTreeMap::new(),
@@ -1603,7 +1643,8 @@ impl Wallet {
 	/// was made too long ago for the wallet to have what made it.
 	pub fn row_of_output(&self, position: u64) -> Option<u32> {
 		let owned = self.outputs.get(&position)?;
-		let paid = |row: &&Row| row.kind == Kind::Received && row.key == Some(owned.key);
+		let received = |row: &&Row| matches!(row.kind, Kind::Received | Kind::Invoice);
+		let paid = |row: &&Row| received(row) && row.key == Some(owned.key);
 		if let Some(row) = self.rows.values().rev().find(paid) {
 			return Some(row.number);
 		}
@@ -2042,7 +2083,7 @@ impl Wallet {
 				};
 				// What was to be paid to the wallet, which this block paid,
 				// is to be paid again: as the payer's node pools it again.
-				if let (Kind::Received, Some(key)) = (row.kind, row.key) {
+				if let (Kind::Received | Kind::Invoice, Some(key)) = (row.kind, row.key) {
 					self.answered.insert(key, (row.amount, height));
 				}
 			}
@@ -2590,6 +2631,38 @@ impl Wallet {
 		note: &[u8],
 		name: &[u8],
 	) -> Result<Slate, Unable> {
+		self.begin_as(None, amount, fee, note, name)
+	}
+
+	/// [`Wallet::begin`], to pay the invoice of the number `number`
+	/// ([`crate::address::Invoice`]): the slate has that id, by which the
+	/// wallet paid knows what it is paid for. An invoice that the wallet
+	/// is paying, or has paid, is not paid again.
+	pub fn pay_invoice(
+		&mut self,
+		number: [u8; 16],
+		amount: u64,
+		fee: Fee,
+	) -> Result<Slate, Unable> {
+		let paying = |row: &Row| {
+			row.kind == Kind::Sent && row.slate == Some(number) && row.stage != Stage::Cancelled
+		};
+		if self.begun.contains_key(&number) || self.rows.values().any(paying) {
+			return Err(Unable::Paying);
+		}
+		self.begin_as(Some(number), amount, fee, b"", b"")
+	}
+
+	/// [`Wallet::begin`], of the id `id` if one is given, else of one drawn
+	/// of the system's chance.
+	fn begin_as(
+		&mut self,
+		id: Option<[u8; 16]>,
+		amount: u64,
+		fee: Fee,
+		note: &[u8],
+		name: &[u8],
+	) -> Result<Slate, Unable> {
 		if amount == 0 {
 			return Err(Unable::Amount);
 		}
@@ -2598,9 +2671,13 @@ impl Wallet {
 			return Err(Unable::Note);
 		}
 		let fee = self.choose(amount, 1, 0, fee)?.fee;
-		let random = platform::seed().map_err(|_| Unable::Unkept)?;
-		let mut id = [0; 16];
-		id.copy_from_slice(&random[..16]);
+		let id = match id {
+			Some(id) => id,
+			None => {
+				let random = platform::seed().map_err(|_| Unable::Unkept)?;
+				random[..16].try_into().expect("sixteen bytes")
+			}
+		};
 		let secret: [u8; 32] = self.chance.bytes();
 		let begun = Begun {
 			amount,
@@ -2651,8 +2728,89 @@ impl Wallet {
 	/// Whether the wallet has answered a slate of the id `id`: one that
 	/// comes to it again, of whoever sends it, is the same payment.
 	pub fn answered_slate(&self, id: &[u8; 16]) -> bool {
-		let of = |row: &&Row| row.kind == Kind::Received && row.slate == Some(*id);
+		let of = |row: &&Row| {
+			let answered =
+				row.kind == Kind::Received || (row.kind == Kind::Invoice && row.key.is_some());
+			answered && row.slate == Some(*id)
+		};
 		self.rows.values().any(|row| of(&row))
+	}
+
+	/// The invoice that a slate of the id `id` is of, if the wallet made
+	/// one of that number and keeps it ([`Wallet::invoice`]).
+	pub fn invoice_of(&self, id: &[u8; 16]) -> Option<Invoiced> {
+		self.invoices.get(id).copied()
+	}
+
+	/// Makes an invoice: for `amount` (or nothing, where the one who pays
+	/// is to say how much), for `note`, open until `until`, in seconds of
+	/// the clock. It is a row of its own, waiting, with the note; and its
+	/// number is drawn of the system's chance, to be written in the
+	/// invoice ([`crate::address::Invoice`]) and to be the id of the slate
+	/// that pays it. Its number, and its row's.
+	pub fn invoice(
+		&mut self,
+		amount: u64,
+		note: &[u8],
+		until: u64,
+	) -> Result<([u8; 16], u32), Unable> {
+		if note.len() > proofs::MAX_NOTE || !display::is_plain(note) {
+			return Err(Unable::Note);
+		}
+		let random = platform::seed().map_err(|_| Unable::Unkept)?;
+		let mut number = [0; 16];
+		number.copy_from_slice(&random[..16]);
+		if self.invoices.contains_key(&number) || self.row_of_slate(&number).is_some() {
+			return Err(Unable::Unkept);
+		}
+		let row = self.row(Kind::Invoice, amount, 0, Stage::Begun);
+		self.rows.get_mut(&row).expect("a row that is there").slate = Some(number);
+		if !note.is_empty() {
+			self.notes.insert(row, note.to_vec());
+		}
+		let invoiced = Invoiced { amount, until, row };
+		self.invoices.insert(number, invoiced);
+		if self.save().is_err() {
+			self.invoices.remove(&number);
+			self.notes.remove(&row);
+			self.rows.remove(&row);
+			return Err(Unable::Unkept);
+		}
+		Ok((number, row))
+	}
+
+	/// Gives up the invoices whose time is past at `now`, in seconds of
+	/// the clock, that no slate has answered; and lets go of those whose
+	/// time was past long ago ([`INVOICES_KEPT`]) and that wait for
+	/// nothing. The rows of those given up.
+	pub fn expire_invoices(&mut self, now: u64) -> Vec<u32> {
+		let mut expired = Vec::new();
+		let mut gone = Vec::new();
+		for (number, invoiced) in &self.invoices {
+			let row = self.rows.get(&invoiced.row);
+			let open = row.is_some_and(|row| row.stage == Stage::Begun && row.key.is_none());
+			let waits = row.is_some_and(|row| row.stage == Stage::Begun);
+			if open && now >= invoiced.until {
+				expired.push(invoiced.row);
+			} else if !waits && now >= invoiced.until.saturating_add(INVOICES_KEPT) {
+				gone.push(*number);
+			}
+		}
+		if expired.is_empty() && gone.is_empty() {
+			return expired;
+		}
+		let was = (self.rows.clone(), self.invoices.clone());
+		for row in &expired {
+			self.staged(*row, Stage::Cancelled);
+		}
+		for number in &gone {
+			self.invoices.remove(number);
+		}
+		if self.save().is_err() {
+			(self.rows, self.invoices) = was;
+			return Vec::new();
+		}
+		expired
 	}
 
 	/// [`Wallet::answer`], but for the receipt: the answer with none,
@@ -2671,22 +2829,49 @@ impl Wallet {
 		if slate.amount == 0 {
 			return Err(Unable::Amount);
 		}
+		// Of an invoice: answered once, while it is open, for the amount
+		// that it asks, on its own row.
+		let invoiced = self.invoices.get(&slate.id).copied();
+		if let Some(invoiced) = invoiced {
+			let row = self.rows.get(&invoiced.row).ok_or(Unable::Invoiced)?;
+			if row.stage != Stage::Begun || row.key.is_some() {
+				return Err(Unable::Invoiced);
+			}
+			if now >= invoiced.until {
+				return Err(Unable::Expired);
+			}
+			if invoiced.amount != 0 && invoiced.amount != slate.amount {
+				return Err(Unable::Amount);
+			}
+		}
 		let (name, bundle) = self.paid_as(&slate.name, value, now);
-		self.make_room();
+		if invoiced.is_none() {
+			self.make_room();
+		}
+		let was = self.rows.clone();
 		let current = self.give() as usize;
 		let answered = (slate.amount, self.height);
 		self.answered.insert(current as u32, answered);
-		let row = self.row(Kind::Received, slate.amount, slate.fee, Stage::Begun);
-		self.rows.get_mut(&row).expect("a row that is there").key = Some(current as u32);
-		self.rows.get_mut(&row).expect("a row that is there").slate = Some(slate.id);
-		if !slate.note.is_empty() {
+		let row = match invoiced {
+			Some(invoiced) => invoiced.row,
+			None => self.row(Kind::Received, slate.amount, slate.fee, Stage::Begun),
+		};
+		let made = self.rows.get_mut(&row).expect("a row that is there");
+		(made.amount, made.fee) = (slate.amount, slate.fee);
+		made.key = Some(current as u32);
+		made.slate = Some(slate.id);
+		// (The note of an invoice is the wallet's own, and stays.)
+		let noted = invoiced.is_none() && !slate.note.is_empty();
+		if noted {
 			self.notes.insert(row, slate.note.clone());
 		}
 		if self.save().is_err() {
 			self.keys[current].paid = false;
 			self.answered.remove(&(current as u32));
-			self.notes.remove(&row);
-			self.rows.remove(&row);
+			if noted {
+				self.notes.remove(&row);
+			}
+			self.rows = was;
 			return Err(Unable::Unkept);
 		}
 		let output = Output {
@@ -3473,7 +3658,20 @@ impl Wallet {
 		let row = *self.rows.get(&number).ok_or(Unable::Unpending)?;
 		match (row.kind, row.stage) {
 			(_, Stage::Confirmed(_) | Stage::By(_)) => Err(Unable::Landed),
-			(Kind::Received, Stage::Begun) => {
+			// An invoice that no slate has answered is given up; one that
+			// was answered is waited for no longer, as any payment asked
+			// of the wallet. (What is paid all the same is found by its
+			// key, or its memo.)
+			(Kind::Invoice, Stage::Begun) if row.key.is_none() => {
+				let was = self.rows.clone();
+				self.staged(number, Stage::Cancelled);
+				if self.save().is_err() {
+					self.rows = was;
+					return Err(Unable::Unkept);
+				}
+				Ok(None)
+			}
+			(Kind::Received | Kind::Invoice, Stage::Begun) => {
 				let key = row.key.ok_or(Unable::Unpending)?;
 				let was = (self.answered.clone(), self.rows.clone());
 				self.answered.remove(&key);
@@ -4118,6 +4316,16 @@ impl Wallet {
 			let value = [&amount.to_le_bytes()[..], &at.to_le_bytes()[..]].concat();
 			put(ANSWERED, &key.to_be_bytes(), value);
 		}
+		// Of an invoice: the amount asked for, until when, and its row.
+		for (number, invoiced) in &self.invoices {
+			let value = [
+				&invoiced.amount.to_le_bytes()[..],
+				&invoiced.until.to_le_bytes()[..],
+				&invoiced.row.to_le_bytes()[..],
+			]
+			.concat();
+			put(INVOICES, number, value);
+		}
 		for (position, (made, key, commit)) in &self.unnamed {
 			let value = [&made.to_le_bytes()[..], &key.to_le_bytes()[..], commit].concat();
 			put(UNNAMED, &position.to_be_bytes(), value);
@@ -4318,6 +4526,17 @@ impl Wallet {
 			}
 			wallet.answered.insert(key, (amount, at));
 		}
+		for (number, value) in of(INVOICES) {
+			let mut left = value;
+			let amount = u64::from_le_bytes(take(&mut left)?);
+			let until = u64::from_le_bytes(take(&mut left)?);
+			let row = u32::from_le_bytes(take(&mut left)?);
+			if !left.is_empty() {
+				return None;
+			}
+			let invoiced = Invoiced { amount, until, row };
+			wallet.invoices.insert(number.try_into().ok()?, invoiced);
+		}
 		for (point, value) in of(GIVEN) {
 			let point = point.try_into().ok()?;
 			let mut left = value;
@@ -4409,6 +4628,7 @@ impl Wallet {
 			notes: BTreeMap::new(),
 			names: BTreeMap::new(),
 			answered: BTreeMap::new(),
+			invoices: BTreeMap::new(),
 			given: BTreeMap::new(),
 			held: BTreeMap::new(),
 			sending: BTreeMap::new(),
@@ -5616,6 +5836,118 @@ mod test {
 		let there = again.keep_in(&path).err().map(|err| err.code());
 		assert_eq!(there, Some(Code::WalletExists));
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn wallet_invoices() {
+		// An invoice: made by the wallet that is to be paid, paid by a
+		// slate of its number, answered once, while it is open, for the
+		// amount it asks; and the payment, when a block has it, is its row's.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let none = |_: &Name| None;
+		let (number, row) = paid.invoice(700, b"order 12", 1_000).unwrap();
+		let open = paid.row_of(row).unwrap();
+		assert_eq!(
+			(open.kind, open.amount, open.stage, open.slate, open.key),
+			(Kind::Invoice, 700, Stage::Begun, Some(number), None)
+		);
+		assert_eq!(paid.note(row), Some(&b"order 12"[..]));
+		assert_eq!(
+			paid.invoice_of(&number).map(|i| (i.amount, i.until, i.row)),
+			Some((700, 1_000, row))
+		);
+		assert!(!paid.answered_slate(&number));
+		// Kept as it is, in the wallet's file.
+		let again = Wallet::from_records(&paid.records()).unwrap();
+		assert_eq!(again.invoice_of(&number), paid.invoice_of(&number));
+		assert_eq!(again.row_of(row), paid.row_of(row));
+		// Paid: by a slate of the invoice's number, once.
+		let slate = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
+		assert_eq!((slate.id, slate.amount), (number, 700));
+		assert_eq!(
+			payer.pay_invoice(number, 700, Fee::Total(5)).err(),
+			Some(Unable::Paying)
+		);
+		// Not for another amount, nor once its time is past.
+		let other = Slate {
+			amount: 699,
+			..slate.clone()
+		};
+		assert_eq!(paid.answer(&other, &none, 10).err(), Some(Unable::Amount));
+		assert_eq!(
+			paid.answer(&slate, &none, 1_000).err(),
+			Some(Unable::Expired)
+		);
+		// Answered on its own row, with the invoice's note kept; and not
+		// again.
+		let answer = paid.answer(&slate, &none, 10).unwrap();
+		let answered = paid.row_of(row).unwrap();
+		assert_eq!(
+			(answered.kind, answered.stage),
+			(Kind::Invoice, Stage::Begun)
+		);
+		assert_eq!(answered.key, paid.key_of(&answer.to.unwrap()));
+		assert_eq!(paid.note(row), Some(&b"order 12"[..]));
+		assert_eq!(paid.rows().len(), 1);
+		assert!(paid.answered_slate(&number));
+		assert_eq!(paid.answer(&slate, &none, 10).err(), Some(Unable::Invoiced));
+		// Its time going by does not give up one that was answered.
+		assert_eq!(paid.expire_invoices(5_000), Vec::<u32>::new());
+		// The payment, in a block: the invoice's row is paid.
+		let payment = payer.finish(&answer, None).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		paid.follow(&chain);
+		assert!(matches!(
+			paid.row_of(row).unwrap().stage,
+			Stage::Confirmed(_)
+		));
+		assert_eq!(paid.balance().spendable + paid.balance().pending, 700);
+		// One that asks for no amount is paid what the one who pays says.
+		let (any, row) = paid.invoice(0, b"", 2_000).unwrap();
+		let slate = payer.pay_invoice(any, 333, Fee::Total(5)).unwrap();
+		paid.answer(&slate, &none, 10).unwrap();
+		assert_eq!(paid.row_of(row).unwrap().amount, 333);
+		// One whose time is past, that no slate answered, is given up,
+		// and a slate of it then refused; and one given up is so too.
+		let (late, row) = paid.invoice(5, b"", 3_000).unwrap();
+		assert_eq!(paid.expire_invoices(2_999), Vec::<u32>::new());
+		assert_eq!(paid.expire_invoices(3_000), vec![row]);
+		assert_eq!(paid.row_of(row).unwrap().stage, Stage::Cancelled);
+		let slate = payer.pay_invoice(late, 5, Fee::Total(5)).unwrap();
+		assert_eq!(paid.answer(&slate, &none, 10).err(), Some(Unable::Invoiced));
+		let (given_up, row) = paid.invoice(5, b"", 3_000).unwrap();
+		assert_eq!(paid.cancel(row, None), Ok(None));
+		assert_eq!(paid.row_of(row).unwrap().stage, Stage::Cancelled);
+		let slate = payer.pay_invoice(given_up, 5, Fee::Total(5)).unwrap();
+		assert_eq!(paid.answer(&slate, &none, 10).err(), Some(Unable::Invoiced));
+		// One that was answered is waited for no longer once given up:
+		// what is paid of it all the same is the wallet's, found by its
+		// key, as any output is.
+		let (answered, row) = paid.invoice(9, b"", 3_000).unwrap();
+		let slate = payer.pay_invoice(answered, 9, Fee::Total(5)).unwrap();
+		let answer = paid.answer(&slate, &none, 10).unwrap();
+		assert_eq!(paid.cancel(row, None), Ok(None));
+		assert_eq!(paid.row_of(row).unwrap().stage, Stage::Cancelled);
+		let late = payer.finish(&answer, None).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![late]);
+		paid.follow(&chain);
+		let had: u64 = paid.outputs().map(|(_, owned)| owned.amount).sum();
+		assert_eq!(had, 700 + 9);
+		// Long after their time, those that wait for nothing are let go
+		// of: a slate of one is then as any other.
+		paid.expire_invoices(3_000 + super::INVOICES_KEPT);
+		assert_eq!(paid.invoice_of(&given_up), None);
+		assert!(
+			paid.invoice_of(&any).is_some(),
+			"one answered and not paid waits"
+		);
 	}
 
 	#[test]

@@ -19,7 +19,7 @@
 //! terminal gives it: there is no recalling of what was typed before,
 //! and no finishing of a word, yet.
 
-use crate::address;
+use crate::address::{self, Invoice};
 use crate::auxiliary::{self, LEAVES, Leaves};
 use crate::chain::COIN;
 use crate::consensus;
@@ -101,6 +101,13 @@ Commands:
                     on the chain, paid at the address it stands for. A slate goes to the wallet
                     through the nodes it is reached at, and its answer back. What comes of it is
                     told here as it comes. NOTE, between quotes, is what the payment is for
+  pay [AMOUNT] INVOICE [FEE]
+                    Pay an invoice (tabi1…): what it asks, or AMOUNT where it asks for none (else
+                    it is asked for). Asked before it is paid; an invoice is paid once
+  invoice [AMOUNT] [\"NOTE\"]
+                    Ask to be paid: an invoice (tabi1…) to hand to whoever is to pay, for AMOUNT
+                    or what they say, open for a week unless the node is told otherwise. NOTE is
+                    this wallet's own, shown with its row. 'cancel' gives it up
   payments          The payments made by slate and the coins burned, the block that has each,
                     and whether its proof is ready
   payment-proof ROW [FILE]
@@ -165,13 +172,13 @@ pub enum Reply {
 	Nothing,
 	/// The node is to stop.
 	Quit,
-	/// What is to be asked for, not seen as it is typed, before the
-	/// command is done ([`asked`]).
+	/// What is to be asked for before the command is done ([`asked`]).
 	Ask(Asking),
 }
 
 /// What a command asks for at the prompt, which is no part of the
-/// command, is not seen as it is typed, and is kept by nothing.
+/// command and is kept by nothing: a password is not seen as it is
+/// typed, and whether to go on, or an amount, is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Asking {
 	/// The wallet's password, to say its phrase ([`Console::phrase`]).
@@ -179,31 +186,89 @@ pub enum Asking {
 	/// The password that the wallet has, if it has one, and a new one,
 	/// twice ([`Console::new_password`]).
 	Password,
+	/// Whether to pay an invoice, and how much where it does not say:
+	/// with what is to be left, if that was said.
+	Pay(Invoice, Option<u64>, Option<Fee>),
+	/// Whether to give up the invoice of a row that a slate has answered
+	/// already, which may be paid yet.
+	Cancel(u32),
+}
+
+/// How long `seconds` is, as it is told: in days, where it is whole
+/// days.
+fn lasting(seconds: u64) -> String {
+	match (seconds / 86_400, seconds % 86_400) {
+		(1, 0) => String::from("1 day"),
+		(days, 0) if days > 1 => format!("{} days", days),
+		_ => display::age(seconds * 1000),
+	}
+}
+
+/// Whether what was typed says yes.
+fn yes(typed: &str) -> bool {
+	matches!(typed.trim().to_ascii_lowercase().as_str(), "y" | "yes")
 }
 
 /// Does what `asking` is for, with what `read` gives for each thing
-/// that it asks, after the words that ask for it: and what is to be
-/// said of it. None, if nothing more could be read.
+/// that it asks, after the words that ask for it, hidden as it is typed
+/// where it is told to be: and what is to be said of it. None, if nothing
+/// more could be read.
 pub fn asked(
 	console: &Console,
 	asking: Asking,
-	read: &mut dyn FnMut(&str) -> Option<String>,
+	read: &mut dyn FnMut(&str, bool) -> Option<String>,
 ) -> Option<String> {
 	Some(match asking {
-		Asking::Phrase => console.phrase(&read("Wallet password: ")?),
+		Asking::Phrase => console.phrase(&read("Wallet password: ", true)?),
 		Asking::Password => {
 			let old = match console.locked() {
-				true => read("Wallet password: ")?,
+				true => read("Wallet password: ", true)?,
 				false => String::new(),
 			};
-			let new = read("A new password (nothing, for none): ")?;
+			let new = read("A new password (nothing, for none): ", true)?;
 			let again = match new.is_empty() {
 				true => String::new(),
-				false => read("The same again: ")?,
+				false => read("The same again: ", true)?,
 			};
 			console.new_password(&old, &new, &again)
 		}
+		Asking::Pay(invoice, amount, fee) => {
+			let amount = match amount {
+				Some(amount) => amount,
+				None => match Console::amount_of(&read("How much to pay: ", false)?) {
+					Ok(amount) => amount,
+					Err(why) => return Some(format!("{}\n", why)),
+				},
+			};
+			let question = format!(
+				"Pay {} to address {} for invoice {}? [y/n] ",
+				coins(amount),
+				address::encode(&invoice.id),
+				display::hex(&invoice.number)
+			);
+			match yes(&read(&question, false)?) {
+				true => outcome(console.pay_invoice(&invoice, amount, fee)),
+				false => String::from("Not paid\n"),
+			}
+		}
+		Asking::Cancel(number) => {
+			let question = "This invoice has already been received. Are you sure you want to \
+			                cancel it? [y/n] ";
+			match yes(&read(question, false)?) {
+				true => outcome(console.cancel_row(number, None)),
+				false => format!("Row {} is waited for still\n", number),
+			}
+		}
 	})
+}
+
+/// What is said of what a command came to: what it says, or why it
+/// could not be done.
+fn outcome(done: Result<String, String>) -> String {
+	match done {
+		Ok(said) => said,
+		Err(why) => format!("{}\n", why),
+	}
 }
 
 /// The wallet's phrase as it is shown: its words on a line, as they are
@@ -351,6 +416,11 @@ impl Console {
 		};
 		// Whether the word `at` after the command was between quotes.
 		let q = |at: usize| tokens.get(at + 1).is_some_and(|(_, quoted)| *quoted);
+		// Paying an invoice, and giving up one that was answered, are
+		// asked about first.
+		if let Some(reply) = self.asks_first(command, args) {
+			return reply;
+		}
 		let said = match (*command, args) {
 			("quit" | "exit", []) => return Reply::Quit,
 			("seed", []) => return self.seed(),
@@ -382,6 +452,10 @@ impl Console {
 			("txs", []) => self.txs(None),
 			("txs", [which]) => self.txs(Some(which)),
 			("fees", []) => Ok(self.fees()),
+			("invoice", []) => self.invoice(None, ""),
+			("invoice", [note]) if q(0) || amount(note).is_none() => self.invoice(None, note),
+			("invoice", [sum]) => self.invoice(Some(sum), ""),
+			("invoice", [sum, note]) => self.invoice(Some(sum), note),
 			("cancel", [row]) => self.cancel(row, None),
 			("cancel", [row, fee]) => self.cancel(row, Some(fee)),
 			("bump", [row]) => self.bump(row, None),
@@ -888,12 +962,147 @@ impl Console {
 			(None, Some(name)) => format!("@{}", name),
 			_ => String::new(),
 		};
-		let to = payee.id;
 		// The wallet first, and then the chain: as wherever both are
 		// taken.
 		let slate = purse(wallet)
 			.begin(paid, fee, note.as_bytes(), name.as_bytes())
 			.map_err(unable)?;
+		self.offer(slate, payee)
+	}
+
+	/// What is asked about before it is done, if `command` with `args` is
+	/// such a thing: paying an invoice (`pay tabi1…`, `pay <amount>
+	/// tabi1…`, with a fee after it if one is said), whose amount is asked
+	/// for where neither it nor the command says it; and giving up an
+	/// invoice that a slate has answered, which may be paid yet. None for
+	/// anything else, which is done as it is.
+	fn asks_first(&self, command: &str, args: &[&str]) -> Option<Reply> {
+		let refused = |why: String| Some(Reply::Said(format!("{}\n", why)));
+		match command {
+			"pay" => {
+				let at = args
+					.iter()
+					.position(|arg| arg.to_ascii_lowercase().starts_with("tabi1"))?;
+				let Some(invoice) = Invoice::decode(args[at]) else {
+					return refused(format!(
+						"'{}' is no invoice: it is not written as it was",
+						args[at]
+					));
+				};
+				if let Err(why) = self.wallet() {
+					return refused(why);
+				}
+				let (sum, fee) = match (at, args) {
+					(0, [_]) => (None, None),
+					(1, [sum, _]) => (Some(*sum), None),
+					(1, [sum, _, fee]) => (Some(*sum), Some(*fee)),
+					_ => {
+						return refused(String::from(
+							"an invoice is paid as 'pay <invoice>', or 'pay <amount> <invoice> [fee]'",
+						));
+					}
+				};
+				let said = match sum.map(Self::amount_of).transpose() {
+					Ok(said) => said,
+					Err(why) => return refused(why),
+				};
+				let amount = match (invoice.amount, said) {
+					(0, said) => said,
+					(asked, None) => Some(asked),
+					(asked, Some(said)) if said == asked => Some(said),
+					(asked, Some(said)) => {
+						return refused(format!(
+							"the invoice asks for {}, not {}",
+							coins(asked),
+							coins(said)
+						));
+					}
+				};
+				let fee = match fee.map(fee_said).transpose() {
+					Ok(fee) => fee,
+					Err(why) => return refused(why),
+				};
+				Some(Reply::Ask(Asking::Pay(invoice, amount, fee)))
+			}
+			"cancel" => {
+				let said = args.first()?;
+				let wallet = self.wallet().ok()?;
+				let row = Self::row_of(&purse(wallet), said).ok()?;
+				let answered =
+					row.kind == Kind::Invoice && row.stage == Stage::Begun && row.key.is_some();
+				answered.then_some(Reply::Ask(Asking::Cancel(row.number)))
+			}
+			_ => None,
+		}
+	}
+
+	/// Makes an invoice, for `sum` (or for what the one who pays says) and
+	/// for `note`: what is to be handed to whoever is to pay, and its row.
+	fn invoice(&self, sum: Option<&str>, note: &str) -> Result<String, String> {
+		let wallet = self.wallet()?;
+		let amount = sum.map(Self::amount_of).transpose()?.unwrap_or(0);
+		let (id, lasts) = {
+			let guard = chained(&self.chain);
+			(
+				guard.online.as_ref().map(|online| online.id()),
+				guard.invoice_for,
+			)
+		};
+		let own = || crate::sealed::id_of(crate::server::signing_key(wallet).public_key());
+		let id = id.unwrap_or_else(own);
+		let until = (self.now)() / 1000 + lasts;
+		let (number, row) = purse(wallet)
+			.invoice(amount, note.as_bytes(), until)
+			.map_err(unable)?;
+		let invoice = Invoice { id, amount, number };
+		let asked = match amount {
+			0 => String::from("what the one who pays says"),
+			amount => coins(amount),
+		};
+		let noted = match note.is_empty() {
+			true => String::new(),
+			false => format!(", for \"{}\"", display::plain(note.as_bytes())),
+		};
+		Ok(format!(
+			"Invoice {} made, row {}: {}{}, open for {}\n{}\n",
+			display::hex(&number),
+			row,
+			asked,
+			noted,
+			lasting(lasts),
+			invoice.encode()
+		))
+	}
+
+	/// Pays `amount` for the invoice `invoice`, leaving `fee`: as any
+	/// payment to its address, by a slate of the invoice's number.
+	fn pay_invoice(
+		&self,
+		invoice: &Invoice,
+		amount: u64,
+		fee: Option<Fee>,
+	) -> Result<String, String> {
+		let wallet = self.wallet()?;
+		let fee = match fee {
+			Some(fee) => fee,
+			None => self.fee(None)?,
+		};
+		let slate = purse(wallet)
+			.pay_invoice(invoice.number, amount, fee)
+			.map_err(unable)?;
+		let payee = Payee {
+			id: invoice.id,
+			name: None,
+			label: None,
+		};
+		self.offer(slate, payee)
+	}
+
+	/// Sends `slate`, which the wallet began, to the wallet of `payee`,
+	/// where it is reached: and what is to be said of it.
+	fn offer(&self, slate: Slate, payee: Payee) -> Result<String, String> {
+		let wallet = self.wallet()?;
+		let (to, paid) = (payee.id, slate.amount);
 		// Of the nodes it is reached at, those that are peers: which are
 		// all that can be asked, but by ways, through relays.
 		let reachable = self.peers.reachable();
@@ -1058,12 +1267,26 @@ impl Console {
 	fn cancel(&self, said: &str, fee: Option<&str>) -> Result<String, String> {
 		let wallet = self.wallet()?;
 		let fee = fee.map(fee_said).transpose()?;
+		let number = Self::row_of(&purse(wallet), said)?.number;
+		self.cancel_row(number, fee)
+	}
+
+	/// Gives up the row `number`, or takes it back with `fee` left, if it
+	/// was sent.
+	fn cancel_row(&self, number: u32, fee: Option<Fee>) -> Result<String, String> {
+		let wallet = self.wallet()?;
 		let mut wallet = purse(wallet);
-		let row = Self::row_of(&wallet, said)?;
+		let row = wallet
+			.row_of(number)
+			.ok_or_else(|| format!("no row {}", number))?;
 		let made = wallet.cancel(row.number, fee).map_err(unable)?;
 		let Some(transaction) = made else {
+			let answered = row.key.is_some();
 			return Ok(match row.kind {
 				Kind::Received => format!("Row {} is waited for no longer\n", row.number),
+				Kind::Invoice if answered => {
+					format!("Row {} is waited for no longer\n", row.number)
+				}
 				_ => format!("Row {} given up\n", row.number),
 			});
 		};
@@ -2223,6 +2446,9 @@ pub(crate) fn unable(unable: Unable) -> String {
 			"the answer's receipt is not of what it says is paid, or not of the wallet paid: \
 			 nothing is signed",
 		),
+		Unable::Invoiced => String::from("that invoice is answered already, or given up"),
+		Unable::Expired => String::from("that invoice's time is past"),
+		Unable::Paying => String::from("that invoice is being paid, or was paid, by this wallet"),
 	}
 }
 
@@ -2279,9 +2505,14 @@ fn row_line(row: &Row, note: Option<&[u8]>, pooled: bool, whole: bool) -> String
 		Kind::Cancel => "cancel",
 		Kind::Bump => "bump",
 		Kind::Burn => "burn",
+		Kind::Invoice => "invoice",
 	};
 	let stage = match (row.stage, row.kind) {
 		(Stage::Begun, Kind::Received) => String::from("to come, in no block yet"),
+		(Stage::Begun, Kind::Invoice) if row.key.is_some() => {
+			String::from("answered, to come, in no block yet")
+		}
+		(Stage::Begun, Kind::Invoice) => String::from("open, not paid"),
 		(Stage::Begun, _) => String::from("begun, not signed"),
 		(Stage::Sent, _) if pooled => String::from("sent, in the pool"),
 		(Stage::Sent, _) => String::from("sent, not in the pool: 'resend' it"),
@@ -2606,9 +2837,13 @@ pub fn prompt_edited(console: &Console, edited: &mut Prompt, mut output: impl Wr
 			Ok(None) | Err(_) => return Ended::Closed,
 		};
 		let reply = match console.run(&line) {
-			// What is asked for is not seen as it is typed.
+			// What is asked for is not seen as it is typed, where it is to
+			// be hidden.
 			Reply::Ask(asking) => {
-				let mut read = |asking: &str| edited.read_secret(asking).ok().flatten();
+				let mut read = |asking: &str, hidden: bool| match hidden {
+					true => edited.read_secret(asking).ok().flatten(),
+					false => edited.read(asking).ok().flatten(),
+				};
 				match asked(console, asking, &mut read) {
 					Some(said) => Reply::Said(said),
 					None => return Ended::Closed,
@@ -2657,13 +2892,16 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 			// it is typed at a terminal that this knows how to set.
 			Reply::Ask(asking) => {
 				let terminal = std::io::stdin().is_terminal();
-				let hides = crate::platform::terminal::HIDES && terminal;
-				// (Whoever types at a terminal where it cannot be hidden is
-				// told so first.)
-				if terminal && !hides {
-					let _ = writeln!(output, "{}", crate::terminal::SHOWN_AS_TYPED);
-				}
-				let mut read = |asking: &str| {
+				let can = crate::platform::terminal::HIDES && terminal;
+				let mut warned = false;
+				let mut read = |asking: &str, hidden: bool| {
+					// (Whoever types at a terminal where what is to be hidden
+					// cannot be is told so first.)
+					let hides = hidden && can;
+					if hidden && terminal && !can && !warned {
+						let _ = writeln!(output, "{}", crate::terminal::SHOWN_AS_TYPED);
+						warned = true;
+					}
 					write!(output, "{}", asking)
 						.and_then(|()| output.flush())
 						.ok()?;
@@ -2701,13 +2939,14 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 #[cfg(test)]
 mod test {
 	use crate::address;
+	use crate::address::Invoice;
 	use crate::auxiliary::{self, Aux};
 	use crate::chain::test::Stamped;
 	use crate::chain::{COIN, Chain, Network, Proofs, subsidy};
 	use crate::consensus;
 	use crate::console::{
-		Console, Ended, HELP, PROMPT, Reply, amount, coins, command_of, complete, fee_said,
-		holds_name, key_given, prompt, row_line, shown_phrase, unable,
+		Asking, Console, Ended, HELP, PROMPT, Reply, amount, asked, coins, command_of, complete,
+		fee_said, holds_name, key_given, prompt, row_line, shown_phrase, unable,
 	};
 	use crate::display;
 	use crate::message::Message;
@@ -2775,6 +3014,8 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
+			auto_receive: true,
 			resolved: std::collections::HashMap::new(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
@@ -2906,7 +3147,7 @@ mod test {
 		// Every command of the help is one: and a word of what the
 		// help says of a command is none.
 		let commands: Vec<&str> = HELP.lines().filter_map(command_of).collect();
-		assert_eq!(commands.len(), 44);
+		assert_eq!(commands.len(), 46);
 		assert!(commands.contains(&"send") && commands.contains(&"quit"));
 		for command in commands {
 			let unknown = format!("no command '{}'", command);
@@ -3414,6 +3655,97 @@ mod test {
 			..console
 		};
 		(console, wallet)
+	}
+
+	#[test]
+	fn console_invoices() {
+		// An invoice is made, and handed over as `tabi1…`: paying it asks
+		// first, and how much where it does not say; giving up one that
+		// was answered asks first too.
+		let key = Secret::new(&[7; 32], crate::signature::PLAIN);
+		let (console, wallet) = walleted(&key);
+		let made = said(&console, "invoice 5 \"order 7\"");
+		let (head, written) = made.trim_end().split_once('\n').unwrap();
+		let invoice = Invoice::decode(written).unwrap();
+		assert_eq!(invoice.amount, 5 * COIN);
+		assert!(
+			head.starts_with("Invoice ")
+				&& head.ends_with("row 1: 5, for \"order 7\", open for 7 days"),
+			"{head}"
+		);
+		assert!(said(&console, "txs 1").contains("invoice"));
+		assert!(said(&console, "txs 1").contains("open, not paid"));
+		// Paid: as it says, or for what it says and no other amount.
+		let to = invoice.encode();
+		let asks = Asking::Pay(invoice, Some(5 * COIN), None);
+		assert_eq!(console.run(&format!("pay {to}")), Reply::Ask(asks));
+		assert_eq!(console.run(&format!("pay 5 {to}")), Reply::Ask(asks));
+		assert!(said(&console, &format!("pay 4 {to}")).contains("asks for 5, not 4"));
+		let fee = fee_said("1/unit").ok();
+		let asks = Asking::Pay(invoice, Some(5 * COIN), fee);
+		assert_eq!(console.run(&format!("pay 5 {to} 1/unit")), Reply::Ask(asks));
+		// One written wrongly is none.
+		let wrong = format!("{}q{}", &to[..20], &to[21..]);
+		let wrong = match wrong == to {
+			true => format!("{}p{}", &to[..20], &to[21..]),
+			false => wrong,
+		};
+		assert!(said(&console, &format!("pay {wrong}")).contains("is no invoice"));
+		// Of what asks for no amount, the amount is asked for; and
+		// nothing is paid but on yes.
+		let any = said(&console, "invoice");
+		let any = Invoice::decode(any.trim_end().lines().last().unwrap()).unwrap();
+		assert_eq!(any.amount, 0);
+		let asks = Asking::Pay(any, None, None);
+		assert_eq!(
+			console.run(&format!("pay {}", any.encode())),
+			Reply::Ask(asks)
+		);
+		let mut questions = Vec::new();
+		let mut typed = vec!["n", "3"];
+		let mut read = |question: &str, hidden: bool| {
+			assert!(!hidden);
+			questions.push(question.to_string());
+			typed.pop().map(String::from)
+		};
+		assert_eq!(
+			asked(&console, asks, &mut read).as_deref(),
+			Some("Not paid\n")
+		);
+		assert_eq!(questions[0], "How much to pay: ");
+		let number = display::hex(&any.number);
+		assert!(
+			questions[1].starts_with("Pay 3 to address tab1")
+				&& questions[1].ends_with(&format!("for invoice {number}? [y/n] ")),
+			"{}",
+			questions[1]
+		);
+		// One that no slate answered is given up at once; one that was is
+		// asked about, and is given up on yes alone.
+		let made = said(&console, "invoice 2 note");
+		let row = made
+			.split("row ")
+			.nth(1)
+			.unwrap()
+			.split(':')
+			.next()
+			.unwrap();
+		let given_up = said(&console, &format!("cancel {row}"));
+		assert_eq!(given_up, format!("Row {row} given up\n"));
+		let slate = crate::slate::Slate::begun(any.number, (3 * COIN, 1), [0; 32], b"", b"");
+		purse(&wallet)
+			.answer(&slate, &|_: &Name| None, NOW / 1000)
+			.unwrap();
+		assert_eq!(console.run("cancel 2"), Reply::Ask(Asking::Cancel(2)));
+		let mut no = |_: &str, _: bool| Some(String::from("no"));
+		let kept = asked(&console, Asking::Cancel(2), &mut no);
+		assert_eq!(kept.as_deref(), Some("Row 2 is waited for still\n"));
+		let mut yes = |_: &str, _: bool| Some(String::from("y"));
+		let gone = asked(&console, Asking::Cancel(2), &mut yes);
+		assert_eq!(gone.as_deref(), Some("Row 2 is waited for no longer\n"));
+		assert!(said(&console, "txs 2").contains("given up"));
+		// A word that is no amount is a note.
+		assert!(said(&console, "invoice deposit").contains(", for \"deposit\""));
 	}
 
 	/// The wallet comes to where the chain is, as it does in a node
