@@ -3665,19 +3665,25 @@ passes it on, and what its miner puts in a block first.
   spent, all back to the wallet). What it adds keeps anyone from
   having the network pass on replacements for nothing. A name that a
   transaction of the pool reveals or updates is had only by one that
-  takes that one's place.
+  takes that one's place; and one that takes the place of a reveal
+  keeps it, and spends an input of what it replaces, as none but its
+  maker can.
 - The pool holds 64 MiB. A full pool puts out what pays least for its
   weight, for what pays more; the least it takes then rises to what it
   put out paid and the increment, and falls by halves back to the
   floor, a half every twelve hours (sooner, while the pool is less
   than half full). The oldest 4 MiB of transactions are not put out,
   and are taken whatever is asked.
-- A miner gives a tenth of each block (of its inputs, and of its
-  bytes) to the transactions that have waited longest, oldest first,
-  whatever they pay: and the rest to what pays most for its weight.
-  So what pays only the floor is in a block in time, however full the
-  pool. A transaction that has no room is passed over for one that
-  has.
+- A miner puts first in each block what pays most for its weight,
+  however large; then gives a tenth of the block besides (of its
+  inputs, and of its bytes) to the transactions that have waited
+  longest, oldest first, whatever they pay: and the rest to what pays
+  most for its weight. So what pays only the floor is in a block in
+  time, however full the pool; and one that is more than a block has
+  room for beside others is in one alone once nothing pays more, and
+  pays for that. A transaction that has no room, of inputs, bytes or
+  the leaves of the proof, is passed over for one that has, however
+  many are.
 - A transaction that has waited fourteen days is let go, and its id
   refused for as long again.
 - The pool remembers, of the transactions that went into blocks,

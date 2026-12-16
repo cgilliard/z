@@ -403,8 +403,6 @@ pub fn body(fill: &Fill, (outputs, spends): (usize, usize), height: u32) -> Body
 	}
 }
 
-/// Whether the outputs of `fill` can be: some, and no more positions than
-/// the tree of the outputs has.
 /// What a transaction that spends an output to be spent ([`Fill::load`])
 /// leaves for whoever mines it: for ten units of weight, at four times
 /// the least a unit. (One of an input and two outputs weighs seven, by a
@@ -446,9 +444,21 @@ pub fn load_spend(fill: &Fill, number: u64, key: &Secret, fee: u64) -> Transacti
 	}
 }
 
+/// How many outputs to be spent ([`Fill::load`]) there are at the most:
+/// of a thousand and twenty-four keys ([`fill::LOAD_LEAVES`] each), which
+/// a node that makes the load holds all of in mind, each a tree of its
+/// one-time keys ([`fill::load_keys`]), and which every node of the
+/// network makes the hashes of. Four million and more: seven minutes of
+/// the most that `--debug-load` makes, and hours of less.
+pub const LOAD_MOST: u64 = 1024 * fill::LOAD_LEAVES;
+
+/// Whether the outputs of `fill` can be: some, and no more positions than
+/// the tree of the outputs has; and no more to be spent than so many
+/// ([`LOAD_MOST`]).
 pub fn sound(fill: &Fill) -> bool {
 	fill.n > 0
 		&& fill.spacing > 0
+		&& fill.load <= LOAD_MOST
 		&& fill
 			.n
 			.checked_mul(fill.spacing)
@@ -584,6 +594,20 @@ mod test {
 			load: 0,
 		};
 		assert!(sound(&full) && !sound(&Fill { load: 1, ..full }));
+		// Nor are there more of them than so many: each key of theirs is
+		// made, and held, by a node that makes the load.
+		let loaded = Fill {
+			n: 1,
+			spacing: 1,
+			load: dev::LOAD_MOST,
+		};
+		assert!(
+			sound(&loaded)
+				&& !sound(&Fill {
+					load: dev::LOAD_MOST + 1,
+					..loaded
+				})
+		);
 	}
 
 	#[test]

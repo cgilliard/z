@@ -42,10 +42,12 @@
 //!   ([`Pool::admission_fee`]). The oldest transactions, so many bytes
 //!   of them ([`PROTECT_BYTES`]), are not put out, and are taken
 //!   whatever that least is: they are what the reserve is for.
-//! - A miner fills a block first with the transactions that have
-//!   waited longest, oldest first, for a share of it ([`RESERVE_PERCENT`],
-//!   the reserve), whatever they pay; and the rest by what they pay
-//!   for their weight, most first ([`Pool::chosen`]).
+//! - A miner fills a block first with the one that pays most for its
+//!   weight, however large; then with the transactions that have
+//!   waited longest, oldest first, for a share of it besides
+//!   ([`RESERVE_PERCENT`], the reserve), whatever they pay; and the
+//!   rest by what they pay for their weight, most first
+//!   ([`Pool::chosen`]).
 //! - A transaction that has waited [`EXPIRY_SECS`] is let go, and its
 //!   id is refused for as long again ([`Pool::expire`]).
 //! - The pool remembers what the transactions that went into blocks
@@ -120,10 +122,6 @@ const BLOCKS_LOOKED_AT: usize = 144;
 pub const TARGET_BLOCK: u64 = 600;
 pub const TARGET_HOUR: u64 = 3600;
 pub const TARGET_DAY: u64 = 86_400;
-
-/// Transactions in a row that a block being filled has no room for,
-/// before it is taken to be full.
-const MISFITS: usize = 32;
 
 /// How many of the transactions that went into blocks are remembered,
 /// and for how long, to say what a payment is to pay.
@@ -486,6 +484,14 @@ fn spends(transaction: &Transaction) -> impl Iterator<Item = u64> + '_ {
 	transaction.spends()
 }
 
+/// The positions that `transaction` spends by its inputs, of a key or
+/// under a policy: and not by an operation on a name, which is signed
+/// by nobody.
+fn inputs_at(transaction: &Transaction) -> impl Iterator<Item = u64> + '_ {
+	let by_key = transaction.inputs.iter().map(|input| input.position);
+	by_key.chain(transaction.policies.iter().map(|spend| spend.position))
+}
+
 /// The places of the names that `transaction` reveals or updates.
 fn names_of(transaction: &Transaction) -> impl Iterator<Item = u128> + '_ {
 	let put = |operation: &Op| match operation {
@@ -503,7 +509,8 @@ fn counted(transaction: &Transaction) -> (u32, u32) {
 	(commits as u32, reveals as u32)
 }
 
-/// A block being filled: what it has, and the room that is left.
+/// A block being filled: what it has, and the room that is left; and
+/// what it had when the share that is being filled was begun.
 struct Filling {
 	chosen: Vec<Transaction>,
 	taken: HashSet<Digest>,
@@ -511,14 +518,15 @@ struct Filling {
 	size: usize,
 	commits: u32,
 	reveals: u32,
+	began: (usize, usize),
 }
 
 /// Whether a transaction is had in a block that is being filled
 /// ([`Filling::add`]): it is; or it is not, for the room that is left;
-/// or it is not, and would not be whatever room were left, as one more
-/// commit of a name than a block may have, or more inputs than the
-/// block is to have in all. Only the second says that the block is
-/// near full.
+/// or it is not, and would not be whatever of the share were left, as
+/// one more commit of a name than a block may have, or more inputs
+/// than the share is to have in all. Only the second says that the
+/// share is near full.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Fit {
 	Had,
@@ -548,10 +556,12 @@ impl Filling {
 		let size = self.size + Body::cost(&entry.transaction);
 		let alone = first && self.chosen.is_empty() && inputs > 0;
 		if (spent > inputs && !alone) || size > bytes {
-			// (More inputs than the block is to have, or more bytes, the
-			// block having nothing else: never, in this block.)
-			let whole = entry.inputs() > inputs
-				|| Body::default().len() + Body::cost(&entry.transaction) > bytes;
+			// (More inputs than the block is to have, or more bytes, with
+			// no more in it than when the share was begun: never, in this
+			// share.)
+			let (had, held) = self.began;
+			let whole =
+				had + entry.inputs() > inputs || held + Body::cost(&entry.transaction) > bytes;
 			return if whole { Fit::Never } else { Fit::Room };
 		}
 		(self.inputs, self.size) = (spent, size);
@@ -682,11 +692,12 @@ impl Pool {
 	}
 
 	/// The age of the youngest of those kept from being put out: the
-	/// oldest, while their bytes fit what is kept.
-	fn protected_until(&self) -> Option<(u64, u64)> {
+	/// oldest, while their bytes fit what is kept. (Of the pool without
+	/// those of the ids `without`.)
+	fn protected_until(&self, without: &[Digest]) -> Option<(u64, u64)> {
 		let budget = self.protect_budget();
 		let (mut used, mut last) = (0, None);
-		for entry in self.oldest() {
+		for entry in self.oldest().filter(|entry| !without.contains(&entry.id)) {
 			used += entry.size;
 			if used > budget {
 				break;
@@ -781,7 +792,43 @@ impl Pool {
 	/// work. (Whether it pays enough goes by the amounts that it says it
 	/// spends, which are held to the outputs only then.)
 	pub fn would_take(&mut self, transaction: &Transaction, now: u64) -> Result<(), Unwanted> {
-		self.asks(transaction, (now, now)).map(|_| ())
+		let (_, fee, weight, size, odds) = self.asks(transaction, (now, now))?;
+		// And whether there is room for it, or would be made: as there is
+		// not, in a full pool, where what would be put out pays as much.
+		if !self.would_make_room(size, rate(fee, weight), &odds) {
+			self.full += 1;
+			return Err(Unwanted::Full);
+		}
+		Ok(())
+	}
+
+	/// Whether room would be made for `size` bytes, for what pays
+	/// `paying` (by 2^16 a unit), with those of the ids `odds` let go
+	/// first, as what it takes the place of: as [`Pool::make_room`]
+	/// would make it, short of putting anything out.
+	fn would_make_room(&self, size: usize, paying: u128, odds: &[Digest]) -> bool {
+		let odd = |id: &Digest| self.held.get(id).map(|entry| entry.size);
+		let freed: usize = odds.iter().filter_map(odd).sum();
+		let mut room = self.policy.capacity.saturating_sub(self.bytes - freed);
+		if room >= size {
+			return true;
+		}
+		// (What pays less than it, and is not kept from being put out,
+		// would be put out the least first, until there were room: so
+		// there would be room if there is with all of that out.)
+		let until = self.protected_until(odds);
+		let out = self.held.values().filter(|entry| {
+			!odds.contains(&entry.id)
+				&& until.is_none_or(|until| entry.age() > until)
+				&& entry.rate() < paying
+		});
+		for entry in out {
+			room += entry.size;
+			if room >= size {
+				return true;
+			}
+		}
+		false
 	}
 
 	/// What the pool asks of `transaction`, short of whether it holds,
@@ -851,14 +898,28 @@ impl Pool {
 		// of that, and then another without it, would have the reveal be
 		// in no pool, and the name be for whoever commits to it next. So
 		// each reveal of what is taken the place of is in this one too.
+		// And it is had only by one that spends an input of that one, as
+		// none but whoever made it can: else another could have it in
+		// one of their own that no miner would have soon, as of more
+		// inputs than a block has room for beside others, and so keep
+		// the name from being had until the commitment is past its time.
 		let reveals = |operations: &[Op]| -> Vec<Op> {
 			let reveal = |operation: &&Op| matches!(operation, Op::Reveal { .. });
 			operations.iter().filter(reveal).cloned().collect()
 		};
 		let keeps = reveals(&transaction.operations);
+		let mut own: Option<HashSet<u64>> = None;
 		for odd in &odds {
-			let dropped = reveals(&self.held[odd].transaction.operations);
+			let held = &self.held[odd].transaction;
+			let dropped = reveals(&held.operations);
+			if dropped.is_empty() {
+				continue;
+			}
 			if dropped.iter().any(|reveal| !keeps.contains(reveal)) {
+				return Err(Unwanted::Named);
+			}
+			let own = own.get_or_insert_with(|| inputs_at(transaction).collect());
+			if !inputs_at(held).any(|position| own.contains(&position)) {
 				return Err(Unwanted::Named);
 			}
 		}
@@ -884,7 +945,7 @@ impl Pool {
 		if self.bytes + size <= self.policy.capacity {
 			return Ok(());
 		}
-		let until = self.protected_until();
+		let until = self.protected_until(&[]);
 		let mut least: Vec<&Entry> = self
 			.held
 			.values()
@@ -979,54 +1040,75 @@ impl Pool {
 	/// `inputs` inputs between them (an input under a policy counts for
 	/// as many as the keys that sign for it, and for one if none does:
 	/// it is the signatures that a proof's time goes by), and are no
-	/// more than `bytes` bytes as a block's body. First those that have
-	/// waited longest, oldest first, as far as they fit the reserve's
-	/// share of both; then the rest by what they pay for their weight,
-	/// most first. One that would be one commit or reveal of a name too
-	/// many is passed over, for a later block.
+	/// more than `bytes` bytes as a block's body. First the one that pays
+	/// most for its weight, however many inputs it has; then those that
+	/// have waited longest, oldest first, as far as they fit the
+	/// reserve's share of both; then the rest by what they pay for their
+	/// weight, most first, each that there is room for. One that would
+	/// be one commit or reveal of a name too many is passed over, for a
+	/// later block.
+	///
+	/// The first place is the one where a transaction that is more than
+	/// there is room for beside others is had, alone ([`Filling::add`]:
+	/// and so with the leaves of a block's proof, which whoever proves
+	/// counts the first of though it is more than they are to be). It
+	/// is for what pays most: so such a one is in a block once nothing
+	/// pays more, and pays for the block. Were it for the oldest, a
+	/// sender would have whole blocks for the floor, by waiting; and were
+	/// it for none, such a one would wait for ever, whatever it said
+	/// that it paid, and so put out of the pool what pays less, for
+	/// nothing.
 	pub fn chosen(&self, inputs: usize, bytes: usize) -> Vec<Transaction> {
+		let empty = Body::default().len();
 		let mut filling = Filling {
 			chosen: Vec::new(),
 			taken: HashSet::new(),
 			inputs: 0,
-			size: Body::default().len(),
+			size: empty,
 			commits: 0,
 			reveals: 0,
+			began: (0, empty),
 		};
-		// The reserve: the oldest, while they fit its share. (The wait
-		// for it is by age alone: it stops at the first that does not
-		// fit, which goes by its fee.)
+		let mut by_rate: Vec<&Entry> = self.held.values().collect();
+		by_rate.sort_by_key(|entry| (Reverse(entry.rate()), entry.age()));
+		// The first: what pays most, of what a block may have. (Only one
+		// of more bytes than a block has is passed over here.)
+		for entry in &by_rate {
+			if filling.add(entry, inputs, bytes, true) != Fit::Never {
+				break;
+			}
+		}
+		// The reserve: the oldest, while they fit its share, which is
+		// besides the first. (The wait for it is by age alone: it stops
+		// at the first that does not fit, which goes by its fee; and
+		// goes past one that never fits in it, as one more commit of a
+		// name than a block may have, or one of more inputs than the
+		// share: that does not stop the rest.)
 		let percent = self.policy.reserve_percent;
 		let reserve_inputs = inputs * percent / 100;
-		let reserve_bytes = filling.size + bytes.saturating_sub(filling.size) * percent / 100;
+		let reserve_bytes = bytes.saturating_sub(empty) * percent / 100;
 		if reserve_inputs > 0 {
-			// (Past one that never fits in it, as one more commit of a
-			// name than a block may have: it does not stop the rest.)
+			filling.began = (filling.inputs, filling.size);
+			let most = (filling.inputs + reserve_inputs).min(inputs);
+			let bytes = (filling.size + reserve_bytes).min(bytes);
 			for entry in self.oldest() {
-				if filling.add(entry, reserve_inputs, reserve_bytes, false) == Fit::Room {
+				if filling.inputs >= most || filling.add(entry, most, bytes, false) == Fit::Room {
 					break;
 				}
 			}
 		}
-		let mut by_rate: Vec<&Entry> = self.held.values().collect();
-		by_rate.sort_by_key(|entry| (Reverse(entry.rate()), entry.age()));
-		let mut misfits = 0;
+		// The rest, by what they pay, each that there is room for: until
+		// there is no input left, as there is in every transaction. (Not
+		// at so many in a row that there is no room for: those could be
+		// such as there is room for only beside less than the block has,
+		// which would have the miner stop with its block near empty, and
+		// never be in a block.)
 		for entry in by_rate {
-			if filling.taken.contains(&entry.id) {
-				continue;
-			}
-			// (Counting those that do not fit for the room left, and not
-			// those that would not fit in any room, as more commits of
-			// names than a block may have: which a few transactions of
-			// a high fee would else have a miner stop at, its block
-			// near empty.)
-			match filling.add(entry, inputs, bytes, true) {
-				Fit::Had => misfits = 0,
-				Fit::Room => misfits += 1,
-				Fit::Never => {}
-			}
-			if misfits >= MISFITS {
+			if filling.inputs >= inputs {
 				break;
+			}
+			if !filling.taken.contains(&entry.id) {
+				filling.add(entry, inputs, bytes, true);
 			}
 		}
 		filling.chosen
@@ -1524,10 +1606,10 @@ mod test {
 
 	/// Outputs after one block, which made `count` of a coin each, at
 	/// the positions from nothing on.
-	fn rich(count: u8) -> Outputs {
+	fn rich(count: u16) -> Outputs {
 		let mut outputs = Outputs::new();
 		let made = Transaction {
-			outputs: (0..count).map(|memo| paid(COIN, memo)).collect(),
+			outputs: (0..count).map(|memo| paid(COIN, memo as u8)).collect(),
 			..Transaction::default()
 		};
 		outputs
@@ -1669,8 +1751,8 @@ mod test {
 
 	#[test]
 	fn pool_reserve() {
-		// A block has the oldest first, for a share of it, whatever they
-		// pay: and then what pays most.
+		// A block has what pays most first; then the oldest, for a share
+		// of it besides, whatever they pay: and then what pays most.
 		let outputs = rich(4);
 		let state = (&outputs, &Names::new());
 		let per = pool::MIN_FEE_PER_UNIT;
@@ -1691,8 +1773,8 @@ mod test {
 		assert_eq!(
 			chosen,
 			[
-				old.clone(),
 				rest[1].clone(),
+				old.clone(),
 				rest[2].clone(),
 				rest[0].clone()
 			]
@@ -1702,8 +1784,8 @@ mod test {
 			[rest[1].clone(), rest[2].clone()]
 		);
 		assert_eq!(
-			pool.chosen(10, body::MOST)[..2],
-			[old.clone(), rest[1].clone()]
+			pool.chosen(3, body::MOST),
+			[rest[1].clone(), rest[2].clone(), rest[0].clone()]
 		);
 		// With no reserve, by what they pay alone.
 		let mut fees_alone = Pool::with_policy(pool::Policy {
@@ -2108,6 +2190,103 @@ mod test {
 		}
 	}
 
+	/// A transaction that spends the coins at `positions` and leaves
+	/// `per` a unit of its weight, paying the rest to one output.
+	fn paying(positions: std::ops::Range<u64>, per: u64) -> Transaction {
+		let spent: Vec<(u64, u64)> = positions.clone().map(|at| (at, COIN)).collect();
+		let fee = per * pool::Weights::DEFAULT.of(spent.len(), 1);
+		let change = paid(spent.len() as u64 * COIN - fee, positions.start as u8);
+		spending(&spent, vec![change], positions.start as u32 % 8)
+	}
+
+	#[test]
+	fn pool_chosen_past_misfits() {
+		// Many transactions that pay more than the most of the pool, each
+		// of as many inputs as a block has: there is room for each only
+		// first. However many there are in a row, they do not have the
+		// miner stop: the block is filled past them with what pays less.
+		// And once nothing pays more, the first of them is in a block,
+		// alone, and pays for it.
+		let outputs = rich(337);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let old = paying(0..1, per);
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		let top = paying(1..2, 100 * per);
+		let wide: Vec<Transaction> = (0..33)
+			.map(|at| paying(2 + 10 * at..12 + 10 * at, 50 * per))
+			.collect();
+		let low: Vec<Transaction> = (332..337).map(|at| paying(at..at + 1, 5 * per)).collect();
+		for transaction in [&top].into_iter().chain(&wide).chain(&low) {
+			pool.take(transaction.clone(), state, 2, 10).unwrap();
+		}
+		let mut block = vec![top.clone(), old.clone()];
+		block.extend(low.iter().cloned());
+		assert_eq!(pool.chosen(10, body::MOST), block);
+		pool.remove(&top.id());
+		assert_eq!(pool.chosen(10, body::MOST), [wide[0].clone()]);
+	}
+
+	#[test]
+	fn pool_chosen_first() {
+		// What pays most is first in a block, before the oldest: one of
+		// more inputs than a block has room for beside them, alone; and
+		// one of more outputs than the leaves of a block's proof may hold
+		// beside them, where whoever proves counts it though it is more.
+		// So neither waits for ever, whatever it says that it pays, and
+		// puts out of the pool for nothing what pays less: it pays.
+		let outputs = rich(64);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let old = paying(0..1, per);
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		let many = paying(1..62, 50 * per);
+		let low = paying(62..63, 5 * per);
+		pool.take(many.clone(), state, 2, 10).unwrap();
+		pool.take(low.clone(), state, 2, 10).unwrap();
+		assert_eq!(pool.chosen(60, body::MOST), std::slice::from_ref(&many));
+		pool.remove(&many.id());
+		let made = (0..400)
+			.map(|memo| paid(10 * pool::DUST, memo as u8))
+			.collect();
+		let broad = spending(&[(63, COIN)], made, 7);
+		pool.take(broad.clone(), state, 2, 10).unwrap();
+		assert_eq!(pool.chosen(60, body::MOST), [broad, old, low]);
+	}
+
+	#[test]
+	fn pool_would_take_full() {
+		// Whether a full pool would take one goes by whether it would put
+		// out what pays less for it: so one that it would not take for
+		// want of room is not checked for whether it holds. One that
+		// takes the place of another has that one's room.
+		let outputs = rich(4);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let size = pool::size_of(&leaving(0, 4 * per));
+		let mut pool = Pool::with_policy(pool::Policy {
+			capacity: 2 * size,
+			protect_bytes: 0,
+			..pool::Policy::MAIN
+		});
+		let (a, b) = (leaving(0, 8 * per), leaving(1, 8 * per));
+		pool.take(a.clone(), state, 2, 0).unwrap();
+		pool.take(b, state, 2, 0).unwrap();
+		assert_eq!(pool.admission_fee(0), per);
+		let even = leaving(2, 8 * per);
+		assert_eq!(pool.would_take(&even, 0), Err(Unwanted::Full));
+		assert_eq!(pool.crowded(), (0, 1));
+		let more = leaving(2, 9 * per);
+		assert_eq!(pool.would_take(&more, 0), Ok(()));
+		let min = 8 * per + pool::REPLACEMENT_FEE_PER_UNIT * 4;
+		let instead = spending(&[(0, COIN)], vec![paid(COIN - min, 7)], 1);
+		assert_eq!(pool.would_take(&instead, 0), Ok(()));
+		assert_eq!(pool.take(instead.clone(), state, 2, 0), Ok(instead.id()));
+		assert_eq!(pool.crowded(), (0, 1));
+	}
+
 	#[test]
 	fn pool_chosen_past_commits() {
 		// Many transactions that commit to names, each paying more than
@@ -2208,29 +2387,45 @@ mod test {
 		let first = naming(0, vec![reveal(0)]);
 		assert_eq!(pool.take(first.clone(), state, 14, 0), Ok(first.id()));
 		// A reveal is signed by nobody: another may put it in one of their
-		// own that takes the place of the first, and then try to take the
-		// place of that with one that leaves the reveal out, so that no
-		// pool has it. The first is had; the second is not.
+		// own, to take the place of the first; and then of that with one
+		// that leaves the reveal out, so that no pool has it, or keep it
+		// where no miner has it soon. Neither is had: only one that spends
+		// what the first spends, as its maker's would, and that keeps the
+		// reveal.
 		let mut open = Pool::with_policy(pool::Policy {
 			replacement_per_unit: 0,
 			..pool::Policy::NONE
 		});
 		assert_eq!(open.take(first.clone(), state, 14, 0), Ok(first.id()));
 		let copied = naming(2, vec![reveal(0)]);
-		assert_eq!(open.take(copied.clone(), state, 14, 0), Ok(copied.id()));
-		let dropped = naming(2, Vec::new());
+		assert_eq!(open.take(copied, state, 14, 0), Err(Unwanted::Named));
+		let kept = {
+			let public = key().public();
+			let (outputs, operations) = (vec![paid(80, 0)], vec![reveal(0)]);
+			let spent = [(commitment(&public.hash(), 100), 0)];
+			let id = Transaction::id_with(&spent, &outputs, &operations);
+			Transaction {
+				inputs: vec![Input {
+					key: public,
+					amount: 100,
+					position: 0,
+					signature: key().sign(1, &id),
+				}],
+				outputs,
+				operations,
+				..Transaction::default()
+			}
+		};
+		assert_eq!(open.take(kept.clone(), state, 14, 0), Ok(kept.id()));
+		let dropped = naming(0, Vec::new());
 		assert_eq!(open.take(dropped, state, 14, 0), Err(Unwanted::Named));
-		assert!(open.get(&copied.id()).is_some());
+		assert!(open.get(&kept.id()).is_some());
 		// Not the other commitment to that name, which would not hold
-		// after the first: nor the same commitment again.
+		// after the first: nor the same commitment again, by another.
 		let other = naming(1, vec![reveal(1)]);
 		assert_eq!(pool.take(other, state, 14, 0), Err(Unwanted::Named));
 		let again = naming(1, vec![reveal(0)]);
-		let min = 10 + pool::REPLACEMENT_FEE_PER_UNIT * 8;
-		assert_eq!(
-			pool.take(again, state, 14, 0),
-			Err(Unwanted::Replacement { min })
-		);
+		assert_eq!(pool.take(again, state, 14, 0), Err(Unwanted::Named));
 		// One that the names refuse is refused: a reveal in the block
 		// of its commitment, here, and a commitment that is not there.
 		let early = naming(1, vec![reveal(6)]);

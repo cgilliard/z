@@ -62,13 +62,6 @@ jobs:
           - a_fresh_node_takes_a_years_headers
           - a_node_takes_a_full_load_of_transactions
           - a_seed_serves_its_blocks_to_many_peers
-        # The swarm of peers, each of an address of its own, is only had
-        # on Linux, where every address of 127.0.0.0/8 is the machine's.
-        exclude:
-          - system: { name: macos arm64, os: macos-latest }
-            test: a_seed_serves_its_blocks_to_many_peers
-          - system: { name: windows x64, os: windows-2025 }
-            test: a_seed_serves_its_blocks_to_many_peers
     env:
       TABMINER_SCALE_OUTPUTS: ${{ github.event.inputs.outputs || '180000000' }}
       # What a node is said to need, in megabytes: no node of these tests

@@ -276,9 +276,12 @@ struct Known {
 	/// block is, and not before.
 	body: Option<Body>,
 	/// The block's proof, as it came with them: and whether it was
-	/// checked, which it is once and not again.
+	/// checked, which it is once and not again. And whether it was
+	/// found to hold, where it is checked apart, before the block is
+	/// applied: the block is then given to others ([`Chain::proven`]).
 	proof: Vec<u8>,
 	checked: bool,
+	proven: bool,
 	/// Whether the block is in the store: it is then read from there
 	/// when it is wanted, and need not be in mind.
 	kept: bool,
@@ -1085,6 +1088,7 @@ impl Chain {
 			body: Some(Body::default()),
 			proof: Vec::new(),
 			checked: true,
+			proven: true,
 			kept: false,
 		};
 		Self {
@@ -1176,11 +1180,15 @@ impl Chain {
 	}
 
 	/// The block of the header `id` as it is sent and kept, if its
-	/// transactions are had: with its proof ([`body::pack`]).
+	/// transactions are had: with its proof ([`body::pack`]). Not one
+	/// whose proof is not yet found to hold ([`Chain::held`]).
 	pub fn block(&self, id: &Digest) -> Option<Vec<u8>> {
 		let Some(known) = self.known.get(id) else {
 			return self.blocks.as_ref()?.block(id);
 		};
+		if !self.given(id) {
+			return None;
+		}
 		if let Some(body) = &known.body {
 			return Some(body::pack(body, &known.proof));
 		}
@@ -1189,16 +1197,21 @@ impl Chain {
 
 	/// Where the block of the header `id` is to be had from, as
 	/// [`Chain::block`] gives it: for whoever would not keep the chain
-	/// waiting while it is read. A block whose proof is not checked
-	/// yet is had too: its header's work is done, and it is what its
-	/// header says that it spends and makes, so it is passed on while
-	/// its proof is checked; and is had no longer if that does not
-	/// hold ([`Chain::verified`]).
+	/// waiting while it is read. A block whose proof is checked and
+	/// holds, but which is not applied yet, is had too: so it is passed
+	/// on in the time that its proof takes to check, and not in the time
+	/// that applying it takes besides ([`Chain::proven`]). One whose
+	/// proof is not checked yet is not: its header's work and its body
+	/// say nothing of the proof that came with it, which anyone may have
+	/// put there.
 	pub fn held(&self, id: &Digest) -> Option<Held> {
 		let Some(known) = self.known.get(id) else {
 			let kept = self.blocks.as_ref().filter(|blocks| blocks.has(id))?;
 			return Some(Held::Kept(Arc::clone(kept)));
 		};
+		if !self.given(id) {
+			return None;
+		}
 		if let Some(body) = &known.body {
 			return Some(Held::Bytes(body::pack(body, &known.proof)));
 		}
@@ -1232,6 +1245,30 @@ impl Chain {
 	/// long, keeps nobody waiting on the chain.
 	pub fn defer_proofs(&mut self) {
 		self.defers = self.proofs.as_ref().is_some_and(|proofs| proofs.apart());
+	}
+
+	/// Whether the block of the header `id`, if it is had, may be given
+	/// to others: not one that waits for its proof to be checked, unless
+	/// it was found to hold ([`Chain::proven`]).
+	fn given(&self, id: &Digest) -> bool {
+		let proven = self.known.get(id).is_some_and(|known| known.proven);
+		proven || !self.awaits(id)
+	}
+
+	/// The proof `proof` of the block of the header `id`, which waits
+	/// for it, was checked apart and holds: the block may be given to
+	/// others from now on, while it waits to be applied. Whether it was
+	/// waiting so, and is not given already.
+	pub fn proven(&mut self, id: &Digest, proof: &[u8]) -> bool {
+		if !self.awaits(id) {
+			return false;
+		}
+		let Some(known) = self.known.get_mut(id) else {
+			return false;
+		};
+		let was = known.proven;
+		known.proven |= known.proof == proof;
+		known.proven && !was
 	}
 
 	/// Whether the block of the header `id` is had and waits for its
@@ -2500,6 +2537,7 @@ impl Chain {
 			body: None,
 			proof: Vec::new(),
 			checked: false,
+			proven: false,
 			kept: false,
 		};
 		if root {
@@ -2692,7 +2730,7 @@ impl Chain {
 		if said != known.header.body {
 			return Err(Invalid::Body);
 		}
-		(known.body, known.proof) = (Some(body), proof);
+		(known.body, known.proof, known.proven) = (Some(body), proof, false);
 		self.held.insert(*id);
 		// Where proofs are checked by whoever gives the block, the
 		// block waits for that.
@@ -2812,7 +2850,7 @@ impl Chain {
 				// (Nor is its proof one that was checked: another body
 				// that came for the header would be taken on the word of
 				// that.)
-				known.checked = false;
+				(known.checked, known.proven) = (false, false);
 				self.held.remove(id);
 				self.forgotten.push(*id);
 				return Err(invalid);
@@ -6448,12 +6486,14 @@ pub(crate) mod test {
 		);
 		chain.defer_proofs();
 		let ids: Vec<Digest> = blocks.iter().map(|block| block.header.id()).collect();
-		// Given: had, and waiting. The chain is where it was, but the
-		// block is to be had of it by others the while.
+		// Given: had, and waiting. The chain is where it was, and the
+		// block is not to be had of it by others, until its proof is
+		// found to hold.
 		assert_eq!(give(&mut chain, &blocks[1], proof(&blocks[1])), Ok(false));
 		assert!(chain.has(&ids[1]) && chain.awaits(&ids[1]) && !chain.awaits(&ids[0]));
 		assert_eq!(chain.height(), 1);
-		assert!(chain.held(&ids[1]).is_some() && chain.held(&ids[0]).is_some());
+		assert!(chain.held(&ids[1]).is_none() && chain.held(&ids[0]).is_some());
+		assert!(chain.block(&ids[1]).is_none());
 		assert!(chain.wanted(8, &HashSet::new()).is_empty());
 		// It is told of, once, with its header and its proof.
 		let waiting = chain.unverified();
@@ -6472,6 +6512,13 @@ pub(crate) mod test {
 		// nothing of it.
 		assert_eq!(chain.verified(&ids[1], &[1, 2, 3], true), Ok(false));
 		assert!(chain.awaits(&ids[1]));
+		assert!(!chain.proven(&ids[1], &[1, 2, 3]) && chain.held(&ids[1]).is_none());
+		// Its proof is found to hold, before it is applied: it is to be
+		// had of the chain by others from then, once.
+		assert!(chain.proven(&ids[1], &proof(&blocks[1])));
+		assert!(chain.awaits(&ids[1]) && chain.held(&ids[1]).is_some());
+		assert!(chain.block(&ids[1]).is_some() && chain.height() == 1);
+		assert!(!chain.proven(&ids[1], &proof(&blocks[1])));
 		// It holds: the chain goes on by both.
 		assert_eq!(chain.verified(&ids[1], &proof(&blocks[1]), true), Ok(true));
 		assert_eq!((chain.height(), chain.best()), (3, ids[2]));
@@ -6484,7 +6531,7 @@ pub(crate) mod test {
 		// is wanted again, as a block is that did not hold.
 		assert_eq!(give(&mut chain, &blocks[3], vec![9; 32]), Ok(false));
 		assert_eq!(chain.unverified().len(), 1);
-		assert!(chain.held(&ids[3]).is_some() && chain.block(&ids[3]).is_some());
+		assert!(chain.held(&ids[3]).is_none() && chain.block(&ids[3]).is_none());
 		assert_eq!(
 			chain.verified(&ids[3], &[9; 32], false),
 			Err(Invalid::Proof)

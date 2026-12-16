@@ -384,17 +384,12 @@ impl Listener {
 	/// It begins once the node has a peer; and tells what it has made
 	/// every ten seconds, and once it is done.
 	pub(super) fn load(mut self, fill: Fill, rate: u64, submit: Submit) {
-		// The keys first: each a tree of thousands of one-time keys, on a
-		// thread of its own.
+		// The keys first: each a tree of thousands of one-time keys, made
+		// on no more threads than work is divided among ([`fill::load_keys`]).
+		// (They are no more than so many: [`dev::LOAD_MOST`].)
 		let made = Instant::now();
 		let count = fill.load.div_ceil(fill::LOAD_LEAVES);
-		let keys: Vec<Secret> = thread::scope(|scope| {
-			let each: Vec<_> = (0..count)
-				.map(|key| scope.spawn(move || fill::load_key(key)))
-				.collect();
-			let made = each.into_iter().map(|made| made.join());
-			made.map(|key| key.expect("a key is made")).collect()
-		});
+		let keys: Vec<Secret> = fill::load_keys(count);
 		self.main_log.log(&format!(
 			"Load: {} keys made in {:.1} s, to spend {} outputs, {} a second",
 			keys.len(),

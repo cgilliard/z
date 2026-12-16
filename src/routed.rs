@@ -261,8 +261,8 @@ pub struct Routed {
 	leaving_of: HashMap<SocketAddr, (usize, usize)>,
 	leaving_way: HashMap<(SocketAddr, u64), usize>,
 	coming: HashMap<Digest, Coming>,
-	/// How many things each neighbour told of are being asked for
-	/// ([`COMING_EACH`]).
+	/// How many things the neighbours of each host told of are being
+	/// asked for, whatever their ports ([`COMING_EACH`]).
 	coming_of: HashMap<SocketAddr, usize>,
 	/// The steps that are being put together of their parts; and the
 	/// hashes of those that came whole of late, the oldest first.
@@ -649,6 +649,7 @@ impl Routed {
 	/// The neighbour at `from` tells of a step of `length` bytes, of the
 	/// hash `hash`, at `now`: whether it is to be asked for. It is not,
 	/// if as many are being asked for as may be, in all or of that
+	/// neighbour's host; and it is again, if it is being asked for of that
 	/// neighbour.
 	pub fn told(
 		&mut self,
@@ -669,9 +670,20 @@ impl Routed {
 		let fits = length as usize <= most && length > 0 && self.known(from, circuit, kind);
 		// (What came whole already, in its parts, is not asked for.)
 		let had = self.had.contains(&(from, hash));
-		let of = self.coming_of.get(&from).copied().unwrap_or(0);
-		let full = self.coming.len() >= COMING || of >= COMING_EACH;
-		if !fits || had || self.coming.contains_key(&hash) || full {
+		if !fits || had {
+			return false;
+		}
+		// One that is being asked for of that neighbour already, told of
+		// again, is asked for again: the asking may have been refused, or
+		// given up, as when as many things are being asked for as may be
+		// ([`crate::sync::Sync::fetch_object`]); and a thing that is being
+		// asked for is not asked for twice.
+		if let Some(coming) = self.coming.get(&hash) {
+			return coming.from == from;
+		}
+		let host = crate::serve::host(&from);
+		let of = self.coming_of.get(&host).copied().unwrap_or(0);
+		if self.coming.len() >= COMING || of >= COMING_EACH {
 			return false;
 		}
 		let coming = Coming {
@@ -682,7 +694,7 @@ impl Routed {
 			at: now,
 		};
 		self.coming.insert(hash, coming);
-		*self.coming_of.entry(from).or_default() += 1;
+		*self.coming_of.entry(host).or_default() += 1;
 		true
 	}
 
@@ -697,10 +709,11 @@ impl Routed {
 		let coming = self.coming.get(hash).filter(|coming| coming.from == from)?;
 		let step = (coming.circuit, coming.kind, coming.count);
 		self.coming.remove(hash);
-		if let Some(of) = self.coming_of.get_mut(&from) {
+		let host = crate::serve::host(&from);
+		if let Some(of) = self.coming_of.get_mut(&host) {
 			*of = of.saturating_sub(1);
 			if *of == 0 {
-				self.coming_of.remove(&from);
+				self.coming_of.remove(&host);
 			}
 		}
 		(blake3::hash(bytes) == *hash && self.first(from, *hash)).then_some(step)
@@ -934,7 +947,10 @@ impl Routed {
 			.retain(|_, coming| now.saturating_sub(coming.at) < KEPT);
 		self.coming_of.clear();
 		for coming in self.coming.values() {
-			*self.coming_of.entry(coming.from).or_default() += 1;
+			*self
+				.coming_of
+				.entry(crate::serve::host(&coming.from))
+				.or_default() += 1;
 		}
 		self.gathering
 			.retain(|_, gathering| now.saturating_sub(gathering.at) < GATHERED);
@@ -2644,6 +2660,18 @@ mod test {
 		}
 		assert!(!told(&mut routed, 1, each));
 		assert!(told(&mut routed, 2, each));
+		// One that is being asked for, told of again by the neighbour that
+		// it is asked of, is asked for again, as one may have been refused
+		// the asking ([`crate::sync::Sync::fetch_object`]): and so it is
+		// not lost. Not of another neighbour.
+		assert!(told(&mut routed, 1, 0));
+		assert!(!told(&mut routed, 2, 0));
+		// A neighbour of the same host, at another port, has the share of
+		// the host.
+		let port = SocketAddr::new(at(1).ip(), 4747);
+		routed.relayed.hold_blank((port, 7), T);
+		let step = (7, way::FORWARD, 5000);
+		assert!(!routed.told(port, step, (hash(5000), 2000), T));
 		// One that comes, though it is not what was told of, is asked for
 		// no more: and there is room for another.
 		assert_eq!(routed.fetched(at(1), &hash(0), b"other"), None);

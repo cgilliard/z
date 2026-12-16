@@ -91,10 +91,6 @@ const MINE_FOR: Duration = Duration::from_secs(30);
 /// How many commitments to names, past their time, a miner sweeps in
 /// a block at the most.
 const SWEEPS: usize = 16;
-/// How many transactions of the pool that would leave the proof of a
-/// block of more leaves than a miner has it of, a miner passes over at
-/// the most, to try those after them.
-const PASSED_OVER: usize = 4;
 /// How many inputs a leaf of a block's proof has room for, and how
 /// many bytes of a block's body are left for the transaction that pays
 /// the miner. A miner takes no more of the pool for a block than as
@@ -133,6 +129,10 @@ const READS_HOSTS: usize = 1024;
 #[derive(Default)]
 pub(crate) struct Served {
 	wholes: Mutex<VecDeque<(Digest, Whole)>>,
+	/// How many times something was forgotten: what was read before the
+	/// last of them is not kept, being perhaps what was forgotten
+	/// ([`Served::put`]).
+	forgot: std::sync::atomic::AtomicU64,
 	/// For each host that had something read of late: how many bytes
 	/// it had read that are not yet made up for, by the rate, as of
 	/// when (in milliseconds).
@@ -158,15 +158,32 @@ impl Served {
 		Some(whole)
 	}
 
-	/// Forgets what is known by `id`, if it is kept.
+	/// Forgets what is known by `id`, if it is kept: by whoever has the
+	/// chain, while it has it.
 	fn forget(&self, id: &Digest) {
 		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
+		self.forgot.fetch_add(1, Ordering::SeqCst);
 		served.retain(|(of, _)| of != id);
 	}
 
-	fn put(&self, id: Digest, bytes: Vec<u8>) -> Whole {
+	/// How many times something was forgotten: to be read with the chain
+	/// held, before what is to be kept is read from it.
+	fn forgotten(&self) -> u64 {
+		self.forgot.load(Ordering::SeqCst)
+	}
+
+	/// Keeps `bytes`, known by `id`, which were read from the chain when
+	/// `forgotten` things had been forgotten: unless something was
+	/// forgotten since, which may be what they are. (They are read with
+	/// the chain let go of, and hashed, which is long: a block that did
+	/// not hold may be forgotten the while, and would else be kept again,
+	/// and given.) What it is, as it is sent, either way.
+	fn put(&self, id: Digest, bytes: Vec<u8>, forgotten: u64) -> Whole {
 		let whole = (sync::check_of(&bytes), Arc::new(bytes));
 		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
+		if self.forgotten() != forgotten {
+			return whole;
+		}
 		served.push_front((id, (whole.0, Arc::clone(&whole.1))));
 		served.truncate(sync::STATES_SERVED.max(SERVED));
 		let mut bytes = 0;
@@ -1809,22 +1826,27 @@ enum Turned {
 }
 
 /// Whether a payment asked of the wallet at `now` (in milliseconds) is
-/// answered, of `invoiced` (whether it is of an invoice of the wallet's),
-/// where those of none are answered (`auto`) at `most` a minute, and
-/// `of_late` are when those of the last minute were. One of an invoice
-/// is answered, whatever came; and is not counted, none being able to
-/// send one but whom the invoice was given to.
+/// answered, of `invoiced` (what it is to an invoice of the wallet's, if
+/// it is of one: [`Wallet::invoicing`]), where those of none are answered
+/// (`auto`) at `most` a minute, and `of_late` are when those of the last
+/// minute were. One of an invoice that is open, and as it asks, is
+/// answered, whatever came; and is not counted, none being able to send
+/// one but whom the invoice was given to, and it being answered once.
+/// Any other of an invoice's number is counted, as one of none is, so
+/// many a minute: one answered again as it was, which is a signature
+/// each time; and one that is to be refused, which is a line told
+/// each time; for whoever was given the invoice, or paid it, may send
+/// as many as they would.
 fn answers(
 	of_late: &mut VecDeque<u64>,
 	(most, auto): (usize, bool),
-	invoiced: bool,
+	invoiced: Option<wallet::Invoicing>,
 	now: u64,
 ) -> Result<(), Turned> {
-	if invoiced {
-		return Ok(());
-	}
-	if !auto {
-		return Err(Turned::Uninvoiced);
+	match invoiced {
+		Some(wallet::Invoicing::Open) => return Ok(()),
+		None if !auto => return Err(Turned::Uninvoiced),
+		_ => {}
 	}
 	while of_late
 		.front()
@@ -2243,8 +2265,9 @@ fn worked(work: &Params, target: &Target, header: &Header) -> bool {
 /// and what the block pays the miner, whose key has the hash `to`,
 /// with where that output lies.
 ///
-/// As many of `body` as leave the proof of no more than `leaves`
-/// leaves, if whoever proves can say. Those of them that have
+/// Of `body`, in its order, each that leaves the proof of no more than
+/// `leaves` leaves with those before it that are had, if whoever
+/// proves can say: the first, whatever it leaves. Those of them that have
 /// operations on names or inputs under policies come last, which the
 /// first leaf of a proof has no room for. Then the miner's own transaction, which makes what a
 /// block is given and what the others leave: and sweeps commitments to
@@ -2285,18 +2308,24 @@ fn filled(
 			held.unwrap_or(body.len())
 		};
 		// One that would leave the proof of more leaves is passed over,
-		// and those after it are tried: they may be of fewer. (Each of
-		// the pool holds against the chain alone, and not on another.)
-		// A few, at the most, so that it does not take long.
-		let mut held = room(&body);
-		for _ in 0..PASSED_OVER {
-			if held >= body.len() {
-				break;
+		// and each after it is tried in turn, with those that were had:
+		// it may be of fewer. (Each of the pool holds against the chain
+		// alone, and not on another.) Not only a few: those could be
+		// such as are had only first, which would have the block be cut
+		// short at them, and never be in one. (They are as many as the
+		// block's inputs at the most, and each is tried with no more
+		// than was had.)
+		let held = room(&body);
+		if held < body.len() {
+			let tried = body.split_off(held + 1);
+			body.truncate(held);
+			for transaction in tried {
+				body.push(transaction);
+				if room(&body) < body.len() {
+					body.pop();
+				}
 			}
-			body.remove(held);
-			held = room(&body);
 		}
-		body.truncate(held);
 		let plan = |body: &[Transaction], sweeps: &[u64]| {
 			let last = reward(body, sweeps).1;
 			let all: Vec<Transaction> = body.iter().cloned().chain(last).collect();
@@ -4320,6 +4349,16 @@ impl Listener {
 				(chain.proofs(), after.then(|| chain.tip()))
 			};
 			let held = proofs.and_then(|proofs| proofs.verify(&header, &proof));
+			// It holds: the block is given to whoever asks for it, and the
+			// peers told of it, while it is applied ([`Sync::proven`]).
+			if held == Some(true) {
+				let outcome = {
+					let mut guard = chained(shared);
+					let Chained { chain, sync, .. } = &mut *guard;
+					sync.proven(chain, reachable, (&id, &proof))
+				};
+				self.follow(None, outcome, reachable, now);
+			}
 			// And the block is applied, to that copy: the tree gone
 			// through for every output that it spends and makes,
 			// which for a full block is long. The chain takes what
@@ -4364,8 +4403,12 @@ impl Listener {
 		let (check, bytes) = match self.served.get(id) {
 			Some(served) => served,
 			None => {
+				// (What was forgotten so far, as of the chain that it is read
+				// from: [`Served::put`].)
+				let forgotten;
 				let held = {
 					let mut guard = chained(shared);
+					forgotten = self.served.forgotten();
 					// A step told of to the node that asks: not kept to be
 					// given again, being of that node alone.
 					if let Some(step) = guard.routed.object(&from, id) {
@@ -4416,7 +4459,7 @@ impl Listener {
 					Held::Kept(blocks) => blocks.block(id)?,
 				};
 				self.served.read(&from, bytes.len(), now);
-				self.served.put(*id, bytes)
+				self.served.put(*id, bytes, forgotten)
 			}
 		};
 		self.send_parts((from, echo), (tag, check), &bytes, runs, request);
@@ -4442,24 +4485,35 @@ impl Listener {
 	) {
 		let length = bytes.len() as u32;
 		let mut datagram = Vec::with_capacity(message::PART_LEN + 64);
+		// No more parts are gone through than the thing has, however the
+		// runs asked for go over each other: so one datagram makes no more
+		// work than the thing is long.
+		let mut tried = 0;
 		for (first, count) in runs {
 			for index in *first..first.saturating_add(*count) {
 				let part = message::part_len(length, index);
 				if part == 0 {
 					break;
 				}
+				tried += 1;
+				if tried > message::parts(length) {
+					return;
+				}
 				let at = usize::from(index) * message::PART_LEN;
 				let of = &bytes[at..at + part];
-				Message::part_into(&mut datagram, &echo, (tag, &check), (length, index), of);
 				// Each waits its turn ([`crate::serve`]), as any part does
 				// that a peer asked for: or is not sent, if too much waits,
-				// and then none of the rest is either.
+				// and then none of the rest is either. One that waits already
+				// is not made again.
 				if let Some(serving) = &self.serving {
-					let taken = serving
-						.serve
-						.lock()
-						.unwrap_or_else(PoisonError::into_inner)
-						.offer_part(to, tag, (check, index, tag >> 16), datagram.clone());
+					let key = (to, check, index, tag >> 16);
+					let mut serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
+					if serve.waits(&key) {
+						continue;
+					}
+					Message::part_into(&mut datagram, &echo, (tag, &check), (length, index), of);
+					let taken = serve.offer_part(to, tag, key, datagram.clone());
+					drop(serve);
 					if !taken {
 						self.log_debug(|| format!("PART to {} not sent: too much waits", to));
 						self.timer.waits();
@@ -4468,6 +4522,7 @@ impl Listener {
 					request.replied("PART", datagram.len());
 					continue;
 				}
+				Message::part_into(&mut datagram, &echo, (tag, &check), (length, index), of);
 				match self.socket.send_to(&datagram, to) {
 					Ok(sent) => {
 						self.log_debug(|| format!("PART to {}", to));
@@ -4523,7 +4578,7 @@ impl Listener {
 				};
 				let past = self.updates.past(block, &from, then)?;
 				let bytes = sync::state_bytes(&past, piece).ok()??;
-				self.served.put(id, bytes)
+				self.served.put(id, bytes, self.served.forgotten())
 			}
 		};
 		self.send_parts((from, echo), (tag, check), &bytes, runs, request);
@@ -4937,21 +4992,22 @@ impl Listener {
 			};
 			match event {
 				Event::Asked(asked) => {
-					// A slate that the wallet has answered is not answered
-					// again, of whoever sends it again.
+					// A slate that the wallet has answered, of no invoice, is
+					// not answered again, of whoever sends it again.
 					if purse(&wallet).answered_slate(&asked.slate.id) {
 						self.log_debug(|| String::from("A slate that was answered came again"));
 						continue;
 					}
 					// One of an invoice that the wallet made is answered as
-					// that invoice, or refused: none can be of one but who
-					// was given it. One of none is answered as any payment
-					// asked of the wallet, unless only invoices are; and no
-					// more are in a minute than so many. Each is two
-					// signatures, a key and a writing of the wallet's file,
-					// for whoever knows the wallet's address and cares to
-					// send one.
-					let invoiced = purse(&wallet).invoice_of(&asked.slate.id).is_some();
+					// that invoice, or answered again as it was, or refused:
+					// none can be of one but who was given it. One of none
+					// is answered as any payment asked of the wallet, unless
+					// only invoices are. And no more are in a minute than so
+					// many, but those of an open invoice ([`answers`]). Each
+					// is two signatures, a key and a writing of the wallet's
+					// file, for whoever knows the wallet's address and cares
+					// to send one.
+					let invoiced = purse(&wallet).invoicing(&asked.slate, now / 1000);
 					let answers = {
 						let mut guard = chained(shared);
 						let Chained {
@@ -5045,12 +5101,16 @@ impl Listener {
 					}
 					self.wallet_events(shared, reachable, more);
 					let of = match invoiced {
-						true => format!(", for invoice {}", display::hex(&asked.slate.id)),
-						false => String::new(),
+						Some(_) => format!(", for invoice {}", display::hex(&asked.slate.id)),
+						None => String::new(),
+					};
+					let again = match invoiced {
+						Some(wallet::Invoicing::Again) => ", answered again as before",
+						_ => "",
 					};
 					let told = format!(
-						"Payment {} received: {} to this wallet{}, unverified until a block has it",
-						payment, paid, of
+						"Payment {} received: {} to this wallet{}{}, unverified until a block has it",
+						payment, paid, of, again
 					);
 					self.tell(&told);
 				}
@@ -7097,29 +7157,43 @@ mod test {
 
 	#[test]
 	fn server_answers() {
-		// Of payments asked of the wallet: those of its invoices are
+		// Of payments asked of the wallet: those of its open invoices are
 		// answered, however many came, and not counted; those of none,
 		// so many a minute, and none where only invoices are.
 		use super::{Turned, answers};
+		use crate::wallet::Invoicing::{Again, Open, Refused};
 		let mut of_late = std::collections::VecDeque::new();
 		for at in 0..3 {
-			assert_eq!(answers(&mut of_late, (3, true), false, at * 1000), Ok(()));
+			assert_eq!(answers(&mut of_late, (3, true), None, at * 1000), Ok(()));
 		}
 		assert_eq!(
-			answers(&mut of_late, (3, true), false, 59_999),
+			answers(&mut of_late, (3, true), None, 59_999),
 			Err(Turned::Many(3))
 		);
-		assert_eq!(answers(&mut of_late, (3, true), true, 59_999), Ok(()));
+		assert_eq!(answers(&mut of_late, (3, true), Some(Open), 59_999), Ok(()));
 		assert_eq!(of_late.len(), 3);
 		// A minute after the first, there is room again.
-		assert_eq!(answers(&mut of_late, (3, true), false, 60_000), Ok(()));
+		assert_eq!(answers(&mut of_late, (3, true), None, 60_000), Ok(()));
 		let mut none = std::collections::VecDeque::new();
 		assert_eq!(
-			answers(&mut none, (3, false), false, 0),
+			answers(&mut none, (3, false), None, 0),
 			Err(Turned::Uninvoiced)
 		);
-		assert_eq!(answers(&mut none, (3, false), true, 0), Ok(()));
+		assert_eq!(answers(&mut none, (3, false), Some(Open), 0), Ok(()));
 		assert!(none.is_empty());
+		// Those of an invoice's number that is not open, or that are not
+		// as it asks, are counted as those of none are, even where only
+		// invoices are answered: one to be answered again, and one to be
+		// refused.
+		for (at, of) in [Again, Refused, Refused].into_iter().enumerate() {
+			let answered = answers(&mut none, (3, false), Some(of), at as u64);
+			assert_eq!(answered, Ok(()));
+		}
+		for of in [Again, Refused] {
+			let answered = answers(&mut none, (3, false), Some(of), 10);
+			assert_eq!(answered, Err(Turned::Many(3)));
+		}
+		assert_eq!(none.len(), 3);
 	}
 
 	#[test]
@@ -11071,6 +11145,14 @@ mod test {
 		let (first, last) = (spending(5, 6, Vec::new()), spending(6, 7, Vec::new()));
 		let pooled = vec![first.clone(), wide.clone(), last.clone()];
 		let (body, _) = filled(&chain.tip(), pooled, (to, [0; MEMO]), 4);
+		assert_eq!(body[..2], [first.clone(), last.clone()]);
+		assert_eq!(body.len(), 3);
+		// However many there are, past each of them: so that those that
+		// there is room for only first do not have the block cut short.
+		let mut pooled = vec![first.clone()];
+		pooled.extend(std::iter::repeat_n(wide.clone(), 5));
+		pooled.push(last.clone());
+		let (body, _) = filled(&chain.tip(), pooled, (to, [0; MEMO]), 4);
 		assert_eq!(body[..2], [first, last]);
 		assert_eq!(body.len(), 3);
 		// As first, it is in a block alone.
@@ -11109,24 +11191,32 @@ mod test {
 		// last first: so many things, and so many bytes, at the most.
 		let served = Served::default();
 		let (a, b) = ([1; 32], [2; 32]);
-		served.put(a, vec![1; 10]);
-		served.put(b, vec![2; 10]);
+		served.put(a, vec![1; 10], served.forgotten());
+		served.put(b, vec![2; 10], served.forgotten());
 		assert_eq!(served.get(&a).map(|(_, bytes)| bytes.len()), Some(10));
 		for n in 3..(2 + sync::STATES_SERVED.max(SERVED)) {
-			served.put([n as u8; 32], vec![0; 1]);
+			served.put([n as u8; 32], vec![0; 1], served.forgotten());
 		}
 		assert!(served.get(&a).is_some() && served.get(&b).is_none());
-		served.put(b, vec![2; SERVED_BYTES - 5]);
-		served.put(a, vec![1; 10]);
+		served.put(b, vec![2; SERVED_BYTES - 5], served.forgotten());
+		served.put(a, vec![1; 10], served.forgotten());
 		assert!(served.get(&a).is_some() && served.get(&b).is_none());
 		assert!(served.get(&[3; 32]).is_none());
 		// A block that did not hold is forgotten: and nothing else.
 		served.forget(&a);
 		assert!(served.get(&a).is_none());
-		served.put(a, vec![1; 10]);
-		served.put(b, vec![2; 10]);
+		served.put(a, vec![1; 10], served.forgotten());
+		served.put(b, vec![2; 10], served.forgotten());
 		served.forget(&a);
 		assert!(served.get(&a).is_none() && served.get(&b).is_some());
+		// And what was read before something was forgotten is not kept,
+		// being perhaps what was: though it is given as it is, once.
+		let before = served.forgotten();
+		served.forget(&[9; 32]);
+		let (_, given) = served.put(a, vec![1; 10], before);
+		assert!(given.len() == 10 && served.get(&a).is_none());
+		served.put(a, vec![1; 10], served.forgotten());
+		assert!(served.get(&a).is_some());
 		// A host that had much read for it of late has no more read, on
 		// any port, until it is made up for: and other hosts have.
 		let at = |host: u8, port: u16| SocketAddr::from(([10, 0, 0, host], port));

@@ -689,8 +689,8 @@ pub enum Unable {
 	/// wallet made again from its seed finds, which is not to be swept.
 	NotOwned,
 	Recoverable,
-	/// A slate of the number of an invoice that is answered already, or
-	/// given up, or whose time is past ([`Wallet::invoice`]): or, of the
+	/// A slate of the number of an invoice that is answered already, for
+	/// another amount, or paid, or given up ([`Wallet::invoice`]): or, of the
 	/// wallet that pays, one of the number of an invoice that it is
 	/// paying already.
 	Invoiced,
@@ -706,6 +706,23 @@ pub struct Invoiced {
 	pub amount: u64,
 	pub until: u64,
 	pub row: u32,
+}
+
+/// What a slate of the number of an invoice of the wallet's is to be
+/// ([`Wallet::invoicing`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Invoicing {
+	/// Answered as that invoice: which is open, and asks what the slate
+	/// pays.
+	Open,
+	/// Answered again as it was: the invoice was answered, and is not
+	/// paid, and the slate pays what that answer was to be paid. (The
+	/// answer may have been lost on its way, and the payer asks again;
+	/// and whoever pays of those that hold it, the invoice is paid.)
+	Again,
+	/// Refused: the invoice is paid, or given up, or its time is past,
+	/// or the slate is not as it asks, nor as it was answered.
+	Refused,
 }
 
 /// What the wallet has, in sum.
@@ -2733,14 +2750,11 @@ impl Wallet {
 		})
 	}
 
-	/// Whether the wallet has answered a slate of the id `id`: one that
-	/// comes to it again, of whoever sends it, is the same payment.
+	/// Whether the wallet has answered a slate of the id `id`, of no
+	/// invoice: one that comes to it again, of whoever sends it, is the
+	/// same payment. (One of an invoice is as [`Wallet::invoicing`] says.)
 	pub fn answered_slate(&self, id: &[u8; 16]) -> bool {
-		let of = |row: &&Row| {
-			let answered =
-				row.kind == Kind::Received || (row.kind == Kind::Invoice && row.key.is_some());
-			answered && row.slate == Some(*id)
-		};
+		let of = |row: &&Row| row.kind == Kind::Received && row.slate == Some(*id);
 		self.rows.values().any(|row| of(&row))
 	}
 
@@ -2748,6 +2762,61 @@ impl Wallet {
 	/// one of that number and keeps it ([`Wallet::invoice`]).
 	pub fn invoice_of(&self, id: &[u8; 16]) -> Option<Invoiced> {
 		self.invoices.get(id).copied()
+	}
+
+	/// What `slate` is to be, at `now` in seconds of the clock, if it is
+	/// of the number of an invoice that the wallet keeps: as
+	/// [`Wallet::answer`] would do with it, which asks again.
+	pub fn invoicing(&self, slate: &Slate, now: u64) -> Option<Invoicing> {
+		let invoiced = self.invoices.get(&slate.id)?;
+		if slate.to.is_some() || slate.amount == 0 {
+			return Some(Invoicing::Refused);
+		}
+		Some(match self.invoice_answer(invoiced, slate, now) {
+			Ok(None) => Invoicing::Open,
+			Ok(Some(_)) => Invoicing::Again,
+			Err(_) => Invoicing::Refused,
+		})
+	}
+
+	/// How `slate`, of the number of the invoice `invoiced`, is answered
+	/// at `now`: anew (nothing), or with the key that it was answered
+	/// with before (that key's number); or why it is not.
+	///
+	/// An invoice is answered once, while it is open, for the amount that
+	/// it asks, on its own row. A slate of it that comes again after, for
+	/// what it was answered for, while that answer waits to be paid, is
+	/// answered again with the same key: so the payer whose answer was
+	/// lost on the way, and who asks again, is answered. Whoever pays to
+	/// that key, of all that were answered so, pays the invoice, and the
+	/// rest that is paid to it is the wallet's as any output is. Never
+	/// is a slate of another amount answered: of an invoice that asks no
+	/// amount, that would be a payment to the key that is not what was
+	/// waited for, and the invoice not shown as paid.
+	fn invoice_answer(
+		&self,
+		invoiced: &Invoiced,
+		slate: &Slate,
+		now: u64,
+	) -> Result<Option<u32>, Unable> {
+		let row = self.rows.get(&invoiced.row).ok_or(Unable::Invoiced)?;
+		if row.stage != Stage::Begun {
+			return Err(Unable::Invoiced);
+		}
+		if let Some(key) = row.key {
+			let owed = self.answered.get(&key).map(|(owed, _)| *owed);
+			return match owed == Some(slate.amount) {
+				true => Ok(Some(key)),
+				false => Err(Unable::Invoiced),
+			};
+		}
+		if now >= invoiced.until {
+			return Err(Unable::Expired);
+		}
+		if invoiced.amount != 0 && invoiced.amount != slate.amount {
+			return Err(Unable::Amount);
+		}
+		Ok(None)
 	}
 
 	/// Makes an invoice: for `amount` (or nothing, where the one who pays
@@ -2837,22 +2906,47 @@ impl Wallet {
 		if slate.amount == 0 {
 			return Err(Unable::Amount);
 		}
-		// Of an invoice: answered once, while it is open, for the amount
-		// that it asks, on its own row.
+		// Of an invoice: as [`Wallet::invoice_answer`] says.
 		let invoiced = self.invoices.get(&slate.id).copied();
-		if let Some(invoiced) = invoiced {
-			let row = self.rows.get(&invoiced.row).ok_or(Unable::Invoiced)?;
-			if row.stage != Stage::Begun || row.key.is_some() {
-				return Err(Unable::Invoiced);
-			}
-			if now >= invoiced.until {
-				return Err(Unable::Expired);
-			}
-			if invoiced.amount != 0 && invoiced.amount != slate.amount {
-				return Err(Unable::Amount);
-			}
-		}
+		let again = match &invoiced {
+			Some(invoiced) => self.invoice_answer(invoiced, slate, now)?,
+			None => None,
+		};
 		let (name, bundle) = self.paid_as(&slate.name, value, now);
+		let current = match again {
+			// (Nothing is kept anew: the key, its row and what it waits
+			// for are as they were.)
+			Some(key) => key as usize,
+			None => self.answer_kept(slate, invoiced)?,
+		};
+		let output = Output {
+			key: self.keys[current].hash,
+			amount: slate.amount,
+			memo: self.memo_of(current as u32),
+		};
+		let paid = Paid {
+			output: &output,
+			slate: &slate.id,
+			tag: &slate.tag,
+			note: &slate.note,
+			name: &name,
+		};
+		let digest = paid.digest();
+		let answer = Slate {
+			to: Some(output.key),
+			memo: output.memo,
+			name,
+			receipt: None,
+			bundle,
+			..slate.clone()
+		};
+		Ok((answer, digest))
+	}
+
+	/// Gives the key that `slate` is answered with, which is answered
+	/// anew (of the invoice `invoiced`, if it is of one): held to be paid
+	/// so, on its row, and kept in the wallet's file. The key's number.
+	fn answer_kept(&mut self, slate: &Slate, invoiced: Option<Invoiced>) -> Result<usize, Unable> {
 		if invoiced.is_none() {
 			self.make_room();
 		}
@@ -2882,28 +2976,7 @@ impl Wallet {
 			self.rows = was;
 			return Err(Unable::Unkept);
 		}
-		let output = Output {
-			key: self.keys[current].hash,
-			amount: slate.amount,
-			memo: self.memo_of(current as u32),
-		};
-		let paid = Paid {
-			output: &output,
-			slate: &slate.id,
-			tag: &slate.tag,
-			note: &slate.note,
-			name: &name,
-		};
-		let digest = paid.digest();
-		let answer = Slate {
-			to: Some(output.key),
-			memo: output.memo,
-			name,
-			receipt: None,
-			bundle,
-			..slate.clone()
-		};
-		Ok((answer, digest))
+		Ok(current)
 	}
 
 	/// The name on the chain that whether a slate is paid to the wallet's
@@ -5904,8 +5977,10 @@ mod test {
 		assert_eq!(answered.key, paid.key_of(&answer.to.unwrap()));
 		assert_eq!(paid.note(row), Some(&b"order 12"[..]));
 		assert_eq!(paid.rows().len(), 1);
-		assert!(paid.answered_slate(&number));
-		assert_eq!(paid.answer(&slate, &none, 10).err(), Some(Unable::Invoiced));
+		// (A slate of it that comes again is answered as before: as
+		// wallet_invoice_answered_again shows.)
+		assert!(!paid.answered_slate(&number));
+		assert_eq!(paid.invoicing(&slate, 10), Some(super::Invoicing::Again));
 		// Its time going by does not give up one that was answered.
 		assert_eq!(paid.expire_invoices(5_000), Vec::<u32>::new());
 		// The payment, in a block: the invoice's row is paid.
@@ -5959,6 +6034,79 @@ mod test {
 			paid.invoice_of(&any).is_some(),
 			"one answered and not paid waits"
 		);
+	}
+
+	#[test]
+	fn wallet_invoice_answered_again() {
+		// An invoice whose answer was lost on the way: the payer gives
+		// up, and pays it again, by another slate of the same number; and
+		// is answered again with the same key, and the invoice is paid.
+		use super::Invoicing;
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let none = |_: &Name| None;
+		let (number, row) = paid.invoice(700, b"", 1_000).unwrap();
+		let first = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
+		assert_eq!(paid.invoicing(&first, 10), Some(Invoicing::Open));
+		let lost = paid.answer(&first, &none, 10).unwrap();
+		let keys = paid.keys.len();
+		payer.abandon(&first.id);
+		let second = payer.pay_invoice(number, 700, Fee::Total(7)).unwrap();
+		assert_eq!(second.id, number);
+		assert_ne!(second.tag, first.tag);
+		assert_eq!(paid.invoicing(&second, 10), Some(Invoicing::Again));
+		// Answered again, as it was, with nothing kept anew; even past
+		// the invoice's time, as the answer waits to be paid till then.
+		let answer = paid.answer(&second, &none, 2_000).unwrap();
+		assert_eq!((answer.to, answer.memo), (lost.to, lost.memo));
+		assert_eq!(paid.keys.len(), keys);
+		assert_eq!(paid.rows().len(), 1);
+		// Not one of another amount, nor one answered already.
+		let other = Slate {
+			amount: 701,
+			..second.clone()
+		};
+		assert_eq!(paid.invoicing(&other, 10), Some(Invoicing::Refused));
+		assert_eq!(paid.answer(&other, &none, 10).err(), Some(Unable::Invoiced));
+		assert_eq!(paid.invoicing(&answer, 10), Some(Invoicing::Refused));
+		// The payment, in a block: the invoice's row is paid, and a slate
+		// of it after is refused.
+		let payment = payer.finish(&answer, None).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		paid.follow(&chain);
+		assert!(matches!(
+			paid.row_of(row).unwrap().stage,
+			Stage::Confirmed(_)
+		));
+		assert_eq!(paid.invoicing(&second, 10), Some(Invoicing::Refused));
+		assert_eq!(
+			paid.answer(&second, &none, 10).err(),
+			Some(Unable::Invoiced)
+		);
+		// One that asks no amount, answered for one: a slate of another
+		// amount is never answered (were that paid, the invoice would not
+		// be), nor any once the invoice is given up.
+		let (any, row) = paid.invoice(0, b"", 1_000).unwrap();
+		let slate = payer.pay_invoice(any, 333, Fee::Total(5)).unwrap();
+		paid.answer(&slate, &none, 10).unwrap();
+		let more = Slate {
+			amount: 444,
+			..slate.clone()
+		};
+		assert_eq!(paid.answer(&more, &none, 10).err(), Some(Unable::Invoiced));
+		assert_eq!(paid.invoicing(&slate, 10), Some(Invoicing::Again));
+		assert_eq!(paid.cancel(row, None), Ok(None));
+		assert_eq!(paid.invoicing(&slate, 10), Some(Invoicing::Refused));
+		assert_eq!(paid.answer(&slate, &none, 10).err(), Some(Unable::Invoiced));
+		// Of no invoice: nothing to say.
+		let plain = payer.begin(5, Fee::Total(5), b"", b"").unwrap();
+		assert_eq!(paid.invoicing(&plain, 10), None);
 	}
 
 	#[test]

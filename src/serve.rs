@@ -61,11 +61,12 @@ pub(crate) fn host(addr: &SocketAddr) -> SocketAddr {
 	}
 }
 
-/// Which part a part is: of what, by the first bytes of its hash; its
-/// number; and of which fetch, by its tag but for the number of the
-/// asking, which is the last two bytes ([`crate::sync`]). A peer takes
-/// a part of any asking of a fetch, and none of another.
-pub type Key = (Check, u16, u64);
+/// Which part a part is: to whom, by the address and port, as two
+/// nodes may be behind one address; of what, by the first bytes of its
+/// hash; its number; and of which fetch, by its tag but for the number
+/// of the asking, which is the last two bytes ([`crate::sync`]). A peer
+/// takes a part of any asking of a fetch, and none of another.
+pub type Key = (SocketAddr, Check, u16, u64);
 
 /// What one asking is answered with: to where, under which tag, and
 /// the parts, as bytes, that wait, each with which it is.
@@ -151,8 +152,7 @@ impl Serve {
 
 	fn offer_as(&mut self, to: SocketAddr, tag: u64, key: Option<Key>, bytes: Vec<u8>) -> bool {
 		let host = host(&to);
-		let line = self.lines.get(&host);
-		if key.is_some_and(|key| line.is_some_and(|line| line.keys.contains(&key))) {
+		if key.is_some_and(|key| self.waits(&key)) {
 			return true;
 		}
 		let (same, jobs, room) = self.room(&to, tag);
@@ -189,6 +189,13 @@ impl Serve {
 		line.parts += 1;
 		self.waiting += 1;
 		true
+	}
+
+	/// Whether the part `key` waits to be sent already: so that it is not
+	/// made again only to be let go of ([`Serve::offer_part`]).
+	pub fn waits(&self, key: &Key) -> bool {
+		let line = self.lines.get(&host(&key.0));
+		line.is_some_and(|line| line.keys.contains(key))
 	}
 
 	/// Whether a part to `to` of the tag `tag` would go with the last job
@@ -393,23 +400,30 @@ mod test {
 		// another asking of the same fetch: it is sent once. But it is,
 		// of another fetch, or to another host; and again once it went.
 		let mut serve = Serve::new(1_000_000, (100, 10), AT_ONCE);
-		let key = |index: u16, fetch: u64| ([7; 8], index, fetch);
+		let key = |host: u8, index: u16, fetch: u64| (at(host, 1), [7; 8], index, fetch);
 		for index in 0..3 {
-			assert!(serve.offer_part(at(1, 1), 1 << 16, key(index, 1), vec![index as u8]));
+			assert!(serve.offer_part(at(1, 1), 1 << 16, key(1, index, 1), vec![index as u8]));
 		}
 		for index in 0..4 {
-			assert!(serve.offer_part(at(1, 1), 1 << 16 | 1, key(index, 1), vec![index as u8]));
+			assert!(serve.offer_part(at(1, 1), 1 << 16 | 1, key(1, index, 1), vec![index as u8]));
 		}
 		assert_eq!(serve.waiting(), (4, 2));
-		assert!(serve.offer_part(at(1, 1), 2 << 16, key(0, 2), vec![9]));
-		assert!(serve.offer_part(at(2, 1), 1 << 16, key(0, 1), vec![8]));
+		assert!(serve.offer_part(at(1, 1), 2 << 16, key(1, 0, 2), vec![9]));
+		assert!(serve.offer_part(at(2, 1), 1 << 16, key(2, 0, 1), vec![8]));
 		assert_eq!(serve.waiting(), (6, 4));
-		let sent: Vec<u8> = (0..6)
+		// Nor to another node at the same address, of the same fetch's
+		// number, of its own.
+		let other = (at(1, 2), [7; 8], 0, 1);
+		assert!(!serve.waits(&other));
+		assert!(serve.offer_part(at(1, 2), 1 << 16, other, vec![7]));
+		assert!(serve.waits(&other));
+		assert_eq!(serve.waiting(), (7, 5));
+		let sent: Vec<u8> = (0..7)
 			.filter_map(|_| serve.next(1_000_000))
 			.map(|(_, part)| part[0])
 			.collect();
-		assert_eq!(sent, [0, 8, 1, 2, 3, 9]);
-		assert!(serve.offer_part(at(1, 1), 1 << 16, key(0, 1), vec![0]));
+		assert_eq!(sent, [0, 8, 1, 2, 3, 9, 7]);
+		assert!(serve.offer_part(at(1, 1), 1 << 16, key(1, 0, 1), vec![0]));
 		assert_eq!(serve.waiting(), (1, 1));
 	}
 

@@ -1085,10 +1085,21 @@ fn swarm_id(index: usize) -> ([u8; 32], [u8; 16]) {
 	(id, cookie)
 }
 
-/// The address of the peer of a [`Swarm`] of the number `index`: one of
-/// its own, of loopback, as a peer on another machine has.
+/// The address of the peer of a [`Swarm`] of the number `index`: on
+/// Linux, one of its own, of loopback, as a peer on another machine has;
+/// elsewhere, where only 127.0.0.1 is the machine's without being told
+/// otherwise, that one, each peer of a port of its own.
 fn swarm_ip(index: usize) -> std::net::Ipv4Addr {
-	std::net::Ipv4Addr::new(127, 1 + (index / 250) as u8, 1 + (index % 250) as u8, 1)
+	match one_address() {
+		false => std::net::Ipv4Addr::new(127, 1 + (index / 250) as u8, 1 + (index % 250) as u8, 1),
+		true => std::net::Ipv4Addr::LOCALHOST,
+	}
+}
+
+/// Whether the peers of a [`Swarm`] are all of 127.0.0.1: where it is not
+/// Linux, or `TABMINER_SCALE_ONE_ADDRESS` is set (to try it on Linux).
+fn one_address() -> bool {
+	!cfg!(target_os = "linux") || std::env::var_os("TABMINER_SCALE_ONE_ADDRESS").is_some()
 }
 
 /// The runs of parts that `have` has not, from the first, of so many in
@@ -1354,19 +1365,16 @@ impl Drop for Swarm {
 /// It serves a few at once, and the first few are to have each block
 /// within seconds, to send it on, as peers that are nodes would.
 /// (Its peers are each of an address of its own, as peers on other
-/// machines are, which only Linux has without being told to.)
+/// machines are, on Linux, where every address of 127.0.0.0/8 is the
+/// machine's. Elsewhere they are all of 127.0.0.1, each of a port of its
+/// own, and the node is told to take so many of one address: the node
+/// serves each port of the machine's own address as a host of its own,
+/// so all that is not tried there is the limit of peers of an address.)
 #[test]
 #[ignore = "slow: run by .github/workflows/ci.yml, and nightly at full size by scale.yml"]
 fn a_seed_serves_its_blocks_to_many_peers() {
 	const T: &str = "serve";
 	const EVERY: u64 = 90;
-	if !cfg!(target_os = "linux") {
-		println!(
-			"SCALE {} skipped: only Linux has an address of its own for each peer",
-			T
-		);
-		return;
-	}
 	let n = outputs();
 	let peers = number("TABMINER_SCALE_PEERS", 240) as usize;
 	let blocks = number("TABMINER_SCALE_SERVED_BLOCKS", 4) as u32;
@@ -1378,7 +1386,7 @@ fn a_seed_serves_its_blocks_to_many_peers() {
 		(blocks + 1).to_string(),
 		format!("{}s", EVERY),
 	);
-	let args = [
+	let mut args = vec![
 		"--debug-fill-outputs",
 		&state,
 		"--debug-fill",
@@ -1388,6 +1396,9 @@ fn a_seed_serves_its_blocks_to_many_peers() {
 		"--debug-block-every",
 		&every,
 	];
+	if one_address() {
+		args.extend(["--max-peers-per-host", "256"]);
+	}
 	let mut node = Node::start("dev", "seed", T, &args);
 	node.wait("Server is ready!", 1, within);
 	let at: std::net::SocketAddr = node.listen.parse().unwrap();

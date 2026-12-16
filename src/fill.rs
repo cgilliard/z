@@ -67,6 +67,18 @@ pub fn load_key(key: u64) -> Secret {
 	Secret::new(&from, LOAD_HEIGHT)
 }
 
+/// The first `count` keys of the outputs to be spent ([`load_key`]), in
+/// their order: made on as many threads as work is divided among
+/// ([`par::threads`]), and no more, however many keys there are.
+pub fn load_keys(count: u64) -> Vec<Secret> {
+	let count = usize::try_from(count).expect("no more keys than there is memory for");
+	let made = par::ranges(count, 1, |part| {
+		let key = |key: usize| load_key(key as u64);
+		part.map(key).collect::<Vec<Secret>>()
+	});
+	made.into_iter().flatten().collect()
+}
+
 /// The hashes of the first `count` keys of the outputs to be spent
 /// ([`load_key`]): made once, on as many threads as there are, and kept.
 fn load_hashes(count: u64) -> Vec<Digest> {
@@ -296,6 +308,21 @@ mod test {
 		assert!(crate::pool::holds(&forged, state, 1).is_err());
 		drop(loaded);
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn fill_load_keys() {
+		// The keys of the outputs to be spent, made on so many threads
+		// and no more: each as it is made alone, in their order.
+		let _alone = crate::par::test::alone();
+		crate::par::set_threads(2);
+		let keys = super::load_keys(3);
+		let hashes: Vec<_> = keys.iter().map(|key| key.public().hash()).collect();
+		let alone: Vec<_> = (0..3)
+			.map(|key| super::load_key(key).public().hash())
+			.collect();
+		assert_eq!(hashes, alone);
+		assert!(super::load_keys(0).is_empty());
 	}
 
 	#[test]

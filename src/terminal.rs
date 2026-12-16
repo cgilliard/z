@@ -394,13 +394,15 @@ impl Prompt {
 		// What was read already, as keys, and not yet taken is the
 		// beginning of it: all of it, if it has the end of a line in it.
 		let end = self.pending.iter().position(|b| *b == b'\r' || *b == b'\n');
-		let hide = sys::HIDES && io::stdin().is_terminal();
 		// (Hidden before it is asked for: so that nothing typed once it
-		// is asked for is seen.)
-		let hidden = match (hide, end) {
-			(true, None) => Some(Raw::hidden()?),
-			_ => None,
-		};
+		// is asked for is seen. Where it cannot be, whoever types is told
+		// so first.)
+		let terminal = io::stdin().is_terminal();
+		let (hidden, shown) = hiding((end.is_none(), terminal, sys::HIDES), Raw::hidden);
+		if shown {
+			eprintln!("{}", SHOWN_AS_TYPED);
+		}
+		let hide = hidden.is_some();
 		print!("{}", prompt);
 		io::stdout().flush()?;
 		let mut line = String::new();
@@ -449,24 +451,44 @@ pub fn ask_line(asking: &str) -> io::Result<Option<String>> {
 pub const SHOWN_AS_TYPED: &str = "(What is typed here is shown: on this system it cannot be \
 	hidden. A password can be given in a file instead, with --password-file.)";
 
+/// What is typed hidden, by `set` ([`Raw::hidden`]), where it is to be
+/// (`hide`), is typed at a `terminal`, and the system `can` hide it:
+/// what keeps it hidden, if it is; and whether whoever types is to be
+/// told that it is shown ([`SHOWN_AS_TYPED`]), as at a terminal it is,
+/// where it cannot be. Which is so too where the system can, and this
+/// terminal will not have it: as a Windows console will not, where
+/// what is typed is a pipe that another terminal (Git Bash, mintty)
+/// passes on, though it is taken for a terminal. That is no cause not
+/// to read what is typed: it is read as any line is.
+pub fn hiding<R>(
+	(hide, terminal, can): (bool, bool, bool),
+	set: impl FnOnce() -> io::Result<R>,
+) -> (Option<R>, bool) {
+	if !hide || !terminal {
+		return (None, false);
+	}
+	match can.then(set) {
+		Some(Ok(hidden)) => (Some(hidden), false),
+		Some(Err(_)) | None => (None, true),
+	}
+}
+
 fn ask(asking: &str, hide: bool) -> io::Result<Option<String>> {
 	// (Hidden before it is asked for: so that nothing typed once it is
-	// asked for is seen.)
-	let hidden = hide && sys::HIDES && io::stdin().is_terminal();
-	let raw = match hidden {
-		true => Some(Raw::hidden()?),
-		false => None,
-	};
-	// (Where it cannot be, whoever types is told so first.)
-	if hide && !hidden && io::stdin().is_terminal() {
+	// asked for is seen. Where it cannot be, whoever types is told so
+	// first.)
+	let terminal = io::stdin().is_terminal();
+	let (raw, shown) = hiding((hide, terminal, sys::HIDES), Raw::hidden);
+	if shown {
 		eprintln!("{}", SHOWN_AS_TYPED);
 	}
 	eprint!("{}", asking);
 	io::stderr().flush()?;
 	let mut line = String::new();
 	let read = io::stdin().read_line(&mut line)?;
-	drop(raw);
-	if hidden {
+	// (The end of the line was not shown either.)
+	if raw.is_some() {
+		drop(raw);
 		eprintln!();
 	}
 	Ok((read > 0).then(|| String::from(line.trim_end_matches(['\n', '\r']))))
@@ -680,6 +702,25 @@ mod test {
 		for c in text.chars() {
 			assert_eq!(line.key(Key::Char(c)), Came::Changed);
 		}
+	}
+
+	#[test]
+	fn terminal_hiding() {
+		// What is typed is hidden where it is to be and can be; where it
+		// cannot be, at a terminal, it is read all the same, and whoever
+		// types is told. So too where the system can hide it and this
+		// terminal will not have it, as a pipe taken for one will not.
+		use crate::terminal::hiding;
+		use std::io;
+		let set = || Ok(7);
+		let refused = || Err::<u8, _>(io::Error::other("no console"));
+		let never = || -> io::Result<u8> { panic!("not to be tried") };
+		assert_eq!(hiding((true, true, true), set), (Some(7), false));
+		assert_eq!(hiding((true, true, true), refused), (None, true));
+		assert_eq!(hiding((true, true, false), never), (None, true));
+		// Not to be hidden, or no terminal's: read as any line is.
+		assert_eq!(hiding((false, true, true), never), (None, false));
+		assert_eq!(hiding((true, false, true), never), (None, false));
 	}
 
 	/// What is typed is the line; it is edited where the cursor is,

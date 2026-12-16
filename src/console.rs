@@ -2899,24 +2899,26 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 			// it is typed at a terminal that this knows how to set.
 			Reply::Ask(asking) => {
 				let terminal = std::io::stdin().is_terminal();
-				let can = crate::platform::terminal::HIDES && terminal;
+				let can = crate::platform::terminal::HIDES;
 				let mut warned = false;
-				let mut read = |asking: &str, hidden: bool| {
-					// (Whoever types at a terminal where what is to be hidden
-					// cannot be is told so first.)
-					let hides = hidden && can;
-					if hidden && terminal && !can && !warned {
+				let mut read = |asking: &str, hide: bool| {
+					// (Hidden before it is asked for. Whoever types at a
+					// terminal where what is to be hidden cannot be, or will
+					// not be, is told so first.)
+					let set = crate::platform::terminal::Raw::hidden;
+					let (hidden, shown) = crate::terminal::hiding((hide, terminal, can), set);
+					if shown && !warned {
 						let _ = writeln!(output, "{}", crate::terminal::SHOWN_AS_TYPED);
 						warned = true;
 					}
 					write!(output, "{}", asking)
 						.and_then(|()| output.flush())
 						.ok()?;
-					let hidden = hides.then(crate::platform::terminal::Raw::hidden);
 					let mut typed = String::new();
 					let read = input.read_line(&mut typed);
-					drop(hidden);
-					if hides {
+					// (The end of the line was not shown either.)
+					if hidden.is_some() {
+						drop(hidden);
 						let _ = writeln!(output);
 					}
 					match read {
