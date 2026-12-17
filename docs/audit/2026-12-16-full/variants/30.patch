@@ -1,0 +1,119 @@
+diff --git a/src/consensus.rs b/src/consensus.rs
+index 4bac111..f3e66ac 100644
+--- a/src/consensus.rs
++++ b/src/consensus.rs
+@@ -1317,6 +1317,114 @@ mod test {
+ 		);
+ 	}
+ 
++	/// Grows `chain` to the first boundary by blocks that vote for `hash`,
++	/// and then by a window of blocks that each vote as `vote` says of
++	/// its place in the window, and on past the grace of a change: and
++	/// gives what a node that ran all along has in force, and what one
++	/// that is new then has, with the files `files` in its store.
++	fn ran_and_new(
++		files: &[Vec<u8>],
++		hash: &Digest,
++		vote: impl Fn(u32, &mut Chain, &mut Aux),
++	) -> (Consensus, Consensus) {
++		let mut chain = Chain::new(network());
++		let mut aux = Aux::new(NONE);
++		let mut running = Consensus::new(Vec::new());
++		for file in files {
++			running.came(&file_hash(file), file.clone());
++		}
++		while chain.height() < EPOCH {
++			grow(&mut chain, &mut aux, Some(hash));
++		}
++		running.look(&chain, &aux);
++		assert_eq!(running.current().0.winner, Some((*hash, EPOCH)));
++		for at in 0..WINDOW {
++			vote(at, &mut chain, &mut aux);
++		}
++		assert_eq!(chain.height(), 2 * EPOCH);
++		while chain.height() < 2 * EPOCH + 4 * GRACE {
++			grow(&mut chain, &mut aux, None);
++		}
++		// The files it let go of, nobody voting for them, it has again
++		// from a peer: it is not them that are waited for.
++		for file in files {
++			running.came(&file_hash(file), file.clone());
++		}
++		running.look(&chain, &aux);
++		let mut fresh = Consensus::new(Vec::new());
++		for file in files {
++			fresh.came(&file_hash(file), file.clone());
++		}
++		fresh.look(&chain, &aux);
++		(running, fresh)
++	}
++
++	#[test]
++	fn consensus_one_withheld_block_holds_a_close_count() {
++		// The other way of it: enough voted, and two files are near level.
++		// One block whose leaves its miner keeps to himself is as many as
++		// the lead, so it is waited for, and that forever: the node that
++		// ran keeps the file of the window before, which no block of this
++		// window voted for, and a new node has nothing in force.
++		let old = onion().into_bytes();
++		let new = format!("{}# another\n", onion()).into_bytes();
++		let (old_hash, new_hash) = (file_hash(&old), file_hash(&new));
++		let withheld = auxiliary::root(&voting(&[5; 32]));
++		let (running, fresh) =
++			ran_and_new(&[old.clone(), new.clone()], &old_hash, |at, chain, aux| {
++				let _ = match at {
++					at if at < 41 => grow(chain, aux, Some(&new_hash)),
++					at if at < 81 => grow(chain, aux, Some(&old_hash)),
++					81 => grown_with(chain, withheld),
++					_ => grow(chain, aux, None),
++				};
++			});
++		let (ran, began) = (running.current().0, fresh.current().0);
++		assert_eq!(
++			(
++				ran.winner.map(|(hash, _)| hash),
++				began.winner.map(|(hash, _)| hash)
++			),
++			(Some(new_hash), Some(new_hash)),
++			"one withheld block of 144 holds what is in force: the old file is {:?}, lacking {:?}",
++			display::hex(&old_hash[..8]),
++			running.votes().2
++		);
++	}
++
++	#[test]
++	fn consensus_unpublished_file_holds_what_is_in_force() {
++		// Not the leaves this time, but the file: blocks vote, with their
++		// leaves told to all, for the hash of a file that their miner
++		// never gives to anyone. As many as vote for the file that is
++		// had, and later, put it first: it is asked for, and waited for,
++		// forever. The node that ran keeps the file of the window before;
++		// a new node has nothing in force.
++		let old = onion().into_bytes();
++		let new = format!("{}# another\n", onion()).into_bytes();
++		let (old_hash, new_hash) = (file_hash(&old), file_hash(&new));
++		let unpublished = file_hash(b"mode init\n# never told\n");
++		let (running, fresh) =
++			ran_and_new(&[old.clone(), new.clone()], &old_hash, |at, chain, aux| {
++				let _ = match at {
++					at if at < 37 => grow(chain, aux, Some(&new_hash)),
++					at if at < 74 => grow(chain, aux, Some(&unpublished)),
++					_ => grow(chain, aux, None),
++				};
++			});
++		let (ran, began) = (running.current().0, fresh.current().0);
++		assert_eq!(
++			(
++				ran.winner.map(|(hash, _)| hash),
++				began.winner.map(|(hash, _)| hash)
++			),
++			(Some(new_hash), Some(new_hash)),
++			"a file nobody has holds what is in force: the old file is {:?}, lacking {:?}",
++			display::hex(&old_hash[..8]),
++			running.votes().2
++		);
++	}
++
+ 	#[test]
+ 	fn consensus_stored() {
+ 		let dir = scratch("consensus_stored");

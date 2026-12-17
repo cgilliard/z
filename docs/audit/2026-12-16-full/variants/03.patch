@@ -1,0 +1,164 @@
+diff --git a/src/online.rs b/src/online.rs
+index bbfe98c..6c98f95 100644
+--- a/src/online.rs
++++ b/src/online.rs
+@@ -1548,6 +1548,43 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn online_opened_but_unread_is_said() {
++		// Whoever knows a wallet's announcement may seal to it what opens,
++		// and is yet no slate that it takes: of another kind, or of a body
++		// that is no slate, or of a slate that was answered. The wallet
++		// says nothing of such a one, and so the relay keeps it, counted
++		// to the wallet, until it runs out of its time: as many as may be
++		// kept for it, and no payment is passed on to it. It ought to say
++		// that it came, as of one it cannot open.
++		let now = 1_000_000;
++		let mut bob = online(2, now);
++		let from = addr(66);
++		let bobs = bob.object(&bob.hash).unwrap().to_vec();
++		let to = sealed::Announced::read(&bobs, now / 1000).unwrap();
++		let reply = crate::mlkem::keygen(&[5; 64]);
++		let answered = with_answer(slate(5), [7; 32]).to_bytes();
++		let unread: [(&str, u8, &[u8]); 3] = [
++			("of no kind", 9, b"slate"),
++			("no slate", sealed::KIND_SLATE, b"slate"),
++			("answered", sealed::KIND_SLATE, &answered),
++		];
++		let mut chance = chance();
++		for (what, kind, body) in unread {
++			let bytes =
++				sealed::seal(&to, reply.public_key(), kind, body, &chance().unwrap()).unwrap();
++			let id = sealed::sealed_id(&bytes);
++			assert!(sealed::open(&bob.keys[0].0, &bob.id, &bytes).is_some());
++			let (out, _) = bob.sealed(from, &id, &bytes, now);
++			assert!(
++				matches!(out[..], [Out::Notice(at, said, _)] if at == from && said == id),
++				"{}: nothing said of it to the relay: {:?}",
++				what,
++				out
++			);
++		}
++	}
++
+ 	#[test]
+ 	fn online_named() {
+ 		// Carol, whose address `@shop` stands for, gives `pay@shop` to Bob:
+diff --git a/src/relay.rs b/src/relay.rs
+index bccad9b..1fca805 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1728,6 +1728,111 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn relay_offers_never_sent_keep_wallet_from_being_paid() {
++		// Whoever knows a wallet's id offers, of one host, as many messages
++		// for it as may be kept for one wallet: and never sends one of them
++		// when it is asked. Nothing comes to the wallet, so it has nothing
++		// to say it took, or could not open; yet each is counted to it
++		// while it is coming. One who would pay it, of another host, ought
++		// not to be refused for that.
++		let mut relay = Relay::new(10);
++		let bob = wallet(2);
++		hold(&mut relay, &bob, addr(2, 1), 1);
++		let len = sent_to(&bob).len() as u32;
++		for count in 0..EACH_FOR as u16 {
++			let (from, id) = (addr(9, count), sealed::sealed_id(&count.to_le_bytes()));
++			assert_eq!(
++				relay.offered(from, (bob.2, id, len), 1000),
++				Some(Act::Fetch(from, Object::Sealed, id))
++			);
++		}
++		let payer = addr(8, 1);
++		let offered = relay.offered(payer, (bob.2, [8; 32], len), 1000);
++		assert_eq!(
++			offered,
++			Some(Act::Fetch(payer, Object::Sealed, [8; 32])),
++			"a true payment refused for offers that were never sent"
++		);
++	}
++
++	#[test]
++	fn relay_junk_of_many_ways_keeps_wallet_from_being_paid() {
++		// As many messages for a wallet as may be kept for it, that it
++		// cannot open: but each given along a way of its own, as ways cost
++		// little. No giver has more than one of them, so to let go of the
++		// one whose giver has the most is to let go of none: and one who
++		// would pay it ought still to be passed on.
++		let mut relay = Relay::new(10);
++		let bob = wallet(2);
++		hold(&mut relay, &bob, addr(2, 1), 1);
++		let for_bob = sent_to(&bob);
++		let passed = |acts: &[Act]| matches!(acts, [Act::Offer(..)]);
++		for count in 0..EACH_FOR as u32 {
++			let junk = nth(&for_bob, 5000 + count);
++			let way = (addr(9, 1), u64::from(count));
++			assert!(passed(&relay.give(way, junk, 1000)), "{}", count);
++		}
++		let acts = relay.give((addr(8, 1), 1), for_bob.clone(), 1000);
++		assert!(
++			passed(&acts),
++			"a true payment refused for junk of many ways, one each: {:?}",
++			acts
++		);
++	}
++
++	#[test]
++	fn relay_junk_answers_keep_answer_from_payer() {
++		// The other way: what is kept for the message that an answer
++		// answers is held to the same share as what is kept for a wallet.
++		// Whoever knows the id of a message that was passed on gives as
++		// many answers to it as may be kept, forged, which the payer never
++		// says it took: and the true answer of the wallet paid ought not to
++		// be refused for them.
++		let mut relay = Relay::new(10);
++		let bob = wallet(2);
++		let (alice_at, bob_at) = (addr(1, 1), addr(2, 1));
++		hold(&mut relay, &bob, bob_at, 1);
++		let sent = sent_to(&bob);
++		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
++		assert_eq!(
++			relay.offered(alice_at, (bob.2, id, len), 1000),
++			Some(Act::Fetch(alice_at, Object::Sealed, id))
++		);
++		assert_eq!(
++			relay.came(alice_at, &id, sent, 1000),
++			[Act::Offer(bob_at, bob.2, id, len)]
++		);
++		assert!(relay.noticed(bob_at, &id, Notice::Taken).is_some());
++		// Forged answers, of another host: each passed back to Alice.
++		let attacker = addr(9, 1);
++		let answer_len = sealed::ANSWER_OVERHEAD as u32;
++		for count in 0..EACH_FOR as u32 {
++			let mut junk = [&[1u8][..], &id].concat();
++			junk.resize(sealed::ANSWER_OVERHEAD - 4, 0);
++			junk.extend_from_slice(&count.to_le_bytes());
++			assert_eq!(sealed::sealed_answers(&junk), Some(id));
++			let junk_id = sealed::sealed_id(&junk);
++			assert_eq!(
++				relay.offered(attacker, (id, junk_id, answer_len), 1000),
++				Some(Act::Fetch(attacker, Object::Sealed, junk_id))
++			);
++			let acts = relay.came(attacker, &junk_id, junk, 1000);
++			assert!(
++				matches!(acts[..], [Act::Offer(at, ..)] if at == alice_at),
++				"{}",
++				count
++			);
++		}
++		// Bob's true answer.
++		let offered = relay.offered(bob_at, (id, [7; 32], answer_len), 1000);
++		assert_eq!(
++			offered,
++			Some(Act::Fetch(bob_at, Object::Sealed, [7; 32])),
++			"the true answer refused for forged answers to the same message"
++		);
++	}
++
+ 	#[test]
+ 	fn relay_room_passed() {
+ 		// A message that was passed on is held for whom it was passed on to:

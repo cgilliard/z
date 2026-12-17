@@ -1,0 +1,122 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index 46367ce..dbe662e 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -2846,4 +2846,117 @@ mod test {
+ 			routed.leaving_of.get(&at(2)).map_or(0, |of| of.1)
+ 		);
+ 	}
++
++	/// A step to the neighbour at `to`, along the way `circuit` there, of
++	/// the count `count` and `len` bytes: none the same as another.
++	fn leaving_step(to: SocketAddr, circuit: u64, count: u64, len: usize) -> Step {
++		let mut bytes = vec![2; len];
++		bytes[..2].copy_from_slice(&to.port().to_le_bytes());
++		bytes[2..10].copy_from_slice(&circuit.to_le_bytes());
++		bytes[10..18].copy_from_slice(&count.to_le_bytes());
++		Step {
++			to,
++			circuit,
++			kind: way::FORWARD,
++			count,
++			bytes,
++		}
++	}
++
++	#[test]
++	fn routed_leaving_one_opener_does_not_shut_a_neighbour_by_count() {
++		// One that opens a few ways through this node, each going on to
++		// the same neighbour, sends along each as many short steps (of two
++		// datagrams) as one way may have kept: half a megabyte in all, far
++		// from the share of the neighbour in bytes. What another way says
++		// to that neighbour, that a wallet is there, is carried yet: the
++		// share of the neighbour in number is not the opener's alone to
++		// fill, no more than its share in bytes.
++		let mut routed = Routed::new(0);
++		let ways = super::LEAVING_EACH / super::LEAVING_WAY;
++		assert!(ways < way::DEFAULT_EACH_HOST);
++		let short = way::STEPPED + 1;
++		for circuit in 0..ways as u64 {
++			for count in 0..super::LEAVING_WAY as u64 {
++				let step = leaving_step(at(2), circuit, count, short);
++				assert!(!routed.carry(step, T).is_empty());
++			}
++		}
++		let here = leaving_step(at(2), 9999, 0, way::SIZES[1] + crate::onion::SEAL);
++		let kept = routed.leaving_of.get(&at(2)).copied().unwrap_or_default();
++		assert!(
++			!routed.carry(here, T).is_empty(),
++			"a step of another way to the neighbour is refused: {} steps of {} bytes kept for it by one opener",
++			kept.0,
++			kept.1
++		);
++	}
++
++	#[test]
++	fn routed_leaving_one_opener_does_not_shut_every_neighbour() {
++		// One that opens ways through this node has them go on to eight
++		// neighbours of its own naming: ports of one host, that never ask
++		// for what they are told of. Along them it sends the longest steps
++		// it may, as much as is kept for each, and tops up what is kept in
++		// all through a ninth. A neighbour that it sends nothing to is
++		// then told of nothing, by any other way: what is kept in all is
++		// not the opener's to fill, by naming as many neighbours as it
++		// likes.
++		let mut routed = Routed::new(0);
++		let port = |port: u16| SocketAddr::new(at(9).ip(), 5000 + port);
++		let fits = super::LEAVING_BYTES_EACH / way::MAX_STEP;
++		let mut circuit = 0;
++		for to in 0..8 {
++			for _ in 0..fits {
++				circuit += 1;
++				let step = leaving_step(port(to), circuit, 0, way::MAX_STEP);
++				assert!(!routed.carry(step, T).is_empty());
++			}
++		}
++		let left = super::LEAVING_BYTES - routed.leaving_bytes;
++		assert!(left > way::STEPPED && left <= super::LEAVING_BYTES_EACH);
++		let topped = leaving_step(port(8), 0, 0, left);
++		assert!(!routed.carry(topped, T).is_empty());
++		assert!((circuit as usize) < way::DEFAULT_EACH_HOST);
++		// Another's way, to a neighbour that the opener sent nothing to:
++		// what a wallet says that it is there.
++		let here = leaving_step(at(3), 9999, 0, way::SIZES[1] + crate::onion::SEAL);
++		assert!(
++			!routed.carry(here, T).is_empty(),
++			"a step to a neighbour that the opener never named is refused: {} bytes kept for {} neighbours of one host",
++			routed.leaving_bytes,
++			routed.leaving_of.len()
++		);
++	}
++
++	#[test]
++	fn routed_leaving_one_opener_does_not_shut_every_neighbour_by_count() {
++		// The same, in number: short steps, of two datagrams each, along
++		// as many ways to eight neighbours of the opener's naming (ports of
++		// one host) as fill what is kept for each. Five megabytes in all,
++		// a tenth of what is kept in bytes; and a neighbour that the opener
++		// sends nothing to is told of nothing more.
++		let mut routed = Routed::new(0);
++		let port = |port: u16| SocketAddr::new(at(9).ip(), 5000 + port);
++		let ways = super::LEAVING_EACH / super::LEAVING_WAY;
++		assert_eq!(super::LEAVING_EACH * 8, super::LEAVING);
++		assert!(ways * 8 < way::DEFAULT_EACH_HOST);
++		let short = way::STEPPED + 1;
++		for to in 0..8 {
++			for circuit in 0..ways as u64 {
++				for count in 0..super::LEAVING_WAY as u64 {
++					let step = leaving_step(port(to), circuit, count, short);
++					assert!(!routed.carry(step, T).is_empty());
++				}
++			}
++		}
++		let here = leaving_step(at(3), 9999, 0, way::SIZES[1] + crate::onion::SEAL);
++		assert!(
++			!routed.carry(here, T).is_empty(),
++			"a step to a neighbour that the opener never named is refused: {} steps of {} bytes kept for {} neighbours of one host",
++			routed.leaving.len(),
++			routed.leaving_bytes,
++			routed.leaving_of.len()
++		);
++	}
+ }

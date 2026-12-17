@@ -1,0 +1,59 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index bccad9b..4b6b54c 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1917,6 +1917,54 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn relay_routes_full_spares_one_of_many_ways_of_one() {
++		// Mallory gives but one message down each of many ways: so that no
++		// giver has more routes than Alice has, and the one that has the
++		// most is any of them. Where as many routes are remembered as may
++		// be, one more of a way that would then have as many as Alice is no
++		// reason to forget hers, whichever of those that have one is taken
++		// to be the most, or the oldest: no room is made for it of another
++		// that has no more. And no more routes are remembered than may be.
++		let limits = super::Limits {
++			routes: 4,
++			routes_each: 2,
++			..super::Limits::default()
++		};
++		let mut relay = Relay::with(limits);
++		let bob = wallet(2);
++		let bob_at = addr(2, 1);
++		hold(&mut relay, &bob, bob_at, 1);
++		let sent = sent_to(&bob);
++		let given = |relay: &mut Relay, way: (SocketAddr, u64), count: u32| {
++			let bytes = nth(&sent, count);
++			let id = sealed::sealed_id(&bytes);
++			let acts = relay.give(way, bytes, 1000 + u64::from(count));
++			if matches!(acts[..], [Act::Offer(..)]) {
++				relay.noticed(bob_at, &id, Notice::Taken);
++			}
++			id
++		};
++		// Alice gives one, the first of all, down a way that is of a later
++		// address than Mallory's.
++		let alices = given(&mut relay, (addr(200, 1), 0), 0);
++		// Mallory gives one down each of three ways: as many as are
++		// remembered. Then one down a fourth.
++		for circuit in 1..=3 {
++			given(&mut relay, (addr(9, 1), circuit), circuit as u32);
++		}
++		assert_eq!(relay.routes.len(), 4);
++		given(&mut relay, (addr(9, 1), 4), 4);
++		let (from, answer) = (addr(5, 1), sealed::sealed_id(b"answer"));
++		let len = sealed::ANSWER_OVERHEAD as u32;
++		assert_ne!(
++			relay.offered(from, (alices, answer, len), 5000),
++			Some(Act::Notice(from, answer, Notice::Offline)),
++			"Alice's route was let go for one more of Mallory's ways, though none had more than she"
++		);
++		assert!(relay.routes.len() <= 4, "{}", relay.routes.len());
++	}
++
+ 	#[test]
+ 	fn relay_ways_room() {
+ 		// No more sessions are held at the end of one way than a wallet

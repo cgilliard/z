@@ -1,0 +1,56 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 2e628c6..101a12f 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -6755,6 +6755,51 @@ mod test {
+ 		block
+ 	}
+ 
++	#[test]
++	fn sync_block_crew_not_filled_by_peers_whose_tips_are_low() {
++		// A node knows the headers of a few blocks ahead, and not their
++		// bodies. Eight peers, the first by their addresses, told of no
++		// chain but the first block; the ninth told of the chain ahead.
++		// The ninth is the one that has the blocks, and they are to be
++		// asked of it: the eight that cannot give them are not to hold
++		// every place in the crew of blocks, so that nothing is asked.
++		let mut net = Net::new(1);
++		let ids: Vec<Digest> = (1..=5u8)
++			.map(|memo| net.grow(0, vec![reward(memo)]))
++			.collect();
++		let theirs = &net.nodes[0].chain;
++		let mut chain = Chain::new(network());
++		for id in &ids {
++			let header = theirs.header(id).unwrap().clone();
++			chain.take_header(&header, NOW / 1000).unwrap();
++		}
++		assert_eq!(chain.height(), 0);
++		let pool = Pool::with_policy(crate::pool::Policy::NONE);
++		let mut sync = Sync::new();
++		let peers: Vec<(SocketAddr, Cookie)> =
++			(0..9).map(|node| (addr(node), [node as u8; 16])).collect();
++		for node in 0..8 {
++			sync.tips.insert(addr(node), 0);
++		}
++		sync.tips.insert(addr(8), 5);
++		let mut asked = Vec::new();
++		for tick in 0..4 {
++			let outcome = sync.tick(&mut chain, &pool, &peers, NOW + tick * ASK_AGAIN);
++			asked.extend(
++				outcome
++					.send
++					.into_iter()
++					.filter(|(_, message)| message.name() == "GET_PARTS")
++					.map(|(peer, _)| peer),
++			);
++		}
++		assert!(
++			asked.contains(&addr(8)),
++			"no block was asked of the peer that has them: asked of {asked:?}, the crew being {:?}",
++			sync.crew.peers()
++		);
++	}
++
+ 	#[test]
+ 	fn sync_follows() {
+ 		// A node with a chain, and one with none: the second is told

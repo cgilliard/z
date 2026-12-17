@@ -1,0 +1,42 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index cdfcaea..fa76a47 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -5252,6 +5252,37 @@ mod test {
+ 		assert!(wallet.unconfirmed().is_empty());
+ 	}
+ 
++	#[test]
++	fn wallet_replaced_lands_after_restart() {
++		// A payment taken back, and the wallet read again from its store
++		// before either is in a block: and a miner that had the first
++		// puts that in one. It is still the first that is confirmed, and
++		// what took its place that is not.
++		let mut chain = Chain::new(network());
++		let mut wallet = Wallet::new([4; 16]);
++		wallet.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut wallet, Vec::new());
++			wallet.follow(&chain);
++		}
++		let first = wallet.pay(&[9; 32], COIN, Fee::PerUnit(30_000)).unwrap();
++		let back = wallet.cancel(1, None).unwrap().unwrap();
++		let _ = wallet.take_settled();
++		let mut wallet = Wallet::from_records(&wallet.records()).unwrap();
++		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
++		wallet.follow(&chain);
++		let settled = wallet.take_settled();
++		assert!(
++			matches!(settled[..], [Settled::Sent(id, _, 3)] if id == first.id()),
++			"the first landed, but the wallet says {:?} did (the first is {:?}, its taking back {:?})",
++			settled,
++			first.id(),
++			back.id()
++		);
++		let stages: Vec<Stage> = wallet.rows().iter().map(|row| row.stage).collect();
++		assert_eq!(stages, [Stage::Confirmed(3), Stage::Cancelled]);
++	}
++
+ 	#[test]
+ 	fn wallet_replaces() {
+ 		// A payment in no block yet: sped up, from its change; taken back,

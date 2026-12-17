@@ -1,0 +1,43 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 72affaa..e9d2a10 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1608,6 +1608,38 @@ mod test {
+ 		assert!(relay.gave.is_empty() && relay.held_for.is_empty());
+ 	}
+ 
++	#[test]
++	fn relay_junk_of_one_giver_keeps_wallet_from_being_paid() {
++		// Whoever knows a wallet's id gives, of one host, as many messages
++		// for it as may be kept for one wallet: such as it cannot open, and
++		// so never says it took. Then one who would pay it, of another
++		// host, gives a true message for it: which ought to be passed on,
++		// and not refused for the room that the junk of the other holds.
++		let mut relay = Relay::new(10);
++		let bob = wallet(2);
++		let bob_at = addr(2, 1);
++		hold(&mut relay, &bob, bob_at, 1);
++		let for_bob = sent_to(&bob);
++		let (attacker, payer) = ((addr(9, 1), 7), (addr(8, 1), 1));
++		let passed = |acts: &[Act]| matches!(acts, [Act::Offer(..)]);
++		// (Its last bytes changed, a message is not opened by Bob's key.)
++		for count in 0..EACH_FOR as u32 {
++			let junk = nth(&for_bob, 5000 + count);
++			let key = &bob.1;
++			assert!(sealed::open(key, &bob.2, &junk).is_none(), "{}", count);
++			assert!(passed(&relay.give(attacker, junk, 1000)), "{}", count);
++		}
++		// The payer's ought to be offered on to Bob: else it is refused,
++		// and so is every other, until the junk runs out of its time; and
++		// then it is given anew.
++		let acts = relay.give(payer, for_bob.clone(), 1000);
++		assert!(
++			passed(&acts),
++			"a true payment refused for junk of one giver: {:?}",
++			acts
++		);
++	}
++
+ 	#[test]
+ 	fn relay_room_passed() {
+ 		// A message that was passed on is held for whom it was passed on to:

@@ -1,0 +1,179 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index 0c60d55..38719ef 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -6247,6 +6247,174 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn wallet_invoice_answered_again_proves_nothing_made_by_hand() {
++		// The second payer of an invoice that was answered again need
++		// not finish its slate, nor have its wallet find the output: the
++		// receipt that it was given, its own word, and the way up to the
++		// output that the first made, which any node has, are a proof.
++		// That the wallet finds only its own outputs is not enough; no
++		// receipt is to be given that is of an output another pays.
++		let mut chain = Chain::new(network());
++		let (mut first, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		let mut second = Wallet::new([3; 16]);
++		first.follow(&chain);
++		second.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut first, Vec::new());
++			first.follow(&chain);
++			second.follow(&chain);
++		}
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut second, Vec::new());
++			first.follow(&chain);
++			second.follow(&chain);
++		}
++		paid.follow(&chain);
++		let none = |_: &Name| None;
++		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
++		let slate_a = first.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		let answer_a = paid.answer(&slate_a, &none, 10).unwrap();
++		let slate_b = second.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		// Refused: then the second has nothing to make a proof of.
++		let Ok(answer_b) = paid.answer(&slate_b, &none, 10) else {
++			return;
++		};
++		// The first pays; the second does nothing more with its slate.
++		let payment = first.finish(&answer_a, None).unwrap();
++		grow(&mut chain, &[8; 32], 0, vec![payment]);
++		first.follow(&chain);
++		let (made, position) = (first.payments().values())
++			.find_map(|payment| payment.landed)
++			.unwrap();
++		// The proof, made by hand of what the second holds.
++		let output = Output {
++			key: answer_b.to.unwrap(),
++			amount: answer_b.amount,
++			memo: answer_b.memo,
++		};
++		let secret = second.begun[&number].secret;
++		let digest = crate::proofs::Paid {
++			output: &output,
++			slate: &number,
++			tag: &slate_b.tag,
++			note: &answer_b.note,
++			name: &answer_b.name,
++		}
++		.digest();
++		let receipt = answer_b.receipt.clone().unwrap();
++		let Some(payer) = receipt.answered(&second.identity(), &digest) else {
++			return;
++		};
++		let height = chain.height();
++		let proof = crate::proofs::Proof {
++			made,
++			at: height,
++			position,
++			output,
++			path: chain.outputs().beside(position),
++			names: chain.names().root(),
++			next: chain.outputs().next(),
++			claim: crate::proofs::Claim::Payment {
++				secret,
++				slate: number,
++				note: answer_b.note.clone(),
++				name: answer_b.name.clone(),
++				bundle: answer_b.bundle.clone(),
++				receipt,
++				payer,
++			},
++		};
++		let header = chain.header(&chain.at(height).unwrap()).unwrap();
++		assert!(
++			proof.check(&header.before, &header.statement).is_err(),
++			"a proof made by hand says that {:?} paid {:?}, of the first payer's output",
++			proof.parties().map(|(from, _)| from == second.online_id()),
++			proof.parties().map(|(_, to)| to == paid.online_id())
++		);
++	}
++
++	#[test]
++	fn wallet_invoice_answered_again_for_another_payer_after_restart() {
++		// Whom an invoice was first answered for is kept with the
++		// invoice, in the wallet's store: a wallet read again from it
++		// answers another payer of that invoice no more than it did
++		// before.
++		use super::Invoicing;
++		let mut chain = Chain::new(network());
++		let (mut first, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		let mut second = Wallet::new([3; 16]);
++		first.follow(&chain);
++		second.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut first, Vec::new());
++			first.follow(&chain);
++			second.follow(&chain);
++		}
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut second, Vec::new());
++			first.follow(&chain);
++			second.follow(&chain);
++		}
++		paid.follow(&chain);
++		let none = |_: &Name| None;
++		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
++		let slate_a = first.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		paid.answer(&slate_a, &none, 10).unwrap();
++		let mut paid = Wallet::from_records(&paid.records()).unwrap();
++		let slate_b = second.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		assert_ne!(
++			paid.invoicing(&slate_b, 10),
++			Some(Invoicing::Again),
++			"read again, the wallet would answer another payer as the first"
++		);
++		assert!(
++			paid.answer(&slate_b, &none, 10).is_err(),
++			"read again, the wallet answered another payer with the first's key"
++		);
++	}
++
++	#[test]
++	fn wallet_invoice_paid_again_proves_the_payment_that_landed() {
++		// A payer whose payment of an invoice the node did not take, and
++		// which pays the invoice again: it is answered again with the
++		// same key, and so its two payments are of one output. That which
++		// lands is the second, and it is the second that is proven; not
++		// the first, which was given up and is in no block.
++		let mut chain = Chain::new(network());
++		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		payer.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut payer, Vec::new());
++			payer.follow(&chain);
++		}
++		paid.follow(&chain);
++		let none = |_: &Name| None;
++		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
++		let slate = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		let answer = paid.answer(&slate, &none, 10).unwrap();
++		let given_up = payer.finish(&answer, None).unwrap();
++		let row_given_up = payer.rows().last().unwrap().number;
++		payer.release(&given_up.id());
++		assert_eq!(payer.row_of(row_given_up).unwrap().stage, Stage::Cancelled);
++		let again = payer.pay_invoice(number, 700, Fee::Total(7)).unwrap();
++		let Ok(answer) = paid.answer(&again, &none, 10) else {
++			return;
++		};
++		let payment = payer.finish(&answer, None).unwrap();
++		let row = payer.rows().last().unwrap().number;
++		assert_ne!(row, row_given_up);
++		grow(&mut chain, &[8; 32], 0, vec![payment]);
++		payer.follow(&chain);
++		let proven = |number: u32| payer.payments().get(&number).is_some_and(|held| held.proven);
++		assert!(
++			proven(row) && !proven(row_given_up),
++			"the payment that landed is proven: {}; the one given up: {}",
++			proven(row),
++			proven(row_given_up)
++		);
++	}
++
+ 	#[test]
+ 	fn wallet_slates() {
+ 		// A payment by slate: begun by the wallet that pays, answered

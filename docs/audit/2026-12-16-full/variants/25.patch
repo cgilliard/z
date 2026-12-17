@@ -1,0 +1,42 @@
+diff --git a/src/logger.rs b/src/logger.rs
+index c6f8ebb..a6b6363 100644
+--- a/src/logger.rs
++++ b/src/logger.rs
+@@ -362,6 +362,37 @@ mod test {
+ 		);
+ 	}
+ 
++	#[cfg(unix)]
++	#[test]
++	fn log_already_there_made_private() {
++		use std::os::unix::fs::PermissionsExt;
++		// A log that a node made before, as the umask had it, is there
++		// still when the node begins again, and goes on being written
++		// to: so a log that is made private only when it is new leaves
++		// the one that every node that ran before has, and all that is
++		// written to it from here on, for others to read.
++		let dir = crate::testing::scratch("log_already_there_made_private");
++		let _ = fs::remove_dir_all(&dir);
++		fs::create_dir_all(&dir).unwrap();
++		let path = dir.join("main.log");
++		fs::write(&path, "[before] Server starting up\n").unwrap();
++		fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
++		let c = Config {
++			path: path.clone(),
++			..Default::default()
++		};
++		let mut l = Logger::new(c);
++		l.log("Payment received: 3 to this wallet").unwrap();
++		let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
++		let _ = fs::remove_dir_all(&dir);
++		assert_eq!(
++			mode & 0o077,
++			0,
++			"the log that was there is written to with mode {:o}, that others may read",
++			mode
++		);
++	}
++
+ 	#[test]
+ 	fn log_not_sync() {
+ 		// A log is not shared unless it is made to be.

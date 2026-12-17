@@ -1,0 +1,107 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 2e628c6..bd448c6 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -7368,6 +7368,102 @@ mod test {
+ 		assert!(net.nodes[1].sync.climb.is_none());
+ 	}
+ 
++	#[test]
++	fn sync_climb_not_held_by_drips() {
++		// Peers that fill the crew of a climb, and answer each asking
++		// with one header that is not the first of the run, sent again
++		// and again, keep the asking from ever running out of time: the
++		// run is never asked of another, and the climb goes nowhere,
++		// though an honest peer that has the chain is there to be asked.
++		// So it should not be: an asking whose head never comes runs
++		// out of time however much else comes of it, and its peer is
++		// let go in the end, and another asked.
++		let mut net = Net::new(4);
++		for memo in 1..=20 {
++			net.grow(3, vec![reward(memo)]);
++		}
++		let best = net.nodes[3].chain.best();
++		let tip = *net.nodes[3].chain.header(&best).unwrap();
++		// Two in the crew, and two that drip, which are first among the
++		// peers and so are taken into it.
++		net.nodes[0].sync.sync_peers = Some(2);
++		let peers = net.peers(0);
++		let mut now = NOW;
++		let mut coming: Vec<(usize, Message)> = [1, 2, 3]
++			.into_iter()
++			.map(|from| (from, Message::Tip { echo: [0; 16], header: tip }))
++			.collect();
++		let mut drips: HashMap<usize, Message> = HashMap::new();
++		let mut asked_honest = 0;
++		while now < NOW + 60_000 {
++			let mut outcome = Outcome::default();
++			for (from, message) in std::mem::take(&mut coming) {
++				let node = &mut net.nodes[0];
++				let had = node.sync.handle(
++					&mut node.chain,
++					&mut node.pool,
++					&peers,
++					addr(from),
++					message,
++					now,
++				);
++				outcome.send.extend(had.send);
++			}
++			now += 100;
++			let node = &mut net.nodes[0];
++			outcome.send.extend(node.sync.pace(&mut node.chain, &peers, now).send);
++			if (now - NOW).is_multiple_of(1000) {
++				let ticked = node.sync.tick(&mut node.chain, &node.pool, &peers, now);
++				outcome.send.extend(ticked.send);
++			}
++			// Each that drips sends its one header again, now and then.
++			if (now - NOW).is_multiple_of(1500) {
++				coming.extend(drips.iter().map(|(from, drip)| (*from, drip.clone())));
++			}
++			for (to, message) in outcome.send {
++				let Message::GetHeaders { from, count, .. } = message else {
++					continue;
++				};
++				match node_of(&to) {
++					3 => {
++						asked_honest += 1;
++						let honest = net.peers(3);
++						let node = &mut net.nodes[3];
++						let answer = node.sync.handle(
++							&mut node.chain,
++							&mut node.pool,
++							&honest,
++							addr(0),
++							message,
++							now,
++						);
++						coming.extend(answer.send.into_iter().map(|(_, sent)| (3, sent)));
++					}
++					drip => {
++						let last = from + u32::from(count) - 1;
++						let drip_of = Message::Headers {
++							echo: [0; 16],
++							from: last,
++							headers: vec![tip],
++						};
++						drips.insert(drip, drip_of.clone());
++						coming.push((drip, drip_of));
++					}
++				}
++			}
++		}
++		let climbed = net.nodes[0].sync.climb.as_ref().map(|climb| climb.next);
++		let known = net.nodes[0].chain.header(&best).is_some();
++		assert!(
++			asked_honest > 0 && known,
++			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
++			 and the last header is known: {}",
++			asked_honest,
++			climbed,
++			known
++		);
++	}
++
+ 	#[test]
+ 	fn sync_spurns() {
+ 		// A block whose transactions never hold is asked for some

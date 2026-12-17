@@ -1,0 +1,214 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index c46baf4..1760193 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -7519,6 +7519,209 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A climb of node 0 for a chain of twenty blocks that node 3 has,
++	/// whose crew of two is filled by nodes 1 and 2, which drip: each
++	/// asking of one of them is answered by what `drip` gives, of the
++	/// dripper, the run asked (from, count), and how many it has sent
++	/// before; and the dripper sends again what `drip` gives every
++	/// 1500 ms. After a minute: how many times the honest peer was
++	/// asked, where the climb is, and whether the last header is known.
++	fn dripped_climb(
++		drip: impl Fn(&Net, usize, u32, u8, u32) -> Message,
++	) -> (usize, Option<u32>, bool) {
++		let mut net = Net::new(4);
++		for memo in 1..=20 {
++			net.grow(3, vec![reward(memo)]);
++		}
++		let best = net.nodes[3].chain.best();
++		let tip = *net.nodes[3].chain.header(&best).unwrap();
++		net.nodes[0].sync.sync_peers = Some(2);
++		let peers = net.peers(0);
++		let mut now = NOW;
++		let mut coming: Vec<(usize, Message)> = [1, 2, 3]
++			.into_iter()
++			.map(|from| {
++				let header = tip;
++				let echo = [0; 16];
++				(from, Message::Tip { echo, header })
++			})
++			.collect();
++		// What each that drips was last asked, and how many it has sent.
++		let mut asked: HashMap<usize, (u32, u8)> = HashMap::new();
++		let mut sent: HashMap<usize, u32> = HashMap::new();
++		let mut asked_honest = 0;
++		while now < NOW + 60_000 {
++			let mut outcome = Outcome::default();
++			for (from, message) in std::mem::take(&mut coming) {
++				let node = &mut net.nodes[0];
++				let had = node.sync.handle(
++					&mut node.chain,
++					&mut node.pool,
++					&peers,
++					addr(from),
++					message,
++					now,
++				);
++				outcome.send.extend(had.send);
++			}
++			now += 100;
++			let node = &mut net.nodes[0];
++			outcome
++				.send
++				.extend(node.sync.pace(&mut node.chain, &peers, now).send);
++			if (now - NOW).is_multiple_of(1000) {
++				let ticked = node.sync.tick(&mut node.chain, &node.pool, &peers, now);
++				outcome.send.extend(ticked.send);
++			}
++			let mut answer = |net: &Net,
++			                  asked: &HashMap<usize, (u32, u8)>,
++			                  dripper: usize,
++			                  coming: &mut Vec<(usize, Message)>| {
++				let Some((from, count)) = asked.get(&dripper).copied() else {
++					return;
++				};
++				let nth = sent.entry(dripper).or_default();
++				coming.push((dripper, drip(net, dripper, from, count, *nth)));
++				*nth += 1;
++			};
++			if (now - NOW).is_multiple_of(1500) {
++				for dripper in [1, 2] {
++					answer(&net, &asked, dripper, &mut coming);
++				}
++			}
++			for (to, message) in outcome.send {
++				let Message::GetHeaders { from, count, .. } = message else {
++					continue;
++				};
++				match node_of(&to) {
++					3 => {
++						asked_honest += 1;
++						let honest = net.peers(3);
++						let node = &mut net.nodes[3];
++						let answer = node.sync.handle(
++							&mut node.chain,
++							&mut node.pool,
++							&honest,
++							addr(0),
++							message,
++							now,
++						);
++						coming.extend(answer.send.into_iter().map(|(_, sent)| (3, sent)));
++					}
++					dripper => {
++						asked.insert(dripper, (from, count));
++						answer(&net, &asked, dripper, &mut coming);
++					}
++				}
++			}
++		}
++		let climbed = net.nodes[0].sync.climb.as_ref().map(|climb| climb.next);
++		let known = net.nodes[0].chain.header(&best).is_some();
++		(asked_honest, climbed, known)
++	}
++
++	/// The header of node 3's chain at the height `height`.
++	fn header_at(net: &Net, height: u32) -> Header {
++		let chain = &net.nodes[3].chain;
++		let mut id = chain.best();
++		loop {
++			let header = *chain.header(&id).unwrap();
++			if header.height == height {
++				return header;
++			}
++			id = header.before;
++		}
++	}
++
++	#[test]
++	fn sync_climb_not_held_by_drips_from_new_heights() {
++		// The same, but each drip is at a height of the run that the
++		// dripper has not sent before: so that it is no message sent
++		// again, and its headers are new, and they are not those that the
++		// climb waits on. However new what comes of an asking is, an
++		// asking whose head never comes runs out of time.
++		let (asked_honest, climbed, known) = dripped_climb(|net, _, from, count, nth| {
++			let last = from + u32::from(count) - 1;
++			// (From the last down, and never the first of the run.)
++			let first = last - nth % (u32::from(count) - 1);
++			let tip = header_at(net, 20);
++			Message::Headers {
++				echo: [0; 16],
++				from: first,
++				headers: vec![tip],
++			}
++		});
++		assert!(
++			asked_honest > 0 && known,
++			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
++			 and the last header is known: {}",
++			asked_honest,
++			climbed,
++			known
++		);
++	}
++
++	#[test]
++	fn sync_climb_not_held_by_empty_drips() {
++		// The same, but each drip is an empty message, at a height
++		// within the run past its first: which says that the dripper's
++		// chain ends there, which is still past where the climb is, and
++		// has no headers to be kept or weighed at all. It holds the
++		// asking off its time no less, though nothing came of it.
++		let (asked_honest, climbed, known) =
++			dripped_climb(|_, _, from, count, _| Message::Headers {
++				echo: [0; 16],
++				from: from + u32::from(count) - 1,
++				headers: Vec::new(),
++			});
++		assert!(
++			asked_honest > 0 && known,
++			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
++			 and the last header is known: {}",
++			asked_honest,
++			climbed,
++			known
++		);
++	}
++
++	#[test]
++	fn sync_climb_not_held_by_drips_after_a_true_head() {
++		// The same, but each dripper first sends one full message of
++		// true headers, the first at the head of the run and the second
++		// after it, so that something of each asking was taken in time;
++		// and then drips. An asking that brought something once, and
++		// then nothing that the climb can take, runs out of time all
++		// the same, and its peer is let go in the end.
++		let (asked_honest, climbed, known) = dripped_climb(|net, dripper, from, count, nth| {
++			if nth == 0 {
++				let first = from + crate::message::MAX_HEADERS as u32 * (dripper as u32 - 1);
++				let headers = (first..first + crate::message::MAX_HEADERS as u32)
++					.map(|height| header_at(net, height))
++					.collect();
++				return Message::Headers {
++					echo: [0; 16],
++					from: first,
++					headers,
++				};
++			}
++			Message::Headers {
++				echo: [0; 16],
++				from: from + u32::from(count) - 1,
++				headers: vec![header_at(net, 20)],
++			}
++		});
++		// (The true headers were taken: the climb went past them.)
++		assert!(climbed.is_none_or(|next| next > 2 * crate::message::MAX_HEADERS as u32));
++		assert!(
++			asked_honest > 0 && known,
++			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
++			 and the last header is known: {}",
++			asked_honest,
++			climbed,
++			known
++		);
++	}
++
+ 	#[test]
+ 	fn sync_spurns() {
+ 		// A block whose transactions never hold is asked for some

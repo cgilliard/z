@@ -1,0 +1,46 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index d65649e..855d5cc 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -2775,4 +2775,41 @@ mod test {
+ 		kept(&mut routed, T + super::KEPT);
+ 		assert!(routed.leaving.is_empty());
+ 	}
++
++	#[test]
++	fn routed_leaving_one_opener_does_not_shut_a_neighbour() {
++		// One that opens many ways through this node, each going on to
++		// the same neighbour, sends along each the longest step it may,
++		// within what each way lets pass at once. What another way says
++		// to that neighbour, in more than one datagram (that a wallet is
++		// there, in twelve thousand bytes), is carried yet: the share of
++		// the neighbour is not the opener's alone to fill.
++		let mut routed = Routed::new(0);
++		let step = |circuit: u64, len: usize| {
++			let mut bytes = vec![2; len];
++			bytes[..8].copy_from_slice(&circuit.to_le_bytes());
++			Step {
++				to: at(2),
++				circuit,
++				kind: way::FORWARD,
++				count: 0,
++				bytes,
++			}
++		};
++		// Fewer ways than one host may open, each with one step within
++		// what it lets pass at once.
++		let fits = super::LEAVING_BYTES_EACH / way::MAX_STEP;
++		assert!(fits < way::DEFAULT_EACH_HOST && way::MAX_STEP as u64 <= way::DEFAULT_BURST);
++		for circuit in 0..fits as u64 {
++			assert!(!routed.carry(step(circuit, way::MAX_STEP), T).is_empty());
++		}
++		// Another's way, to the same neighbour: what a wallet says that
++		// it is there.
++		let here = routed.carry(step(9999, way::SIZES[1] + crate::onion::SEAL), T);
++		assert!(
++			!here.is_empty(),
++			"a step of another way to the neighbour is refused: {} bytes kept for it by one opener",
++			routed.leaving_of.get(&at(2)).map_or(0, |of| of.1)
++		);
++	}
+ }

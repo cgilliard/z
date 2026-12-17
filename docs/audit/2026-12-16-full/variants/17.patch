@@ -1,0 +1,117 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index bccad9b..b28e2f0 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1431,6 +1431,112 @@ mod test {
+ 		);
+ 	}
+ 
++	/// What `w` says of pay@shop, along a way bound to `bind` (none being
++	/// 0, as from a node): its announcement, and after it the certificate
++	/// that Carol gave it of the number `seq`, holding until `expires`.
++	fn pay_at_shop(
++		carol: &(slhdsa::SecretKey, mlkem::SecretKey, Digest),
++		w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest),
++		bind: u64,
++		(seq, expires): (u64, u64),
++	) -> Vec<u8> {
++		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
++		let kyber = w.1.public_key().try_into().unwrap();
++		let cert = subname::certify(&carol.0, (&label, &shop), &w.2, (seq, expires));
++		[sealed::announce(&w.0, kyber, (1, 10_000), bind), cert].concat()
++	}
++
++	#[test]
++	fn relay_named_earlier_not_held_once_later_way_gone() {
++		// As when Dave's session is let go for being quiet: here it is
++		// let go for his way being gone, as when he takes another. Bob's
++		// certificate of the number 5 was ended by Dave's of 6, and is
++		// not to be held for the point in the while before Dave says he
++		// is there along his new way.
++		let mut relay = Relay::new(10);
++		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
++		let shop = Name::new("shop").unwrap();
++		let values = |name: &Name| (*name == shop).then_some(carol.2);
++		let point = subname::point(&Name::new("pay").unwrap(), &shop);
++		let week = 1 + subname::HOLDS;
++		let (bob_way, dave_way) = ((addr(2, 1), 7), (addr(4, 1), 8));
++		let daves = pay_at_shop(&carol, &dave, 5, (6, week));
++		relay
++			.here(dave_way, Some(5), &daves, &values, 1000)
++			.unwrap();
++		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
++		relay.ways_gone(|way| *way == dave_way);
++		assert!(relay.session(&point).is_none());
++		let bobs = pay_at_shop(&carol, &bob, 5, (5, week));
++		relay.here(bob_way, Some(5), &bobs, &values, 2000).unwrap();
++		assert!(
++			relay.ask(&point) != super::made(way::ANNOUNCED, &[&bobs]),
++			"the earlier certificate is held again once the later one's way is gone"
++		);
++	}
++
++	#[test]
++	fn relay_named_earlier_not_held_from_node_once_later_idle() {
++		// Dave holds pay@shop of the number 6 along his way, and is let
++		// go for being quiet. Bob's, of the number 5, comes not along a
++		// way but from a node that says the point is there, and is asked
++		// for: it is ended by Dave's all the same, and is not to be held.
++		let mut relay = Relay::new(10);
++		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
++		let shop = Name::new("shop").unwrap();
++		let values = |name: &Name| (*name == shop).then_some(carol.2);
++		let point = subname::point(&Name::new("pay").unwrap(), &shop);
++		let week = 1 + subname::HOLDS;
++		let daves = pay_at_shop(&carol, &dave, 5, (6, week));
++		relay
++			.here((addr(4, 1), 8), Some(5), &daves, &values, 1000)
++			.unwrap();
++		relay.tick(1000 + IDLE);
++		assert!(relay.session(&point).is_none());
++		let bobs = pay_at_shop(&carol, &bob, 0, (5, week));
++		let hash = sealed::announce_hash(&bobs);
++		let at = addr(2, 1);
++		let (_, asked) = relay.said(at, (point, 1, hash), 2000 + IDLE);
++		assert_eq!(asked, Some(Act::Fetch(at, Object::Announce, hash)));
++		let heard = relay.announced(at, &hash, bobs.clone(), &values, 2000 + IDLE);
++		assert!(
++			heard != Heard::Held && relay.session(&point).is_none(),
++			"the earlier certificate, come from a node, is held again: {heard:?}"
++		);
++	}
++
++	#[test]
++	fn relay_named_earlier_not_held_once_later_runs_out() {
++		// Carol gives pay@shop to Bob of the number 5, for a week, and
++		// then to Dave of the number 6, for less. Dave's runs out first,
++		// and is let go, though he is not quiet. Bob's was ended when
++		// Dave's was given: it does not come to hold again for Dave's
++		// running out, and is not to be held for the point. (So it is not
++		// enough to keep the later number only until its own certificate
++		// runs out.)
++		let mut relay = Relay::new(10);
++		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
++		let shop = Name::new("shop").unwrap();
++		let values = |name: &Name| (*name == shop).then_some(carol.2);
++		let point = subname::point(&Name::new("pay").unwrap(), &shop);
++		let week = 1 + subname::HOLDS;
++		let daves = pay_at_shop(&carol, &dave, 5, (6, 50));
++		relay
++			.here((addr(4, 1), 8), Some(5), &daves, &values, 1000)
++			.unwrap();
++		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
++		relay.tick(50_000);
++		assert!(relay.session(&point).is_none());
++		let bobs = pay_at_shop(&carol, &bob, 5, (5, week));
++		relay
++			.here((addr(2, 1), 7), Some(5), &bobs, &values, 51_000)
++			.unwrap();
++		assert!(
++			relay.ask(&point) != super::made(way::ANNOUNCED, &[&bobs]),
++			"the earlier certificate is held again once the later one has run out"
++		);
++	}
++
+ 	#[test]
+ 	fn relay_room() {
+ 		// No more sessions than the relay holds, nor of one host.

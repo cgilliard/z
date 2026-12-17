@@ -11,6 +11,9 @@
 //!
 //! A log that threads share is locked for as long as a line is written,
 //! so that each line is whole.
+//!
+//! A log is for none but its owner to read, as the wallet's file is: it
+//! is made so, and one that is there is made so when it is opened.
 
 use crate::error::{Code, Error};
 use crate::time::{self, Moment};
@@ -18,6 +21,11 @@ use std::fs::{File, OpenOptions, rename};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+
+/// The mode that a log is made with, and kept at: for its owner alone to
+/// read and write ([`Writer::check`]).
+#[cfg(unix)]
+const PRIVATE: u32 = 0o600;
 
 /// What came of writing a line, `written` being what the log gave back:
 /// nothing if the line was written and that is all; the kind of thing
@@ -263,12 +271,32 @@ impl Writer {
 	}
 
 	/// Opens the file if it is not open, making it if it is not there.
+	///
+	/// The file is for none but its owner to read and write, whatever the
+	/// umask lets be: the main log tells of the wallet's payments, and
+	/// the request log of the peers and what they sent. So it is made so,
+	/// and one that is there already, as a node that ran before made it,
+	/// is made so before anything is written to it. One that the node
+	/// cannot make so, being another's, as where the logs are put in a
+	/// place that others write to, is not written to at all: the error
+	/// is given.
 	fn check(&mut self) -> Result<(), Error> {
 		if self.file.is_none() {
-			let file = OpenOptions::new()
-				.create(true)
-				.append(true)
-				.open(&self.config.path)?;
+			let mut options = OpenOptions::new();
+			options.create(true).append(true);
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::OpenOptionsExt;
+				options.mode(PRIVATE);
+			}
+			let file = options.open(&self.config.path)?;
+			#[cfg(unix)]
+			{
+				use std::os::unix::fs::PermissionsExt;
+				// (Of the file that is open, and not of whatever has the
+				// name by now: and so of one that is the node's own.)
+				file.set_permissions(std::fs::Permissions::from_mode(PRIVATE))?;
+			}
 			self.size = file.metadata()?.len();
 			self.file = Some(file);
 		}
@@ -333,6 +361,64 @@ mod test {
 			assert_eq!(of_thread, expected);
 		}
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn log_made_private() {
+		use std::os::unix::fs::PermissionsExt;
+		// The main log tells of the wallet's payments, to whom and how
+		// much: so the file is made as the wallet's own file is, for
+		// none but its owner to read, whatever the umask lets be.
+		let dir = crate::testing::scratch("log_made_private");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("tmp.log");
+		let c = Config {
+			path: path.clone(),
+			..Default::default()
+		};
+		let mut l = Logger::new(c);
+		l.log("Payment received: 3 to this wallet").unwrap();
+		let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			mode & 0o077,
+			0,
+			"the log is made with mode {:o}, that others may read",
+			mode
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn log_already_there_made_private() {
+		use std::os::unix::fs::PermissionsExt;
+		// A log that a node made before, as the umask had it, is there
+		// still when the node begins again, and goes on being written
+		// to: so a log that is made private only when it is new leaves
+		// the one that every node that ran before has, and all that is
+		// written to it from here on, for others to read.
+		let dir = crate::testing::scratch("log_already_there_made_private");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let path = dir.join("main.log");
+		fs::write(&path, "[before] Server starting up\n").unwrap();
+		fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+		let c = Config {
+			path: path.clone(),
+			..Default::default()
+		};
+		let mut l = Logger::new(c);
+		l.log("Payment received: 3 to this wallet").unwrap();
+		let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			mode & 0o077,
+			0,
+			"the log that was there is written to with mode {:o}, that others may read",
+			mode
+		);
 	}
 
 	#[test]

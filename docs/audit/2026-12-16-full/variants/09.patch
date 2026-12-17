@@ -1,0 +1,145 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index 0c60d55..36b503e 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -7333,6 +7333,140 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A wallet that has begun a payment by slate of 700, and has been
++	/// sent, by the one paid, who knows its id, a slate of its own of
++	/// that id, of 1 (which the wallet may answer or not): the payer,
++	/// the one paid, the slate begun, and its row.
++	fn slates_of_one_id() -> (Chain, Wallet, Wallet, Slate, u32) {
++		let mut chain = Chain::new(network());
++		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		payer.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut payer, Vec::new());
++			payer.follow(&chain);
++		}
++		paid.follow(&chain);
++		let slate = payer.begin(700, Fee::Total(5), b"", b"").unwrap();
++		let begun = payer.rows().last().unwrap().number;
++		(chain, payer, paid, slate, begun)
++	}
++
++	/// A slate of `slate`'s id, of 1, as the one paid would send it.
++	fn sly_of(slate: &Slate) -> Slate {
++		Slate {
++			amount: 1,
++			fee: 1,
++			..slate.clone()
++		}
++	}
++
++	#[test]
++	fn wallet_slates_cancelled_on_the_row_begun() {
++		// A payment by slate that is given up is given up on the row that
++		// it was begun as: not on one of a slate of the same id that the
++		// one paid sent the wallet meanwhile, which waits to be paid.
++		let (_chain, mut payer, _paid, slate, begun) = slates_of_one_id();
++		let _ = payer.answer(&sly_of(&slate), &|_: &Name| None, 0);
++		assert_eq!(payer.cancel(begun, None), Ok(None));
++		assert_eq!(
++			payer.row_of(begun).unwrap().stage,
++			Stage::Cancelled,
++			"the row begun is not given up"
++		);
++		assert_eq!(payer.begun(), 0);
++		for row in payer.rows().iter().filter(|row| row.kind == Kind::Received) {
++			assert_eq!(
++				row.stage,
++				Stage::Begun,
++				"the row of the slate sent the wallet is given up in its place"
++			);
++		}
++	}
++
++	#[test]
++	fn wallet_slates_reopened_on_the_row_begun() {
++		// A payment by slate that the pool did not take is begun again
++		// on its own row: not on one of a slate of the same id that the
++		// one paid sent the wallet after it was finished.
++		let (_chain, mut payer, mut paid, slate, begun) = slates_of_one_id();
++		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
++		let payment = payer.finish(&answer, None).unwrap();
++		let _ = payer.answer(&sly_of(&slate), &|_: &Name| None, 0);
++		payer.release(&payment.id());
++		payer.reopen(&answer);
++		let row = payer.row_of(begun).unwrap();
++		assert_eq!(
++			(row.stage, row.transaction, payer.begun()),
++			(Stage::Begun, None, 1),
++			"the payment is not begun again on the row begun"
++		);
++		// And it is finished again as it was.
++		payer.finish(&answer, None).unwrap();
++		assert_eq!(payer.row_of(begun).unwrap().stage, Stage::Sent);
++	}
++
++	#[test]
++	fn wallet_slates_answered_by_on_the_row_begun() {
++		// Whom a payment by slate online was found to be answered by is
++		// written on the row that it was begun as: not on one of a slate
++		// of the same id that the one paid sent the wallet meanwhile.
++		let (_chain, mut payer, _paid, slate, begun) = slates_of_one_id();
++		let payee = super::Payee {
++			id: [6; 32],
++			name: None,
++			label: None,
++		};
++		payer.paying(&slate.id, payee);
++		let _ = payer.answer(&sly_of(&slate), &|_: &Name| None, 0);
++		payer.answered_by(&slate.id, [7; 32]);
++		assert_eq!(
++			payer.row_of(begun).unwrap().to.map(|to| to.id),
++			Some([7; 32]),
++			"the row begun does not say whom it was answered by"
++		);
++	}
++
++	#[test]
++	fn wallet_slates_finished_say_whom_on_the_row_begun() {
++		// A payment by slate passed as a file says, on the row that it
++		// was begun as, whom it paid by the answer's receipt: and the
++		// row of a slate of the same id that the one paid sent the
++		// wallet meanwhile, which is money to the wallet, says no one.
++		let (_chain, mut payer, mut paid, slate, begun) = slates_of_one_id();
++		let _ = payer.answer(&sly_of(&slate), &|_: &Name| None, 0);
++		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
++		payer.finish(&answer, None).unwrap();
++		let signer = answer.receipt.as_ref().unwrap().signer();
++		assert_eq!(
++			payer.row_of(begun).unwrap().to.map(|to| to.id),
++			Some(signer),
++			"the row begun does not say whom it paid"
++		);
++		for row in payer.rows().iter().filter(|row| row.kind == Kind::Received) {
++			assert_eq!(row.to, None, "a row of money to the wallet says it paid");
++		}
++	}
++
++	#[test]
++	fn wallet_slates_of_its_own_payment_not_answered() {
++		// A slate of the id of a payment that the wallet is making, begun
++		// or finished, is not answered as money to it: it is the one paid
++		// that sends it, to be taken for that payment.
++		let (_chain, mut payer, mut paid, slate, _begun) = slates_of_one_id();
++		let sly = sly_of(&slate);
++		assert!(
++			payer.answer(&sly, &|_: &Name| None, 0).is_err(),
++			"a slate of the id of a payment begun is answered"
++		);
++		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
++		payer.finish(&answer, None).unwrap();
++		assert!(
++			payer.answer(&sly, &|_: &Name| None, 0).is_err(),
++			"a slate of the id of a payment finished is answered"
++		);
++		assert!(payer.rows().iter().all(|row| row.kind != Kind::Received));
++	}
++
+ 	#[test]
+ 	fn wallet_slates_kept() {
+ 		// What is begun is kept with the wallet.

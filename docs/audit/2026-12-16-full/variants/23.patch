@@ -1,0 +1,135 @@
+diff --git a/src/online.rs b/src/online.rs
+index bbfe98c..d0b93ab 100644
+--- a/src/online.rs
++++ b/src/online.rs
+@@ -1548,6 +1548,42 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn online_taken_is_bounded_of_names() {
++		// The same, of messages that say they are certificates of names:
++		// whatever they hold, each that opens is kept as taken, before it
++		// is known whether it is a certificate at all. The wallet keeps no
++		// more of them than so many either, of one that seals nothing
++		// but those.
++		use crate::routed::TAKEN_MOST;
++		let now = 1_000_000;
++		let mut bob = online(2, now);
++		let from = addr(66);
++		let bobs = bob.object(&bob.hash).unwrap().to_vec();
++		let to = sealed::Announced::read(&bobs, now / 1000).unwrap();
++		let reply = crate::mlkem::keygen(&[5; 64]);
++		let mut chance = chance();
++		let sent = 2 * TAKEN_MOST + 2;
++		for _ in 0..sent {
++			let bytes = sealed::seal(
++				&to,
++				reply.public_key(),
++				sealed::KIND_NAME,
++				b"no certificate",
++				&chance().unwrap(),
++			)
++			.unwrap();
++			let id = sealed::sealed_id(&bytes);
++			bob.sealed(from, &id, &bytes, now);
++		}
++		assert!(
++			bob.taken.len() <= TAKEN_MOST + 1,
++			"the wallet keeps {} messages as taken, of {} that one sender sealed to it as names",
++			bob.taken.len(),
++			sent
++		);
++	}
++
+ 	#[test]
+ 	fn online_named() {
+ 		// Carol, whose address `@shop` stands for, gives `pay@shop` to Bob:
+diff --git a/src/server.rs b/src/server.rs
+index e91c29e..13643ca 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -7209,6 +7209,83 @@ mod test {
+ 		assert_eq!(none.len(), 3);
+ 	}
+ 
++	/// The lines of the main logs in `dir`, rotated or not, that tell of
++	/// a payment that came and was not answered.
++	fn turned_lines(dir: &Path) -> usize {
++		let logs = fs::read_dir(dir).unwrap().flatten();
++		let logs = logs.filter(|entry| entry.file_name().to_string_lossy().starts_with("main"));
++		logs.map(|entry| fs::read_to_string(entry.path()).unwrap_or_default())
++			.map(|text| text.matches("came, and was not answered").count())
++			.sum()
++	}
++
++	/// A wallet that `many` payments are asked of, by whoever knows its
++	/// id, each a slate of its own, where the chain is set by `set`: the
++	/// lines told of them in the main log.
++	fn turned_told(test: &str, many: usize, set: impl FnOnce(&mut Chained)) -> usize {
++		let (dir, mut listener, _) = listening(test, false);
++		let shared = listener.chain.clone().unwrap();
++		set(&mut chained(&shared));
++		listener.wallet = Some(Arc::new(Mutex::new(Wallet::new([1; 16]))));
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let events = (0..many as u32)
++			.map(|n| {
++				let mut id = [0; 16];
++				id[..4].copy_from_slice(&n.to_le_bytes());
++				let slate = crate::slate::Slate::begun(id, (5, 1), [2; 32], b"", b"");
++				let id = crate::blake3::hash(&id);
++				let asked = crate::online::Asked {
++					slate,
++					reply: Vec::new(),
++					id,
++					by: from,
++				};
++				crate::online::Event::Asked(asked)
++			})
++			.collect();
++		listener.wallet_events(&shared, &[], events);
++		let told = turned_lines(&dir);
++		let _ = fs::remove_dir_all(&dir);
++		told
++	}
++
++	#[test]
++	fn server_uninvoiced_payments_not_each_logged() {
++		// Where only invoices are answered, each payment that comes of
++		// none is turned away before it is counted: and each was a line in
++		// the main log, of whoever knows the wallet's id and cares to seal
++		// slates to it. Those lines are not each the sender's to write, or
++		// the log is his to fill; so many are told, and no more.
++		let many = 1000;
++		let told = turned_told("server_uninvoiced_not_each_logged", many, |chained| {
++			chained.auto_receive = false;
++		});
++		assert!(
++			told <= crate::server::ASKED_A_MINUTE,
++			"{} lines in the main log, of {} payments of no invoice that one sender sent",
++			told,
++			many
++		);
++	}
++
++	#[test]
++	fn server_too_many_payments_not_each_logged() {
++		// Of payments of no invoice, no more are answered in a minute than
++		// so many: and each of the rest is turned away, and was a line in
++		// the main log. Those lines are not each the sender's to write
++		// either.
++		let many = 1000;
++		let told = turned_told("server_too_many_not_each_logged", many, |chained| {
++			chained.asked_most = 0;
++		});
++		assert!(
++			told <= crate::server::ASKED_A_MINUTE,
++			"{} lines in the main log, of {} payments, more than were answered, that one sender sent",
++			told,
++			many
++		);
++	}
++
+ 	#[test]
+ 	fn server_new() {
+ 		let config = NodeConfig {

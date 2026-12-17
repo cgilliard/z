@@ -16,7 +16,10 @@
 //! higher number: so whoever has a wallet's announcement, which anyone
 //! may ask for, cannot say it again from elsewhere and have what is
 //! for the wallet come to them. (They could not open it: but they
-//! could keep it from the wallet.)
+//! could keep it from the wallet.) Along a way, an announcement bound
+//! to the way, which only the wallet makes, moves it of the same number
+//! too: once it has been quiet where it was ([`QUIET`]), or the way it
+//! was at is gone.
 //!
 //! A relay holds only so many sessions, and only so many of one host:
 //! ids cost nothing to make, and room for them is not given away to
@@ -47,10 +50,15 @@
 //! asked for of one host; the messages kept of one giver, and for one
 //! wallet; and the messages of one giver that an answer may go back to.
 //! So whoever asks for most has a share of the room, and not all of it.
+//! Where a wallet's share of what is kept is full, room is made of it
+//! all the same, of what has waited longest of whoever has most there:
+//! else whoever knows its id fills it with what it never takes, and it
+//! is paid by nobody. And a message for a wallet that was passed on is not
+//! passed on again of another: its answer would else go to them.
 
 use crate::hash::Digest;
 use crate::name::Name;
-use crate::online::{LASTS, RESEND};
+use crate::online::{LASTS, RESEND, SAY_EVERY};
 use crate::sealed::{self, ANSWER_OVERHEAD, MAX_SEALED, OVERHEAD};
 use crate::subname;
 use crate::sync::Object;
@@ -64,6 +72,15 @@ use std::sync::Arc;
 /// forgotten: some times as long as it says it is there every so
 /// often ([`crate::online::SAY_EVERY`]).
 pub const IDLE: u64 = 100_000;
+/// How long a wallet that is held at one place must have said nothing
+/// there, in milliseconds, before the same announcement, said from
+/// elsewhere, is held there instead: longer than a wallet waits to say
+/// that it is there yet ([`crate::online::SAY_EVERY`]). So a wallet whose
+/// way was made anew is held at the end of the new one once the old is
+/// quiet, or gone ([`Relay::ways_gone`]); and of two nodes that run the
+/// same wallet, each saying so in turn, one keeps it, and the other is
+/// told that it is held elsewhere ([`held_for`]), and not each in turn.
+pub const QUIET: u64 = SAY_EVERY + SAY_EVERY / 2;
 /// How long a sealed message that is passed on is kept, to be taken;
 /// and how long whoever offered a message is remembered, for its
 /// answer to go back to.
@@ -80,7 +97,10 @@ pub const EACH_FOR: usize = 64;
 /// How many messages that were passed on are remembered, for their
 /// answers to go back, at the most; and how many of one giver. They are
 /// remembered long after they are taken ([`ROUTED`]), so the number of
-/// them is bounded of itself: past it, the oldest is forgotten.
+/// them is bounded of itself: past it, the oldest of the giver that has
+/// the most is forgotten, where it has more than another would then
+/// have; and where none has, the other's message is refused
+/// ([`Relay::room_routed`]).
 pub const MOST_ROUTES: usize = 16_384;
 pub const ROUTES_EACH: usize = 256;
 /// How many announcements are being asked for at the most, and how many
@@ -263,6 +283,11 @@ pub struct Session {
 	/// it, which the name is to stand for: it is let go when the name no
 	/// longer does ([`Relay::unbound`]).
 	pub signer: Option<(Name, Digest)>,
+	/// When the wallet, of the same announcement's number, first said
+	/// from elsewhere that it is here, and was not held there, since it
+	/// had said so here within a while ([`QUIET`]); none being nothing.
+	/// Said here since, it is there twice, as of two nodes ([`held_for`]).
+	pub contested: u64,
 }
 
 impl Session {
@@ -318,6 +343,22 @@ impl Held {
 	}
 }
 
+/// Whom a message for a wallet that was passed on came of, for its answer
+/// to go back to.
+#[derive(Clone, Copy, Debug)]
+struct Route {
+	/// Who gave it, and when; and the wallet that it is for.
+	from: Where,
+	at: u64,
+	to: Digest,
+	/// Whether whoever gave it was told that it was passed on, the wallet
+	/// having said that it took it. Until then, one that is kept no more
+	/// (as one let go for room, or of a wallet that moved) is
+	/// passed on again when whoever gave it gives it again
+	/// ([`Relay::pass`]): it may never have come.
+	told: bool,
+}
+
 /// What is to be done: something to be asked for of a node (an
 /// announcement by its hash, or a sealed message by its id), something
 /// to be said to one, or something to be said down a way that ends at
@@ -349,6 +390,40 @@ fn notice(to: Where, id: &Digest, notice: Notice) -> Act {
 			(before, circuit),
 			made(way::NOTICE, &[id, &[notice.code()]]),
 		),
+	}
+}
+
+/// What is said back to a wallet at the end of the way `at`, that says
+/// it is there with what it announced of the number `seq`, of the
+/// session `held` for its id: the number of what is held, where it is
+/// held at the end of this way, or is of a later number than the wallet
+/// said (as another node's that has the same wallet); and none, where
+/// it is held at the end of another way and is no later.
+///
+/// (A wallet that was told the number of what is held for it elsewhere
+/// would take itself to be reached along this way, and say no more than
+/// that it is still there: which keeps nothing at the end of another way.
+/// The session would be let go when its own way was quiet long enough,
+/// and the wallet, told so only then, would be out of reach meanwhile.)
+///
+/// But where the wallet is there twice, at `now`, of the same number: as
+/// of two nodes that run it, the one where it is held having said so
+/// since the other was turned away, and lately ([`QUIET`]). Then the
+/// other is told the number, and after it that it is held elsewhere
+/// (a byte, 1): it is reached all the same, by the other, and is told
+/// that it is there twice; and says no more than that it is still there,
+/// which costs nothing to check, until the other is quiet.
+fn held_for(held: Option<&Session>, at: &Where, seq: u64, now: u64) -> (u64, &'static [u8]) {
+	let twice = |held: &Session| {
+		held.seq == seq
+			&& held.contested != 0
+			&& held.seen > held.contested
+			&& now.saturating_sub(held.seen) < QUIET
+	};
+	match held {
+		Some(held) if held.at == *at || held.seq > seq => (held.seq, &[]),
+		Some(held) if twice(held) => (held.seq, &[1]),
+		_ => (0, &[]),
 	}
 }
 
@@ -387,9 +462,31 @@ pub struct Relay {
 	holding: HashMap<Where, usize>,
 	/// Whom each message that was passed on came of, by its id: for its
 	/// answer to go back to.
-	routes: HashMap<Digest, (Where, u64)>,
+	routes: HashMap<Digest, Route>,
 	/// The ids of those messages, of each giver: the oldest first.
 	routed: HashMap<Where, VecDeque<Digest>>,
+	/// And how many of them are for each wallet.
+	routed_to: HashMap<Digest, usize>,
+	/// Of each name under a name whose session was held: the highest
+	/// number of a certificate that was held for it, of the key that
+	/// signed it, until no certificate of a lower number can hold
+	/// ([`Order`]). It outlasts the session, however that is let go.
+	orders: HashMap<Digest, Order>,
+}
+
+/// The highest certificate that was held for a name under a name: of the
+/// name and the key that signed it, its number, and until when (in
+/// seconds) one of a lower number may yet hold, which is no later than
+/// the longest that a certificate holds ([`subname::MOST_HOLDS`]) after
+/// this one was first held. A certificate ends when a later one is
+/// given: so one of a lower number, of the same key, is not held for the
+/// name again until then, whether or not a session is held for it now.
+#[derive(Clone, Copy, Debug)]
+struct Order {
+	name: Name,
+	by: Digest,
+	seq: u64,
+	until: u64,
 }
 
 impl Relay {
@@ -416,6 +513,8 @@ impl Relay {
 			holding: HashMap::new(),
 			routes: HashMap::new(),
 			routed: HashMap::new(),
+			routed_to: HashMap::new(),
+			orders: HashMap::new(),
 		}
 	}
 
@@ -547,11 +646,12 @@ impl Relay {
 
 	/// Whether there is room to keep a message given by `from` for
 	/// `to`, that is to be held for `holder` ([`Held::holder`]): none, if
-	/// there are as many of that giver, or for that wallet or message, as
-	/// may be. With as many kept in all as may be, there is room if
-	/// another holder has more than this one would then have: the oldest
-	/// message of the one that has the most is what is to be let go for
-	/// it, and is given.
+	/// there are as many of that giver as may be. With as many for that
+	/// wallet or message as may be, there is room all the same, of them
+	/// ([`Relay::room_for`]). With as many kept in all as may be, there
+	/// is room if another holder has more than this one would then have:
+	/// the oldest message of the one that has the most is what is to be
+	/// let go for it, and is given.
 	///
 	/// (A message that was passed on is held for whom it was passed on
 	/// to: so one that was given, and is waiting to be said to be taken,
@@ -561,10 +661,11 @@ impl Relay {
 	/// holds no room of others' by it.)
 	fn room_held(&self, from: &Where, to: &Digest, holder: &Where) -> Option<Option<Digest>> {
 		let of = |count: Option<&usize>| count.copied().unwrap_or(0);
-		if of(self.gave.get(&from.giver())) >= self.limits.held_each_giver
-			|| of(self.held_for.get(to)) >= self.limits.held_each_for
-		{
+		if of(self.gave.get(&from.giver())) >= self.limits.held_each_giver {
 			return None;
+		}
+		if of(self.held_for.get(to)) >= self.limits.held_each_for {
+			return self.room_for(from, to).map(Some);
 		}
 		if self.held.len() < self.limits.held {
 			return Some(None);
@@ -585,15 +686,61 @@ impl Relay {
 		Some(Some(*oldest.0))
 	}
 
+	/// Which message, of those kept for `to` where they are as many as
+	/// may be, is to be let go for one that `from` gives: the oldest of
+	/// the giver that has the most of them, this one's counted with them;
+	/// and of those that have as many, the one whose oldest is the
+	/// oldest.
+	///
+	/// (Not none: what is for a wallet, or in answer to a message, may be
+	/// given by anyone that knows its id, of as many ways as they like,
+	/// one each, and need never be taken, as what cannot be opened is
+	/// not. Were a share that is full closed to all, whoever fills it
+	/// keeps the wallet from being paid, and the payer from its answer.
+	/// So it is what has waited longest that goes, of whoever has most:
+	/// what is for a wallet that is there is taken as soon as it comes,
+	/// and whoever would have a true message let go for theirs must give
+	/// as many as are kept for one, in less time than that.)
+	///
+	/// Of a giver, what was never passed on goes before what was: which
+	/// may be with the wallet already. And of givers that have as many,
+	/// one that has such goes first. (What was passed on and is let go
+	/// keeps its route all the same ([`Relay::keep_for`]).)
+	fn room_for(&self, from: &Where, to: &Digest) -> Option<Digest> {
+		let giver = from.giver();
+		// (Of a share, which is but so many: each giver, how many of it
+		// they have, and their first to go, whether passed on and how
+		// old. This one's is the newest of all. What is kept is looked
+		// through, as where all is full: which is only where a share is.)
+		type First = Option<(bool, u64, Digest)>;
+		let mut givers: Vec<(Where, usize, First)> = vec![(giver, 1, None)];
+		for (id, held) in self.held.iter().filter(|(_, held)| held.to == *to) {
+			let (of, at) = (held.from.giver(), (held.passed.is_some(), held.at, *id));
+			match givers.iter_mut().find(|(was, ..)| *was == of) {
+				Some((_, count, first)) => {
+					*count += 1;
+					*first = Some(first.map_or(at, |first| first.min(at)));
+				}
+				None => givers.push((of, 1, Some(at))),
+			}
+		}
+		// (None being newer than any, and passed on.)
+		let first = |first: &First| (first.is_none(), *first);
+		let most =
+			(givers.iter()).max_by_key(|(_, count, of)| (*count, std::cmp::Reverse(first(of))))?;
+		most.2.map(|(_, _, id)| id)
+	}
+
 	/// Keeps the message `id`, for which there is room
 	/// ([`Relay::room_held`]): with `gone` let go for it first, if one
 	/// is to be. (Nothing is said to whoever gave that one: it is as if
 	/// it had not come, and whoever sent it sends it again, or gives it
-	/// up, as when a datagram is lost.)
+	/// up, as when a datagram is lost. Whom it came of is not forgotten:
+	/// it may have been passed on, and be taken, and answered, all the
+	/// same; and given again, it is passed on again ([`Route::told`]).)
 	fn keep_for(&mut self, gone: Option<Digest>, id: Digest, held: Held) {
 		if let Some(gone) = gone {
 			self.let_go(&gone);
-			self.unroute(&gone);
 			self.evicted += 1;
 		}
 		self.keep(id, held);
@@ -617,42 +764,202 @@ impl Relay {
 		Some(held)
 	}
 
-	/// Remembers that the message `id` came of `from`, at `now`, for its
-	/// answer to go back there: and forgets the oldest of that giver, and
-	/// the oldest of all, where there are as many as may be.
-	fn route(&mut self, id: Digest, from: Where, now: u64) {
-		self.unroute(&id);
-		self.routes.insert(id, (from, now));
-		let ids = self.routed.entry(from.giver()).or_default();
-		ids.push_back(id);
-		if ids.len() > self.limits.routes_each
-			&& let Some(oldest) = ids.pop_front()
-		{
-			self.routes.remove(&oldest);
+	/// Whether there is room to remember whom a message came of, where
+	/// it is of `from`: and which route is to be forgotten for it, if one
+	/// is. Of a giver that has as many as may be, its oldest. With as many
+	/// in all as may be, the oldest of the giver that has the most, if it
+	/// has more than this one would then have; and if none has, this
+	/// one's oldest, if it has one, and none else.
+	///
+	/// (So, as of what is kept ([`Relay::room_held`]), whoever has most
+	/// loses first; and room is not made of one that has no more than
+	/// another would, though it is the oldest. Ways cost little: one
+	/// route each, of many ways, are not to have the route of whoever
+	/// has one forgotten, whose answer is yet to come. A message that
+	/// there is no room to remember is refused, and not passed on: a
+	/// wallet is not given what its answer cannot go back from.)
+	///
+	/// Where no giver has more than this one would, room is made of the
+	/// wallet that most are for, in the same way ([`Relay::unrouted_to`]),
+	/// before this one's own is forgotten: so that one who gives a message
+	/// each down many ways, to wallets of their own, has theirs forgotten
+	/// first, and not whoever pays another.
+	fn room_routed(&self, from: &Where, to: &Digest) -> Option<Option<Digest>> {
+		let own = self.routed.get(&from.giver());
+		let (count, oldest) = own.map_or((0, None), |ids| (ids.len(), ids.front().copied()));
+		if count >= self.limits.routes_each {
+			return Some(oldest);
 		}
-		if self.routes.len() > self.limits.routes {
-			// (The oldest of all is the oldest of some giver.)
-			let first = |ids: &VecDeque<Digest>| ids.front().copied();
-			let when = |id: &Digest| self.routes.get(id).map_or(0, |route| route.1);
-			let oldest = self.routed.values().filter_map(first).min_by_key(when);
-			if let Some(oldest) = oldest {
-				self.unroute(&oldest);
+		if self.routes.len() < self.limits.routes {
+			return Some(None);
+		}
+		let when = |ids: &VecDeque<Digest>| {
+			let first = ids.front().and_then(|id| self.routes.get(id));
+			std::cmp::Reverse(first.map_or(0, |route| route.at))
+		};
+		let most = (self.routed.values()).max_by_key(|ids| (ids.len(), when(ids)))?;
+		if most.len() > count + 1 {
+			return Some(most.front().copied());
+		}
+		if let Some(gone) = self.unrouted_to(to) {
+			return Some(Some(gone));
+		}
+		oldest.map(Some)
+	}
+
+	/// Which route is to be forgotten for one more for the wallet `to`,
+	/// where as many are remembered as may be and no giver has more than
+	/// the giver of this one would: the oldest of the wallet that most
+	/// are for, if it has more than this one's would then have; none
+	/// else. Those for wallets that hold no session here are counted as
+	/// of one wallet: so that ids, which cost nothing, are not each a
+	/// wallet that has but one. (And a wallet that is gone answers late,
+	/// if at all.)
+	///
+	/// (Only where all is full, and no giver has the most: so the routes
+	/// are looked through then, and not else.)
+	fn unrouted_to(&self, to: &Digest) -> Option<Digest> {
+		let own = self.routed_to.get(to).copied().unwrap_or(0);
+		let (mut gone, mut most) = (0, None);
+		for (wallet, count) in &self.routed_to {
+			match self.sessions.contains_key(wallet) {
+				true => most = most.max(Some((*count, *wallet))),
+				false => gone += count,
 			}
 		}
+		let (count, wallet) = most.unwrap_or((0, [0; 32]));
+		let of_gone = gone > own + 1 && gone >= count;
+		if !of_gone && count <= own + 1 {
+			return None;
+		}
+		let of = |route: &Route| match of_gone {
+			true => !self.sessions.contains_key(&route.to),
+			false => route.to == wallet,
+		};
+		let routes = self.routes.iter().filter(|(_, route)| of(route));
+		routes
+			.min_by_key(|(id, route)| (route.at, **id))
+			.map(|(id, _)| *id)
+	}
+
+	/// Remembers that the message `id`, for the wallet `to`, came of
+	/// `from`, at `now`, for its answer to go back there: with `gone`
+	/// forgotten for it first, if one is to be ([`Relay::room_routed`]).
+	fn route(&mut self, gone: Option<Digest>, (id, to): (Digest, Digest), from: Where, now: u64) {
+		if let Some(gone) = gone {
+			self.unroute(&gone);
+		}
+		let route = Route {
+			from,
+			at: now,
+			to,
+			told: false,
+		};
+		self.routes.insert(id, route);
+		self.routed.entry(from.giver()).or_default().push_back(id);
+		*self.routed_to.entry(to).or_default() += 1;
 	}
 
 	/// Forgets whom the message `id` came of, if it is remembered.
 	fn unroute(&mut self, id: &Digest) {
-		let Some((from, _)) = self.routes.remove(id) else {
+		let Some(route) = self.routes.remove(id) else {
 			return;
 		};
-		let giver = from.giver();
+		less(&mut self.routed_to, &route.to);
+		let giver = route.from.giver();
 		if let Some(ids) = self.routed.get_mut(&giver) {
 			ids.retain(|held| held != id);
 			if ids.is_empty() {
 				self.routed.remove(&giver);
 			}
 		}
+	}
+
+	/// Whether a certificate of the number `cert`, signed by `signer`,
+	/// for the name under a name whose point is `id`, was ended by a later
+	/// one of the same key that was held for it, at `now` (in
+	/// milliseconds): whether or not a session is held for it now
+	/// ([`Order`]).
+	fn ended(
+		&self,
+		id: &Digest,
+		signer: Option<&(Name, Digest)>,
+		cert: Option<(u64, u64)>,
+		now: u64,
+	) -> bool {
+		let (Some((_, by)), Some((seq, _))) = (signer, cert) else {
+			return false;
+		};
+		self.orders
+			.get(id)
+			.is_some_and(|order| order.by == *by && order.seq > seq && order.until > now / 1000)
+	}
+
+	/// The session of the name under a name `id` is held, of a
+	/// certificate of the number `cert`, signed by `signer`, at `now`:
+	/// which is its order from then on, if it is the highest of that key
+	/// ([`Order`]). Where as many are kept as there are sessions, room is
+	/// made of the name that has the most of them, if it has more than
+	/// this one's would then have, and its that is first to run out is
+	/// let go; and if none has, of this one's; and if it has none, this
+	/// is not kept. (Whoever has a name may give as many names under it
+	/// as they like: so one name's are not to have another's let go.)
+	fn ordered(
+		&mut self,
+		id: Digest,
+		signer: Option<(Name, Digest)>,
+		cert: Option<(u64, u64)>,
+		now: u64,
+	) {
+		let (Some((name, by)), Some((seq, _))) = (signer, cert) else {
+			return;
+		};
+		let until = now / 1000 + subname::MOST_HOLDS;
+		if let Some(order) = self.orders.get_mut(&id) {
+			if order.by != by || order.seq < seq {
+				*order = Order {
+					name,
+					by,
+					seq,
+					until,
+				};
+			}
+			return;
+		}
+		if self.orders.len() >= self.limits.sessions {
+			let Some(gone) = self.unordered(&name) else {
+				return;
+			};
+			self.orders.remove(&gone);
+		}
+		self.orders.insert(
+			id,
+			Order {
+				name,
+				by,
+				seq,
+				until,
+			},
+		);
+	}
+
+	/// Which order is to be let go for one of the name `name`, where as
+	/// many are kept as may be ([`Relay::ordered`]).
+	fn unordered(&self, name: &Name) -> Option<Digest> {
+		// (Of each name: how many, and the one first to run out.)
+		let mut names: HashMap<Name, (usize, (u64, Digest))> = HashMap::new();
+		for (id, order) in &self.orders {
+			let of = names.entry(order.name).or_insert((0, (order.until, *id)));
+			of.0 += 1;
+			of.1 = of.1.min((order.until, *id));
+		}
+		let own = names.get(name).copied();
+		let (count, first) =
+			(names.values()).max_by_key(|(count, first)| (*count, std::cmp::Reverse(*first)))?;
+		if *count > own.map_or(0, |own| own.0) + 1 {
+			return Some(first.1);
+		}
+		own.map(|own| own.1.1)
 	}
 
 	/// The node at `from` says that the wallet `id` is there, and that
@@ -761,11 +1068,14 @@ impl Relay {
 		let signer = cert.as_ref().map(|cert| (cert.name, cert.by));
 		let cert = cert.map(|cert| (cert.seq, cert.expires));
 		let order = (cert.map_or(0, |cert| cert.0), asked.seq);
-		// Not of a lower number than one held since it was asked for.
+		// Not of a lower number than one held since it was asked for; nor
+		// of a certificate ended by a later one that was held, though its
+		// session is let go.
 		if self
 			.sessions
 			.get(&asked.id)
 			.is_some_and(|held| held.order() >= order)
+			|| self.ended(&asked.id, signer.as_ref(), cert, now)
 		{
 			return Heard::Ignored;
 		}
@@ -791,8 +1101,10 @@ impl Relay {
 			seen: now,
 			cert,
 			signer,
+			contested: 0,
 		};
 		self.sessions.insert(asked.id, session);
+		self.ordered(asked.id, signer, cert, now);
 		Heard::Held
 	}
 
@@ -800,10 +1112,12 @@ impl Relay {
 	/// says that it is there, and what it announces, `bytes`, at the time
 	/// `now`: held, if it is the wallet's, said along this way, holds,
 	/// no longer than one may ([`MOST_LASTS`]), and is of a number higher
-	/// than what is held, and there is room: in all, and at the end of
-	/// this way ([`EACH_WAY`]).
+	/// than what is held (or as high, where what is held is at the end of
+	/// another way, or address, that has been quiet a while: [`QUIET`]),
+	/// and there is room: in all, and at the end of this way
+	/// ([`EACH_WAY`]).
 	/// What is said back: the wallet's id, and the number of what is
-	/// held for it, if the announcement is one.
+	/// held for it, if the announcement is one ([`held_for`]).
 	pub fn here(
 		&mut self,
 		way: (SocketAddr, u64),
@@ -818,10 +1132,20 @@ impl Relay {
 		let cert = cert.map(|cert| (cert.seq, cert.expires));
 		let bound = bind.is_some_and(|bind| bind == read.bind());
 		// (Of the same number, said along another way: the wallet's own,
-		// as nobody else has what is bound to it. Its way was made anew.)
+		// as nobody else has what is bound to it. Its way was made anew:
+		// or it is of another node that runs the same wallet. So it is
+		// held there once it is quiet where it is held ([`QUIET`]), and
+		// not before.)
 		let held = self.sessions.get(&id);
 		let order = (cert.map_or(0, |cert| cert.0), read.seq());
-		let later = held.is_none_or(|held| held.order() <= order);
+		let elsewhere = held.is_some_and(|held| {
+			held.at != at && held.order() == order && now.saturating_sub(held.seen) < QUIET
+		});
+		let later = held.is_none_or(|held| held.order() <= order)
+			&& !elsewhere
+			&& !self.ended(&id, signer.as_ref(), cert, now);
+		let contested = (held.filter(|held| held.at == at && held.order() == order))
+			.map_or(0, |held| held.contested);
 		// (One that is held elsewhere takes no more room in all, and takes
 		// room here.)
 		let (room, gone) = match held {
@@ -841,33 +1165,43 @@ impl Relay {
 				seen: now,
 				cert,
 				signer,
+				contested,
 			};
 			if let Some(gone) = gone {
 				self.sessions.remove(&gone);
 				self.evicted += 1;
 			}
 			self.sessions.insert(id, session);
+			self.ordered(id, signer, cert, now);
+		}
+		// (Turned away, being held elsewhere and not quiet there: when,
+		// the first time.)
+		if bound
+			&& lasts
+			&& elsewhere
+			&& let Some(held) = self.sessions.get_mut(&id)
+			&& held.contested == 0
+		{
+			held.contested = now;
 		}
 		// (Said again, as when the answer to the first was lost: what is
 		// held is said again.)
-		let held = self.sessions.get(&id).map_or(0, |held| held.seq);
-		Some(made(way::HERE_HELD, &[&id, &held.to_le_bytes()]))
+		let (held, twice) = held_for(self.sessions.get(&id), &at, read.seq(), now);
+		Some(made(way::HERE_HELD, &[&id, &held.to_le_bytes(), twice]))
 	}
 
 	/// The wallet `id`, at the end of the way `way`, says that it is
 	/// still there, with what it announced of the number `seq`, at `now`:
-	/// what is said back, the number of what is held for it.
+	/// what is said back, the number of what is held for it
+	/// ([`held_for`]).
 	pub fn still(&mut self, way: (SocketAddr, u64), id: &Digest, seq: u64, now: u64) -> Vec<u8> {
 		let at = Where::Way(way.0, way.1);
-		let held = match self.sessions.get_mut(id) {
-			Some(session) if session.at == at && session.seq == seq => {
-				session.seen = now;
-				seq
-			}
-			Some(session) => session.seq,
-			None => 0,
-		};
-		made(way::HELD, &[id, &held.to_le_bytes()])
+		let session = self.sessions.get_mut(id);
+		if let Some(session) = session.filter(|session| session.at == at && session.seq == seq) {
+			session.seen = now;
+		}
+		let (held, twice) = held_for(self.sessions.get(id), &at, seq, now);
+		made(way::HELD, &[id, &held.to_le_bytes(), twice])
 	}
 
 	/// What is said back to whoever asks along a way what the wallet `id`
@@ -917,12 +1251,19 @@ impl Relay {
 			let coming = held.bytes.is_none() && held.passed.is_none();
 			return coming.then_some(Act::Fetch(from, Object::Sealed, id));
 		}
-		if self
-			.routes
-			.get(&id)
-			.is_some_and(|route| route.0 == Where::Addr(from))
-		{
-			return Some(Act::Notice(from, id, Notice::Passed));
+		// One that was passed on: whoever offered it is told so again, and
+		// another is refused it ([`Relay::pass`]). (Of one that is kept no
+		// more and was not said to be taken, whoever offered it has it
+		// asked for again, and passed on again.)
+		if let Some(route) = self.routes.get(&id) {
+			let said = match route.from == Where::Addr(from) {
+				true if !route.told => None,
+				true => Some(Notice::Passed),
+				false => Some(Notice::Refused),
+			};
+			if let Some(said) = said {
+				return Some(Act::Notice(from, id, said));
+			}
 		}
 		let reached = self.sessions.contains_key(&to) || self.routes.contains_key(&to);
 		if !reached {
@@ -985,7 +1326,7 @@ impl Relay {
 			(Some(wallet), None) if wallet == to => {
 				self.sessions.get(&to).map(|session| session.at)
 			}
-			(None, Some(message)) if message == to => self.routes.get(&to).map(|route| route.0),
+			(None, Some(message)) if message == to => self.routes.get(&to).map(|route| route.from),
 			_ => None,
 		};
 		let Some(whom) = whom else {
@@ -995,13 +1336,45 @@ impl Relay {
 			};
 			return vec![notice(from, id, why)];
 		};
+		// A message for a wallet that was passed on already is not passed
+		// on again, of whoever gives it: whom it came of first is whom its
+		// answer goes back to. (Whoever has its bytes, as anyone may who
+		// saw it go by, would else have the answer come to them, and not
+		// to whoever is waiting on it.) Whoever gave it is told again that
+		// it was passed on. (Whom it came of is forgotten with the way
+		// that it came by, if it came by one ([`Relay::ways_gone`]): the
+		// answer could not go back down it, and whoever gave it may give
+		// it again down another.)
+		//
+		// Of one that is kept no more, and was not said to be taken (as
+		// one let go for room, or of a wallet that moved), whoever
+		// gave it has it passed on again: it may never have come. Its
+		// route is as it was.
+		let again = match self.routes.get(id).filter(|_| sent_to.is_some()) {
+			Some(route) if route.from == from && !route.told => true,
+			Some(route) => {
+				let said = match route.from == from {
+					true => Notice::Passed,
+					false => Notice::Refused,
+				};
+				return vec![notice(from, id, said)];
+			}
+			None => false,
+		};
+		// A message for a wallet is remembered of whom it came, if there
+		// is room: an answer to it goes back there.
+		let routed = match sent_to {
+			Some(_) if !again => match self.room_routed(&from, &to) {
+				Some(gone) => Some(gone),
+				None => return vec![notice(from, id, Notice::Refused)],
+			},
+			_ => None,
+		};
 		let Some(gone) = self.room_held(&from, &to, &whom) else {
 			return vec![notice(from, id, Notice::Refused)];
 		};
-		// A message for a wallet is remembered of whom it came: an answer
-		// to it goes back there.
-		if sent_to.is_some() {
-			self.route(*id, from, now);
+		if let Some(routed) = routed {
+			self.route(routed, (*id, to), from, now);
 		}
 		let len = bytes.len() as u32;
 		match whom {
@@ -1050,6 +1423,14 @@ impl Relay {
 	/// `bytes`, at `now`: passed on to the wallet that it is for, or back
 	/// to whoever gave the message that it answers. Not one that is
 	/// shorter or longer than a sealed message is, or its answer.
+	///
+	/// Given again by whoever gave it, while it is kept, as whoever pays
+	/// gives it again when nothing is heard of it for a while: where the
+	/// wallet that it is for is now at the end of another way than it was
+	/// passed down, as when the wallet took a new one, it is passed on
+	/// anew, down that one; else it is on its way, and nothing more is
+	/// said of it than will be when the wallet says that it came. Given
+	/// again by anyone else, it is refused.
 	pub fn give(&mut self, way: (SocketAddr, u64), bytes: Vec<u8>, now: u64) -> Vec<Act> {
 		let from = Where::Way(way.0, way.1);
 		let id = sealed::sealed_id(&bytes);
@@ -1061,32 +1442,72 @@ impl Relay {
 		let Some(to) = to.filter(|_| (least..=MAX_SEALED).contains(&bytes.len())) else {
 			return vec![notice(from, &id, Notice::Refused)];
 		};
-		if self.held.contains_key(&id) {
-			return vec![notice(from, &id, Notice::Refused)];
+		if let Some(held) = self.held.get(&id) {
+			if held.from != from {
+				return vec![notice(from, &id, Notice::Refused)];
+			}
+			// (Of one passed down a way, whose bytes are not kept.)
+			let now_at = self.sessions.get(&held.to).map(|session| session.at);
+			if held.bytes.is_some() || now_at.is_none() || held.passed == now_at {
+				return Vec::new();
+			}
+			// (Its route is kept: it is passed on again, as one that was
+			// not said to be taken.)
+			self.let_go(&id);
 		}
 		self.pass(from, (to, &id, bytes), now)
 	}
 
 	/// The node at `from` says what became of the message `id` that it
 	/// was offered: and if it took it, whoever offered it is told that
-	/// it was passed on.
+	/// it was passed on; or if it would not, that it was refused.
 	pub fn noticed(&mut self, from: SocketAddr, id: &Digest, notice_of: Notice) -> Option<Act> {
 		self.taken(Where::Addr(from), id, notice_of)
 	}
 
 	/// The wallet at the end of the way `way` says that the message `id`
-	/// came: whoever gave it is told that it was passed on.
-	pub fn came_down(&mut self, way: (SocketAddr, u64), id: &Digest) -> Option<Act> {
-		self.taken(Where::Way(way.0, way.1), id, Notice::Taken)
+	/// came, and whether it took it (`said`): whoever gave it is told.
+	pub fn came_down(&mut self, way: (SocketAddr, u64), id: &Digest, said: Notice) -> Option<Act> {
+		self.taken(Where::Way(way.0, way.1), id, said)
 	}
 
+	/// Whom the message `id` was passed on to, `by`, says that it took it,
+	/// or would not, as what it cannot open or does not take: either way
+	/// it is kept no more, and whoever gave it is told. (Of one that is
+	/// not taken, no answer comes, and whom it came of is forgotten.)
+	///
+	/// Of one that is kept no more, as one let go for room after it was
+	/// passed on ([`Relay::keep_for`]), it is the same, if its route is
+	/// remembered, whoever gave it was not told yet, and `by` is where
+	/// the wallet that it is for is held: so that whoever gave it is told
+	/// all the same, as the wallet's answer goes back to them.
 	fn taken(&mut self, by: Where, id: &Digest, said: Notice) -> Option<Act> {
-		let held = self.held.get(id)?;
-		if held.passed != Some(by) || said != Notice::Taken {
-			return None;
+		let told = match said {
+			Notice::Taken => Notice::Passed,
+			Notice::Refused => Notice::Refused,
+			Notice::Passed | Notice::Offline => return None,
+		};
+		let from = match self.held.get(id) {
+			Some(held) if held.passed != Some(by) => return None,
+			Some(_) => self.let_go(id)?.from,
+			None => {
+				let route = self.routes.get(id)?;
+				let at = self.sessions.get(&route.to).map(|session| session.at);
+				if route.told || at != Some(by) {
+					return None;
+				}
+				route.from
+			}
+		};
+		match told {
+			Notice::Refused => self.unroute(id),
+			_ => {
+				if let Some(route) = self.routes.get_mut(id) {
+					route.told = true;
+				}
+			}
 		}
-		let held = self.let_go(id)?;
-		Some(notice(held.from, id, Notice::Passed))
+		Some(notice(from, id, told))
 	}
 
 	/// Forgets, at the time `now`, the wallets that have said nothing for
@@ -1106,6 +1527,10 @@ impl Relay {
 			(session.signer.as_ref()).is_none_or(|(name, by)| values(name) == Some(*by))
 		};
 		self.sessions.retain(|_, session| stands(session));
+		// (And the order of what it gave: a new owner's numbers begin
+		// anew.)
+		self.orders
+			.retain(|_, order| values(&order.name) == Some(order.by));
 		was - self.sessions.len()
 	}
 
@@ -1114,6 +1539,7 @@ impl Relay {
 		let holds = |session: &Session| session.cert.is_none_or(|cert| cert.1 > now / 1000);
 		self.sessions
 			.retain(|_, session| now.saturating_sub(session.seen) < IDLE && holds(session));
+		self.orders.retain(|_, order| order.until > now / 1000);
 		self.asked
 			.retain(|_, asked| now.saturating_sub(asked.at) < KEPT);
 		// What has been too long in coming of the node that it was
@@ -1130,8 +1556,14 @@ impl Relay {
 		for asked in self.asked.values() {
 			*self.asking.entry(asked.from.ip()).or_default() += 1;
 		}
-		self.routes
-			.retain(|_, route| now.saturating_sub(route.1) < ROUTED);
+		let routed_to = &mut self.routed_to;
+		self.routes.retain(|_, route| {
+			let kept = now.saturating_sub(route.at) < ROUTED;
+			if !kept {
+				less(routed_to, &route.to);
+			}
+			kept
+		});
 		let gone: Vec<Digest> = self
 			.held
 			.iter()
@@ -1141,7 +1573,9 @@ impl Relay {
 		for id in gone {
 			let held = self.let_go(&id).expect("a message that was found");
 			// (No answer comes to one that was not taken.)
-			self.routes.remove(&id);
+			if let Some(route) = self.routes.remove(&id) {
+				less(&mut self.routed_to, &route.to);
+			}
 			told.push(notice(held.from, &id, Notice::Offline));
 		}
 		let routes = &self.routes;
@@ -1160,11 +1594,37 @@ impl Relay {
 	}
 
 	/// Forgets what was of the ways for which `gone` says so: sessions
-	/// at their ends, and what is held for them.
+	/// at their ends; and the messages given down them, kept and
+	/// remembered, whose answers could not go back down them.
+	///
+	/// (So whom a message came of is remembered for as long as the way it
+	/// came by is there, and no longer: as many ways, each kept open
+	/// for the while, as there are routes, are what one who would hold
+	/// them all must keep; and a payer whose way was made anew gives its
+	/// message again down the new one, and is not refused it as another
+	/// would be. What was passed down a way of a wallet's that is gone is
+	/// kept as it was: given again by whoever gave it, it goes where the
+	/// wallet is then ([`Relay::give`]), and else they wait on it.)
 	pub fn ways_gone(&mut self, gone: impl Fn(&(SocketAddr, u64)) -> bool) {
 		let of =
 			|at: &Where| matches!(at, Where::Way(before, circuit) if gone(&(*before, *circuit)));
 		self.sessions.retain(|_, session| !of(&session.at));
+		// (Of each giver, and not of each route: a way is its own giver.)
+		let givers: Vec<Where> = self.routed.keys().filter(|at| of(at)).copied().collect();
+		for giver in givers {
+			for id in self.routed.remove(&giver).unwrap_or_default() {
+				if let Some(route) = self.routes.remove(&id) {
+					less(&mut self.routed_to, &route.to);
+				}
+			}
+		}
+		let held: Vec<Digest> = (self.held.iter())
+			.filter(|(_, held)| of(&held.from))
+			.map(|(id, _)| *id)
+			.collect();
+		for id in held {
+			self.let_go(&id);
+		}
 	}
 }
 
@@ -1383,6 +1843,305 @@ mod test {
 	}
 
 	#[test]
+	fn relay_named_earlier_not_held_once_later_idle() {
+		// Bob was given pay@shop of the number 5, and Dave after him of
+		// the number 6, which takes its place. Dave says nothing for a
+		// while and his session is let go: Bob's, though it has not run
+		// out, is ended by Dave's, and is not to be held for the point
+		// again while Dave's holds.
+		let mut relay = Relay::new(10);
+		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
+		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		let values = |name: &Name| (*name == shop).then_some(carol.2);
+		let point = subname::point(&label, &shop);
+		let week = 1 + subname::HOLDS;
+		let cert = |holder: &Digest, seq: u64| {
+			subname::certify(&carol.0, (&label, &shop), holder, (seq, week))
+		};
+		let said = |w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest), seq: u64| {
+			let kyber = w.1.public_key().try_into().unwrap();
+			sealed::announce(&w.0, kyber, (1, 10_000), 5)
+				.into_iter()
+				.chain(cert(&w.2, seq))
+				.collect::<Vec<u8>>()
+		};
+		let (bob_way, dave_way) = ((addr(2, 1), 7), (addr(4, 1), 8));
+		let daves = said(&dave, 6);
+		relay
+			.here(dave_way, Some(5), &daves, &values, 1000)
+			.unwrap();
+		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
+		// Bob's, while Dave's is held, is not.
+		relay
+			.here(bob_way, Some(5), &said(&bob, 5), &values, 2000)
+			.unwrap();
+		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
+		// Dave is quiet, and let go.
+		relay.tick(1000 + IDLE);
+		assert!(relay.session(&point).is_none());
+		// Bob's, of the earlier number, comes again: it is not to be what
+		// whoever pays pay@shop is given.
+		let bobs = said(&bob, 5);
+		relay
+			.here(bob_way, Some(5), &bobs, &values, 2000 + IDLE)
+			.unwrap();
+		assert!(
+			relay.ask(&point) != super::made(way::ANNOUNCED, &[&bobs]),
+			"the earlier certificate, ended by a later one, is held again"
+		);
+	}
+
+	/// What `w` says of pay@shop, along a way bound to `bind` (none being
+	/// 0, as from a node): its announcement, and after it the certificate
+	/// that Carol gave it of the number `seq`, holding until `expires`.
+	fn pay_at_shop(
+		carol: &(slhdsa::SecretKey, mlkem::SecretKey, Digest),
+		w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest),
+		bind: u64,
+		(seq, expires): (u64, u64),
+	) -> Vec<u8> {
+		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		let kyber = w.1.public_key().try_into().unwrap();
+		let cert = subname::certify(&carol.0, (&label, &shop), &w.2, (seq, expires));
+		[sealed::announce(&w.0, kyber, (1, 10_000), bind), cert].concat()
+	}
+
+	#[test]
+	fn relay_named_earlier_not_held_once_later_way_gone() {
+		// As when Dave's session is let go for being quiet: here it is
+		// let go for his way being gone, as when he takes another. Bob's
+		// certificate of the number 5 was ended by Dave's of 6, and is
+		// not to be held for the point in the while before Dave says he
+		// is there along his new way.
+		let mut relay = Relay::new(10);
+		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
+		let shop = Name::new("shop").unwrap();
+		let values = |name: &Name| (*name == shop).then_some(carol.2);
+		let point = subname::point(&Name::new("pay").unwrap(), &shop);
+		let week = 1 + subname::HOLDS;
+		let (bob_way, dave_way) = ((addr(2, 1), 7), (addr(4, 1), 8));
+		let daves = pay_at_shop(&carol, &dave, 5, (6, week));
+		relay
+			.here(dave_way, Some(5), &daves, &values, 1000)
+			.unwrap();
+		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
+		relay.ways_gone(|way| *way == dave_way);
+		assert!(relay.session(&point).is_none());
+		let bobs = pay_at_shop(&carol, &bob, 5, (5, week));
+		relay.here(bob_way, Some(5), &bobs, &values, 2000).unwrap();
+		assert!(
+			relay.ask(&point) != super::made(way::ANNOUNCED, &[&bobs]),
+			"the earlier certificate is held again once the later one's way is gone"
+		);
+	}
+
+	#[test]
+	fn relay_named_earlier_not_held_from_node_once_later_idle() {
+		// Dave holds pay@shop of the number 6 along his way, and is let
+		// go for being quiet. Bob's, of the number 5, comes not along a
+		// way but from a node that says the point is there, and is asked
+		// for: it is ended by Dave's all the same, and is not to be held.
+		let mut relay = Relay::new(10);
+		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
+		let shop = Name::new("shop").unwrap();
+		let values = |name: &Name| (*name == shop).then_some(carol.2);
+		let point = subname::point(&Name::new("pay").unwrap(), &shop);
+		let week = 1 + subname::HOLDS;
+		let daves = pay_at_shop(&carol, &dave, 5, (6, week));
+		relay
+			.here((addr(4, 1), 8), Some(5), &daves, &values, 1000)
+			.unwrap();
+		relay.tick(1000 + IDLE);
+		assert!(relay.session(&point).is_none());
+		let bobs = pay_at_shop(&carol, &bob, 0, (5, week));
+		let hash = sealed::announce_hash(&bobs);
+		let at = addr(2, 1);
+		let (_, asked) = relay.said(at, (point, 1, hash), 2000 + IDLE);
+		assert_eq!(asked, Some(Act::Fetch(at, Object::Announce, hash)));
+		let heard = relay.announced(at, &hash, bobs.clone(), &values, 2000 + IDLE);
+		assert!(
+			heard != Heard::Held && relay.session(&point).is_none(),
+			"the earlier certificate, come from a node, is held again: {heard:?}"
+		);
+	}
+
+	#[test]
+	fn relay_named_earlier_not_held_once_later_runs_out() {
+		// Carol gives pay@shop to Bob of the number 5, for a week, and
+		// then to Dave of the number 6, for less. Dave's runs out first,
+		// and is let go, though he is not quiet. Bob's was ended when
+		// Dave's was given: it does not come to hold again for Dave's
+		// running out, and is not to be held for the point. (So it is not
+		// enough to keep the later number only until its own certificate
+		// runs out.)
+		let mut relay = Relay::new(10);
+		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
+		let shop = Name::new("shop").unwrap();
+		let values = |name: &Name| (*name == shop).then_some(carol.2);
+		let point = subname::point(&Name::new("pay").unwrap(), &shop);
+		let week = 1 + subname::HOLDS;
+		let daves = pay_at_shop(&carol, &dave, 5, (6, 50));
+		relay
+			.here((addr(4, 1), 8), Some(5), &daves, &values, 1000)
+			.unwrap();
+		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
+		relay.tick(50_000);
+		assert!(relay.session(&point).is_none());
+		let bobs = pay_at_shop(&carol, &bob, 5, (5, week));
+		relay
+			.here((addr(2, 1), 7), Some(5), &bobs, &values, 51_000)
+			.unwrap();
+		assert!(
+			relay.ask(&point) != super::made(way::ANNOUNCED, &[&bobs]),
+			"the earlier certificate is held again once the later one has run out"
+		);
+	}
+
+	#[test]
+	fn relay_named_order_of_new_owner_and_bounded() {
+		// What is kept of the order of certificates is of the key that
+		// signed them: once the name stands for another key, whose numbers
+		// begin anew, that key's are held, of whatever number. And no more
+		// orders are kept than sessions may be: those of one name that has
+		// many are let go first.
+		let mut relay = Relay::new(10);
+		let (bob, dave, carol, erin) = (wallet(2), wallet(4), wallet(3), wallet(5));
+		let shop = Name::new("shop").unwrap();
+		let carols = |name: &Name| (*name == shop).then_some(carol.2);
+		let erins = |name: &Name| (*name == shop).then_some(erin.2);
+		let point = subname::point(&Name::new("pay").unwrap(), &shop);
+		let week = 1 + subname::HOLDS;
+		let daves = pay_at_shop(&carol, &dave, 5, (6, week));
+		relay
+			.here((addr(4, 1), 8), Some(5), &daves, &carols, 1000)
+			.unwrap();
+		relay.ways_gone(|_| true);
+		assert_eq!(relay.unbound(&erins), 0);
+		assert!(relay.orders.is_empty());
+		let bobs = pay_at_shop(&erin, &bob, 5, (1, week));
+		relay
+			.here((addr(2, 1), 7), Some(5), &bobs, &erins, 2000)
+			.unwrap();
+		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&bobs]));
+		// Of another key that the name does not stand for, nothing is kept
+		// in its place.
+		assert_eq!(relay.orders.get(&point).map(|order| order.by), Some(erin.2));
+		// Many names under one name, each at the end of a way of its own:
+		// no more orders than sessions; and room for another name's.
+		let mut relay = Relay::new(4);
+		let label = |n: u8| Name::new(&format!("l{n}")).unwrap();
+		for n in 0..6u8 {
+			let cert = subname::certify(&carol.0, (&label(n), &shop), &dave.2, (1, week));
+			let kyber = dave.1.public_key().try_into().unwrap();
+			let bytes = [sealed::announce(&dave.0, kyber, (1, 10_000), 5), cert].concat();
+			relay
+				.here((addr(4, 1), u64::from(n)), Some(5), &bytes, &carols, 1000)
+				.unwrap();
+			relay.ways_gone(|_| true);
+			assert!(relay.orders.len() <= 4, "{}", n);
+		}
+		let other = Name::new("other").unwrap();
+		let both = |name: &Name| match *name == shop || *name == other {
+			true => Some(carol.2),
+			false => None,
+		};
+		let cert = subname::certify(&carol.0, (&label(0), &other), &dave.2, (1, week));
+		let kyber = dave.1.public_key().try_into().unwrap();
+		let bytes = [sealed::announce(&dave.0, kyber, (1, 10_000), 5), cert].concat();
+		relay
+			.here((addr(4, 1), 99), Some(5), &bytes, &both, 1000)
+			.unwrap();
+		let points = subname::point(&label(0), &other);
+		assert!(relay.orders.contains_key(&points) && relay.orders.len() == 4);
+	}
+
+	#[test]
+	fn relay_refused_by_wallet() {
+		// A wallet that will not take what was passed on to it, as what it
+		// cannot open, says so: it is kept no more, whoever gave it is
+		// told that it was refused, and no answer is waited on for it.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		let (alice_at, bob_at) = (addr(1, 1), addr(2, 1));
+		hold(&mut relay, &bob, bob_at, 1);
+		let sent = nth(&sent_to(&bob), 77);
+		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+		relay.offered(alice_at, (bob.2, id, len), 1000);
+		assert_eq!(
+			relay.came(alice_at, &id, sent, 1000),
+			[Act::Offer(bob_at, bob.2, id, len)]
+		);
+		// (Not of another than it was passed on to.)
+		assert_eq!(relay.noticed(alice_at, &id, Notice::Refused), None);
+		assert_eq!(
+			relay.noticed(bob_at, &id, Notice::Refused),
+			Some(Act::Notice(alice_at, id, Notice::Refused))
+		);
+		assert_eq!(relay.held(), 0);
+		assert!(!relay.routes.contains_key(&id));
+		// And down a way, likewise.
+		let mut relay = Relay::new(10);
+		let way = (addr(2, 1), 7);
+		let kyber = bob.1.public_key().try_into().unwrap();
+		let bytes = sealed::announce(&bob.0, kyber, (1, 10_000), 5);
+		relay.here(way, Some(5), &bytes, &none, 1000).unwrap();
+		let sent = sent_to(&bob);
+		let id = sealed::sealed_id(&sent);
+		assert!(matches!(
+			relay.give((addr(1, 1), 3), sent, 1000)[..],
+			[Act::Say(..)]
+		));
+		let refused = relay.came_down(way, &id, Notice::Refused);
+		assert!(matches!(refused, Some(Act::Say(..))));
+		assert_eq!(relay.held(), 0);
+	}
+
+	#[test]
+	fn relay_given_again_down_a_way_goes_where_the_wallet_is() {
+		// Alice gives a message for Bob down her way, and it is passed down
+		// Bob's: which Bob gave up before it came, and took another. Alice,
+		// hearing nothing, gives it again: it goes down Bob's new way. Given
+		// again while it is on its way there, nothing more is done of it;
+		// and given by Mallory, it is refused.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		let kyber = bob.1.public_key().try_into().unwrap();
+		let (old, new) = ((addr(2, 1), 7), (addr(3, 1), 8));
+		let (alice, mallory) = ((addr(1, 1), 3), (addr(9, 1), 4));
+		let bytes = sealed::announce(&bob.0, kyber, (1, 10_000), 5);
+		relay.here(old, Some(5), &bytes, &none, 1000).unwrap();
+		let sent = sent_to(&bob);
+		let id = sealed::sealed_id(&sent);
+		let down = |acts: &[Act]| match acts {
+			[Act::Say(way, said)] if said[0] == way::TAKE => Some(*way),
+			_ => None,
+		};
+		assert_eq!(down(&relay.give(alice, sent.clone(), 1000)), Some(old));
+		relay.ways_gone(|way| *way == old);
+		relay.here(new, Some(5), &bytes, &none, 2000).unwrap();
+		assert_eq!(down(&relay.give(alice, sent.clone(), 3000)), Some(new));
+		assert_eq!(relay.give(alice, sent.clone(), 4000), []);
+		assert_eq!(
+			relay.give(mallory, sent.clone(), 4000),
+			[super::notice(
+				Where::Way(mallory.0, mallory.1),
+				&id,
+				Notice::Refused
+			)]
+		);
+		assert_eq!(relay.held(), 1);
+		// Bob says that it came: Alice is told.
+		assert_eq!(
+			relay.came_down(new, &id, Notice::Taken),
+			Some(super::notice(
+				Where::Way(alice.0, alice.1),
+				&id,
+				Notice::Passed
+			))
+		);
+	}
+
+	#[test]
 	fn relay_room() {
 		// No more sessions than the relay holds, nor of one host.
 		let mut relay = Relay::new(2);
@@ -1450,6 +2209,80 @@ mod test {
 		);
 		let passed = relay.came(bob_at, &answer_id, answer, 2000);
 		assert_eq!(passed, [Act::Offer(alice_at, id, answer_id, answer_len)]);
+	}
+
+	#[test]
+	fn relay_replayed_message_keeps_its_answer_route() {
+		// A message that was passed on and taken, offered again by
+		// another that has its bytes, takes not its answer from whoever
+		// first gave it: Bob's answer goes back to Alice, and not to
+		// Carol, who offered it again.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		let (alice_at, bob_at, carol_at) = (addr(1, 1), addr(2, 1), addr(3, 1));
+		hold(&mut relay, &bob, bob_at, 1);
+		let bobs = announced(&bob, 1);
+		let said = sealed::Announced::read(&bobs, 1).unwrap();
+		let reply = mlkem::keygen(&[7; 64]);
+		let sent = sealed::seal(&said, reply.public_key(), KIND_SLATE, b"slate", &[1; 32]).unwrap();
+		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+		relay.offered(alice_at, (bob.2, id, len), 1000);
+		relay.came(alice_at, &id, sent.clone(), 1000);
+		assert_eq!(
+			relay.noticed(bob_at, &id, Notice::Taken),
+			Some(Act::Notice(alice_at, id, Notice::Passed))
+		);
+		// Carol, who saw it go by, offers it again.
+		relay.offered(carol_at, (bob.2, id, len), 1500);
+		relay.came(carol_at, &id, sent.clone(), 1500);
+		// Bob answers.
+		let opened = sealed::open(&bob.1, &bob.2, &sent).unwrap();
+		let answer =
+			sealed::seal_answer(&bob.0, &opened.reply, &id, KIND_SLATE, b"answer", &[2; 32])
+				.unwrap();
+		let (answer_id, answer_len) = (sealed::sealed_id(&answer), answer.len() as u32);
+		relay.offered(bob_at, (id, answer_id, answer_len), 2000);
+		let passed = relay.came(bob_at, &answer_id, answer, 2000);
+		assert_eq!(
+			passed,
+			[Act::Offer(alice_at, id, answer_id, answer_len)],
+			"the answer went to whoever offered the message again, not to Alice"
+		);
+	}
+
+	#[test]
+	fn relay_message_given_again_down_a_way_keeps_its_answer_route() {
+		// So also of one given again down a way, and not offered: Mallory,
+		// who saw it go by, gives it down a way she opened, after Bob took
+		// it of Alice. Bob's answer goes back to Alice, and not down
+		// Mallory's way.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		let (alice_at, bob_at, mallory) = (addr(1, 1), addr(2, 1), (addr(9, 1), 7));
+		hold(&mut relay, &bob, bob_at, 1);
+		let sent = sent_to(&bob);
+		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+		relay.offered(alice_at, (bob.2, id, len), 1000);
+		relay.came(alice_at, &id, sent.clone(), 1000);
+		assert_eq!(
+			relay.noticed(bob_at, &id, Notice::Taken),
+			Some(Act::Notice(alice_at, id, Notice::Passed))
+		);
+		// Given again down Mallory's way.
+		relay.give(mallory, sent.clone(), 1500);
+		// Bob answers.
+		let opened = sealed::open(&bob.1, &bob.2, &sent).unwrap();
+		let answer =
+			sealed::seal_answer(&bob.0, &opened.reply, &id, KIND_SLATE, b"answer", &[2; 32])
+				.unwrap();
+		let (answer_id, answer_len) = (sealed::sealed_id(&answer), answer.len() as u32);
+		relay.offered(bob_at, (id, answer_id, answer_len), 2000);
+		let passed = relay.came(bob_at, &answer_id, answer, 2000);
+		assert_eq!(
+			passed,
+			[Act::Offer(alice_at, id, answer_id, answer_len)],
+			"the answer went down the way of whoever gave the message again, not to Alice"
+		);
 	}
 
 	#[test]
@@ -1538,8 +2371,10 @@ mod test {
 	fn relay_holds_each() {
 		// No more messages are kept of one giver, nor for one wallet, than
 		// a share of the whole: one that gives messages that are not taken
-		// is refused, and another is not; and so of a wallet that takes
-		// none of what is given for it.
+		// is refused, and another is not. Of a wallet that takes none of
+		// what is given for it, room is made of what is kept for it: so
+		// that whoever gives it what it does not take does not keep others
+		// from giving it what it does.
 		let mut relay = Relay::new(10);
 		let (bob, carol) = (wallet(2), wallet(3));
 		let (bob_at, carol_at) = (addr(2, 1), addr(3, 1));
@@ -1560,26 +2395,39 @@ mod test {
 			refused(ways[0], &more)
 		);
 		assert_eq!(relay.held(), EACH_GIVER);
-		// Another giver is not refused: until as many are kept for Bob as
-		// may be, and then is, and whoever else gives one for him; but not
-		// one for Carol.
+		// Another giver is not refused, until as many are kept for Bob as
+		// may be: and then room is made for it of them, the oldest of the
+		// giver that has the most, this one's counted with them. One that
+		// gives more has its own let go first.
 		for count in 0..(EACH_FOR - EACH_GIVER / 2) as u32 {
-			let acts = relay.give(ways[1], nth(&for_bob, 2000 + count), 1000);
+			let acts = relay.give(
+				ways[1],
+				nth(&for_bob, 2000 + count),
+				1001 + u64::from(count),
+			);
 			assert!(passed(&acts), "{}", count);
 		}
-		for way in [ways[1], ways[2]] {
-			assert_eq!(relay.give(way, more.clone(), 1000), refused(way, &more));
-		}
-		let offered = relay.offered(addr(4, 1), (bob.2, [8; 32], more.len() as u32), 1000);
+		assert_eq!(relay.held_for.get(&bob.2), Some(&EACH_FOR));
+		let id = |count: u32| sealed::sealed_id(&nth(&for_bob, count));
+		assert!(passed(&relay.give(ways[1], more.clone(), 2000)));
+		assert!(!relay.held.contains_key(&id(2000)) && relay.held.contains_key(&id(0)));
+		// One that has none kept, where those that have are as many: the
+		// oldest of them is let go, whoever's.
+		let first = Where::Way(ways[0].0, ways[0].1);
+		assert!(passed(&relay.give(ways[2], nth(&for_bob, 4000), 2000)));
+		assert_eq!(relay.gave.get(&first), Some(&(EACH_GIVER - 1)));
+		let offered = relay.offered(addr(4, 1), (bob.2, [8; 32], more.len() as u32), 2000);
 		assert_eq!(
 			offered,
-			Some(Act::Notice(addr(4, 1), [8; 32], Notice::Refused))
+			Some(Act::Fetch(addr(4, 1), Object::Sealed, [8; 32]))
 		);
-		assert!(passed(&relay.give(ways[2], nth(&for_carol, 3000), 1000)));
-		// One of Bob's taken: room for one more for him.
-		let id = sealed::sealed_id(&nth(&for_bob, 0));
-		assert!(relay.noticed(bob_at, &id, Notice::Taken).is_some());
-		assert!(passed(&relay.give(ways[2], more.clone(), 1000)));
+		assert_eq!(relay.held_for.get(&bob.2), Some(&EACH_FOR));
+		assert!(passed(&relay.give(ways[2], nth(&for_carol, 3000), 2000)));
+		// One of Bob's taken: room for one more for him, and none let go.
+		assert!(relay.noticed(bob_at, &id(2031), Notice::Taken).is_some());
+		let before = relay.evicted();
+		assert!(passed(&relay.give(ways[2], nth(&for_bob, 4001), 2000)));
+		assert_eq!(relay.evicted(), before);
 		// A node at an address is held to its share as its host is,
 		// whatever its port.
 		let mut relay = Relay::new(10);
@@ -1606,6 +2454,143 @@ mod test {
 		relay.tick(1000 + KEPT);
 		assert_eq!(relay.held(), 0);
 		assert!(relay.gave.is_empty() && relay.held_for.is_empty());
+	}
+
+	#[test]
+	fn relay_junk_of_one_giver_keeps_wallet_from_being_paid() {
+		// Whoever knows a wallet's id gives, of one host, as many messages
+		// for it as may be kept for one wallet: such as it cannot open, and
+		// so never says it took. Then one who would pay it, of another
+		// host, gives a true message for it: which ought to be passed on,
+		// and not refused for the room that the junk of the other holds.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		let bob_at = addr(2, 1);
+		hold(&mut relay, &bob, bob_at, 1);
+		let for_bob = sent_to(&bob);
+		let (attacker, payer) = ((addr(9, 1), 7), (addr(8, 1), 1));
+		let passed = |acts: &[Act]| matches!(acts, [Act::Offer(..)]);
+		// (Its last bytes changed, a message is not opened by Bob's key.)
+		for count in 0..EACH_FOR as u32 {
+			let junk = nth(&for_bob, 5000 + count);
+			let key = &bob.1;
+			assert!(sealed::open(key, &bob.2, &junk).is_none(), "{}", count);
+			assert!(passed(&relay.give(attacker, junk, 1000)), "{}", count);
+		}
+		// The payer's ought to be offered on to Bob: else it is refused,
+		// and so is every other, until the junk runs out of its time; and
+		// then it is given anew.
+		let acts = relay.give(payer, for_bob.clone(), 1000);
+		assert!(
+			passed(&acts),
+			"a true payment refused for junk of one giver: {:?}",
+			acts
+		);
+	}
+
+	#[test]
+	fn relay_offers_never_sent_keep_wallet_from_being_paid() {
+		// Whoever knows a wallet's id offers, of one host, as many messages
+		// for it as may be kept for one wallet: and never sends one of them
+		// when it is asked. Nothing comes to the wallet, so it has nothing
+		// to say it took, or could not open; yet each is counted to it
+		// while it is coming. One who would pay it, of another host, ought
+		// not to be refused for that.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		hold(&mut relay, &bob, addr(2, 1), 1);
+		let len = sent_to(&bob).len() as u32;
+		for count in 0..EACH_FOR as u16 {
+			let (from, id) = (addr(9, count), sealed::sealed_id(&count.to_le_bytes()));
+			assert_eq!(
+				relay.offered(from, (bob.2, id, len), 1000),
+				Some(Act::Fetch(from, Object::Sealed, id))
+			);
+		}
+		let payer = addr(8, 1);
+		let offered = relay.offered(payer, (bob.2, [8; 32], len), 1000);
+		assert_eq!(
+			offered,
+			Some(Act::Fetch(payer, Object::Sealed, [8; 32])),
+			"a true payment refused for offers that were never sent"
+		);
+	}
+
+	#[test]
+	fn relay_junk_of_many_ways_keeps_wallet_from_being_paid() {
+		// As many messages for a wallet as may be kept for it, that it
+		// cannot open: but each given along a way of its own, as ways cost
+		// little. No giver has more than one of them, so to let go of the
+		// one whose giver has the most is to let go of none: and one who
+		// would pay it ought still to be passed on.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		hold(&mut relay, &bob, addr(2, 1), 1);
+		let for_bob = sent_to(&bob);
+		let passed = |acts: &[Act]| matches!(acts, [Act::Offer(..)]);
+		for count in 0..EACH_FOR as u32 {
+			let junk = nth(&for_bob, 5000 + count);
+			let way = (addr(9, 1), u64::from(count));
+			assert!(passed(&relay.give(way, junk, 1000)), "{}", count);
+		}
+		let acts = relay.give((addr(8, 1), 1), for_bob.clone(), 1000);
+		assert!(
+			passed(&acts),
+			"a true payment refused for junk of many ways, one each: {:?}",
+			acts
+		);
+	}
+
+	#[test]
+	fn relay_junk_answers_keep_answer_from_payer() {
+		// The other way: what is kept for the message that an answer
+		// answers is held to the same share as what is kept for a wallet.
+		// Whoever knows the id of a message that was passed on gives as
+		// many answers to it as may be kept, forged, which the payer never
+		// says it took: and the true answer of the wallet paid ought not to
+		// be refused for them.
+		let mut relay = Relay::new(10);
+		let bob = wallet(2);
+		let (alice_at, bob_at) = (addr(1, 1), addr(2, 1));
+		hold(&mut relay, &bob, bob_at, 1);
+		let sent = sent_to(&bob);
+		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+		assert_eq!(
+			relay.offered(alice_at, (bob.2, id, len), 1000),
+			Some(Act::Fetch(alice_at, Object::Sealed, id))
+		);
+		assert_eq!(
+			relay.came(alice_at, &id, sent, 1000),
+			[Act::Offer(bob_at, bob.2, id, len)]
+		);
+		assert!(relay.noticed(bob_at, &id, Notice::Taken).is_some());
+		// Forged answers, of another host: each passed back to Alice.
+		let attacker = addr(9, 1);
+		let answer_len = sealed::ANSWER_OVERHEAD as u32;
+		for count in 0..EACH_FOR as u32 {
+			let mut junk = [&[1u8][..], &id].concat();
+			junk.resize(sealed::ANSWER_OVERHEAD - 4, 0);
+			junk.extend_from_slice(&count.to_le_bytes());
+			assert_eq!(sealed::sealed_answers(&junk), Some(id));
+			let junk_id = sealed::sealed_id(&junk);
+			assert_eq!(
+				relay.offered(attacker, (id, junk_id, answer_len), 1000),
+				Some(Act::Fetch(attacker, Object::Sealed, junk_id))
+			);
+			let acts = relay.came(attacker, &junk_id, junk, 1000);
+			assert!(
+				matches!(acts[..], [Act::Offer(at, ..)] if at == alice_at),
+				"{}",
+				count
+			);
+		}
+		// Bob's true answer.
+		let offered = relay.offered(bob_at, (id, [7; 32], answer_len), 1000);
+		assert_eq!(
+			offered,
+			Some(Act::Fetch(bob_at, Object::Sealed, [7; 32])),
+			"the true answer refused for forged answers to the same message"
+		);
 	}
 
 	#[test]
@@ -1696,7 +2681,7 @@ mod test {
 		// Whom a message came of is remembered for no more messages of one
 		// giver than a share of the whole, nor for more than so many in
 		// all: past which the oldest is forgotten, of that giver, or of
-		// all.
+		// the giver that has the most.
 		let mut relay = Relay::new(10);
 		let bob = wallet(2);
 		let bob_at = addr(2, 1);
@@ -1734,7 +2719,8 @@ mod test {
 		assert!(answered(&mut relay, &ids[1], 3));
 		assert!(answered(&mut relay, &other, 4));
 		// Of many givers, as many as are remembered in all: and with one
-		// more, the oldest of all is forgotten.
+		// more, the oldest of a giver that has the most is forgotten, and
+		// not that of the giver that has one, though it is older.
 		let mut count = each + 1;
 		let mut circuit = 1;
 		while relay.routes.len() < super::MOST_ROUTES {
@@ -1745,11 +2731,105 @@ mod test {
 		assert!(relay.routes.contains_key(&other));
 		given(&mut relay, (addr(9, 1), circuit + 1), count + 1);
 		assert_eq!(relay.routes.len(), super::MOST_ROUTES);
-		assert!(!relay.routes.contains_key(&other));
-		assert!(relay.routes.contains_key(&ids[1]));
+		assert!(relay.routes.contains_key(&other));
+		assert!(!relay.routes.contains_key(&ids[1]));
+		assert!(relay.routes.contains_key(&ids[2]));
 		// Long after, all are forgotten.
 		relay.tick(1000 + u64::from(count) + super::ROUTED + 1);
 		assert!(relay.routes.is_empty() && relay.routed.is_empty());
+	}
+
+	#[test]
+	fn relay_routes_full_spares_who_has_least() {
+		// Where as many routes are remembered as may be, the one let go is
+		// of the giver that has the most: so that one who gives many, down
+		// many ways, does not have the routes of everybody else forgotten,
+		// and Alice's answer goes back to her all the same.
+		let limits = super::Limits {
+			routes: 4,
+			routes_each: 2,
+			..super::Limits::default()
+		};
+		let mut relay = Relay::with(limits);
+		let bob = wallet(2);
+		let bob_at = addr(2, 1);
+		hold(&mut relay, &bob, bob_at, 1);
+		let sent = sent_to(&bob);
+		let given = |relay: &mut Relay, way: (SocketAddr, u64), count: u32| {
+			let bytes = nth(&sent, count);
+			let id = sealed::sealed_id(&bytes);
+			let acts = relay.give(way, bytes, 1000 + u64::from(count));
+			assert!(matches!(acts[..], [Act::Offer(..)]), "{}", count);
+			assert!(relay.noticed(bob_at, &id, Notice::Taken).is_some());
+			id
+		};
+		// Alice gives one, the first of all.
+		let alices = given(&mut relay, (addr(1, 1), 0), 0);
+		// Mallory gives two down each of two ways: five in all, one more
+		// than are remembered.
+		let mut count = 1;
+		for circuit in 1..=2 {
+			for _ in 0..2 {
+				given(&mut relay, (addr(9, 1), circuit), count);
+				count += 1;
+			}
+		}
+		assert_eq!(relay.routes.len(), 4);
+		let (from, answer) = (addr(5, 1), sealed::sealed_id(b"answer"));
+		let len = sealed::ANSWER_OVERHEAD as u32;
+		assert_ne!(
+			relay.offered(from, (alices, answer, len), 5000),
+			Some(Act::Notice(from, answer, Notice::Offline)),
+			"Alice's route was let go for Mallory's, though Mallory had the most"
+		);
+	}
+
+	#[test]
+	fn relay_routes_full_spares_one_of_many_ways_of_one() {
+		// Mallory gives but one message down each of many ways: so that no
+		// giver has more routes than Alice has, and the one that has the
+		// most is any of them. Where as many routes are remembered as may
+		// be, one more of a way that would then have as many as Alice is no
+		// reason to forget hers, whichever of those that have one is taken
+		// to be the most, or the oldest: no room is made for it of another
+		// that has no more. And no more routes are remembered than may be.
+		let limits = super::Limits {
+			routes: 4,
+			routes_each: 2,
+			..super::Limits::default()
+		};
+		let mut relay = Relay::with(limits);
+		let bob = wallet(2);
+		let bob_at = addr(2, 1);
+		hold(&mut relay, &bob, bob_at, 1);
+		let sent = sent_to(&bob);
+		let given = |relay: &mut Relay, way: (SocketAddr, u64), count: u32| {
+			let bytes = nth(&sent, count);
+			let id = sealed::sealed_id(&bytes);
+			let acts = relay.give(way, bytes, 1000 + u64::from(count));
+			if matches!(acts[..], [Act::Offer(..)]) {
+				relay.noticed(bob_at, &id, Notice::Taken);
+			}
+			id
+		};
+		// Alice gives one, the first of all, down a way that is of a later
+		// address than Mallory's.
+		let alices = given(&mut relay, (addr(200, 1), 0), 0);
+		// Mallory gives one down each of three ways: as many as are
+		// remembered. Then one down a fourth.
+		for circuit in 1..=3 {
+			given(&mut relay, (addr(9, 1), circuit), circuit as u32);
+		}
+		assert_eq!(relay.routes.len(), 4);
+		given(&mut relay, (addr(9, 1), 4), 4);
+		let (from, answer) = (addr(5, 1), sealed::sealed_id(b"answer"));
+		let len = sealed::ANSWER_OVERHEAD as u32;
+		assert_ne!(
+			relay.offered(from, (alices, answer, len), 5000),
+			Some(Act::Notice(from, answer, Notice::Offline)),
+			"Alice's route was let go for one more of Mallory's ways, though none had more than she"
+		);
+		assert!(relay.routes.len() <= 4, "{}", relay.routes.len());
 	}
 
 	#[test]
@@ -1779,6 +2859,43 @@ mod test {
 		assert_eq!(here(&mut relay, 100, way, 2), Some((at, 1)));
 		let held = here(&mut relay, 10, way, 2);
 		assert_eq!(held, Some((Where::Way(way.0, way.1), 2)));
+	}
+
+	#[test]
+	fn relay_held_said_of_its_own_way() {
+		// What a wallet is told is held for it, along a way, is what is
+		// held at the end of that way: none, where it is held at the end
+		// of another, so that the wallet says that it is here again, and
+		// does not go on saying only that it is still there, which keeps
+		// nothing. Of a later number than it said, held anywhere, it is
+		// told all the same: another node has the wallet.
+		let mut relay = Relay::new(10);
+		let alice = wallet(1);
+		let kyber = alice.1.public_key().try_into().unwrap();
+		let (way, other) = ((addr(9, 1), 7), (addr(9, 1), 8));
+		let seq_of = |said: &[u8]| u64::from_le_bytes(said[33..41].try_into().unwrap());
+		let first = sealed::announce(&alice.0, kyber, (1, 10_000), 5);
+		let said = relay.here(way, Some(5), &first, &none, 1000).unwrap();
+		assert_eq!((said[0], seq_of(&said)), (way::HERE_HELD, 1));
+		// Along another way, of another number that it is bound to: not
+		// held there, and told so.
+		let said = relay.here(other, Some(6), &first, &none, 2000).unwrap();
+		assert_eq!(seq_of(&said), 0);
+		assert_eq!(
+			relay.session(&alice.2).map(|held| held.at),
+			Some(Where::Way(way.0, way.1))
+		);
+		let said = relay.still(other, &alice.2, 1, 3000);
+		assert_eq!((said[0], seq_of(&said)), (way::HELD, 0));
+		assert_eq!(relay.session(&alice.2).map(|held| held.seen), Some(1000));
+		// Along its own, held, and kept.
+		assert_eq!(seq_of(&relay.still(way, &alice.2, 1, 4000)), 1);
+		assert_eq!(relay.session(&alice.2).map(|held| held.seen), Some(4000));
+		// A later one, held at the end of the first way: told along the
+		// other.
+		let later = sealed::announce(&alice.0, kyber, (2, 10_000), 5);
+		relay.here(way, Some(5), &later, &none, 5000).unwrap();
+		assert_eq!(seq_of(&relay.still(other, &alice.2, 1, 6000)), 2);
 	}
 
 	#[test]
@@ -1894,6 +3011,7 @@ mod test {
 			seen,
 			cert: None,
 			signer: None,
+			contested: 0,
 		};
 		// (They are for a wallet that is there.)
 		relay.sessions.insert([9; 32], session(9, 0));
@@ -1995,6 +3113,7 @@ mod test {
 			seen,
 			cert: Some((1, u64::MAX)),
 			signer: None,
+			contested: 0,
 		};
 		let own = |way: Where, seen: u64| super::Session {
 			cert: None,
@@ -2023,5 +3142,360 @@ mod test {
 		relay.sessions.remove(&id(2));
 		relay.limits.sessions = names as usize + 1;
 		assert_eq!(relay.room(&other), None);
+	}
+
+	/// Bob's answer to the message `sent`, given back down the way `back`:
+	/// what is done of it.
+	fn answered(
+		relay: &mut Relay,
+		bob: &(slhdsa::SecretKey, mlkem::SecretKey, Digest),
+		sent: &[u8],
+		back: (SocketAddr, u64),
+		now: u64,
+	) -> Vec<Act> {
+		let opened = sealed::open(&bob.1, &bob.2, sent).unwrap();
+		let id = sealed::sealed_id(sent);
+		let answer =
+			sealed::seal_answer(&bob.0, &opened.reply, &id, KIND_SLATE, b"answer", &[2; 32])
+				.unwrap();
+		relay.give(back, answer, now)
+	}
+
+	/// Whether `acts` say an answer down the way `to`.
+	fn answer_to(acts: &[Act], to: (SocketAddr, u64)) -> bool {
+		let down =
+			|act: &Act| matches!(act, Act::Say(way, said) if *way == to && said[0] == way::ANSWER);
+		acts.iter().any(down)
+	}
+
+	/// A relay that remembers four routes, and two of one giver.
+	fn four_routes() -> Relay {
+		Relay::with(super::Limits {
+			routes: 4,
+			routes_each: 2,
+			..super::Limits::default()
+		})
+	}
+
+	#[test]
+	fn relay_routes_of_ways_gone_are_forgotten() {
+		// Mallory gives one message down each of many ways, to a wallet of
+		// her own that takes it at once: one route each, so that none has
+		// more than whoever gives next, and as many as may be remembered.
+		// Then her ways are gone. An answer could go down none of them: so
+		// whom her messages came of is forgotten with them, and Alice, who
+		// pays Bob, is not refused for want of room.
+		let mut relay = four_routes();
+		let (bob, mallory) = (wallet(2), wallet(9));
+		let (bob_at, mallory_at) = (addr(2, 1), addr(9, 1));
+		hold(&mut relay, &bob, bob_at, 1);
+		hold(&mut relay, &mallory, mallory_at, 1);
+		let to_mallory = sent_to(&mallory);
+		let ways: Vec<(SocketAddr, u64)> = (1..=4).map(|circuit| (addr(8, 1), circuit)).collect();
+		for (count, way) in ways.iter().enumerate() {
+			let bytes = nth(&to_mallory, count as u32);
+			let acts = relay.give(*way, bytes.clone(), 1000 + count as u64);
+			assert!(matches!(acts[..], [Act::Offer(..)]), "{}", count);
+			let id = sealed::sealed_id(&bytes);
+			assert!(relay.noticed(mallory_at, &id, Notice::Taken).is_some());
+		}
+		assert_eq!(relay.routes.len(), 4);
+		relay.ways_gone(|way| ways.contains(way));
+		let alice = (addr(1, 1), 7);
+		let acts = relay.give(alice, sent_to(&bob), 2000);
+		assert!(
+			matches!(acts[..], [Act::Offer(..)]),
+			"Alice was refused, the routes of ways that are gone being kept: {:?}",
+			acts
+		);
+		assert_eq!(relay.routes.len(), 1);
+		assert_eq!((relay.routed.len(), relay.routed_to.len()), (1, 1));
+	}
+
+	#[test]
+	fn relay_routes_full_of_one_wallet_spares_whoever_pays_another() {
+		// The same, with Mallory's ways kept open: no giver has more routes
+		// than Alice would, but they are all for one wallet. Room is made
+		// of that wallet's, the oldest first, and Alice is not refused.
+		let mut relay = four_routes();
+		let (bob, mallory) = (wallet(2), wallet(9));
+		let (bob_at, mallory_at) = (addr(2, 1), addr(9, 1));
+		hold(&mut relay, &bob, bob_at, 1);
+		hold(&mut relay, &mallory, mallory_at, 1);
+		let to_mallory = sent_to(&mallory);
+		let mut ids = Vec::new();
+		for circuit in 1..=4u64 {
+			let bytes = nth(&to_mallory, circuit as u32);
+			relay.give((addr(8, 1), circuit), bytes.clone(), 1000 + circuit);
+			let id = sealed::sealed_id(&bytes);
+			assert!(relay.noticed(mallory_at, &id, Notice::Taken).is_some());
+			ids.push(id);
+		}
+		let alice = (addr(1, 1), 7);
+		let acts = relay.give(alice, sent_to(&bob), 2000);
+		assert!(
+			matches!(acts[..], [Act::Offer(..)]),
+			"Alice was refused, the routes of one wallet filling all: {:?}",
+			acts
+		);
+		assert!(!relay.routes.contains_key(&ids[0]));
+		assert!(ids[1..].iter().all(|id| relay.routes.contains_key(id)));
+		assert_eq!(relay.routes.len(), 4);
+		// One more for Mallory, down a way of her own: there is no room for
+		// it of Alice's, which is for a wallet that has fewer.
+		let (way, bytes) = ((addr(8, 1), 99), nth(&to_mallory, 99));
+		assert_eq!(relay.give(way, bytes.clone(), 3000), refused(way, &bytes));
+		assert_eq!(relay.routes.len(), 4);
+	}
+
+	#[test]
+	fn relay_routes_full_of_wallets_gone_spares_whoever_pays_another() {
+		// The same, with Mallory's messages each for a wallet of its own,
+		// which is gone since: ids cost nothing, so those of wallets that
+		// hold no session are counted as of one, and room is made of them.
+		let mut relay = four_routes();
+		let bob = wallet(2);
+		for seed in 10..14u8 {
+			let (mallory, mallory_at) = (wallet(seed), addr(seed, 1));
+			hold(&mut relay, &mallory, mallory_at, 1);
+			let bytes = sent_to(&mallory);
+			let way = (addr(8, 1), u64::from(seed));
+			let acts = relay.give(way, bytes.clone(), 1000);
+			assert!(matches!(acts[..], [Act::Offer(..)]), "{}", seed);
+			let id = sealed::sealed_id(&bytes);
+			assert!(relay.noticed(mallory_at, &id, Notice::Taken).is_some());
+		}
+		// (Her wallets say nothing more, and are let go.)
+		relay.tick(1000 + IDLE);
+		assert_eq!((relay.sessions(), relay.routes.len()), (0, 4));
+		hold(&mut relay, &bob, addr(2, 1), 1);
+		let alice = (addr(1, 1), 7);
+		let acts = relay.give(alice, sent_to(&bob), 2000 + IDLE);
+		assert!(
+			matches!(acts[..], [Act::Offer(..)]),
+			"Alice was refused, the routes of wallets that are gone filling all: {:?}",
+			acts
+		);
+		assert_eq!(relay.routes.len(), 4);
+	}
+
+	#[test]
+	fn relay_payer_whose_way_is_gone_gives_again_down_another() {
+		// Alice gives a message for Bob down a way, which is gone before
+		// she is told what became of it: she gives it again down a new one.
+		// It is not refused as another's would be, and Bob's answer goes
+		// down the new way. So whether Bob took it before or not.
+		for taken in [false, true] {
+			let mut relay = Relay::new(10);
+			let bob = wallet(2);
+			let bob_at = addr(2, 1);
+			hold(&mut relay, &bob, bob_at, 1);
+			let sent = sent_to(&bob);
+			let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+			let (first, again) = ((addr(1, 1), 7), (addr(3, 1), 8));
+			let to = |way: (SocketAddr, u64)| {
+				super::notice(Where::Way(way.0, way.1), &id, Notice::Passed)
+			};
+			let acts = relay.give(first, sent.clone(), 1000);
+			assert_eq!(acts, [Act::Offer(bob_at, bob.2, id, len)]);
+			if taken {
+				assert_eq!(relay.noticed(bob_at, &id, Notice::Taken), Some(to(first)));
+			}
+			relay.ways_gone(|way| *way == first);
+			let acts = relay.give(again, sent.clone(), 3000);
+			assert_eq!(
+				acts,
+				[Act::Offer(bob_at, bob.2, id, len)],
+				"not given again down a new way, the first being gone (taken: {})",
+				taken
+			);
+			// Bob says again that he took it: Alice is told, down the new way.
+			assert_eq!(relay.noticed(bob_at, &id, Notice::Taken), Some(to(again)));
+			let acts = answered(&mut relay, &bob, &sent, (addr(2, 2), 9), 4000);
+			assert!(answer_to(&acts, again), "{:?}", acts);
+			// And another, while the new way is there, is refused it.
+			let other = (addr(4, 1), 10);
+			assert_eq!(relay.give(other, sent.clone(), 5000), refused(other, &sent));
+		}
+	}
+
+	/// A relay that keeps two messages for one wallet, with Bob held at it:
+	/// and Alice's message for Bob given down her way, and let go for
+	/// room, of two that Mallory gives him, each down a way of its own.
+	/// Bob, the message, and Alice's way.
+	#[allow(clippy::type_complexity)]
+	fn alices_let_go(
+		relay: &mut Relay,
+	) -> (
+		(slhdsa::SecretKey, mlkem::SecretKey, Digest),
+		Vec<u8>,
+		(SocketAddr, u64),
+	) {
+		*relay = Relay::with(super::Limits {
+			held_each_for: 2,
+			..super::Limits::default()
+		});
+		let bob = wallet(2);
+		hold(relay, &bob, addr(2, 1), 1);
+		let sent = sent_to(&bob);
+		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+		let alice = (addr(1, 1), 7);
+		let acts = relay.give(alice, sent.clone(), 1000);
+		assert_eq!(acts, [Act::Offer(addr(2, 1), bob.2, id, len)]);
+		for count in 1..=2u32 {
+			let way = (addr(9, 1), u64::from(count));
+			let acts = relay.give(way, nth(&sent, count), 1000 + u64::from(count));
+			assert!(matches!(acts[..], [Act::Offer(..)]), "{}", count);
+		}
+		assert!(!relay.held.contains_key(&id), "Alice's was not let go");
+		(bob, sent, alice)
+	}
+
+	#[test]
+	fn relay_message_let_go_for_room_keeps_its_route() {
+		// Alice's message for Bob is passed on to him, and then let go for
+		// room: and Bob takes it, having had it before. Alice is told so,
+		// and his answer goes back to her.
+		let mut relay = Relay::new(10);
+		let (bob, sent, alice) = alices_let_go(&mut relay);
+		let id = sealed::sealed_id(&sent);
+		let acts = answered(&mut relay, &bob, &sent, (addr(2, 2), 9), 2000);
+		assert!(
+			answer_to(&acts, alice),
+			"Bob's answer did not go back to Alice: {:?}",
+			acts
+		);
+		assert_eq!(
+			relay.noticed(addr(2, 1), &id, Notice::Taken),
+			Some(super::notice(
+				Where::Way(alice.0, alice.1),
+				&id,
+				Notice::Passed
+			)),
+			"Alice was not told that Bob took it"
+		);
+		// Said again to be taken, it is not told again.
+		assert_eq!(relay.noticed(addr(2, 1), &id, Notice::Taken), None);
+		// Nor by any but where Bob is.
+		let (_, sent, _) = alices_let_go(&mut relay);
+		assert_eq!(relay.noticed(addr(2, 2), &id, Notice::Taken), None);
+		assert_eq!(
+			relay.came_down((addr(9, 1), 1), &sealed::sealed_id(&sent), Notice::Taken),
+			None
+		);
+	}
+
+	#[test]
+	fn relay_message_let_go_for_room_is_passed_on_again() {
+		// The same, where Bob never had it: Alice gives it again, and it is
+		// passed on to him again, and not said to have been. Of another, it
+		// is refused.
+		let mut relay = Relay::new(10);
+		let (bob, sent, alice) = alices_let_go(&mut relay);
+		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+		let other = (addr(4, 1), 10);
+		assert_eq!(relay.give(other, sent.clone(), 3000), refused(other, &sent));
+		assert_eq!(
+			relay.give(alice, sent.clone(), 3000),
+			[Act::Offer(addr(2, 1), bob.2, id, len)]
+		);
+	}
+
+	#[test]
+	fn relay_room_for_lets_go_what_was_never_passed_on_first() {
+		// Of what is kept for Bob, where his share is full, what was never
+		// passed on to him goes before what was, though it is newer: Alice's
+		// message is with Bob already, and the offer that was never sent is
+		// not.
+		let mut relay = Relay::with(super::Limits {
+			held_each_for: 2,
+			..super::Limits::default()
+		});
+		let bob = wallet(2);
+		hold(&mut relay, &bob, addr(2, 1), 1);
+		let sent = sent_to(&bob);
+		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
+		relay.give((addr(1, 1), 7), sent.clone(), 1000);
+		let offered = relay.offered(addr(9, 1), (bob.2, [8; 32], len), 1001);
+		assert_eq!(
+			offered,
+			Some(Act::Fetch(addr(9, 1), Object::Sealed, [8; 32]))
+		);
+		let acts = relay.give((addr(9, 2), 1), nth(&sent, 1), 1002);
+		assert!(matches!(acts[..], [Act::Offer(..)]));
+		assert!(
+			relay.held.contains_key(&id),
+			"Alice's was let go, though it was passed on"
+		);
+		assert!(!relay.held.contains_key(&[8; 32]));
+	}
+
+	#[test]
+	fn relay_wallet_of_two_nodes_is_held_at_one() {
+		// Two nodes run Alice's wallet, each with its own way to the relay,
+		// and say so of the same number in turn. It is held at the end of
+		// the first, and not the other's in turn, each time that it says
+		// so: and once both are seen to be there, the other is told that
+		// it is held elsewhere (and says no more than that it is still
+		// there). When the first is quiet, the other is held.
+		let mut relay = Relay::new(10);
+		let alice = wallet(1);
+		let kyber = alice.1.public_key().try_into().unwrap();
+		let (first, other) = ((addr(9, 1), 7), (addr(8, 1), 8));
+		let seq_of = |said: &[u8]| u64::from_le_bytes(said[33..41].try_into().unwrap());
+		let at = |relay: &Relay| relay.session(&alice.2).map(|held| held.at);
+		let ones = sealed::announce(&alice.0, kyber, (1, 10_000), 5);
+		let others = sealed::announce(&alice.0, kyber, (1, 10_000), 6);
+		relay.here(first, Some(5), &ones, &none, 1000).unwrap();
+		let said = relay.here(other, Some(6), &others, &none, 2000).unwrap();
+		assert_eq!(
+			at(&relay),
+			Some(Where::Way(first.0, first.1)),
+			"the session went to the other node's way"
+		);
+		assert_eq!((seq_of(&said), said.len()), (0, 41));
+		// The first says that it is still there: so both are.
+		assert_eq!(seq_of(&relay.still(first, &alice.2, 1, 3000)), 1);
+		let said = relay.still(other, &alice.2, 1, 4000);
+		assert_eq!(
+			(said[0], seq_of(&said), &said[41..]),
+			(way::HELD, 1, &[1][..])
+		);
+		let said = relay.here(other, Some(6), &others, &none, 4000).unwrap();
+		assert_eq!((seq_of(&said), &said[41..]), (1, &[1][..]));
+		assert_eq!(at(&relay), Some(Where::Way(first.0, first.1)));
+		// The first is quiet: the other is told nothing is held for it,
+		// says that it is here, and is held.
+		let quiet = 3000 + super::QUIET;
+		let said = relay.still(other, &alice.2, 1, quiet);
+		assert_eq!((seq_of(&said), said.len()), (0, 41));
+		let said = relay.here(other, Some(6), &others, &none, quiet).unwrap();
+		assert_eq!((seq_of(&said), said.len()), (1, 41));
+		assert_eq!(at(&relay), Some(Where::Way(other.0, other.1)));
+	}
+
+	#[test]
+	fn relay_wallet_of_a_way_made_anew_is_held_there_once_the_old_is_quiet() {
+		// A wallet whose way was made anew says so along the new one: it
+		// is held there at once, where the old way is gone, or quiet.
+		let alice = wallet(1);
+		let kyber = alice.1.public_key().try_into().unwrap();
+		let (old, new) = ((addr(9, 1), 7), (addr(8, 1), 8));
+		let olds = sealed::announce(&alice.0, kyber, (1, 10_000), 5);
+		let news = sealed::announce(&alice.0, kyber, (1, 10_000), 6);
+		for gone in [true, false] {
+			let mut relay = Relay::new(10);
+			relay.here(old, Some(5), &olds, &none, 1000).unwrap();
+			let now = match gone {
+				true => {
+					relay.ways_gone(|way| *way == old);
+					2000
+				}
+				false => 1000 + super::QUIET,
+			};
+			relay.here(new, Some(6), &news, &none, now).unwrap();
+			let at = relay.session(&alice.2).map(|held| held.at);
+			assert_eq!(at, Some(Where::Way(new.0, new.1)), "{}", gone);
+		}
 	}
 }

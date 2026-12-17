@@ -1,0 +1,64 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index cdfcaea..621aa34 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -6163,6 +6163,59 @@ mod test {
+ 		assert_eq!(paid.invoicing(&plain, 10), None);
+ 	}
+ 
++	#[test]
++	fn wallet_invoice_answered_again_proves_no_payment_for_another_payer() {
++		// An invoice whose string a second payer has too: the first pays
++		// it, and the second, who asks of the same number and amount and
++		// never pays, is to hold no proof that it paid. Were it answered
++		// again with the same key, the output that the first made would
++		// be the second's proof as well.
++		let mut chain = Chain::new(network());
++		let (mut first, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		let mut second = Wallet::new([3; 16]);
++		first.follow(&chain);
++		second.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut first, Vec::new());
++			first.follow(&chain);
++			second.follow(&chain);
++		}
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut second, Vec::new());
++			first.follow(&chain);
++			second.follow(&chain);
++		}
++		paid.follow(&chain);
++		let none = |_: &Name| None;
++		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
++		let slate_a = first.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		let answer_a = paid.answer(&slate_a, &none, 10).unwrap();
++		let slate_b = second.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		assert_ne!(slate_b.tag, slate_a.tag);
++		// Refused: then the second has nothing to prove, as it should be.
++		let Ok(answer_b) = paid.answer(&slate_b, &none, 10) else {
++			return;
++		};
++		// The second finishes its own, which goes into no block; the
++		// first's does.
++		second.finish(&answer_b, None).unwrap();
++		let row_b = second.rows().last().unwrap().number;
++		let payment = first.finish(&answer_a, None).unwrap();
++		grow(&mut chain, &[8; 32], 0, vec![payment]);
++		first.follow(&chain);
++		second.follow(&chain);
++		let height = chain.height();
++		let header = chain.header(&chain.at(height).unwrap()).unwrap();
++		let held = &second.payments()[&row_b];
++		let proof = &held.proof;
++		let proves = held.proven && proof.check(&header.before, &header.statement).is_ok();
++		assert!(
++			!proves,
++			"the second payer, who paid nothing, holds a proof that it paid: {:?}",
++			proof.parties() == Some((second.online_id(), paid.online_id()))
++		);
++	}
++
+ 	#[test]
+ 	fn wallet_slates() {
+ 		// A payment by slate: begun by the wallet that pays, answered

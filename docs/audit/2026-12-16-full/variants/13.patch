@@ -1,0 +1,123 @@
+diff --git a/src/server.rs b/src/server.rs
+index e91c29e..bbacafd 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -11422,6 +11422,118 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn server_state_spares_blocks() {
++		// A block that was read for a peer is kept, to be given to the
++		// next that asks, however many pieces of the state another peer
++		// has had made since: the pieces are many and small, and are
++		// not to push out what is long to read. Here the pieces that were
++		// asked for before are put by hand, the state having few.
++		let (dir, mut listener, block) = listening("server_state_spares_blocks", false);
++		let shared = listener.chain.clone().unwrap();
++		let first = chained(&shared).chain.at(0).unwrap();
++		let store = Store::open(&dir.join("other")).unwrap();
++		fs::create_dir_all(dir.join("kept")).unwrap();
++		let kept = state_in(&dir.join("kept"), first);
++		let (updates, queue) = updates(100);
++		queue.wrote(
++			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
++			kept.coming(),
++		);
++		listener.updates = updates;
++		let (honest, other) = (
++			UdpSocket::bind("127.0.0.1:0").unwrap(),
++			UdpSocket::bind("127.0.0.2:0").unwrap(),
++		);
++		let (honest, other) = (honest.local_addr().unwrap(), other.local_addr().unwrap());
++		let reachable = [(honest, [5; 16]), (other, [6; 16])];
++		let runs = [(0, 1)];
++		// The block, as an honest peer has it read.
++		let id = block.header.id();
++		let mut request = Request::new(0, honest, 0);
++		listener.parts(&shared, &reachable, honest, (&id, 1, &runs), &mut request);
++		assert!(listener.served.get(&id).is_some(), "not read at all");
++		// Then the other has as many pieces made as are kept, and one more.
++		for piece in 0..sync::STATES_SERVED as u32 - 1 {
++			let piece_id = sync::piece_id(&first, 1000 + piece);
++			listener
++				.served
++				.put(piece_id, vec![0; 100], listener.served.forgotten());
++		}
++		let mut request = Request::new(0, other, 0);
++		let asks = (&first, crate::message::ROOTS, 1, &runs[..]);
++		listener.state(&shared, &reachable, other, asks, &mut request);
++		assert!(
++			listener.served.get(&sync::state_id(&first)).is_some(),
++			"roots not made"
++		);
++		assert!(
++			listener.served.get(&id).is_some(),
++			"block pushed out by pieces"
++		);
++		drop((store, kept));
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_parts_small_spare_blocks() {
++		// Nor do the small things of the pool push out a block that was
++		// read: a peer that asks for one part of each of many of them,
++		// each a datagram, has little read for it by the count of bytes,
++		// and would else have the node read every block again for every
++		// other peer that asks.
++		let (dir, mut listener, block) = listening("server_parts_small_spare_blocks", false);
++		let shared = listener.chain.clone().unwrap();
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let key = secret.public();
++		let signature = secret.sign(0, &[0; 32]);
++		let amount = 100 * COIN;
++		let mut pooled = Vec::new();
++		{
++			let mut guard = chained(&shared);
++			for position in 0..sync::STATES_SERVED as u64 {
++				let transaction = Transaction {
++					inputs: vec![Input {
++						key,
++						amount,
++						position: 100 + position,
++						signature: signature.clone(),
++					}],
++					outputs: Vec::new(),
++					..Transaction::default()
++				};
++				let id = guard
++					.pool
++					.take_checked(transaction, time::now() / 1000)
++					.unwrap();
++				pooled.push(id);
++			}
++		}
++		let (honest, other) = (
++			UdpSocket::bind("127.0.0.1:0").unwrap(),
++			UdpSocket::bind("127.0.0.2:0").unwrap(),
++		);
++		let (honest, other) = (honest.local_addr().unwrap(), other.local_addr().unwrap());
++		let reachable = [(honest, [5; 16]), (other, [6; 16])];
++		let runs = [(0, 1)];
++		let id = block.header.id();
++		let mut request = Request::new(0, honest, 0);
++		listener.parts(&shared, &reachable, honest, (&id, 1, &runs), &mut request);
++		assert!(listener.served.get(&id).is_some(), "not read at all");
++		// The other asks for each of the pool's: all are given it.
++		for pooled in &pooled {
++			let mut request = Request::new(0, other, 0);
++			listener.parts(&shared, &reachable, other, (pooled, 1, &runs), &mut request);
++			assert_eq!(request.sent[0].kind, Some("PART"));
++		}
++		assert!(listener.served.may_read(&other, time::now()));
++		assert!(
++			listener.served.get(&id).is_some(),
++			"block pushed out by the pool's"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_tick_unbound() {
+ 		// A relay holds a session of a name under a name while the name

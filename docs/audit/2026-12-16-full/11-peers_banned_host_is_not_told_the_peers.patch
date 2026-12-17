@@ -1,0 +1,58 @@
+diff --git a/src/peers.rs b/src/peers.rs
+index 4c7d746..e586ac4 100644
+--- a/src/peers.rs
++++ b/src/peers.rs
+@@ -1590,6 +1590,53 @@ mod test {
+ 		}
+ 	}
+ 
++	#[test]
++	fn peers_banned_host_is_not_told_the_peers() {
++		// A host that is banned is a peer no more, and is not made one
++		// again while the ban holds: nor is it told of the peers that this
++		// node has, though it ask with a cookie that it was given, as any
++		// may be by a HELLO.
++		let node = node(1).with_limits(Limits {
++			ban_strikes: 1,
++			ban_for: 60_000,
++			..Limits::default()
++		});
++		let (good, bad) = (addr(2), addr(3));
++		comes(&node, good, NOW);
++		comes(&node, bad, NOW);
++		assert_eq!(node.strike(&bad, NOW), Some(bad.ip()));
++		assert_eq!((node.len(), node.banned(NOW)), (1, 1));
++		// It sends a HELLO, and has a cookie for it.
++		let hello = Message::Hello {
++			id: id_of(bad),
++			cookie: [7; 16],
++		};
++		let outcome = node.handle(bad, hello, NOW + 1);
++		let Some((_, Message::HelloAck { cookie: given, .. })) = outcome.send.first() else {
++			panic!("no HELLO_ACK");
++		};
++		// And asks for the peers with it.
++		let get = Message::GetPeers {
++			id: id_of(bad),
++			echo: *given,
++			cookie: [0; 16],
++		};
++		let outcome = node.handle(bad, get, NOW + 1);
++		assert!(outcome.confirmed.is_none());
++		assert_eq!(node.len(), 1);
++		let told: Vec<&Vec<SocketAddr>> = (outcome.send.iter())
++			.filter_map(|(_, message)| match message {
++				Message::Peers { peers, .. } => Some(peers),
++				_ => None,
++			})
++			.collect();
++		assert!(
++			told.is_empty(),
++			"the banned host was told of the peers: {:?}",
++			told
++		);
++	}
++
+ 	#[test]
+ 	fn peers_handshake() {
+ 		let (a, b) = (node(1), node(2));

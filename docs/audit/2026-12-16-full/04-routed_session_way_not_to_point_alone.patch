@@ -1,0 +1,45 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index d65649e..b12b9fb 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -2557,6 +2557,40 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn routed_session_way_not_to_point_alone() {
++		// Five relays are listed, and the wallet's node has of them one
++		// peer as yet: the node that it is reached at, as when that one
++		// answered first. No way is opened to it straight, which would
++		// give it where the wallet is with its id: the way waits for
++		// another relay to go by, or goes by two, as a way does.
++		let net = Net::new();
++		let relays = net.relays.clone();
++		let point = relays[0];
++		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
++		let mut random = chance();
++		let mut ctx = Ctx {
++			handshakes: None,
++			listed: &listed,
++			chance: &mut random,
++		};
++		let plan = Plan {
++			relays: &relays,
++			sessions: &[point],
++			peers: &[point.1],
++			own: None,
++			spares: false,
++		};
++		let mut routed = Routed::new(10 << 32);
++		routed.keep(&plan, &mut ctx, T);
++		let paths = routed.paths(Purpose::Session);
++		assert!(
++			paths.iter().all(|path| path.len() >= 2),
++			"a way straight to the node the wallet is reached at: {:?}",
++			paths
++		);
++	}
++
+ 	/// The node of `routed` looks to its ways at `now`, having none, and
+ 	/// none to open.
+ 	fn kept(routed: &mut Routed, now: u64) -> Vec<Moved> {

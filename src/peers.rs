@@ -26,7 +26,18 @@
 //! The cookie that goes with a HELLO is of a kind of its own, and only it
 //! is taken back in the answer to one: so a node that came to this one
 //! cannot pass for one that this node sought, with a cookie that it was
-//! given for coming.
+//! given for coming. And the HELLO that the node sends a peer that it has
+//! already, to ask it for its peers or to begin with it again, has a
+//! cookie of another kind still: its answer is taken from a peer, and
+//! makes none. So one that came, and was sent such a HELLO, and is then
+//! dropped, does not come back by answering it as one that the node
+//! sought, ahead of those that the node would seek.
+//!
+//! A host that is banned is told nothing but the answer to a HELLO, which
+//! any address is given: not of the peers, nor anything else. Nor is it
+//! tried, though a peer tell of it. And however often a node asks for the
+//! peers, it is told in a while of no more of them than a message holds:
+//! the same ones, but for any that are peers no more.
 //!
 //! Addresses are IPv4 ones, and no others: what comes from another, or
 //! tells of another, is passed over. An address costs something to have,
@@ -104,6 +115,10 @@ pub const ASK_EVERY: u64 = 300_000;
 pub const SAVE_EVERY: u64 = 60_000;
 /// How many anchors there are at the most.
 pub const ANCHORS: usize = 2;
+/// How long the peers that a node is told of when it asks are the same
+/// ones: so that one that asks again and again, from one address or
+/// many, is told of no more of them in that while than a message holds.
+pub const TOLD_EVERY: u64 = ASK_EVERY;
 
 /// The table of the store that the peers are kept in, by their addresses.
 const PEERS_TABLE: &str = "peers";
@@ -117,6 +132,9 @@ const ANCHORS_KEY: &[u8] = b"anchors";
 const SOUGHT: u8 = 1;
 /// What goes with any other message.
 const GIVEN: u8 = 0;
+/// What goes with a HELLO to one that is a peer already: its answer
+/// makes no peer, and so neither one that the node sought.
+const KEPT: u8 = 2;
 
 /// The network that `addr` is in: the 16 bits that it begins with. None
 /// for an address that is not of the networks that all can reach, one of
@@ -305,6 +323,10 @@ struct State {
 	/// The hosts that are banned, and since when: by their address, of no
 	/// port, but where it is the machine's own, where it is by its port.
 	banned: HashMap<SocketAddr, u64>,
+	/// The peers that a node that asks is told of in the while numbered
+	/// as this says ([`TOLD_EVERY`]): one more than a message holds, so
+	/// that a message holds as many but the one that asks.
+	told: (u64, Vec<SocketAddr>),
 }
 
 /// What a host is banned by: its address, of no port; or, of the machine
@@ -643,9 +665,16 @@ impl Peers {
 
 	/// The message that begins making this node known to the one at `to`.
 	pub fn hello(&self, to: &SocketAddr, now: u64) -> Message {
+		self.hello_of(SOUGHT, to, now)
+	}
+
+	/// The HELLO to the one at `to`, with a cookie of the kind `kind`:
+	/// [`SOUGHT`] for one that the node seeks, [`KEPT`] for a peer that
+	/// it has.
+	fn hello_of(&self, kind: u8, to: &SocketAddr, now: u64) -> Message {
 		Message::Hello {
 			id: self.id,
-			cookie: self.cookie_of(SOUGHT, to, now / COOKIE_WINDOW),
+			cookie: self.cookie_of(kind, to, now / COOKIE_WINDOW),
 		}
 	}
 
@@ -664,6 +693,14 @@ impl Peers {
 	pub fn handle(&self, from: SocketAddr, message: Message, now: u64) -> Outcome {
 		let mut outcome = Outcome::default();
 		if !is_v4(&from) {
+			return outcome;
+		}
+		// From a host that is banned nothing is taken but HELLO, which is
+		// answered as it is from any address: so it is not told of the
+		// peers with the cookie that it is given, nor made anything.
+		let hello = matches!(message, Message::Hello { .. });
+		let ban_for = self.limits.ban_for;
+		if !hello && (self.state.lock().unwrap()).is_banned(&from, now, ban_for) {
 			return outcome;
 		}
 		match message {
@@ -686,8 +723,14 @@ impl Peers {
 			// The node at `from` has the HELLO that was sent there, with
 			// the cookie that only a HELLO has: it is a peer, and one
 			// that this node sought, and is asked for the peers it knows.
+			// Or, where it was a peer that the HELLO was sent to, it is
+			// one still, if it is one now, and is asked: and if it is
+			// none now, it is made none by it.
 			Message::HelloAck { id, echo, cookie } => {
-				if id != self.id && self.kind_ok(SOUGHT, &from, &echo, now) {
+				let sought = self.kind_ok(SOUGHT, &from, &echo, now);
+				if id != self.id && (sought || self.kind_ok(KEPT, &from, &echo, now)) {
+					// (With no id, one that is no peer is made none.)
+					let id = sought.then_some(id);
 					let asked = Some(Asked::Asking);
 					// (One that is a peer already is shown to be there by
 					// this, and not to have this node for a peer, as only
@@ -698,7 +741,7 @@ impl Peers {
 						Some((live.peer.last_seen, live.pings))
 					};
 					let was = quiet(&self.state.lock().unwrap());
-					self.confirm(&mut outcome, from, Some(id), Some(cookie), now, asked);
+					self.confirm(&mut outcome, from, id, Some(cookie), now, asked);
 					if let Some((seen, pings)) = was.filter(|(_, pings)| *pings > 0) {
 						let mut state = self.state.lock().unwrap();
 						if let Some(live) = state.live.get_mut(&from) {
@@ -723,7 +766,7 @@ impl Peers {
 					self.confirm(&mut outcome, from, Some(id), Some(cookie), now, asked);
 					// With the cookie that came with the asking, by which
 					// the one that asked knows whom the answer is from.
-					let peers = self.sample(&from);
+					let peers = self.sample(&from, now);
 					let echo = cookie;
 					outcome.send.push((from, Message::Peers { echo, peers }));
 				}
@@ -770,7 +813,9 @@ impl Peers {
 					for addr in peers.into_iter().take(MAX_PEERS) {
 						let known =
 							state.live.contains_key(&addr) || state.tried.contains_key(&addr);
-						if addr == from || known || !usable(&addr) {
+						// (Nor one of a host that is banned, at any port.)
+						let banned = state.is_banned(&addr, now, ban_for);
+						if addr == from || known || banned || !usable(&addr) {
 							continue;
 						}
 						if told >= MAX_PEERS {
@@ -823,14 +868,12 @@ impl Peers {
 					}
 				}
 				if asked == Some(Asked::Asking) {
-					let others = state.live.keys().filter(|addr| **addr != from);
-					let others: Vec<SocketAddr> = others.copied().collect();
 					// With the last cookie that the peer gave this node,
 					// which is that of its HELLO_ACK if there is no later.
 					let theirs = state.live.get(&from).and_then(|live| live.theirs);
 					let echo = theirs.unwrap_or_default();
 					drop(guard);
-					let peers = self.some_of(others);
+					let peers = self.sample(&from, now);
 					outcome.send.push((from, Message::Peers { echo, peers }));
 				}
 			}
@@ -974,7 +1017,9 @@ impl Peers {
 		};
 		match message {
 			Message::Hello { .. } => known(true),
-			Message::HelloAck { echo, .. } => self.kind_ok(SOUGHT, from, echo, now),
+			Message::HelloAck { echo, .. } => {
+				self.kind_ok(SOUGHT, from, echo, now) || self.kind_ok(KEPT, from, echo, now)
+			}
 			Message::GetPeers { echo, .. }
 			| Message::Peers { echo, .. }
 			| Message::Pong { echo, .. } => self.cookie_ok(from, echo, now),
@@ -1248,7 +1293,13 @@ impl Peers {
 					}
 				}
 				let mut free = true;
-				if tried.why != Why::Seed {
+				// (One of a host that is banned goes untried, as if it had
+				// not answered, unless the node was told of it: the bans
+				// that are over were let go of above.)
+				let seed = tried.why == Why::Seed;
+				if !seed && state.banned.contains_key(&ban_key(addr)) {
+					free = false;
+				} else if !seed {
 					if wanted == 0 {
 						continue;
 					}
@@ -1284,7 +1335,7 @@ impl Peers {
 				// this node for a peer no longer: it is begun with again,
 				// which makes this node its peer if it has room.
 				if live.pings > 0 {
-					tick.send.push((*addr, self.hello(addr, now)));
+					tick.send.push((*addr, self.hello_of(KEPT, addr, now)));
 					live.asked = now;
 				}
 				live.pings += 1;
@@ -1292,7 +1343,7 @@ impl Peers {
 			// To ask a peer for its peers is to begin again with it: it
 			// answers only one that has its cookie of the moment.
 			if now.saturating_sub(live.asked) >= ASK_EVERY {
-				tick.send.push((*addr, self.hello(addr, now)));
+				tick.send.push((*addr, self.hello_of(KEPT, addr, now)));
 				live.asked = now;
 			}
 		}
@@ -1318,32 +1369,52 @@ impl Peers {
 		tick
 	}
 
-	/// Peers to tell the node at `to` of: all but itself, or if there are
-	/// more than a message holds, as many of them as it does.
-	fn sample(&self, to: &SocketAddr) -> Vec<SocketAddr> {
-		let state = self.state.lock().unwrap();
-		let others = state.live.keys().filter(|addr| *addr != to);
-		let peers: Vec<SocketAddr> = others.copied().collect();
-		drop(state);
-		self.some_of(peers)
+	/// Peers to tell the node at `to` of, at the time `now`: all but
+	/// itself, or if there are more than a message holds, as many of them
+	/// as it does. Those are the same in a while ([`TOLD_EVERY`]), for
+	/// every node that asks, but for any that are peers no more, whose
+	/// places others take: so that one that asks again and again, at one
+	/// address or many, is told of no more in a while than a message
+	/// holds, and of a few more for those that go. In the next while they
+	/// are others.
+	fn sample(&self, to: &SocketAddr, now: u64) -> Vec<SocketAddr> {
+		let mut guard = self.state.lock().unwrap();
+		let State { live, told, .. } = &mut *guard;
+		let (window, told) = told;
+		if *window != now / TOLD_EVERY {
+			*window = now / TOLD_EVERY;
+			told.clear();
+		}
+		told.retain(|addr| live.contains_key(addr));
+		// (One more than a message holds, so that one of them may be the
+		// one that asks.)
+		let most = MAX_PEERS + 1;
+		if told.len() < most && live.len() > told.len() {
+			let had: HashSet<SocketAddr> = told.iter().copied().collect();
+			let others = live.keys().filter(|addr| !had.contains(addr));
+			let others: Vec<SocketAddr> = others.copied().collect();
+			told.extend(self.some_of(others, most - told.len()));
+		}
+		let others = told.iter().filter(|addr| *addr != to);
+		others.take(MAX_PEERS).copied().collect()
 	}
 
-	/// As many of `peers` as a message holds, to tell a node of: if
-	/// there are more, any of them as likely as any other, and not the
-	/// same ones each time.
-	fn some_of(&self, mut peers: Vec<SocketAddr>) -> Vec<SocketAddr> {
-		if peers.len() > MAX_PEERS {
+	/// As many of `peers` as `most`, which is no more than one more than a
+	/// message holds: if there are more, any of them as likely as any
+	/// other, and not the same ones each time.
+	fn some_of(&self, mut peers: Vec<SocketAddr>, most: usize) -> Vec<SocketAddr> {
+		if peers.len() > most {
 			let mut rng = self.rng.lock().unwrap();
-			let random: [u8; 4 * MAX_PEERS] = rng.bytes();
+			let random: [u8; 4 * (MAX_PEERS + 1)] = rng.bytes();
 			drop(rng);
 			// Each place is given one of those that are left, itself
 			// among them.
-			for (place, random) in random.chunks_exact(4).enumerate() {
+			for (place, random) in random.chunks_exact(4).take(most).enumerate() {
 				let random = u32::from_be_bytes(random.try_into().unwrap()) as usize;
 				let left = peers.len() - place;
 				peers.swap(place, place + random % left);
 			}
-			peers.truncate(MAX_PEERS);
+			peers.truncate(most);
 		}
 		peers
 	}
@@ -1426,7 +1497,7 @@ mod test {
 	use crate::peers::{
 		ANCHORS, ASK_EVERY, COOKIE_WINDOW, Limits, MAX_HEARD, MAX_PER_HOST, MAX_TABLE, Outcome,
 		PEERS_TABLE, PING_AFTER, PING_AGAIN, Peer, Peers, RETRY_FIRST, RETRY_MOST, SAVE_EVERY,
-		STRIKES_LAST, Tick, forget, load, load_anchors, node_id, save, save_anchors,
+		STRIKES_LAST, TOLD_EVERY, Tick, forget, load, load_anchors, node_id, save, save_anchors,
 	};
 	use crate::store::Store;
 	use std::collections::VecDeque;
@@ -1588,6 +1659,124 @@ mod test {
 		for _ in 0..5 {
 			assert_eq!(node.strike(&seed, at + 60_000), None);
 		}
+	}
+
+	#[test]
+	fn peers_banned_host_is_not_told_the_peers() {
+		// A host that is banned is a peer no more, and is not made one
+		// again while the ban holds: nor is it told of the peers that this
+		// node has, though it ask with a cookie that it was given, as any
+		// may be by a HELLO.
+		let node = node(1).with_limits(Limits {
+			ban_strikes: 1,
+			ban_for: 60_000,
+			..Limits::default()
+		});
+		let (good, bad) = (addr(2), addr(3));
+		comes(&node, good, NOW);
+		comes(&node, bad, NOW);
+		assert_eq!(node.strike(&bad, NOW), Some(bad.ip()));
+		assert_eq!((node.len(), node.banned(NOW)), (1, 1));
+		// It sends a HELLO, and has a cookie for it.
+		let hello = Message::Hello {
+			id: id_of(bad),
+			cookie: [7; 16],
+		};
+		let outcome = node.handle(bad, hello, NOW + 1);
+		let Some((_, Message::HelloAck { cookie: given, .. })) = outcome.send.first() else {
+			panic!("no HELLO_ACK");
+		};
+		// And asks for the peers with it.
+		let get = Message::GetPeers {
+			id: id_of(bad),
+			echo: *given,
+			cookie: [0; 16],
+		};
+		let outcome = node.handle(bad, get, NOW + 1);
+		assert!(outcome.confirmed.is_none());
+		assert_eq!(node.len(), 1);
+		let told: Vec<&Vec<SocketAddr>> = (outcome.send.iter())
+			.filter_map(|(_, message)| match message {
+				Message::Peers { peers, .. } => Some(peers),
+				_ => None,
+			})
+			.collect();
+		assert!(
+			told.is_empty(),
+			"the banned host was told of the peers: {:?}",
+			told
+		);
+	}
+
+	#[test]
+	fn peers_banned_host_is_not_tried_when_told_of() {
+		// A host that is banned is not tried while the ban holds: not
+		// though a peer, or one that it has made to be a peer, tells of
+		// it, at the port that it was banned at or at any other. Else
+		// the node seeks out the very host it turned away.
+		let node = node(1).with_limits(Limits {
+			ban_strikes: 1,
+			ban_for: 60_000,
+			..Limits::default()
+		});
+		let (good, bad) = (addr(2), addr(3));
+		// The node seeks the good one, and asks it for its peers.
+		assert!(answer_at(&node, good, NOW).confirmed.is_some());
+		comes(&node, bad, NOW);
+		assert_eq!(node.strike(&bad, NOW), Some(bad.ip()));
+		assert_eq!((node.len(), node.banned(NOW)), (1, 1));
+		// The good one tells of the banned host, at two ports.
+		let other_port = SocketAddr::new(bad.ip(), 4000);
+		let told = peers_to(&node, good, vec![bad, other_port]);
+		let mut sent: Vec<SocketAddr> = (node.handle(good, told, NOW + 1).send.iter())
+			.map(|(to, _)| *to)
+			.collect();
+		// Nor is it tried afterwards, while the ban holds.
+		for second in 1..=30u64 {
+			let tick = node.tick(NOW + second * 1000);
+			sent.extend(tick.send.iter().map(|(to, _)| *to));
+		}
+		let to_banned: Vec<&SocketAddr> = (sent.iter()).filter(|to| to.ip() == bad.ip()).collect();
+		assert!(
+			to_banned.is_empty(),
+			"the banned host was tried: {:?}",
+			to_banned
+		);
+	}
+
+	#[test]
+	fn peers_asked_again_tell_no_more_than_a_message_holds() {
+		// With more peers than a message holds, one that asks is told of
+		// some of them, and not the same ones each time. But one that
+		// asks again and again, as fast as it will, is not to be told of
+		// them all so: else any, a peer or one the node has no room
+		// for, has the whole of the node's peers in a few asks, which
+		// the sample is there to keep from it.
+		let a = node(0);
+		let at = |n: usize| -> SocketAddr {
+			format!("10.1.{}.{}:3737", n / 250, n % 250)
+				.parse()
+				.unwrap()
+		};
+		for n in 0..200 {
+			assert!(comes(&a, at(n), NOW).confirmed.is_some());
+		}
+		let asker = at(0);
+		let mut told: Vec<SocketAddr> = Vec::new();
+		for _ in 0..10 {
+			for (_, message) in comes(&a, asker, NOW + 1).send {
+				if let Message::Peers { peers, .. } = message {
+					told.extend(peers);
+				}
+			}
+		}
+		told.sort();
+		told.dedup();
+		assert!(
+			told.len() <= MAX_PEERS,
+			"one that asked ten times at once was told of {} of 199 peers",
+			told.len()
+		);
 	}
 
 	#[test]
@@ -1903,6 +2092,232 @@ mod test {
 	}
 
 	#[test]
+	fn peers_came_not_sought_by_old_hello() {
+		// A node that came to this one, and then goes quiet, is sent
+		// HELLO as it is pinged, to begin with it again. When it is
+		// dropped for its silence, the cookie of that HELLO is good a
+		// while yet: but it is not to make the one that came a peer that
+		// this node sought, ahead of those that the node prefers. Only
+		// what the node tries of its own choosing is sought.
+		let node = node(1);
+		let came = addr(9);
+		assert!(comes(&node, came, NOW).confirmed.is_some());
+		assert!(!node.peers()[0].1.sought);
+
+		// It is quiet, and the node pings it, and sends HELLO, until it
+		// drops it.
+		let mut hello = None;
+		let mut at = NOW;
+		loop {
+			at += 1000;
+			let Tick { send, dropped, .. } = node.tick(at);
+			for (to, message) in send {
+				if let (true, Message::Hello { cookie, .. }) = (to == came, message) {
+					hello = Some(cookie);
+				}
+			}
+			if dropped.iter().any(|(addr, _)| *addr == came) {
+				break;
+			}
+			assert!(at < NOW + 10 * PING_AFTER, "never dropped");
+		}
+		let hello = hello.expect("no HELLO was sent to the one that came");
+		assert!(node.is_empty());
+
+		// A moment after, it answers the old HELLO.
+		let ack = Message::HelloAck {
+			id: id_of(came),
+			echo: hello,
+			cookie: [0; 16],
+		};
+		node.handle(came, ack, at + 1000);
+		let sought: Vec<_> = node.peers().into_iter().filter(|(_, p)| p.sought).collect();
+		assert!(
+			sought.is_empty(),
+			"one that came to the node was made a peer it sought, by an old HELLO: {:?}",
+			sought.iter().map(|(addr, _)| addr).collect::<Vec<_>>()
+		);
+	}
+
+	/// The node at `from` answers a PING of `node`, or shows itself there
+	/// as an answer would, at the time `now`.
+	fn pong_at(node: &Peers, from: SocketAddr, now: u64) -> Outcome {
+		let pong = Message::Pong {
+			echo: cookie_at(node, from, now),
+			cookie: [0; 16],
+		};
+		node.handle(from, pong, now)
+	}
+
+	#[test]
+	fn peers_came_not_sought_by_asking_hello() {
+		// Not only the HELLO that goes with a PING: every peer, the one
+		// that came among them, is sent HELLO now and then, to be asked
+		// for its peers. One that came, and answers every PING, and is
+		// never sent HELLO with one, has the cookie of that HELLO all
+		// the same; and when it goes quiet and is dropped, that cookie
+		// too is not to make it a peer that this node sought.
+		let node = node(1);
+		let came = addr(9);
+		assert!(comes(&node, came, NOW).confirmed.is_some());
+
+		// It is there each second, until it is asked for its peers.
+		let mut asking = None;
+		let mut at = NOW;
+		while asking.is_none() {
+			at += 1000;
+			let Tick { send, .. } = node.tick(at);
+			let to_it: Vec<&Message> = (send.iter())
+				.filter(|(to, _)| *to == came)
+				.map(|(_, message)| message)
+				.collect();
+			assert!(
+				to_it.iter().all(|message| message.name() != "PING"),
+				"the one that came was pinged though it is there"
+			);
+			for message in to_it {
+				if let Message::Hello { cookie, .. } = message {
+					asking = Some(*cookie);
+				}
+			}
+			pong_at(&node, came, at);
+			assert!(at < NOW + 2 * ASK_EVERY, "never asked for its peers");
+		}
+		let asking = asking.unwrap();
+
+		// And now it is quiet, until it is dropped.
+		loop {
+			at += 1000;
+			if node.tick(at).dropped.iter().any(|(addr, _)| *addr == came) {
+				break;
+			}
+			assert!(at < NOW + 2 * ASK_EVERY, "never dropped");
+		}
+		assert!(node.is_empty());
+
+		// A moment after, it answers the HELLO that asked for its peers.
+		let ack = Message::HelloAck {
+			id: id_of(came),
+			echo: asking,
+			cookie: [0; 16],
+		};
+		node.handle(came, ack, at + 1000);
+		let sought: Vec<_> = node.peers().into_iter().filter(|(_, p)| p.sought).collect();
+		assert!(
+			sought.is_empty(),
+			"one that came to the node was made a peer it sought, by the HELLO that asked for its peers: {:?}",
+			sought.iter().map(|(addr, _)| addr).collect::<Vec<_>>()
+		);
+	}
+
+	#[test]
+	fn peers_came_not_sought_after_making_room() {
+		// A peer that came need not go quiet to be dropped: it makes room
+		// for one that comes from another network, when those that came
+		// are crowded in its own. Nor is it pinged, nor sent HELLO with a
+		// PING; but it was asked for its peers, by a HELLO whose cookie is
+		// good a while yet. That is not to make it a peer that this node
+		// sought, the moment after it made room.
+		let node = node(1).with_limits(Limits {
+			live: 4,
+			outbound: 2,
+			..Limits::default()
+		});
+		let (first, last) = (public(1, 1), public(1, 2));
+		assert!(comes(&node, first, NOW).confirmed.is_some());
+		assert!(comes(&node, last, NOW + 1).confirmed.is_some());
+
+		// Both are there, and are asked for their peers.
+		let mut asking = None;
+		let mut at = NOW;
+		while asking.is_none() {
+			at += 1000;
+			for (to, message) in node.tick(at).send {
+				if let (true, Message::Hello { cookie, .. }) = (to == last, message) {
+					asking = Some(cookie);
+				}
+			}
+			pong_at(&node, first, at);
+			pong_at(&node, last, at);
+			assert!(at < NOW + 2 * ASK_EVERY, "never asked for its peers");
+		}
+		let asking = asking.unwrap();
+
+		// Another comes from another network, and the last to come makes
+		// room for it.
+		let outcome = comes(&node, public(2, 1), at + 1000);
+		assert!(outcome.confirmed.is_some());
+		assert_eq!(outcome.dropped.map(|(addr, _)| addr), Some(last));
+
+		// At once it answers the HELLO that asked for its peers.
+		let ack = Message::HelloAck {
+			id: id_of(last),
+			echo: asking,
+			cookie: [0; 16],
+		};
+		node.handle(last, ack, at + 2000);
+		let sought: Vec<_> = node.peers().into_iter().filter(|(_, p)| p.sought).collect();
+		assert!(
+			sought.is_empty(),
+			"one that made room was made a peer the node sought, by an old HELLO: {:?}",
+			sought.iter().map(|(addr, _)| addr).collect::<Vec<_>>()
+		);
+	}
+
+	#[test]
+	fn peers_came_not_anchor_by_old_hello() {
+		// It is not the mark alone: one that came, and is dropped, and
+		// answers an old HELLO, is not to take one of the places of those
+		// that the node seeks, nor so to come to be an anchor, which is
+		// tried first when the node starts again.
+		let node = node(1).with_limits(Limits {
+			outbound: 1,
+			..Limits::default()
+		});
+		let came = addr(9);
+		assert!(comes(&node, came, NOW).confirmed.is_some());
+		let mut hello = None;
+		let mut at = NOW;
+		loop {
+			at += 1000;
+			let Tick { send, dropped, .. } = node.tick(at);
+			for (to, message) in send {
+				if let (true, Message::Hello { cookie, .. }) = (to == came, message) {
+					hello = Some(cookie);
+				}
+			}
+			if dropped.iter().any(|(addr, _)| *addr == came) {
+				break;
+			}
+			assert!(at < NOW + 10 * PING_AFTER, "never dropped");
+		}
+		let ack = Message::HelloAck {
+			id: id_of(came),
+			echo: hello.expect("no HELLO was sent to the one that came"),
+			cookie: [0; 16],
+		};
+		node.handle(came, ack, at + 1000);
+
+		// The one place that the node seeks a peer for is free still: one
+		// that the node has found before, and tries now, is taken there.
+		let anchors = node.tick(at + 1001).anchors;
+		assert!(
+			anchors
+				.as_ref()
+				.is_none_or(|anchors| !anchors.contains(&came)),
+			"one that came to the node was made an anchor, by an old HELLO: {:?}",
+			anchors
+		);
+		node.know(&[(addr(5), at, true)]);
+		node.tick(at + 1002);
+		let found = answer_at(&node, addr(5), at + 1003);
+		assert!(
+			found.confirmed.is_some(),
+			"the place of a peer the node seeks was taken by one that came to it, by an old HELLO"
+		);
+	}
+
+	#[test]
 	fn peers_full() {
 		// With as many peers as are kept, no more are taken, and those
 		// that are told of them are told of no more than a message holds.
@@ -1945,13 +2360,18 @@ mod test {
 		}
 		assert_eq!(a.len(), MAX_TABLE);
 
-		// Which of them a node is told of is not the same each time.
+		// Which of them a node is told of is the same in a while, and not
+		// the same from one while to the next.
 		let from: SocketAddr = "10.2.0.1:3737".parse().unwrap();
-		let (first, second) = (a.sample(&from), a.sample(&from));
+		let (first, again) = (a.sample(&from, NOW), a.sample(&from, NOW + 1));
+		assert_eq!(first, again);
+		let second = a.sample(&from, NOW + TOLD_EVERY);
 		assert_eq!((first.len(), second.len()), (MAX_PEERS, MAX_PEERS));
 		assert_ne!(first, second);
 		// And in time it is told of them all, or nearly.
-		let mut told: Vec<SocketAddr> = (0..200).flat_map(|_| a.sample(&from)).collect();
+		let mut told: Vec<SocketAddr> = (0..200)
+			.flat_map(|n| a.sample(&from, NOW + n * TOLD_EVERY))
+			.collect();
 		told.sort();
 		told.dedup();
 		assert!(told.len() > MAX_TABLE * 9 / 10, "{}", told.len());

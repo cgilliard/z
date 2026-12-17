@@ -1,0 +1,189 @@
+diff --git a/src/peers.rs b/src/peers.rs
+index c173b1c..81cb5ca 100644
+--- a/src/peers.rs
++++ b/src/peers.rs
+@@ -1997,6 +1997,184 @@ mod test {
+ 		);
+ 	}
+ 
++	/// The node at `from` answers a PING of `node`, or shows itself there
++	/// as an answer would, at the time `now`.
++	fn pong_at(node: &Peers, from: SocketAddr, now: u64) -> Outcome {
++		let pong = Message::Pong {
++			echo: cookie_at(node, from, now),
++			cookie: [0; 16],
++		};
++		node.handle(from, pong, now)
++	}
++
++	#[test]
++	fn peers_came_not_sought_by_asking_hello() {
++		// Not only the HELLO that goes with a PING: every peer, the one
++		// that came among them, is sent HELLO now and then, to be asked
++		// for its peers. One that came, and answers every PING, and is
++		// never sent HELLO with one, has the cookie of that HELLO all
++		// the same; and when it goes quiet and is dropped, that cookie
++		// too is not to make it a peer that this node sought.
++		let node = node(1);
++		let came = addr(9);
++		assert!(comes(&node, came, NOW).confirmed.is_some());
++
++		// It is there each second, until it is asked for its peers.
++		let mut asking = None;
++		let mut at = NOW;
++		while asking.is_none() {
++			at += 1000;
++			let Tick { send, .. } = node.tick(at);
++			let to_it: Vec<&Message> = (send.iter())
++				.filter(|(to, _)| *to == came)
++				.map(|(_, message)| message)
++				.collect();
++			assert!(
++				to_it.iter().all(|message| message.name() != "PING"),
++				"the one that came was pinged though it is there"
++			);
++			for message in to_it {
++				if let Message::Hello { cookie, .. } = message {
++					asking = Some(*cookie);
++				}
++			}
++			pong_at(&node, came, at);
++			assert!(at < NOW + 2 * ASK_EVERY, "never asked for its peers");
++		}
++		let asking = asking.unwrap();
++
++		// And now it is quiet, until it is dropped.
++		loop {
++			at += 1000;
++			if node.tick(at).dropped.iter().any(|(addr, _)| *addr == came) {
++				break;
++			}
++			assert!(at < NOW + 2 * ASK_EVERY, "never dropped");
++		}
++		assert!(node.is_empty());
++
++		// A moment after, it answers the HELLO that asked for its peers.
++		let ack = Message::HelloAck {
++			id: id_of(came),
++			echo: asking,
++			cookie: [0; 16],
++		};
++		node.handle(came, ack, at + 1000);
++		let sought: Vec<_> = node.peers().into_iter().filter(|(_, p)| p.sought).collect();
++		assert!(
++			sought.is_empty(),
++			"one that came to the node was made a peer it sought, by the HELLO that asked for its peers: {:?}",
++			sought.iter().map(|(addr, _)| addr).collect::<Vec<_>>()
++		);
++	}
++
++	#[test]
++	fn peers_came_not_sought_after_making_room() {
++		// A peer that came need not go quiet to be dropped: it makes room
++		// for one that comes from another network, when those that came
++		// are crowded in its own. Nor is it pinged, nor sent HELLO with a
++		// PING; but it was asked for its peers, by a HELLO whose cookie is
++		// good a while yet. That is not to make it a peer that this node
++		// sought, the moment after it made room.
++		let node = node(1).with_limits(Limits {
++			live: 4,
++			outbound: 2,
++			..Limits::default()
++		});
++		let (first, last) = (public(1, 1), public(1, 2));
++		assert!(comes(&node, first, NOW).confirmed.is_some());
++		assert!(comes(&node, last, NOW + 1).confirmed.is_some());
++
++		// Both are there, and are asked for their peers.
++		let mut asking = None;
++		let mut at = NOW;
++		while asking.is_none() {
++			at += 1000;
++			for (to, message) in node.tick(at).send {
++				if let (true, Message::Hello { cookie, .. }) = (to == last, message) {
++					asking = Some(cookie);
++				}
++			}
++			pong_at(&node, first, at);
++			pong_at(&node, last, at);
++			assert!(at < NOW + 2 * ASK_EVERY, "never asked for its peers");
++		}
++		let asking = asking.unwrap();
++
++		// Another comes from another network, and the last to come makes
++		// room for it.
++		let outcome = comes(&node, public(2, 1), at + 1000);
++		assert!(outcome.confirmed.is_some());
++		assert_eq!(outcome.dropped.map(|(addr, _)| addr), Some(last));
++
++		// At once it answers the HELLO that asked for its peers.
++		let ack = Message::HelloAck {
++			id: id_of(last),
++			echo: asking,
++			cookie: [0; 16],
++		};
++		node.handle(last, ack, at + 2000);
++		let sought: Vec<_> = node.peers().into_iter().filter(|(_, p)| p.sought).collect();
++		assert!(
++			sought.is_empty(),
++			"one that made room was made a peer the node sought, by an old HELLO: {:?}",
++			sought.iter().map(|(addr, _)| addr).collect::<Vec<_>>()
++		);
++	}
++
++	#[test]
++	fn peers_came_not_anchor_by_old_hello() {
++		// It is not the mark alone: one that came, and is dropped, and
++		// answers an old HELLO, is not to take one of the places of those
++		// that the node seeks, nor so to come to be an anchor, which is
++		// tried first when the node starts again.
++		let node = node(1).with_limits(Limits {
++			outbound: 1,
++			..Limits::default()
++		});
++		let came = addr(9);
++		assert!(comes(&node, came, NOW).confirmed.is_some());
++		let mut hello = None;
++		let mut at = NOW;
++		loop {
++			at += 1000;
++			let Tick { send, dropped, .. } = node.tick(at);
++			for (to, message) in send {
++				if let (true, Message::Hello { cookie, .. }) = (to == came, message) {
++					hello = Some(cookie);
++				}
++			}
++			if dropped.iter().any(|(addr, _)| *addr == came) {
++				break;
++			}
++			assert!(at < NOW + 10 * PING_AFTER, "never dropped");
++		}
++		let ack = Message::HelloAck {
++			id: id_of(came),
++			echo: hello.expect("no HELLO was sent to the one that came"),
++			cookie: [0; 16],
++		};
++		node.handle(came, ack, at + 1000);
++
++		// The one place that the node seeks a peer for is free still: one
++		// that the node has found before, and tries now, is taken there.
++		let anchors = node.tick(at + 1001).anchors;
++		assert!(
++			anchors
++				.as_ref()
++				.is_none_or(|anchors| !anchors.contains(&came)),
++			"one that came to the node was made an anchor, by an old HELLO: {:?}",
++			anchors
++		);
++		node.know(&[(addr(5), at, true)]);
++		node.tick(at + 1002);
++		let found = answer_at(&node, addr(5), at + 1003);
++		assert!(
++			found.confirmed.is_some(),
++			"the place of a peer the node seeks was taken by one that came to it, by an old HELLO"
++		);
++	}
++
+ 	#[test]
+ 	fn peers_full() {
+ 		// With as many peers as are kept, no more are taken, and those

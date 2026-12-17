@@ -56,6 +56,16 @@
 //! only one is asked again, each time after longer. None is struck for
 //! being slow: only for what it sends.
 //!
+//! A place in a crew is kept by what comes, and not by being there. A
+//! peer is of the crew of blocks only while it has, by the chain that
+//! it told of, one of the blocks that are wanted: one that has none
+//! would never be asked for any, and so never be found slow, and would
+//! keep its place from one that has them. And an asking for headers is
+//! given longer, past its time, only for headers that come in its
+//! order: a peer that sends, now and then, headers that are not the
+//! next, or none, keeps no asking open by that, and runs out of time
+//! as one that sends nothing does.
+//!
 //! # How much is asked for at once
 //!
 //! A peer sends what it is asked for, all at once, and keeps nothing
@@ -118,6 +128,12 @@
 //! What was asked for once is not asked for again, whatever came of
 //! it: it is in the pool, or was in a block, or did not hold. The ids
 //! of some thousands are remembered for that.
+//!
+//! No host is asked for more at once than its share, nor has more
+//! waiting to be asked for, whatever its ports; what comes free goes
+//! to the host that is asked for the fewest; and one that sends a part
+//! now and then is given no longer for it than what has come earns
+//! ([`LOOSE_FETCHES`], [`LOOSE_OVER`]).
 //!
 //! # Beginning from a proof
 //!
@@ -212,6 +228,7 @@ use crate::pool::Pool;
 use crate::request::Whole;
 use crate::sealed;
 use crate::tree;
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
 use std::sync::{Arc, OnceLock};
@@ -294,9 +311,17 @@ pub const SEEK_EVERY: u64 = 1_000;
 const SOURCES: usize = 1 << 13;
 /// How many transactions are asked for at once, how many wait to be,
 /// and of how many it is remembered that they were. And how many of
-/// each are of one peer's telling, at the most: so that a peer that
-/// tells of many that it does not send takes its share of the room, and
-/// leaves the rest to what the others tell of.
+/// each are of one host's telling, at the most, whatever its ports
+/// ([`crate::serve::host`]): so that a host that tells of many that it
+/// does not send takes its share of the room, and leaves the rest to
+/// what the others tell of. (The askings that come free go first to
+/// the hosts that are asked for the fewest, and not to whoever told
+/// first: so hosts that hold every asking between them, each its
+/// share, keep none from another that tells of one, for longer than
+/// one of theirs is waited on. And where as many wait as may, one that
+/// a host tells of that has fewer waiting than another would then have
+/// waits all the same, and the oldest of the host that has the most
+/// waits no longer, as with the things asked for by their hashes.)
 pub const LOOSE_FETCHES: usize = 32;
 /// How many things that are asked for by their hashes may be being
 /// asked for at once ([`Sync::fetch_object`]), of each kind
@@ -344,6 +369,25 @@ const LOOSE_AGAIN: u8 = 2;
 /// The most bytes that a transaction is, as it is asked for, unless
 /// the node is told otherwise ([`Sync::loose_most`]).
 pub const LOOSE_MOST: u32 = 1 << 18;
+/// How long a transaction is asked for, in milliseconds, once a part
+/// of it has come, beside [`LOOSE_PART`] for each part that has: and
+/// no longer, however long its first part says it is, nor than a thing
+/// asked for by its hash is given ([`OBJECT_PART`]). So a peer that
+/// sends a part now and then, of one that it says is long, holds it
+/// from whoever else told of it for no longer than what it has sent
+/// earns, and not for as long as all the parts that it says there are
+/// would be given. (One that nothing comes of at all is given up after
+/// so many askings, each as long as the way to the peer is given
+/// ([`TRIES`]).)
+///
+/// Each part earns half a second: so a peer that sends two parts a
+/// second or more, all the while, as an honest one on a slow way does
+/// that is asked for a few at once, is waited for until all has come,
+/// or the most that anything is given; and one that sends fewer falls
+/// behind what it earns, and is given up within some seconds. What it
+/// takes to hold a transaction is then to send it, near enough.
+pub const LOOSE_OVER: u64 = 4 * ASK_AGAIN;
+pub const LOOSE_PART: u64 = 500;
 
 /// Of how many headers it is remembered that their work was done, so
 /// that it is not done again for another peer's copy: as many as the
@@ -405,6 +449,16 @@ pub const OVER_MOST: u64 = 30_000;
 /// go for that.
 pub const LATE_MOST: u32 = 3;
 pub const LET_GO_FOR: u64 = 60_000;
+/// How long it is remembered, in milliseconds, how many askings of a
+/// peer in a row ran out of time, once it has left the crew with
+/// nothing that is wanted ([`Crew::top_up`]): so that when it is taken
+/// on again, it is as late as it was, and not new. At the chain's tip
+/// nothing is wanted between one block and the next, and a peer that
+/// tells of each block first and sends none would else come back each
+/// time as one never late, and be asked first again, and never be let
+/// go. Some blocks' while: and of no more peers than [`LATES_KEPT_MOST`].
+pub const LATES_KEPT: u64 = 3_600_000;
+pub const LATES_KEPT_MOST: usize = 4 * CREW;
 /// How many times as long as blocks have been taking to come, part
 /// for part, a block may take, before it is asked of another peer as
 /// well, and its peer has run out of time: and how long besides, in
@@ -1115,11 +1169,26 @@ struct Range {
 /// An asking for a run of headers, of the peer `peer`: when it was
 /// made, and when it runs out of time; whether it has, and whether
 /// anything of it has come.
+///
+/// It is given longer, past its time, only for what comes of it in
+/// its order: headers that go on from those that the climb has, or
+/// from those of it that wait for their turn. Not for what merely
+/// comes: a peer that sends a message now and then, of headers that
+/// are not the next, or of none, keeps no asking open by that. And no
+/// longer than [`OVER_MOST`] from when it was made, however much
+/// comes ([`Sync::headers_of`]).
 struct Ask {
 	peer: SocketAddr,
 	asked: u64,
 	due: u64,
 	late: bool,
+	/// Whether anything of it came, since it was made: by which it is
+	/// made again of the same peer, when the rest has not come in time,
+	/// with nothing held against that peer, so many times
+	/// ([`Sync::climb_late`]). Whatever came: the first message of an
+	/// answer may be lost on the way, and the rest come, and what comes
+	/// then is not in its order. (What came in its order gives it longer
+	/// as well: [`Ask::took`].)
 	heard: bool,
 	/// The headers that came of it before their turn, by the height
 	/// of the first of each message: they are taken when their turn
@@ -1137,6 +1206,13 @@ impl Ask {
 	/// before its turn, and waits for that: it is then waited on for
 	/// nothing more, and takes none of its peer's room.
 	fn whole(&self, from: u32, until: u32) -> bool {
+		self.reach(from) >= until && until > from
+	}
+
+	/// The height up to which the headers that came of it before their
+	/// turn go on, one after another, from the height `from`: `from`
+	/// itself, if none that came is of that height.
+	fn reach(&self, from: u32) -> u32 {
 		let mut at = from;
 		for (first, headers) in self.early.range(from..) {
 			if *first != at {
@@ -1144,7 +1220,14 @@ impl Ask {
 			}
 			at += headers.len() as u32;
 		}
-		at >= until && until > from
+		at
+	}
+
+	/// Something of it came in its order, at `now`: it is given longer,
+	/// but not past [`OVER_MOST`] from when it was made.
+	fn took(&mut self, now: u64) {
+		let more = (now + HEADERS_WAIT_MOST / 2).min(self.asked.saturating_add(OVER_MOST));
+		self.due = self.due.max(more);
 	}
 }
 
@@ -1284,17 +1367,21 @@ impl Climb {
 
 /// The peers that one kind of thing is asked of ([`CREW`] at the
 /// most), each with how many of its askings in a row ran out of time;
-/// and the peers that were let go, each until when.
+/// the peers that were let go, each until when; and of those that left
+/// the crew late, having nothing that was wanted, how late, and until
+/// when that is remembered ([`LATES_KEPT`]).
 #[derive(Default)]
 struct Crew {
 	members: Vec<(SocketAddr, u32)>,
 	gone: HashMap<SocketAddr, u64>,
+	left: HashMap<SocketAddr, (u32, u64)>,
 }
 
 impl Crew {
 	/// Keeps to those of `peers` that `can` still give what is asked,
 	/// and takes on others that can, up to `most`: but none that was
-	/// let go, for as long as it is.
+	/// let go, for as long as it is. One that leaves late, and is taken
+	/// on again, is as late as it was.
 	fn top_up(
 		&mut self,
 		peers: &[(SocketAddr, Cookie)],
@@ -1303,17 +1390,44 @@ impl Crew {
 		now: u64,
 	) {
 		self.gone.retain(|_, until| *until > now);
+		self.left.retain(|_, (_, until)| *until > now);
 		let there = |peer: &SocketAddr| echo(peers, peer).is_some() && can(peer);
-		self.members.retain(|(peer, _)| there(peer));
+		let left = &mut self.left;
+		self.members.retain(|(peer, late)| {
+			let stays = there(peer);
+			if !stays && *late > 0 {
+				Self::keep_late(left, *peer, *late, now);
+			}
+			stays
+		});
 		for (peer, _) in peers {
 			if self.members.len() >= most {
 				break;
 			}
 			let known = self.has(peer) || self.gone.contains_key(peer);
 			if !known && can(peer) {
-				self.members.push((*peer, 0));
+				let late = self.left.remove(peer).map_or(0, |(late, _)| late);
+				self.members.push((*peer, late));
 			}
 		}
+	}
+
+	/// Remembers in `left` that `peer` left the crew `late`, at `now`:
+	/// with as many remembered as may be, in the place of the one that
+	/// would be forgotten soonest.
+	fn keep_late(
+		left: &mut HashMap<SocketAddr, (u32, u64)>,
+		peer: SocketAddr,
+		late: u32,
+		now: u64,
+	) {
+		if left.len() >= LATES_KEPT_MOST && !left.contains_key(&peer) {
+			let soonest = left.iter().min_by_key(|(_, (_, until))| *until);
+			if let Some(soonest) = soonest.map(|(peer, _)| *peer) {
+				left.remove(&soonest);
+			}
+		}
+		left.insert(peer, (late, now.saturating_add(LATES_KEPT)));
 	}
 
 	fn has(&self, peer: &SocketAddr) -> bool {
@@ -1365,9 +1479,12 @@ impl Crew {
 
 	/// `peer` sent what no honest peer sends, at `now`: whether it is
 	/// let go for that, others being there to take its place, or though
-	/// it is `alone`.
+	/// it is `alone`. (Though it is not of the crew now: as one that has
+	/// nothing that is wanted at the moment is not. It is not taken on
+	/// again when it has, for as long as it is let go.)
 	fn bad(&mut self, peer: &SocketAddr, alone: bool, now: u64) -> bool {
-		let go = (alone || self.members.len() > 1) && self.has(peer);
+		let others = self.members.iter().any(|(member, _)| member != peer);
+		let go = alone || others;
 		if go {
 			self.let_go(peer, now + SPURN_FOR);
 		}
@@ -1376,6 +1493,7 @@ impl Crew {
 
 	fn let_go(&mut self, peer: &SocketAddr, until: u64) {
 		self.members.retain(|(member, _)| member != peer);
+		self.left.remove(peer);
 		self.gone.insert(*peer, until);
 	}
 
@@ -2238,6 +2356,13 @@ impl HoldOff {
 	}
 }
 
+/// How many transactions each host has waiting, and the same by how
+/// many ([`Sync::waits`]).
+type Waits<'a> = (
+	&'a mut HashMap<SocketAddr, usize>,
+	&'a mut BTreeSet<(usize, Reverse<SocketAddr>)>,
+);
+
 /// What a node does about the chain's messages.
 #[derive(Default)]
 pub struct Sync {
@@ -2279,6 +2404,10 @@ pub struct Sync {
 	weighs: HashMap<SocketAddr, Weigh>,
 	weighed: HashMap<SocketAddr, u64>,
 	tips: HashMap<SocketAddr, u32>,
+	/// The header that each peer last told of as its last, where that
+	/// was taken: by which it is known of which chain the blocks are
+	/// that it has, and not only how high it is ([`Sync::holds`]).
+	tops: HashMap<SocketAddr, Digest>,
 	/// The headers whose work a thread is doing, apart from the chain,
 	/// having claimed them ([`Sync::claim`]); and those whose work was
 	/// done lately, in the order that it was: so that the work of each
@@ -2296,6 +2425,11 @@ pub struct Sync {
 	/// asked of.
 	fetches: Pulls,
 	crew: Crew,
+	/// The first of the blocks that were wanted of each chain, when
+	/// they were last looked for ([`Sync::pursue`]): a peer is of the
+	/// crew of blocks while it has one of them, or the block that the
+	/// node is to begin from, and no longer.
+	heads: Vec<Digest>,
 	/// The blocks whose transactions were taken, each with the peer that
 	/// sent them, until the chain has gone by them: who sent a block that
 	/// is found not to hold, though it waited first for the blocks before
@@ -2375,12 +2509,32 @@ pub struct Sync {
 	/// to be, each with the peer that told of it.
 	loose: HashMap<Digest, Fetch>,
 	/// The things that are being asked for by their hashes, and of
-	/// what kind each is: and which peer is asked next, for one that
-	/// any may give.
+	/// what kind each is.
 	objects: HashMap<Digest, Fetch>,
 	kinds: HashMap<Digest, Object>,
-	object_turn: usize,
 	waiting: VecDeque<(Digest, SocketAddr)>,
+	/// How many of those that wait each host told of
+	/// ([`crate::serve::host`]): none that has none. And the same, by
+	/// how many, the host with the most last, and of two that have as
+	/// many the one of the lower address: so that whoever has the most
+	/// is found at once ([`Sync::wait_room`]).
+	waits: HashMap<SocketAddr, usize>,
+	waits_most: BTreeSet<(usize, Reverse<SocketAddr>)>,
+	/// Of each host, how many of the oldest that it has waiting wait no
+	/// longer, to make room, and are yet to be taken out of `waiting`:
+	/// which is done when it is next gone through, before anything is
+	/// asked for ([`Sync::pursue_loose`]). And how many in all.
+	owed: HashMap<SocketAddr, usize>,
+	owed_all: usize,
+	/// What [`Sync::pursue_loose`] counts into each time, which is kept
+	/// only so as not to be made anew each time: how many transactions
+	/// each host is being asked for; the peers; the ones that wait that
+	/// may be asked for, each by its round and its place; and the places
+	/// of those that are.
+	loose_hosts: HashMap<SocketAddr, usize>,
+	loose_peers: HashSet<SocketAddr>,
+	loose_picks: Vec<(usize, usize)>,
+	loose_taken: Vec<usize>,
 	/// The transactions that this node told of, having them in its pool,
 	/// which are not asked for again: and the order that they came
 	/// in, so that the oldest make room.
@@ -2850,9 +3004,11 @@ impl Sync {
 		weigh.is_none_or(|weigh| weigh.stage == Stage::Worked)
 	}
 
-	/// Notes that `from` told of a chain that goes up to `height`.
+	/// Notes that `from` told of a chain that goes up to `height`: of
+	/// which it is not known which it is, until the header is taken.
 	fn tip(&mut self, from: SocketAddr, height: u32) {
 		self.tips.insert(from, height);
+		self.tops.remove(&from);
 	}
 
 	/// Does `work` with the climb of the chain of `peer` alone in the
@@ -2936,7 +3092,9 @@ impl Sync {
 				});
 				let from = range.from.max(next);
 				match range.asks.iter_mut().find(|ask| again && ask.peer == peer) {
-					Some(ask) => (ask.asked, ask.due, ask.late) = (now, due, false),
+					Some(ask) => {
+						(ask.asked, ask.due, ask.late, ask.heard) = (now, due, false, false)
+					}
 					None => range.asks.push(Ask {
 						peer,
 						asked: now,
@@ -2999,6 +3157,8 @@ impl Sync {
 				break;
 			}
 			let peer = range.asks[at].peer;
+			// (What is taken of an asking is what it is given longer for.)
+			range.asks[at].took(now);
 			let headers = range.asks[at]
 				.early
 				.remove(&next)
@@ -3287,28 +3447,54 @@ impl Sync {
 	}
 
 	/// Asks for the consensus file of the hash `hash`, if it is not
-	/// being asked for: of the next of `peers` in turn. One that does
-	/// not come of that peer is asked for no longer: whoever wants it
-	/// asks again, and the next peer is asked.
+	/// being asked for: it having been asked for `asked` times before,
+	/// of the next of `peers` in its own turn ([`Sync::turn_of`]). One
+	/// that does not come of that peer is asked for no longer: whoever
+	/// wants it asks again, and the next peer is asked.
 	pub fn fetch_file(
 		&mut self,
 		peers: &[(SocketAddr, Cookie)],
 		hash: &Digest,
+		asked: u32,
 		now: u64,
 	) -> Outcome {
-		self.fetch_object(peers, (Object::File, hash), None, now)
+		self.fetch_turn(peers, (Object::File, hash), None, asked, now)
 	}
 
 	/// Asks for the thing of the kind and hash `object`, if it is not
-	/// being asked for: of the peer `of`, or with none, of the next of
-	/// `peers` in turn. What comes is held to the hash, and is told of
-	/// whole ([`Outcome::objects`]). One that does not come of the peer
-	/// is asked for no longer.
+	/// being asked for: of the peer `of`, or with none, of one of
+	/// `peers` by its hash. What comes is held to the hash, and is told
+	/// of whole ([`Outcome::objects`]). One that does not come of the
+	/// peer is asked for no longer.
 	pub fn fetch_object(
+		&mut self,
+		peers: &[(SocketAddr, Cookie)],
+		object: (Object, &Digest),
+		of: Option<SocketAddr>,
+		now: u64,
+	) -> Outcome {
+		self.fetch_turn(peers, object, of, 0, now)
+	}
+
+	/// Which of `count` peers a thing of the hash `hash`, asked for
+	/// `asked` times before, is asked of with no peer told: each time of
+	/// the next, from a place that its hash gives. So each is asked of
+	/// every peer in turn, whatever else is asked for between, and none
+	/// is asked of one peer every time: as it would be with one turn for
+	/// all, and as many asked for again each round as there are peers.
+	fn turn_of(hash: &Digest, asked: u32, count: usize) -> usize {
+		let from = u64::from_le_bytes(hash[..8].try_into().expect("eight bytes"));
+		(from.wrapping_add(u64::from(asked)) % count.max(1) as u64) as usize
+	}
+
+	/// The same, it having been asked for `asked` times before: of the
+	/// peer that this says, where `of` is none ([`Sync::turn_of`]).
+	fn fetch_turn(
 		&mut self,
 		peers: &[(SocketAddr, Cookie)],
 		(object, hash): (Object, &Digest),
 		of: Option<SocketAddr>,
+		asked: u32,
 		now: u64,
 	) -> Outcome {
 		let mut outcome = Outcome::default();
@@ -3324,13 +3510,7 @@ impl Sync {
 			self.objects.remove(&gone);
 			self.kinds.remove(&gone);
 		}
-		let peer = match of {
-			Some(peer) => peer,
-			None => {
-				self.object_turn = self.object_turn.wrapping_add(1);
-				peers[self.object_turn % peers.len()].0
-			}
-		};
+		let peer = of.unwrap_or(peers[Self::turn_of(hash, asked, peers.len())].0);
 		let tag = self.tag();
 		self.objects.insert(*hash, Fetch::new(peer, tag, now));
 		self.kinds.insert(*hash, object);
@@ -3428,25 +3608,57 @@ impl Sync {
 	}
 
 	/// Asks for the transactions that wait to be asked for, as far as
-	/// there is room: each of the peer that told of it, and of no peer
-	/// more at once than its share ([`LOOSE_EACH`]). One that is being
-	/// asked of another peer waits on, for that to come or not; one that
-	/// the node has by now, or whose peer is one no longer, waits no
-	/// more.
+	/// there is room: each of the peer that told of it, and of no host
+	/// more at once than its share ([`LOOSE_EACH`]). By turns, the host
+	/// that is asked for the fewest first: and of each, what it told of
+	/// first. One that is being asked of another peer waits on, for that
+	/// to come or not; one that the node has by now, or whose peer is
+	/// one no longer, waits no more.
+	///
+	/// It goes through those that wait twice: once to let go of those
+	/// that wait no more, and once to find which are to be asked for.
 	fn pursue_loose(&mut self, peers: &[(SocketAddr, Cookie)], now: u64, outcome: &mut Outcome) {
-		let mut at = 0;
-		while self.loose.len() < LOOSE_FETCHES && at < self.waiting.len() {
-			let (id, peer) = self.waiting[at];
-			if echo(peers, &peer).is_none() || self.seen.contains(&id) {
-				self.waiting.remove(at);
+		self.settle_waiting(peers);
+		if self.loose.len() >= LOOSE_FETCHES || self.waiting.is_empty() {
+			return;
+		}
+		// (How many each host is asked for: counted into what was
+		// counted into before, which keeps its room.)
+		let mut hosts = std::mem::take(&mut self.loose_hosts);
+		hosts.clear();
+		for fetch in self.loose.values() {
+			*hosts.entry(crate::serve::host(&fetch.peer)).or_default() += 1;
+		}
+		// Each that may be asked for, by the round that it is asked in:
+		// in the first, each host is asked for one more, in turn, before
+		// any is asked for two more; and of each host, what it told of
+		// first is first. As far as its share goes.
+		let mut picks = std::mem::take(&mut self.loose_picks);
+		picks.clear();
+		for (at, (id, peer)) in self.waiting.iter().enumerate() {
+			if self.loose.contains_key(id) {
 				continue;
 			}
-			let asked = self.loose.values().filter(|fetch| fetch.peer == peer);
-			if self.loose.contains_key(&id) || asked.count() >= LOOSE_EACH {
-				at += 1;
+			let round = hosts.entry(crate::serve::host(peer)).or_default();
+			if *round < LOOSE_EACH {
+				picks.push((*round, at));
+				*round += 1;
+			}
+		}
+		picks.sort_unstable();
+		let mut taken = std::mem::take(&mut self.loose_taken);
+		taken.clear();
+		for (_, at) in &picks {
+			if self.loose.len() >= LOOSE_FETCHES {
+				break;
+			}
+			// (Two hosts may have told of the same: it is asked of the
+			// first that comes to it.)
+			let (id, peer) = self.waiting[*at];
+			if self.loose.contains_key(&id) {
 				continue;
 			}
-			self.waiting.remove(at);
+			taken.push(*at);
 			let tag = self.tag();
 			self.loose.insert(id, Fetch::new(peer, tag, now));
 			if self.tried.insert((id, peer)) {
@@ -3458,6 +3670,107 @@ impl Sync {
 			}
 			self.ask_loose(peers, &id, now, outcome);
 		}
+		// Those that are asked for wait no longer.
+		taken.sort_unstable();
+		let (mut at, mut next) = (0, taken.iter().peekable());
+		let (waits, most) = (&mut self.waits, &mut self.waits_most);
+		self.waiting.retain(|(_, peer)| {
+			let asked = next.next_if_eq(&&at).is_some();
+			at += 1;
+			if asked {
+				Self::count_wait((waits, most), crate::serve::host(peer), false);
+			}
+			!asked
+		});
+		(self.loose_hosts, self.loose_picks, self.loose_taken) = (hosts, picks, taken);
+	}
+
+	/// Lets go of those that wait, of which the node has heard by now,
+	/// or whose peer is one no longer of `peers`; and of the oldest of
+	/// each host that wait no longer, to have made room
+	/// ([`Sync::wait_room`]).
+	fn settle_waiting(&mut self, peers: &[(SocketAddr, Cookie)]) {
+		let mut there = std::mem::take(&mut self.loose_peers);
+		there.clear();
+		there.extend(peers.iter().map(|(peer, _)| *peer));
+		let (waits, most) = (&mut self.waits, &mut self.waits_most);
+		let (owed, owed_all, seen) = (&mut self.owed, &mut self.owed_all, &self.seen);
+		self.waiting.retain(|(id, peer)| {
+			if *owed_all > 0 {
+				let host = crate::serve::host(peer);
+				if let Some(count) = owed.get_mut(&host) {
+					*count -= 1;
+					*owed_all -= 1;
+					if *count == 0 {
+						owed.remove(&host);
+					}
+					return false;
+				}
+			}
+			if there.contains(peer) && !seen.contains(id) {
+				return true;
+			}
+			Self::count_wait((waits, most), crate::serve::host(peer), false);
+			false
+		});
+		self.loose_peers = there;
+	}
+
+	/// Has the transaction `id`, that `peer` told of, wait to be asked
+	/// for.
+	fn wait(&mut self, id: Digest, peer: SocketAddr) {
+		self.waiting.push_back((id, peer));
+		let host = crate::serve::host(&peer);
+		Self::count_wait((&mut self.waits, &mut self.waits_most), host, true);
+	}
+
+	/// Counts one more that the host `host` has waiting, if `more` is
+	/// set, and else one fewer: in `waits`, and by how many in `most`.
+	fn count_wait((waits, most): Waits, host: SocketAddr, more: bool) {
+		let count = waits.get(&host).copied().unwrap_or(0);
+		let then = match more {
+			true => count + 1,
+			false => count.saturating_sub(1),
+		};
+		most.remove(&(count, Reverse(host)));
+		match then {
+			0 => waits.remove(&host),
+			then => {
+				most.insert((then, Reverse(host)));
+				waits.insert(host, then)
+			}
+		};
+	}
+
+	/// Whether one more transaction that `peer` told of may wait to be
+	/// asked for, with no more than `each` of its host's waiting. With
+	/// as many waiting as may, there is room for it if its host has
+	/// fewer than another would then have: the oldest of the host that
+	/// has the most waits no longer, to make it. So whoever tells of
+	/// the most loses first, and not whoever tells of little. (It is
+	/// counted so at once, and taken out of the queue when that is next
+	/// gone through: [`Sync::settle_waiting`].)
+	fn wait_room(&mut self, peer: &SocketAddr, each: usize) -> bool {
+		let host = crate::serve::host(peer);
+		let own = self.waits.get(&host).copied().unwrap_or(0);
+		if own >= each {
+			return false;
+		}
+		if self.waiting.len() - self.owed_all < WAITING_MOST {
+			return true;
+		}
+		// (Of two that have as many, the one of the lower address: so
+		// that it is the same whatever order they are kept in.)
+		let Some(&(count, Reverse(most))) = self.waits_most.last() else {
+			return false;
+		};
+		if count <= own + 1 {
+			return false;
+		}
+		*self.owed.entry(most).or_default() += 1;
+		self.owed_all += 1;
+		Self::count_wait((&mut self.waits, &mut self.waits_most), most, false);
+		true
 	}
 
 	/// The asking of the transaction `id` came to nothing: it is asked for
@@ -3469,8 +3782,10 @@ impl Sync {
 		};
 		let again = self.again.entry(*id).or_default();
 		*again += 1;
-		if *again <= LOOSE_AGAIN && self.waiting.len() < WAITING_MOST {
-			self.waiting.push_back((*id, fetch.peer));
+		// (As one that is told of: within its host's share of the room,
+		// and pushing out the oldest of the host that has the most.)
+		if *again <= LOOSE_AGAIN && self.wait_room(&fetch.peer, WAITING_EACH) {
+			self.wait(*id, fetch.peer);
 		} else {
 			self.again.remove(id);
 		}
@@ -3510,7 +3825,12 @@ impl Sync {
 	/// for a while, if others are there to ask.
 	fn wronged(&mut self, id: &Digest, peer: SocketAddr, now: u64) {
 		self.wrong_of(id, peer);
-		if self.crew.bad(&peer, false, now) {
+		// (Others are there to ask if any other peer has told of a chain,
+		// though none is of the crew now: the crew is of those that have
+		// what is wanted as far as is known, and what this one said it
+		// had is not to be believed.)
+		let others = self.tips.len() > usize::from(self.tips.contains_key(&peer));
+		if self.crew.bad(&peer, others, now) {
 			for key in self.fetches.of_peer(&peer) {
 				self.fetches.remove(key);
 			}
@@ -4391,6 +4711,8 @@ impl Sync {
 		};
 		let ways: Vec<Vec<Digest>> = ways.into_iter().filter(apart).take(CHAINS).collect();
 		(self.sought, self.sought_at) = ((ways.len(), now), now);
+		self.heads.clear();
+		self.heads.extend(ways.iter().map(|way| way[0]));
 		if ways.is_empty() {
 			self.pull_blocks(chain, peers, &[], false, now, outcome);
 		}
@@ -4427,9 +4749,25 @@ impl Sync {
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		let (most, tips) = (self.crew_most(), &self.tips);
-		self.crew
-			.top_up(peers, most, |peer| tips.contains_key(peer), now);
+		// (Of the crew, each peer that has one of the blocks that are
+		// wanted, as far as is known, and no other: one that has none is
+		// never asked for any, and so would never be found to be slow,
+		// and would keep its place from one that has them. Whatever is
+		// asked for, of whichever chain: the crew is one for all of them.)
+		let most = self.crew_most();
+		let (lowest, ours) = self.lowest_heads(chain);
+		let (tips, tops) = (&self.tips, &self.tops);
+		let can = |peer: &SocketAddr| {
+			let Some(tip) = tips.get(peer) else {
+				return false;
+			};
+			let least = match Self::of_ours(chain, tops, peer) {
+				true => ours,
+				false => lowest,
+			};
+			least.is_some_and(|least| *tip >= least)
+		};
+		self.crew.top_up(peers, most, can, now);
 		let members = self.crew.peers();
 		if members.is_empty() {
 			return;
@@ -4471,6 +4809,43 @@ impl Sync {
 				self.pull_block(peers, id, peer, now, outcome);
 			}
 		}
+	}
+
+	/// The height of the lowest of the blocks that are wanted first of
+	/// each chain ([`Sync::heads`]), and of the block that the node is
+	/// to begin from, if it has it not: and of the lowest of those that
+	/// are of the chain that is kept to.
+	fn lowest_heads(&self, chain: &Chain) -> (Option<u32>, Option<u32>) {
+		let target = self.quick_to.as_ref().map(|quick| quick.target);
+		let target = target.filter(|target| !chain.has(target));
+		let (mut lowest, mut ours) = (None::<u32>, None::<u32>);
+		for id in self.heads.iter().chain(target.iter()) {
+			let Some(height) = chain.header(id).map(|header| header.height) else {
+				continue;
+			};
+			lowest = Some(lowest.map_or(height, |lowest| lowest.min(height)));
+			if chain.kept(id) {
+				ours = Some(ours.map_or(height, |ours| ours.min(height)));
+			}
+		}
+		(lowest, ours)
+	}
+
+	/// Whether the last header that `peer` told of is of the chain that
+	/// is kept to: so that it has no block of any other, however high
+	/// that is.
+	fn of_ours(chain: &Chain, tops: &HashMap<SocketAddr, Digest>, peer: &SocketAddr) -> bool {
+		tops.get(peer).is_some_and(|top| chain.kept(top))
+	}
+
+	/// Whether `peer` has the block `id`, of the height `height`, by
+	/// the chain that it last told of: as high, and of the chain that
+	/// is kept to if that is, or of another if not. Nothing, if it has
+	/// told of no chain.
+	fn holds(&self, chain: &Chain, peer: &SocketAddr, id: &Digest, height: u32) -> Option<bool> {
+		let tip = self.tips.get(peer)?;
+		let ours = Self::of_ours(chain, &self.tops, peer);
+		Some(*tip >= height && (!ours || chain.kept(id)))
 	}
 
 	/// Which of `members` the block `id` is to be asked of, if any: one
@@ -4520,11 +4895,12 @@ impl Sync {
 		// Each by the chain that it told of; or, of one that has told
 		// of none, if it told of the block's header. (One that told of
 		// the header may have told of a chain since that is not as high:
-		// as it has headers that it has not the blocks of.)
-		let has = |peer: &SocketAddr| match (self.tips.get(peer), height) {
-			(Some(tip), Some(height)) => *tip >= height,
-			_ => Some(peer) == source,
-		};
+		// as it has headers that it has not the blocks of. Nor has one
+		// that told of a header of the chain that is kept to, however
+		// high, a block of another.)
+		let holds =
+			|peer: &SocketAddr| height.and_then(|height| self.holds(chain, peer, id, height));
+		let has = |peer: &SocketAddr| holds(peer).unwrap_or(Some(peer) == source);
 		// (Of the one that told of it, the first time that it is asked
 		// for: unless that one has been running out of time.)
 		let first = fetches.copies(id).count() == 0;
@@ -4713,6 +5089,9 @@ impl Sync {
 				// be as of a block too old by now.
 				if !none {
 					self.tip(from, header.height);
+					if let Ok(id) = &taken {
+						self.tops.insert(from, *id);
+					}
 				}
 				self.aged(chain, now);
 				let ahead = header.height > chain.height();
@@ -4854,16 +5233,14 @@ impl Sync {
 				// Those that this node has not, and has not asked
 				// for, wait to be asked for.
 				// (Each of whoever tells of it, and not of the first alone:
-				// and of one peer's telling, no more than its share.)
-				let mut told = self.waiting.iter().filter(|(_, by)| *by == from).count();
+				// and of one host's telling, however many ports it tells
+				// by, no more than its share.)
 				for id in ids {
 					let known = pool.get(&id).is_some() || self.seen.contains(&id);
 					let tried = self.tried.contains(&(id, from));
 					let waits = self.waiting.contains(&(id, from));
-					let room = self.waiting.len() < WAITING_MOST && told < WAITING_EACH;
-					if !known && !tried && !waits && room {
-						self.waiting.push_back((id, from));
-						told += 1;
+					if !known && !tried && !waits && self.wait_room(&from, WAITING_EACH) {
+						self.wait(id, from);
 					}
 				}
 				self.pursue_loose(peers, now, &mut outcome);
@@ -4925,16 +5302,15 @@ impl Sync {
 		let next = climb.next;
 		let range = climb.ranges.range_mut(first.saturating_add(1)..).next();
 		let range = range.filter(|(_, range)| range.from <= first);
+		let head = range
+			.as_ref()
+			.map_or(next, |(_, range)| range.from.max(next));
 		let ask = range.and_then(|(_, range)| range.asks.iter_mut().find(|ask| ask.peer == from));
 		let Some(ask) = ask else {
 			return;
 		};
 		// The first that comes of an asking says how long the peer
 		// takes to answer.
-		// (And while it comes, it has not run out of time: what is long
-		// in coming here, the work of each header being done as it
-		// comes, is not asked for again for that.)
-		ask.due = ask.due.max(now + HEADERS_WAIT_MOST / 2);
 		if !ask.heard {
 			ask.heard = true;
 			let first = Link::first(self.window_first);
@@ -4942,8 +5318,19 @@ impl Sync {
 			link.timed(now.saturating_sub(ask.asked));
 		}
 		match headers.is_empty() {
+			// While it comes in its order, it has not run out of time:
+			// what is long in coming here, the work of each header being
+			// done as it comes, is not asked for again for that. (But
+			// not for headers that are not the next of it, nor for those
+			// that came before, nor for none: whatever comes of it now
+			// and then, an asking whose head never comes runs out of
+			// time.)
 			false => {
+				let reach = ask.reach(head);
 				ask.early.entry(first).or_insert_with(|| headers.to_vec());
+				if ask.reach(head) > reach {
+					ask.took(now);
+				}
 			}
 			// None from there: the peer's chain ends before it.
 			true => {
@@ -5470,6 +5857,7 @@ impl Sync {
 		// Parts, and headers that have not come.
 		self.links.retain(|peer, _| echo(peers, peer).is_some());
 		self.tips.retain(|peer, _| echo(peers, peer).is_some());
+		self.tops.retain(|peer, _| echo(peers, peer).is_some());
 		self.weighs.retain(|peer, _| echo(peers, peer).is_some());
 		self.weighed
 			.retain(|_, at| now.saturating_sub(*at) < WEIGH_EVERY);
@@ -5799,9 +6187,9 @@ impl Sync {
 			}
 		}
 		// Nor one that has been too long in coming, though something of it
-		// comes each time.
+		// comes each time ([`LOOSE_OVER`]).
 		let over: Vec<Digest> = (self.loose.iter())
-			.filter(|(_, fetch)| now >= Self::object_over(fetch))
+			.filter(|(_, fetch)| now >= Self::loose_over(fetch))
 			.map(|(id, _)| *id)
 			.collect();
 		for id in over {
@@ -5902,6 +6290,22 @@ impl Sync {
 		fetch.began.saturating_add(OVER_MOST + parts * OBJECT_PART)
 	}
 
+	/// When a transaction that is asked for, by `fetch`, has been as
+	/// long in coming as it may be: as long as a thing asked for by its
+	/// hash is given, and, once some of it has come, no longer than
+	/// [`LOOSE_OVER`] and [`LOOSE_PART`] for each part that has. So
+	/// what is given for it is earned by what comes, and not by what
+	/// the first part says is to come: and what comes steadily, though
+	/// slowly, earns all the time that it takes.
+	fn loose_over(fetch: &Fetch) -> u64 {
+		let over = Self::object_over(fetch);
+		let came = (fetch.parts.len() - fetch.left) as u64;
+		match came {
+			0 => over,
+			came => over.min(fetch.began.saturating_add(LOOSE_OVER + came * LOOSE_PART)),
+		}
+	}
+
 	/// When the asking `pull`, for a block, has been as long as a
 	/// block is given to come in ([`SLOW`]): of so many parts, as far
 	/// as that is known, and with as many others asked of its peer,
@@ -5955,7 +6359,13 @@ impl Sync {
 		// A run of which something came, and not all, is asked for again
 		// of the same peer, at once, and nothing is held against the
 		// peer: it answers, and the rest was lost on the way, as when
-		// more comes at once than this node takes. What came is kept.
+		// more comes at once than this node takes, or as the first
+		// message of the answer may be, and not the rest. What came is
+		// kept. (So many times, and no more: [`RUN_AGAIN`]. Whatever came,
+		// of use or not, so that a peer that sends what is no use gains
+		// no more than so many askings for it. What holds an asking off
+		// its time is another thing: only what came in its order does
+		// ([`Ask::took`]).)
 		let (mut late, mut again) = (Vec::new(), Vec::new());
 		let next = climb.next;
 		for (until, range) in climb.ranges.iter_mut() {
@@ -6756,6 +7166,260 @@ mod test {
 	}
 
 	#[test]
+	fn sync_block_crew_not_filled_by_peers_whose_tips_are_low() {
+		// A node knows the headers of a few blocks ahead, and not their
+		// bodies. Eight peers, the first by their addresses, told of no
+		// chain but the first block; the ninth told of the chain ahead.
+		// The ninth is the one that has the blocks, and they are to be
+		// asked of it: the eight that cannot give them are not to hold
+		// every place in the crew of blocks, so that nothing is asked.
+		let mut net = Net::new(1);
+		let ids: Vec<Digest> = (1..=5u8)
+			.map(|memo| net.grow(0, vec![reward(memo)]))
+			.collect();
+		let theirs = &net.nodes[0].chain;
+		let mut chain = Chain::new(network());
+		for id in &ids {
+			let header = *theirs.header(id).unwrap();
+			chain.take_header(&header, NOW / 1000).unwrap();
+		}
+		assert_eq!(chain.height(), 0);
+		let pool = Pool::with_policy(crate::pool::Policy::NONE);
+		let mut sync = Sync::new();
+		let peers: Vec<(SocketAddr, Cookie)> =
+			(0..9).map(|node| (addr(node), [node as u8; 16])).collect();
+		for node in 0..8 {
+			sync.tips.insert(addr(node), 0);
+		}
+		sync.tips.insert(addr(8), 5);
+		let mut asked = Vec::new();
+		for tick in 0..4 {
+			let outcome = sync.tick(&mut chain, &pool, &peers, NOW + tick * ASK_AGAIN);
+			asked.extend(
+				outcome
+					.send
+					.into_iter()
+					.filter(|(_, message)| message.name() == "GET_PARTS")
+					.map(|(peer, _)| peer),
+			);
+		}
+		assert!(
+			asked.contains(&addr(8)),
+			"no block was asked of the peer that has them: asked of {asked:?}, the crew being {:?}",
+			sync.crew.peers()
+		);
+	}
+
+	/// Two chains that part after the second block: the first of five
+	/// blocks, which the second node has whole; and the second, of
+	/// more work, of seven, whose headers only it is told of by the
+	/// ninth peer. The eight before it tell of the last of the first.
+	/// The node's chain, and the headers of the second, as told of.
+	fn parted_crew() -> (Chain, Vec<Digest>, Vec<(SocketAddr, Cookie)>, Sync) {
+		let mut net = Net::new(2);
+		for memo in 1..=2 {
+			let id = net.grow(0, vec![reward(memo)]);
+			let (header, body) = {
+				let chain = &net.nodes[0].chain;
+				(*chain.header(&id).unwrap(), chain.body(&id).unwrap())
+			};
+			let chain = &mut net.nodes[1].chain;
+			chain.take_header(&header, NOW / 1000).unwrap();
+			assert_eq!(chain.take_body(&id, body), Ok(true));
+		}
+		let theirs: Vec<Digest> = (3..=7u8)
+			.map(|memo| net.grow(0, vec![reward(memo)]))
+			.collect();
+		let ours = (103..=105u8)
+			.map(|memo| net.grow(1, vec![reward(memo)]))
+			.last();
+		let ours = *net.nodes[1].chain.header(&ours.unwrap()).unwrap();
+		let theirs: Vec<Header> = (theirs.iter())
+			.map(|id| *net.nodes[0].chain.header(id).unwrap())
+			.collect();
+		let mut chain = std::mem::replace(&mut net.nodes[1].chain, Chain::new(network()));
+		assert_eq!(chain.height(), 5);
+		let mut pool = Pool::with_policy(crate::pool::Policy::NONE);
+		let mut sync = Sync::new();
+		let peers: Vec<(SocketAddr, Cookie)> =
+			(0..9).map(|node| (addr(node), [node as u8; 16])).collect();
+		let tip = |header: Header| Message::Tip {
+			echo: [0; 16],
+			header,
+		};
+		for node in 0..8 {
+			sync.handle(&mut chain, &mut pool, &peers, addr(node), tip(ours), NOW);
+		}
+		for header in &theirs {
+			sync.handle(&mut chain, &mut pool, &peers, addr(8), tip(*header), NOW);
+		}
+		assert_eq!(sync.tips.get(&addr(0)), Some(&5));
+		assert_eq!(sync.tips.get(&addr(8)), Some(&7));
+		let ids = theirs.iter().map(Header::id).collect();
+		(chain, ids, peers, sync)
+	}
+
+	#[test]
+	fn sync_block_crew_not_filled_by_peers_of_another_chain_as_high() {
+		// The eight that tell of the node's own chain tell of one as
+		// high as the first blocks of the other: yet they have none of
+		// those, which are of the other chain, and only the ninth, that
+		// told of it, has. That they are high enough is not that they
+		// can give them: they are not to fill the crew of blocks so that
+		// the one that has them is never asked.
+		let (mut chain, ids, peers, mut sync) = parted_crew();
+		let pool = Pool::with_policy(crate::pool::Policy::NONE);
+		let outcome = sync.tick(&mut chain, &pool, &peers, NOW + ASK_AGAIN);
+		let asked: Vec<(SocketAddr, Digest)> = (outcome.send.into_iter())
+			.filter_map(|(peer, message)| match message {
+				Message::GetParts { id, .. } => Some((peer, id)),
+				_ => None,
+			})
+			.collect();
+		assert!(
+			asked
+				.iter()
+				.any(|(peer, id)| *peer == addr(8) && *id == ids[0]),
+			"the first block of the other chain was not asked of the one that has it: \
+			 its blocks asked of {:?}, the crew being {:?}",
+			asked.iter().map(|(peer, _)| *peer).collect::<Vec<_>>(),
+			sync.crew.peers()
+		);
+	}
+
+	#[test]
+	fn sync_block_crew_not_filled_by_peers_whose_tips_are_low_when_beginning() {
+		// A node with nothing, that is to begin from a proof, knows the
+		// headers of nine blocks. Eight peers, the first by their
+		// addresses, told of no chain but the first block; the ninth
+		// told of all nine. The block that the node is to begin from is
+		// asked for of the same crew as any block: and is to be asked
+		// of the ninth, that has it, and not wait on the eight for ever.
+		let (mut net, ..) = proven(9, true);
+		let headers: Vec<Header> = (1..=9)
+			.map(|height| {
+				let chain = &net.nodes[0].chain;
+				*chain.header(&chain.at(height).unwrap()).unwrap()
+			})
+			.collect();
+		let node = &mut net.nodes[1];
+		for header in &headers {
+			node.chain.take_header(header, NOW / 1000).unwrap();
+		}
+		assert_eq!(node.chain.height(), 0);
+		let peers: Vec<(SocketAddr, Cookie)> =
+			(0..9).map(|node| (addr(node), [node as u8; 16])).collect();
+		for node in 0..8 {
+			net.nodes[1].sync.tips.insert(addr(node), 0);
+		}
+		net.nodes[1].sync.tips.insert(addr(8), 9);
+		let seventh = net.nodes[0].chain.at(7);
+		let node = &mut net.nodes[1];
+		let mut asked = Vec::new();
+		for tick in 0..4 {
+			let outcome =
+				node.sync
+					.tick(&mut node.chain, &node.pool, &peers, NOW + tick * ASK_AGAIN);
+			asked.extend(
+				outcome
+					.send
+					.into_iter()
+					.filter(|(_, message)| message.name() == "GET_PARTS")
+					.map(|(peer, _)| peer),
+			);
+		}
+		let target = node.sync.quick_to.as_ref().map(|quick| quick.target);
+		assert_eq!(target, seventh, "the node is to begin from the seventh");
+		assert!(
+			asked.contains(&addr(8)),
+			"the block to begin from was not asked of the peer that has it: asked of {asked:?}, \
+			 the crew being {:?}",
+			node.sync.crew.peers()
+		);
+	}
+
+	#[test]
+	fn sync_crew_keeps_lates_of_one_that_leaves() {
+		// A peer of the crew ran out of time twice. Then nothing is
+		// wanted for a while, as at the chain's tip between blocks, and
+		// the crew is of none. When something is wanted again and the
+		// peer is taken on again, how often it ran out of time is still
+		// counted: once more, and it is let go.
+		let mut crew = super::Crew::default();
+		let peers: Vec<(SocketAddr, Cookie)> =
+			(0..3).map(|node| (addr(node), [node as u8; 16])).collect();
+		crew.top_up(&peers, super::CREW, |_| true, NOW);
+		for _ in 0..super::LATE_MOST - 1 {
+			assert!(!crew.late(&addr(0), NOW).0);
+		}
+		crew.top_up(&peers, super::CREW, |_| false, NOW + 1000);
+		assert_eq!(crew.len(), 0);
+		crew.top_up(&peers, super::CREW, |_| true, NOW + 600_000);
+		assert_eq!(
+			crew.lates(&addr(0)),
+			super::LATE_MOST - 1,
+			"its lates were forgotten when it left the crew"
+		);
+		assert!(crew.late(&addr(0), NOW + 600_000).0, "not let go");
+	}
+
+	#[test]
+	fn sync_block_crew_lets_go_of_one_late_at_each_block() {
+		// At the chain's tip, a peer tells of each block first and never
+		// sends it: it is asked first, runs out of time, and the block
+		// comes of another. Between blocks nothing is wanted. At the next
+		// block, it is not to be asked first as though it had never run
+		// out of time: each block would wait on it for as long as an
+		// asking is waited on.
+		let mut net = Net::new(1);
+		let ids: Vec<Digest> = (1..=4u8)
+			.map(|memo| net.grow(0, vec![reward(memo)]))
+			.collect();
+		let theirs = &net.nodes[0].chain;
+		let blocks: Vec<(Header, crate::body::Body)> = (ids.iter())
+			.map(|id| (*theirs.header(id).unwrap(), theirs.body(id).unwrap()))
+			.collect();
+		let mut chain = Chain::new(network());
+		let pool = Pool::with_policy(crate::pool::Policy::NONE);
+		let mut sync = Sync::new();
+		let peers: Vec<(SocketAddr, Cookie)> =
+			(0..2).map(|node| (addr(node), [node as u8; 16])).collect();
+		let (teller, other) = (addr(0), addr(1));
+		let mut now = NOW;
+		let mut firsts = Vec::new();
+		for (height, (header, body)) in blocks.iter().enumerate() {
+			let id = header.id();
+			chain.take_header(header, NOW / 1000).unwrap();
+			sync.source.insert(id, teller);
+			for peer in [teller, other] {
+				sync.tips.insert(peer, height as u32 + 1);
+			}
+			let outcome = sync.tick(&mut chain, &pool, &peers, now);
+			let asked = |outcome: &Outcome| {
+				(outcome.send.iter())
+					.filter(|(_, message)| message.name() == "GET_PARTS")
+					.map(|(peer, _)| *peer)
+					.collect::<Vec<_>>()
+			};
+			firsts.push(asked(&outcome).first().copied());
+			// It runs out of time, and the block comes of the other.
+			now += super::OVER_MOST;
+			sync.tick(&mut chain, &pool, &peers, now);
+			assert_eq!(chain.take_body(&id, body.clone()), Ok(true));
+			now += 1000;
+			sync.tick(&mut chain, &pool, &peers, now);
+		}
+		assert!(
+			firsts
+				.iter()
+				.filter(|first| **first == Some(teller))
+				.count()
+				< blocks.len(),
+			"the peer that never sends was asked first at every block: {firsts:?}"
+		);
+	}
+
+	#[test]
 	fn sync_follows() {
 		// A node with a chain, and one with none: the second is told
 		// of the first's last header, asks for the headers before it
@@ -7369,6 +8033,380 @@ mod test {
 	}
 
 	#[test]
+	fn sync_climb_not_held_by_drips() {
+		// Peers that fill the crew of a climb, and answer each asking
+		// with one header that is not the first of the run, sent again
+		// and again, keep the asking from ever running out of time: the
+		// run is never asked of another, and the climb goes nowhere,
+		// though an honest peer that has the chain is there to be asked.
+		// So it should not be: an asking whose head never comes runs
+		// out of time however much else comes of it, and its peer is
+		// let go in the end, and another asked.
+		let mut net = Net::new(4);
+		for memo in 1..=20 {
+			net.grow(3, vec![reward(memo)]);
+		}
+		let best = net.nodes[3].chain.best();
+		let tip = *net.nodes[3].chain.header(&best).unwrap();
+		// Two in the crew, and two that drip, which are first among the
+		// peers and so are taken into it.
+		net.nodes[0].sync.sync_peers = Some(2);
+		let peers = net.peers(0);
+		let mut now = NOW;
+		let mut coming: Vec<(usize, Message)> = [1, 2, 3]
+			.into_iter()
+			.map(|from| {
+				(
+					from,
+					Message::Tip {
+						echo: [0; 16],
+						header: tip,
+					},
+				)
+			})
+			.collect();
+		let mut drips: HashMap<usize, Message> = HashMap::new();
+		let mut asked_honest = 0;
+		while now < NOW + 60_000 {
+			let mut outcome = Outcome::default();
+			for (from, message) in std::mem::take(&mut coming) {
+				let node = &mut net.nodes[0];
+				let had = node.sync.handle(
+					&mut node.chain,
+					&mut node.pool,
+					&peers,
+					addr(from),
+					message,
+					now,
+				);
+				outcome.send.extend(had.send);
+			}
+			now += 100;
+			let node = &mut net.nodes[0];
+			outcome
+				.send
+				.extend(node.sync.pace(&mut node.chain, &peers, now).send);
+			if (now - NOW).is_multiple_of(1000) {
+				let ticked = node.sync.tick(&mut node.chain, &node.pool, &peers, now);
+				outcome.send.extend(ticked.send);
+			}
+			// Each that drips sends its one header again, now and then.
+			if (now - NOW).is_multiple_of(1500) {
+				coming.extend(drips.iter().map(|(from, drip)| (*from, drip.clone())));
+			}
+			for (to, message) in outcome.send {
+				let Message::GetHeaders { from, count, .. } = message else {
+					continue;
+				};
+				match node_of(&to) {
+					3 => {
+						asked_honest += 1;
+						let honest = net.peers(3);
+						let node = &mut net.nodes[3];
+						let answer = node.sync.handle(
+							&mut node.chain,
+							&mut node.pool,
+							&honest,
+							addr(0),
+							message,
+							now,
+						);
+						coming.extend(answer.send.into_iter().map(|(_, sent)| (3, sent)));
+					}
+					drip => {
+						let last = from + u32::from(count) - 1;
+						let drip_of = Message::Headers {
+							echo: [0; 16],
+							from: last,
+							headers: vec![tip],
+						};
+						drips.insert(drip, drip_of.clone());
+						coming.push((drip, drip_of));
+					}
+				}
+			}
+		}
+		let climbed = net.nodes[0].sync.climb.as_ref().map(|climb| climb.next);
+		let known = net.nodes[0].chain.header(&best).is_some();
+		assert!(
+			asked_honest > 0 && known,
+			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
+			 and the last header is known: {}",
+			asked_honest,
+			climbed,
+			known
+		);
+	}
+
+	/// A climb of node 0 for a chain of twenty blocks that node 3 has,
+	/// whose crew of two is filled by nodes 1 and 2, which drip: each
+	/// asking of one of them is answered by what `drip` gives, of the
+	/// dripper, the run asked (from, count), and how many it has sent
+	/// before; and the dripper sends again what `drip` gives every
+	/// 1500 ms. After a minute: how many times the honest peer was
+	/// asked, where the climb is, and whether the last header is known.
+	fn dripped_climb(
+		drip: impl Fn(&Net, usize, u32, u8, u32) -> Message,
+	) -> (usize, Option<u32>, bool) {
+		let mut net = Net::new(4);
+		for memo in 1..=20 {
+			net.grow(3, vec![reward(memo)]);
+		}
+		let best = net.nodes[3].chain.best();
+		let tip = *net.nodes[3].chain.header(&best).unwrap();
+		net.nodes[0].sync.sync_peers = Some(2);
+		let peers = net.peers(0);
+		let mut now = NOW;
+		let mut coming: Vec<(usize, Message)> = [1, 2, 3]
+			.into_iter()
+			.map(|from| {
+				let header = tip;
+				let echo = [0; 16];
+				(from, Message::Tip { echo, header })
+			})
+			.collect();
+		// What each that drips was last asked, and how many it has sent.
+		let mut asked: HashMap<usize, (u32, u8)> = HashMap::new();
+		let mut sent: HashMap<usize, u32> = HashMap::new();
+		let mut asked_honest = 0;
+		while now < NOW + 60_000 {
+			let mut outcome = Outcome::default();
+			for (from, message) in std::mem::take(&mut coming) {
+				let node = &mut net.nodes[0];
+				let had = node.sync.handle(
+					&mut node.chain,
+					&mut node.pool,
+					&peers,
+					addr(from),
+					message,
+					now,
+				);
+				outcome.send.extend(had.send);
+			}
+			now += 100;
+			let node = &mut net.nodes[0];
+			outcome
+				.send
+				.extend(node.sync.pace(&mut node.chain, &peers, now).send);
+			if (now - NOW).is_multiple_of(1000) {
+				let ticked = node.sync.tick(&mut node.chain, &node.pool, &peers, now);
+				outcome.send.extend(ticked.send);
+			}
+			let mut answer = |net: &Net,
+			                  asked: &HashMap<usize, (u32, u8)>,
+			                  dripper: usize,
+			                  coming: &mut Vec<(usize, Message)>| {
+				let Some((from, count)) = asked.get(&dripper).copied() else {
+					return;
+				};
+				let nth = sent.entry(dripper).or_default();
+				coming.push((dripper, drip(net, dripper, from, count, *nth)));
+				*nth += 1;
+			};
+			if (now - NOW).is_multiple_of(1500) {
+				for dripper in [1, 2] {
+					answer(&net, &asked, dripper, &mut coming);
+				}
+			}
+			for (to, message) in outcome.send {
+				let Message::GetHeaders { from, count, .. } = message else {
+					continue;
+				};
+				match node_of(&to) {
+					3 => {
+						asked_honest += 1;
+						let honest = net.peers(3);
+						let node = &mut net.nodes[3];
+						let answer = node.sync.handle(
+							&mut node.chain,
+							&mut node.pool,
+							&honest,
+							addr(0),
+							message,
+							now,
+						);
+						coming.extend(answer.send.into_iter().map(|(_, sent)| (3, sent)));
+					}
+					dripper => {
+						asked.insert(dripper, (from, count));
+						answer(&net, &asked, dripper, &mut coming);
+					}
+				}
+			}
+		}
+		let climbed = net.nodes[0].sync.climb.as_ref().map(|climb| climb.next);
+		let known = net.nodes[0].chain.header(&best).is_some();
+		(asked_honest, climbed, known)
+	}
+
+	/// The header of node 3's chain at the height `height`.
+	fn header_at(net: &Net, height: u32) -> Header {
+		let chain = &net.nodes[3].chain;
+		let mut id = chain.best();
+		loop {
+			let header = *chain.header(&id).unwrap();
+			if header.height == height {
+				return header;
+			}
+			id = header.before;
+		}
+	}
+
+	#[test]
+	fn sync_climb_not_held_by_drips_from_new_heights() {
+		// The same, but each drip is at a height of the run that the
+		// dripper has not sent before: so that it is no message sent
+		// again, and its headers are new, and they are not those that the
+		// climb waits on. However new what comes of an asking is, an
+		// asking whose head never comes runs out of time.
+		let (asked_honest, climbed, known) = dripped_climb(|net, _, from, count, nth| {
+			let last = from + u32::from(count) - 1;
+			// (From the last down, and never the first of the run.)
+			let first = last - nth % (u32::from(count) - 1);
+			let tip = header_at(net, 20);
+			Message::Headers {
+				echo: [0; 16],
+				from: first,
+				headers: vec![tip],
+			}
+		});
+		assert!(
+			asked_honest > 0 && known,
+			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
+			 and the last header is known: {}",
+			asked_honest,
+			climbed,
+			known
+		);
+	}
+
+	#[test]
+	fn sync_climb_not_held_by_empty_drips() {
+		// The same, but each drip is an empty message, at a height
+		// within the run past its first: which says that the dripper's
+		// chain ends there, which is still past where the climb is, and
+		// has no headers to be kept or weighed at all. It holds the
+		// asking off its time no less, though nothing came of it.
+		let (asked_honest, climbed, known) =
+			dripped_climb(|_, _, from, count, _| Message::Headers {
+				echo: [0; 16],
+				from: from + u32::from(count) - 1,
+				headers: Vec::new(),
+			});
+		assert!(
+			asked_honest > 0 && known,
+			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
+			 and the last header is known: {}",
+			asked_honest,
+			climbed,
+			known
+		);
+	}
+
+	#[test]
+	fn sync_climb_not_held_by_drips_after_a_true_head() {
+		// The same, but each dripper first sends one full message of
+		// true headers, the first at the head of the run and the second
+		// after it, so that something of each asking was taken in time;
+		// and then drips. An asking that brought something once, and
+		// then nothing that the climb can take, runs out of time all
+		// the same, and its peer is let go in the end.
+		let (asked_honest, climbed, known) = dripped_climb(|net, dripper, from, count, nth| {
+			if nth == 0 {
+				let first = from + crate::message::MAX_HEADERS as u32 * (dripper as u32 - 1);
+				let headers = (first..first + crate::message::MAX_HEADERS as u32)
+					.map(|height| header_at(net, height))
+					.collect();
+				return Message::Headers {
+					echo: [0; 16],
+					from: first,
+					headers,
+				};
+			}
+			Message::Headers {
+				echo: [0; 16],
+				from: from + u32::from(count) - 1,
+				headers: vec![header_at(net, 20)],
+			}
+		});
+		// (The true headers were taken: the climb went past them.)
+		assert!(climbed.is_none_or(|next| next > 2 * crate::message::MAX_HEADERS as u32));
+		assert!(
+			asked_honest > 0 && known,
+			"after a minute the honest peer was asked {} times, the climb is at {:?}, \
+			 and the last header is known: {}",
+			asked_honest,
+			climbed,
+			known
+		);
+	}
+
+	#[test]
+	fn sync_climb_first_headers_lost_not_late() {
+		// An honest peer on a way that loses a datagram now and then:
+		// of its answer to the first asking of each run, the first
+		// message is lost, and the rest come. Its answer was heard, and
+		// so it is asked again at no cost: it is not held to have run
+		// out of time, as one that sent nothing is, nor let go for it.
+		let mut net = Net::new(4);
+		for memo in 1..=20 {
+			net.grow(3, vec![reward(memo)]);
+		}
+		let best = net.nodes[3].chain.best();
+		let tip = *net.nodes[3].chain.header(&best).unwrap();
+		let peers = net.peers(0);
+		let mut now = NOW;
+		let echo = [0; 16];
+		let mut coming = vec![Message::Tip { echo, header: tip }];
+		let mut runs: std::collections::HashSet<u32> = Default::default();
+		let mut lates = 0;
+		while now < NOW + 30_000 {
+			let mut outcome = Outcome::default();
+			for message in std::mem::take(&mut coming) {
+				let node = &mut net.nodes[0];
+				let (chain, pool) = (&mut node.chain, &mut node.pool);
+				let had = node.sync.handle(chain, pool, &peers, addr(1), message, now);
+				outcome.send.extend(had.send);
+			}
+			now += 100;
+			let node = &mut net.nodes[0];
+			outcome
+				.send
+				.extend(node.sync.pace(&mut node.chain, &peers, now).send);
+			if (now - NOW).is_multiple_of(1000) {
+				let ticked = node.sync.tick(&mut node.chain, &node.pool, &peers, now);
+				outcome.send.extend(ticked.send);
+			}
+			let climb = node.sync.climb.as_ref();
+			lates = lates.max(climb.map_or(0, |climb| climb.crew.lates(&addr(1))));
+			for (to, message) in outcome.send {
+				let Message::GetHeaders { from, .. } = message else {
+					continue;
+				};
+				assert_eq!(to, addr(1));
+				// (Node 3 answers for the peer: it has the chain.)
+				let honest = net.peers(3);
+				let node = &mut net.nodes[3];
+				let (chain, pool) = (&mut node.chain, &mut node.pool);
+				let answer = node
+					.sync
+					.handle(chain, pool, &honest, addr(0), message, now);
+				let mut answer = answer.send.into_iter().map(|(_, sent)| sent);
+				if runs.insert(from) {
+					answer.next();
+				}
+				coming.extend(answer);
+			}
+		}
+		let known = net.nodes[0].chain.header(&best).is_some();
+		assert!(known, "the last header is not known");
+		assert_eq!(
+			lates, 0,
+			"the peer was held to have run out of time for a datagram lost"
+		);
+	}
+
+	#[test]
 	fn sync_spurns() {
 		// A block whose transactions never hold is asked for some
 		// times, and then is wanted no longer: nor is what is after it.
@@ -7679,7 +8717,7 @@ mod test {
 		let hash = super::Object::File.hash(b"mode init");
 		let peers = net.peers(1);
 		let node = &mut net.nodes[1];
-		let asked = node.sync.fetch_file(&peers, &hash, NOW);
+		let asked = node.sync.fetch_file(&peers, &hash, 0, NOW);
 		let of = |asked: &Outcome| match &asked.send[..] {
 			[(peer, Message::GetParts { .. })] => *peer,
 			other => panic!("{other:?}"),
@@ -7696,7 +8734,7 @@ mod test {
 		assert_eq!(again as u32, super::FILE_TRIES - 1);
 		assert_eq!(node.sync.due(now), None);
 		// Whoever wants it asks again: the next peer is asked.
-		let asked = node.sync.fetch_file(&peers, &hash, now);
+		let asked = node.sync.fetch_file(&peers, &hash, 1, now);
 		assert_ne!(of(&asked), first);
 	}
 
@@ -7712,7 +8750,7 @@ mod test {
 		let count = u64::from(crate::message::parts(bytes.len() as u32));
 		let peers = net.peers(1);
 		let node = &mut net.nodes[1];
-		let asked = node.sync.fetch_file(&peers, &hash, NOW);
+		let asked = node.sync.fetch_file(&peers, &hash, 0, NOW);
 		let (first, mut ask) = match asked.send.into_iter().next() {
 			Some((peer, Message::GetParts { tag, runs, .. })) => (peer, (tag, runs)),
 			other => panic!("{other:?}"),
@@ -7753,8 +8791,43 @@ mod test {
 		// for nothing coming that it was let go.)
 		assert!(!whole && came >= 15 && came < count, "{came} {count}");
 		assert!(now - NOW >= OVER_MOST);
-		let asked = node.sync.fetch_file(&peers, &hash, now);
+		let asked = node.sync.fetch_file(&peers, &hash, 1, now);
 		assert!(matches!(&asked.send[..], [(peer, _)] if *peer != first));
+	}
+
+	#[test]
+	fn sync_file_not_pinned_to_one_peer() {
+		// As many consensus files as there are peers are wanted, and
+		// none comes: each is asked for in turn, round after round. Each
+		// is to be asked of another peer each time, and not of the same
+		// one every round, as it would be if the turn were one for all:
+		// one that has a file would then never be asked for it.
+		let mut net = Net::new(5);
+		let peers = net.peers(1);
+		let hashes: Vec<Digest> = (0..peers.len() as u8)
+			.map(|at| super::Object::File.hash(&[at]))
+			.collect();
+		let node = &mut net.nodes[1];
+		let mut of_first = std::collections::HashSet::new();
+		for round in 0..peers.len() {
+			for hash in &hashes {
+				let asked = node.sync.fetch_file(&peers, hash, round as u32, NOW);
+				let [(peer, Message::GetParts { .. })] = &asked.send[..] else {
+					panic!("not asked: {:?}", asked.send);
+				};
+				if hash == &hashes[0] {
+					of_first.insert(*peer);
+				}
+				// It does not come: it is asked for no longer.
+				node.sync.objects.remove(hash);
+				node.sync.kinds.remove(hash);
+			}
+		}
+		assert_eq!(
+			of_first.len(),
+			peers.len(),
+			"the first file was not asked of every peer in turn: {of_first:?}"
+		);
 	}
 
 	#[test]
@@ -8093,6 +9166,338 @@ mod test {
 			sync.loose.get(&[0; 32]).map(|fetch| fetch.peer),
 			Some(other)
 		);
+	}
+
+	#[test]
+	fn sync_relay_few_peers_hold_every_slot() {
+		// Eight peers that tell of many transactions, send none, and
+		// tell of new ones as the old are given up, hold every asking
+		// between them, their share each: so that one transaction that
+		// an honest peer tells of is never asked of it, though it waits
+		// for two minutes.
+		let mut net = Net::new(2);
+		let peers: Vec<(SocketAddr, Cookie)> = (2..=10)
+			.map(|node| (addr(node), [node as u8; 16]))
+			.collect();
+		let honest = addr(10);
+		let mut fresh = 0u32;
+		let mut ids = |count: usize| -> Vec<Digest> {
+			(0..count)
+				.map(|_| {
+					fresh += 1;
+					let mut id = [7; 32];
+					id[..4].copy_from_slice(&fresh.to_le_bytes());
+					id
+				})
+				.collect()
+		};
+		let tell = |net: &mut Net, from: SocketAddr, ids: Vec<Digest>| {
+			let node = &mut net.nodes[1];
+			let have = Message::Have { echo: [0; 16], ids };
+			let now = net.now;
+			(node.sync).handle(&mut node.chain, &mut node.pool, &peers, from, have, now)
+		};
+		for node in 2..=9 {
+			tell(&mut net, addr(node), ids(64));
+		}
+		assert_eq!(net.nodes[1].sync.loose.len(), super::LOOSE_FETCHES);
+		let wanted = [9; 32];
+		let mut asked = tell(&mut net, honest, vec![wanted]).send;
+		let mut asked_honest = false;
+		for _ in 0..1200 {
+			asked_honest |= asked
+				.iter()
+				.any(|(to, message)| *to == honest && message.name() == "GET_PARTS");
+			if asked_honest {
+				break;
+			}
+			net.now += 100;
+			let node = &mut net.nodes[1];
+			asked = node
+				.sync
+				.tick(&mut node.chain, &node.pool, &peers, net.now)
+				.send;
+			// (Each of the eight tells of as many new ones as room was
+			// made for.)
+			for node in 2..=9 {
+				let waits = (net.nodes[1].sync.waiting.iter())
+					.filter(|(_, by)| *by == addr(node))
+					.count();
+				let more = super::WAITING_EACH - waits;
+				if more > 0 {
+					asked.extend(tell(&mut net, addr(node), ids(more)).send);
+				}
+			}
+		}
+		assert!(
+			asked_honest,
+			"the honest peer's transaction was not asked for in two minutes: {} asked, {} waiting",
+			net.nodes[1].sync.loose.len(),
+			net.nodes[1].sync.waiting.len()
+		);
+	}
+
+	#[test]
+	fn sync_relay_full_waiting_drops_honest_have() {
+		// Sixteen peers that tell of as many transactions as they may,
+		// and of more as those are asked for, fill all the room there is
+		// to wait in between them: so that the one transaction that an
+		// honest peer tells of is neither asked for nor waits to be, but
+		// is let fall at once.
+		let mut net = Net::new(2);
+		let peers: Vec<(SocketAddr, Cookie)> = (2..=18)
+			.map(|node| (addr(node), [node as u8; 16]))
+			.collect();
+		let honest = addr(18);
+		let tell = |net: &mut Net, from: SocketAddr, ids: Vec<Digest>| {
+			let node = &mut net.nodes[1];
+			let have = Message::Have { echo: [0; 16], ids };
+			let now = net.now;
+			(node.sync).handle(&mut node.chain, &mut node.pool, &peers, from, have, now)
+		};
+		// (Each tells of so many more again as were asked of it at once.)
+		for node in (2..=17).chain(2..=17) {
+			let ids = (0..(super::WAITING_EACH + LOOSE_EACH) as u16)
+				.map(|at| {
+					let mut id = [node as u8; 32];
+					id[..2].copy_from_slice(&at.to_le_bytes());
+					id
+				})
+				.collect();
+			tell(&mut net, addr(node), ids);
+		}
+		let wanted = [0xee; 32];
+		tell(&mut net, honest, vec![wanted]);
+		let sync = &net.nodes[1].sync;
+		let asked = sync
+			.loose
+			.get(&wanted)
+			.is_some_and(|fetch| fetch.peer == honest);
+		let waits = sync.waiting.contains(&(wanted, honest));
+		assert!(
+			asked || waits,
+			"the honest peer's transaction was let fall: {} asked, {} waiting",
+			sync.loose.len(),
+			sync.waiting.len()
+		);
+	}
+
+	#[test]
+	fn sync_relay_one_host_takes_one_share() {
+		// One host that comes as two peers, by two ports, takes the
+		// share of each: twice as many askings, and twice as much room
+		// to wait in, as one host is given of the things that are asked
+		// for by their hashes ([`super::ANNOUNCES_EACH`]).
+		let mut net = Net::new(2);
+		let first: SocketAddr = "10.0.0.3:3737".parse().unwrap();
+		let second: SocketAddr = "10.0.0.3:3738".parse().unwrap();
+		let peers = vec![(first, [1; 16]), (second, [2; 16])];
+		for (at, from) in [first, second].into_iter().enumerate() {
+			let ids = (0..super::WAITING_EACH as u8)
+				.map(|id| {
+					let mut id = [id; 32];
+					id[31] = at as u8;
+					id
+				})
+				.collect();
+			let node = &mut net.nodes[1];
+			let have = Message::Have { echo: [0; 16], ids };
+			(node.sync).handle(&mut node.chain, &mut node.pool, &peers, from, have, net.now);
+		}
+		let sync = &net.nodes[1].sync;
+		let host = crate::serve::host(&first);
+		let of_host = |peer: &SocketAddr| crate::serve::host(peer) == host;
+		let asked = sync
+			.loose
+			.values()
+			.filter(|fetch| of_host(&fetch.peer))
+			.count();
+		let waits = sync.waiting.iter().filter(|(_, by)| of_host(by)).count();
+		assert!(
+			asked <= LOOSE_EACH && waits <= super::WAITING_EACH,
+			"one host holds {asked} askings and {waits} waiting"
+		);
+	}
+
+	#[test]
+	fn sync_relay_first_tellers_hold_one_transaction() {
+		// Eight peers that tell of a transaction before an honest one
+		// does, and each send a part of it now and then, of a length that
+		// is long, and never the whole: each is asked for it in turn, as
+		// long as anything is, before the honest peer is asked at all.
+		// So one transaction is kept from the node for many minutes.
+		let mut net = Net::new(2);
+		let peers: Vec<(SocketAddr, Cookie)> = (2..=10)
+			.map(|node| (addr(node), [node as u8; 16]))
+			.collect();
+		let honest = addr(10);
+		let wanted = [9; 32];
+		let length = LOOSE_MOST;
+		let top = (length as usize).div_ceil(crate::message::PART_LEN) as u16 - 1;
+		// (The askings that each of the eight is yet to answer, and
+		// when they were made.)
+		let mut pending: Vec<(u64, SocketAddr, Message)> = Vec::new();
+		let mut asked_honest = false;
+		let take = |sent: Vec<(SocketAddr, Message)>,
+		            now: u64,
+		            pending: &mut Vec<(u64, SocketAddr, Message)>,
+		            honest_asked: &mut bool| {
+			for (to, message) in sent {
+				if message.name() != "GET_PARTS" {
+					continue;
+				}
+				match to == honest {
+					true => *honest_asked = true,
+					false => pending.push((now, to, message)),
+				}
+			}
+		};
+		for node in 2..=10 {
+			let node_ = &mut net.nodes[1];
+			let have = Message::Have {
+				echo: [0; 16],
+				ids: vec![wanted],
+			};
+			let from = addr(node);
+			let sent = (node_.sync)
+				.handle(
+					&mut node_.chain,
+					&mut node_.pool,
+					&peers,
+					from,
+					have,
+					net.now,
+				)
+				.send;
+			take(sent, net.now, &mut pending, &mut asked_honest);
+		}
+		let began = net.now;
+		while !asked_honest && net.now < began + 120_000 {
+			net.now += 100;
+			let now = net.now;
+			// Each asking is answered with the last part that it asked
+			// for, a while after it was made, and no more.
+			let due: Vec<_> = pending
+				.iter()
+				.filter(|(at, ..)| now >= at + 1_500)
+				.cloned()
+				.collect();
+			pending.retain(|(at, ..)| now < at + 1_500);
+			for (_, from, message) in due {
+				let Message::GetParts { tag, runs, .. } = message else {
+					continue;
+				};
+				let Some(&(first, count)) = runs.last() else {
+					continue;
+				};
+				let index = (first + count - 1).min(top);
+				let part = Message::Part {
+					echo: [0; 16],
+					tag,
+					check: [1; 8],
+					length,
+					index,
+					bytes: vec![0; crate::message::part_len(length, index)],
+				};
+				let node = &mut net.nodes[1];
+				let outcome =
+					(node.sync).handle(&mut node.chain, &mut node.pool, &peers, from, part, now);
+				assert!(outcome.strikes.is_empty());
+				take(outcome.send, now, &mut pending, &mut asked_honest);
+			}
+			let node = &mut net.nodes[1];
+			let sent = node
+				.sync
+				.tick(&mut node.chain, &node.pool, &peers, now)
+				.send;
+			take(sent, now, &mut pending, &mut asked_honest);
+		}
+		let held = net.nodes[1].sync.loose.get(&wanted).map(|fetch| fetch.peer);
+		assert!(
+			asked_honest,
+			"the honest peer was not asked for the transaction in two minutes: asked of {held:?}"
+		);
+	}
+
+	#[test]
+	fn sync_relay_slow_and_steady_not_cut() {
+		// An honest peer on a slow way sends a large transaction four
+		// parts a second, all the while, as one that is asked for a few
+		// at once on a way of a megabit a second does. Parts come all
+		// the time: it is not given up for being long in coming, nor
+		// begun again from nothing.
+		let mut net = Net::new(2);
+		let from = addr(2);
+		let peers: Vec<(SocketAddr, Cookie)> = vec![(from, [2; 16])];
+		let wanted = [9; 32];
+		let count: u16 = 100;
+		let length = u32::from(count) * PART_LEN as u32;
+		let node = &mut net.nodes[1];
+		let have = Message::Have {
+			echo: [0; 16],
+			ids: vec![wanted],
+		};
+		let (chain, pool) = (&mut node.chain, &mut node.pool);
+		let mut sent = node
+			.sync
+			.handle(chain, pool, &peers, from, have, net.now)
+			.send;
+		// The parts asked for and not yet sent, each with its tag, in
+		// the order they were asked for: one is sent each 250 ms.
+		let mut queued: VecDeque<(u64, u16)> = VecDeque::new();
+		let mut given: std::collections::HashSet<u16> = Default::default();
+		let began = net.now;
+		while given.len() < usize::from(count) - 4 {
+			for (_, message) in std::mem::take(&mut sent) {
+				let Message::GetParts { tag, runs, .. } = message else {
+					continue;
+				};
+				for (first, run) in runs {
+					for index in first..first + run {
+						let queued_already = queued.iter().any(|(_, at)| *at == index);
+						if index < count && !given.contains(&index) && !queued_already {
+							queued.push_back((tag, index));
+						}
+					}
+				}
+			}
+			net.now += 50;
+			let now = net.now;
+			let node = &mut net.nodes[1];
+			if (now - began).is_multiple_of(250)
+				&& let Some((tag, index)) = queued.pop_front()
+			{
+				let part = Message::Part {
+					echo: [0; 16],
+					tag,
+					check: [1; 8],
+					length,
+					index,
+					bytes: vec![0; crate::message::part_len(length, index)],
+				};
+				given.insert(index);
+				let (chain, pool) = (&mut node.chain, &mut node.pool);
+				sent.extend(node.sync.handle(chain, pool, &peers, from, part, now).send);
+			}
+			sent.extend(node.sync.pace(&mut node.chain, &peers, now).send);
+			if (now - began).is_multiple_of(1000) {
+				sent.extend(
+					node.sync
+						.tick(&mut node.chain, &node.pool, &peers, now)
+						.send,
+				);
+			}
+			let fetch = node.sync.loose.get(&wanted);
+			let came = fetch.map(|fetch| fetch.parts.len() - fetch.left);
+			assert_eq!(
+				came,
+				Some(given.len()),
+				"given up, or begun again, after {} ms with {} parts sent",
+				now - began,
+				given.len()
+			);
+			assert!(now - began < 60_000, "nothing more was asked for");
+		}
 	}
 
 	#[test]

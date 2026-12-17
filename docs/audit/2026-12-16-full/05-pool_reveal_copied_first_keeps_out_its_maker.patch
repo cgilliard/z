@@ -1,0 +1,76 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index bb06b0e..d3a5ba5 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2507,6 +2507,71 @@ mod test {
+ 		assert_eq!(pool.chosen(8, body::MOST), reveals[..5]);
+ 	}
+ 
++	#[test]
++	fn pool_reveal_copied_first_keeps_out_its_maker() {
++		// A reveal is signed by nobody: whoever hears of it may put it in
++		// one of their own, and have that in a pool before the maker's
++		// own comes there. The maker's, that pays more, should then take
++		// the place of the copy, as the copy may not take the place of
++		// the maker's: else the reveal is held where no miner has it soon,
++		// and the name is lost when the commitment is past its time.
++		let alice = Record {
++			name: Name::new("alice").unwrap(),
++			owner: [1; 32],
++			value: [3; 32],
++			memo: crate::name::unnumbered([4; 32]),
++		};
++		let (mut outputs, mut names) = (outputs(), Names::new());
++		let made = Transaction {
++			inputs: Vec::new(),
++			outputs: vec![paid(7, 0)],
++			operations: vec![Op::Commit {
++				commit: alice.commit(&[1; 32]),
++				memo: [1; 20],
++			}],
++			..Transaction::default()
++		};
++		outputs
++			.apply_with(&mut names, 2, 7, [0; 32], &[made])
++			.unwrap();
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 5,
++		};
++		let state = (&outputs, &names);
++		let mut open = Pool::with_policy(pool::Policy {
++			replacement_per_unit: 0,
++			..pool::Policy::NONE
++		});
++		// The copier's comes first, spending what is theirs.
++		let copied = naming(2, vec![reveal.clone()]);
++		assert_eq!(open.take(copied.clone(), state, 14, 0), Ok(copied.id()));
++		// Then the maker's, that pays twice as much, with the same reveal.
++		let own = {
++			let public = key().public();
++			let (outputs, operations) = (vec![paid(80, 0)], vec![reveal]);
++			let spent = [(commitment(&public.hash(), 100), 0)];
++			let id = Transaction::id_with(&spent, &outputs, &operations);
++			Transaction {
++				inputs: vec![Input {
++					key: public,
++					amount: 100,
++					position: 0,
++					signature: key().sign(1, &id),
++				}],
++				outputs,
++				operations,
++				..Transaction::default()
++			}
++		};
++		assert_eq!(
++			open.take(own.clone(), state, 14, 0),
++			Ok(own.id()),
++			"the maker's reveal, paying more, is kept out by a copy that came first"
++		);
++	}
++
+ 	#[test]
+ 	fn pool_policies() {
+ 		// Transactions with inputs under policies: taken if the

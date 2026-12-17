@@ -1,0 +1,157 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index 544a9bd..8f51f0b 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2690,6 +2690,152 @@ mod test {
+ 		assert!(open.get(&copy.id()).is_some());
+ 	}
+ 
++	/// The chain of the outputs of [`outputs`], with the name "alice"
++	/// committed to and revealed, to a key of its own, which spends the
++	/// first of those; and then `more` outputs of 100 to the tests' key,
++	/// from the position 8 on, in a block of the height 15. With an update
++	/// of that key's that hands the name on to the tests' key.
++	fn handed_on(more: u16) -> (Outputs, Names, Op) {
++		let owner = Secret::new(&[9; 32], 2);
++		let alice = Record {
++			name: Name::new("alice").unwrap(),
++			owner: owner.public().hash(),
++			value: [3; 32],
++			memo: crate::name::unnumbered([4; 32]),
++		};
++		let (mut outputs, mut names) = (outputs(), Names::new());
++		let committed = Transaction {
++			inputs: Vec::new(),
++			outputs: vec![paid(7, 0)],
++			operations: vec![Op::Commit {
++				commit: alice.commit(&[1; 32]),
++				memo: [1; 20],
++			}],
++			..Transaction::default()
++		};
++		outputs
++			.apply_with(&mut names, 2, 7, [0; 32], &[committed])
++			.unwrap();
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 5,
++		};
++		let revealed = [
++			naming(0, vec![reveal]),
++			Transaction {
++				outputs: vec![paid(10, 0)],
++				..Transaction::default()
++			},
++		];
++		outputs
++			.apply_with(&mut names, 14, 0, [0; 32], &revealed)
++			.unwrap();
++		let made = Transaction {
++			outputs: (0..more).map(|memo| paid(100, memo as u8)).collect(),
++			..Transaction::default()
++		};
++		outputs
++			.apply_with(&mut names, 15, u64::from(more) * 100, [0; 32], &[made])
++			.unwrap();
++		let later = Record {
++			owner: key().public().hash(),
++			value: [5; 32],
++			..alice
++		}
++		.with_serial(1);
++		let update = Op::Update {
++			record: later,
++			was: alice.hash(),
++			key: owner.public(),
++			signature: owner.sign(1, &later.to_sign(&alice.hash())),
++		};
++		(outputs, names, update)
++	}
++
++	/// A transaction that spends the outputs of 100 at `positions`, pays
++	/// `kept` to one output, and has the operations `operations`: signed
++	/// by the leaf `leaf`.
++	fn naming_from(positions: &[u64], kept: u64, operations: Vec<Op>, leaf: u32) -> Transaction {
++		let public = key().public();
++		let outputs = vec![paid(kept, positions[0] as u8)];
++		let spent: Vec<_> = positions
++			.iter()
++			.map(|position| (commitment(&public.hash(), 100), *position))
++			.collect();
++		let id = Transaction::id_with(&spent, &outputs, &operations);
++		let input = |position: &u64| Input {
++			key: public,
++			amount: 100,
++			position: *position,
++			signature: key().sign(leaf, &id),
++		};
++		Transaction {
++			inputs: positions.iter().map(input).collect(),
++			outputs,
++			operations,
++			..Transaction::default()
++		}
++	}
++
++	#[test]
++	fn pool_update_copied_first_keeps_out_its_owner() {
++		// An update may be put by anyone who sees it in one of their own,
++		// and that copy be in a pool before the owner's own comes there.
++		// The owner's, with the same update and paying more, should then
++		// take the place of the copy: else the copier holds the update
++		// where no miner has it soon, at the least that the pool takes,
++		// and has the name kept from being handed on for as long as the
++		// copy waits, and again with another copy after.
++		let (outputs, names, update) = handed_on(0);
++		let state = (&outputs, &names);
++		let mut open = Pool::with_policy(pool::Policy {
++			replacement_per_unit: 0,
++			..pool::Policy::NONE
++		});
++		// The copier's, first, leaving 10.
++		let copy = naming(2, vec![update.clone()]);
++		assert_eq!(open.take(copy.clone(), state, 16, 0), Ok(copy.id()));
++		// Then the owner's, of as much weight, leaving twice as much.
++		let owners = naming_from(&[1], 80, vec![update], 1);
++		assert_eq!(
++			open.take(owners.clone(), state, 16, 0),
++			Ok(owners.id()),
++			"the owner's update, paying more, is kept out by a copy that came first"
++		);
++		assert!(open.get(&copy.id()).is_none());
++	}
++
++	#[test]
++	fn pool_update_copy_of_many_inputs_keeps_out_owner_paying_more_a_unit() {
++		// Were the owner's to take the place of a copy only if it paid as
++		// much in all as the copy, the copier would have the copy spend
++		// many inputs of their own, at little a unit of its weight: it
++		// pays more in all than the owner's, and waits behind all else
++		// for a block, for it costs the copier nothing while it waits.
++		// The owner's, paying near twice as much a unit, should take its
++		// place: it is the one that a miner would have first.
++		let (outputs, names, update) = handed_on(20);
++		let state = (&outputs, &names);
++		let mut open = Pool::with_policy(pool::Policy {
++			replacement_per_unit: 0,
++			..pool::Policy::NONE
++		});
++		// The copier's: twenty inputs, an output and the update, which
++		// weigh 24, leaving 240, or 10 a unit.
++		let positions: Vec<u64> = (8..28).collect();
++		let copy = naming_from(&positions, 1760, vec![update.clone()], 2);
++		assert_eq!(open.take(copy.clone(), state, 16, 0), Ok(copy.id()));
++		// The owner's: one input, an output and the update, which weigh 5,
++		// leaving 90, or 18 a unit.
++		let owners = naming_from(&[1], 10, vec![update], 1);
++		assert_eq!(
++			open.take(owners.clone(), state, 16, 0),
++			Ok(owners.id()),
++			"the owner's update, paying more a unit, is kept out by a copy that pays more in all"
++		);
++	}
++
+ 	#[test]
+ 	fn pool_policies() {
+ 		// Transactions with inputs under policies: taken if the

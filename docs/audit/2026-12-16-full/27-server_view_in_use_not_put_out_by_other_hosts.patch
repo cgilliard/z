@@ -1,0 +1,62 @@
+diff --git a/src/server.rs b/src/server.rs
+index 1bfb16f..59214e7 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -11420,6 +11420,57 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn server_view_in_use_not_put_out_by_other_hosts() {
++		// A node that begins from a proof has a view made of the state
++		// after a block, and asks for piece after piece of it. When the
++		// while is out, four other hosts have each one made of another
++		// block, and between each the node asks again of its own: its
++		// view, being used the whole time, should be kept, and not put
++		// out by the hosts that only had theirs made.
++		let dir = fresh("server_view_in_use_not_put_out_by_other_hosts");
++		let store = Store::open(&dir.join("store")).unwrap();
++		let (updates, queue) = updates(100);
++		let kept = state_in(&dir, [0; 32]);
++		queue.wrote(
++			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
++			kept.coming(),
++		);
++		let at = |host: u8| SocketAddr::from(([10, host, 0, 1], 1));
++		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
++		let ours = [100; 32];
++		assert!(updates.past(&ours, &at(100), make).is_some());
++		// The while is out: as though what was made was made long ago.
++		{
++			let mut waiting = updates.0.waiting();
++			let long_ago = Instant::now()
++				.checked_sub(super::VIEWS_EVERY + Duration::from_secs(1))
++				.unwrap();
++			waiting.made = Some((long_ago, sync::VIEWS));
++			for since in waiting.made_for.values_mut() {
++				*since = long_ago;
++			}
++		}
++		for host in 1..=sync::VIEWS as u8 {
++			let theirs = updates.past(&[host; 32], &at(host), make);
++			assert!(theirs.is_some(), "host {}", host);
++			// The node asks for a piece of its own between each: it is
++			// given what is kept, and nothing is made for it.
++			let made = std::cell::Cell::new(false);
++			let again = updates.past(&ours, &at(100), |s| {
++				made.set(true);
++				make(s)
++			});
++			assert!(
++				again.is_some() && !made.get(),
++				"the view in use was put out after host {} had one made",
++				host
++			);
++		}
++		drop(store);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_loose_unwanted() {
+ 		// A transaction that comes of a peer, which the pool would not

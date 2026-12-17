@@ -1,0 +1,49 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index cdfcaea..9340e23 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -7178,6 +7178,44 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn wallet_slates_finished_on_the_row_begun() {
++		// A payment by slate is finished on the row that it was begun
++		// as: not on one of a slate of the same id that the one paid
++		// sent the wallet meanwhile, which the wallet answered as
++		// money to it.
++		let mut chain = Chain::new(network());
++		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		payer.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut payer, Vec::new());
++			payer.follow(&chain);
++		}
++		paid.follow(&chain);
++		let slate = payer.begin(700, Fee::Total(5), b"", b"").unwrap();
++		let begun = payer.rows().last().unwrap().number;
++		// The one paid, who knows the id, sends a slate of its own of
++		// that id, of 1; which the wallet answers.
++		let sly = Slate {
++			amount: 1,
++			fee: 1,
++			..slate.clone()
++		};
++		payer.answer(&sly, &|_: &Name| None, 0).unwrap();
++		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
++		payer.finish(&answer, None).unwrap();
++		let row = payer.row_of(begun).unwrap();
++		assert_eq!(
++			(row.kind, row.stage),
++			(Kind::Sent, Stage::Sent),
++			"the row begun is not that of the payment"
++		);
++		assert!(
++			payer.payment_of(begun).is_some(),
++			"the payment is not on the row begun"
++		);
++	}
++
+ 	#[test]
+ 	fn wallet_slates_kept() {
+ 		// What is begun is kept with the wallet.

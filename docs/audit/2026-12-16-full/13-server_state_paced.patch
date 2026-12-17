@@ -1,0 +1,70 @@
+diff --git a/src/server.rs b/src/server.rs
+index 1bfb16f..570e5fd 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -11352,6 +11352,65 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn server_state_paced() {
++		// A piece of the state that is not kept already is made for a
++		// peer that asks for parts of it only where its host has not had
++		// too much read for it of late, and where there is room for what
++		// it asks to be sent: as a block is. Else a peer that asks for
++		// one piece after another, each a datagram, has the node read
++		// the trie and hash it for each, and pushes all else out of
++		// what is kept.
++		use crate::serve::{self, Serve};
++		let (dir, mut listener, _) = listening("server_state_paced", false);
++		let shared = listener.chain.clone().unwrap();
++		let first = chained(&shared).chain.at(0).unwrap();
++		// The state as it was written, as a node that begins has it: of
++		// the first block. (The store that is told of is none of the
++		// chain's, which holds that: the state is not read by it.)
++		let store = Store::open(&dir.join("other")).unwrap();
++		fs::create_dir_all(dir.join("kept")).unwrap();
++		let kept = state_in(&dir.join("kept"), first);
++		let (updates, queue) = updates(100);
++		queue.wrote(
++			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
++			kept.coming(),
++		);
++		listener.updates = updates;
++		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let from = sender.local_addr().unwrap();
++		let reachable = [(from, [5; 16])];
++		let id = sync::state_id(&first);
++		let asked = |listener: &mut Listener| {
++			let mut request = Request::new(0, from, 0);
++			let runs = [(0, 1)];
++			let asks = (&first, crate::message::ROOTS, 1, &runs[..]);
++			listener.state(&shared, &reachable, from, asks, &mut request);
++		};
++		// The roots can be made, for a host that had nothing read for it.
++		asked(&mut listener);
++		assert!(listener.served.get(&id).is_some(), "not made at all");
++		// Of a host that had much read for it of late: nothing.
++		listener.served = Arc::default();
++		listener
++			.served
++			.read(&from, 4 * READ_BURST as usize, time::now());
++		asked(&mut listener);
++		assert!(listener.served.get(&id).is_none(), "made too often");
++		// Where what waits to be sent leaves no room for what it asks:
++		// nothing is made either.
++		listener.served = Arc::default();
++		let mut serve = Serve::new(serve::DEFAULT_RATE, (1, 1), 1);
++		assert!(serve.offer(from, 9, vec![0; 10]));
++		assert!(!serve.takes(&from, 1));
++		let serve = Mutex::new(serve);
++		listener.serving = Some(Arc::new(super::Serving { serve }));
++		asked(&mut listener);
++		assert!(listener.served.get(&id).is_none(), "made with no room");
++		drop((store, kept));
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_tick_unbound() {
+ 		// A relay holds a session of a name under a name while the name

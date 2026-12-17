@@ -1,0 +1,50 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 72affaa..b539f18 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1452,6 +1452,45 @@ mod test {
+ 		assert_eq!(passed, [Act::Offer(alice_at, id, answer_id, answer_len)]);
+ 	}
+ 
++	#[test]
++	fn relay_replayed_message_keeps_its_answer_route() {
++		// A message that was passed on and taken, offered again by
++		// another that has its bytes, takes not its answer from whoever
++		// first gave it: Bob's answer goes back to Alice, and not to
++		// Carol, who offered it again.
++		let mut relay = Relay::new(10);
++		let bob = wallet(2);
++		let (alice_at, bob_at, carol_at) = (addr(1, 1), addr(2, 1), addr(3, 1));
++		hold(&mut relay, &bob, bob_at, 1);
++		let bobs = announced(&bob, 1);
++		let said = sealed::Announced::read(&bobs, 1).unwrap();
++		let reply = mlkem::keygen(&[7; 64]);
++		let sent = sealed::seal(&said, reply.public_key(), KIND_SLATE, b"slate", &[1; 32]).unwrap();
++		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
++		relay.offered(alice_at, (bob.2, id, len), 1000);
++		relay.came(alice_at, &id, sent.clone(), 1000);
++		assert_eq!(
++			relay.noticed(bob_at, &id, Notice::Taken),
++			Some(Act::Notice(alice_at, id, Notice::Passed))
++		);
++		// Carol, who saw it go by, offers it again.
++		relay.offered(carol_at, (bob.2, id, len), 1500);
++		relay.came(carol_at, &id, sent.clone(), 1500);
++		// Bob answers.
++		let opened = sealed::open(&bob.1, &bob.2, &sent).unwrap();
++		let answer =
++			sealed::seal_answer(&bob.0, &opened.reply, &id, KIND_SLATE, b"answer", &[2; 32])
++				.unwrap();
++		let (answer_id, answer_len) = (sealed::sealed_id(&answer), answer.len() as u32);
++		relay.offered(bob_at, (id, answer_id, answer_len), 2000);
++		let passed = relay.came(bob_at, &answer_id, answer, 2000);
++		assert_eq!(
++			passed,
++			[Act::Offer(alice_at, id, answer_id, answer_len)],
++			"the answer went to whoever offered the message again, not to Alice"
++		);
++	}
++
+ 	#[test]
+ 	fn relay_refused() {
+ 		let mut relay = Relay::new(10);

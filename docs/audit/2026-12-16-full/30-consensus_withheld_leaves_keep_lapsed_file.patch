@@ -1,0 +1,60 @@
+diff --git a/src/consensus.rs b/src/consensus.rs
+index 00f4141..4bac111 100644
+--- a/src/consensus.rs
++++ b/src/consensus.rs
+@@ -1268,6 +1268,55 @@ mod test {
+ 		assert_eq!(consensus.current().0.winner, Some((hash, EPOCH)));
+ 	}
+ 
++	#[test]
++	fn consensus_withheld_leaves_keep_lapsed_file() {
++		// A file is in force; in the next window fewer than half vote for
++		// it, so that it lapses, but a few blocks are mined whose leaves
++		// their miner keeps to himself. A node that ran all along and one
++		// that starts then are to come to the same thing in force: and
++		// that not forever waiting on leaves that nobody will tell.
++		let mut chain = Chain::new(network());
++		let mut aux = Aux::new(NONE);
++		let onion = onion().into_bytes();
++		let hash = file_hash(&onion);
++		let mut running = Consensus::new(Vec::new());
++		running.hold(onion.clone()).unwrap();
++		while chain.height() < EPOCH {
++			grow(&mut chain, &mut aux, Some(&hash));
++		}
++		running.look(&chain, &aux);
++		assert_eq!(running.current().0.winner, Some((hash, EPOCH)));
++		// The next window: sixty for the file, thirteen withheld, and the
++		// rest for nothing. Sixty and thirteen are seventy-three, which is
++		// what is needed, so the withheld are waited for.
++		let withheld = auxiliary::root(&voting(&[5; 32]));
++		for at in 0..WINDOW {
++			let _ = match at {
++				at if at < 60 => grow(&mut chain, &mut aux, Some(&hash)),
++				at if at < 73 => grown_with(&mut chain, withheld),
++				_ => grow(&mut chain, &mut aux, None),
++			};
++		}
++		assert_eq!(chain.height(), 2 * EPOCH);
++		// And well on past the boundary, past the grace of a change, the
++		// leaves never coming.
++		while chain.height() < 2 * EPOCH + 4 * GRACE {
++			grow(&mut chain, &mut aux, None);
++		}
++		running.look(&chain, &aux);
++		// A node that starts now, with the file in its store.
++		let mut fresh = Consensus::new(Vec::new());
++		fresh.hold(onion.clone()).unwrap();
++		fresh.look(&chain, &aux);
++		let (ran, began) = (running.current().0, fresh.current().0);
++		assert_eq!(
++			(ran.mode, ran.winner.map(|(hash, _)| hash)),
++			(began.mode, began.winner.map(|(hash, _)| hash)),
++			"the running node goes by the lapsed file, the new one by init: lacking {:?}",
++			running.votes().2
++		);
++	}
++
+ 	#[test]
+ 	fn consensus_stored() {
+ 		let dir = scratch("consensus_stored");

@@ -1,0 +1,176 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index 544a9bd..17b305d 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2607,6 +2607,171 @@ mod test {
+ 		);
+ 	}
+ 
++	/// Outputs after one block that made `count` coins of the tests' key,
++	/// at the positions from nothing on, and a block for each of
++	/// `committed` after it, of the commitment to that record with
++	/// that salt: whose output is at `count + 1`, and two on for each
++	/// after.
++	fn rich_committed(count: u16, committed: &[(Record, u8)]) -> (Outputs, Names) {
++		let (mut outputs, mut names) = (rich(count), Names::new());
++		for (at, (record, salt)) in committed.iter().enumerate() {
++			let made = Transaction {
++				outputs: vec![paid(7, 0)],
++				operations: vec![Op::Commit {
++					commit: record.commit(&[*salt; 32]),
++					memo: [*salt; 20],
++				}],
++				..Transaction::default()
++			};
++			outputs
++				.apply_with(&mut names, at as u32 + 2, 7, [0; 32], &[made])
++				.unwrap();
++		}
++		(outputs, names)
++	}
++
++	/// A transaction that spends the coins at `positions`, leaves `fee`,
++	/// pays the rest to one output, and has the operations
++	/// `operations`: signed by the leaf `leaf`.
++	fn revealing(
++		positions: std::ops::Range<u64>,
++		fee: u64,
++		operations: Vec<Op>,
++		leaf: u32,
++	) -> Transaction {
++		let public = key().public();
++		let count = positions.end - positions.start;
++		let outputs = vec![paid(count * COIN - fee, positions.start as u8)];
++		let spent: Vec<_> = positions
++			.clone()
++			.map(|at| (commitment(&public.hash(), COIN), at))
++			.collect();
++		let id = Transaction::id_with(&spent, &outputs, &operations);
++		let input = |position: u64| Input {
++			key: public,
++			amount: COIN,
++			position,
++			signature: key().sign(leaf, &id),
++		};
++		Transaction {
++			inputs: positions.map(input).collect(),
++			outputs,
++			operations,
++			..Transaction::default()
++		}
++	}
++
++	fn named_record(name: &str, owner: u8) -> Record {
++		Record {
++			name: Name::new(name).unwrap(),
++			owner: [owner; 32],
++			value: [3; 32],
++			memo: crate::name::unnumbered([4; 32]),
++		}
++	}
++
++	#[test]
++	fn pool_reveal_copied_beside_another_keeps_out_its_maker() {
++		// The copier puts the maker's reveal in one of their own beside a
++		// reveal of a name of their own. The maker's, that pays more, and
++		// more for its weight, should take the place of the copy: but it
++		// has not the copier's reveal, and so is turned away as one that
++		// leaves a reveal out. Were the maker's let in only when it has
++		// all the reveals of the copy, the copier would keep the maker's
++		// reveal where no miner has it, for no more than a name of their
++		// own.
++		let (alice, mallory) = (named_record("alice", 1), named_record("mallory", 9));
++		let (outputs, names) = rich_committed(4, &[(alice, 1), (mallory, 2)]);
++		let reveal = |record: Record, salt: u8, position: u64| Op::Reveal {
++			record,
++			salt: [salt; 32],
++			position,
++		};
++		let (theirs, own) = (reveal(alice, 1, 5), reveal(mallory, 2, 7));
++		let state = (&outputs, &names);
++		let mut open = Pool::with_policy(pool::Policy {
++			replacement_per_unit: 0,
++			..pool::Policy::NONE
++		});
++		let copied = revealing(2..3, 10, vec![theirs.clone(), own], 2);
++		assert_eq!(open.take(copied.clone(), state, 14, 0), Ok(copied.id()));
++		let makers = revealing(0..1, 20, vec![theirs], 1);
++		assert_eq!(
++			open.take(makers.clone(), state, 14, 0),
++			Ok(makers.id()),
++			"the maker's reveal is kept out by a copy that has another reveal beside it"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_copied_paying_more_in_all_keeps_out_its_maker() {
++		// The copier puts the maker's reveal in one of their own of many
++		// inputs, at the floor: it says it pays more in all than the
++		// maker's, though less for its weight, and so is the last that a
++		// block would have. The maker's, that pays four times as much for
++		// its weight, should take its place. Were the maker's let in only
++		// when it pays all that the copy says it pays, and more, the
++		// maker would pay for every input of the copy, which is never in
++		// a block and so never pays.
++		let alice = named_record("alice", 1);
++		let (outputs, names) = rich_committed(40, &[(alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 41,
++		};
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// Thirty inputs, an output and a reveal: 37 units, at the floor.
++		let copied = revealing(1..31, 37 * per, vec![reveal.clone()], 2);
++		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
++		// One input, an output and a reveal: 8 units, at four times that.
++		let makers = revealing(0..1, 32 * per, vec![reveal], 1);
++		assert_eq!(
++			pool.take(makers.clone(), state, 14, 0),
++			Ok(makers.id()),
++			"the maker's reveal, paying four times as much for its weight, is kept out by a copy of many inputs"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_copied_too_wide_for_a_block_is_never_mined() {
++		// The copier puts the maker's reveal in one of their own of more
++		// inputs than a block has room for beside another, and has it
++		// pay more for its weight than the maker's: and keeps one small
++		// one in the pool that pays a little more still. A block has
++		// that one first, and then never the copy: so the reveal should
++		// be had in a block by the maker's own. Were the reveal kept in
++		// whichever pays most for its weight, the copy would keep it
++		// out of every block, at no cost to the copier.
++		let alice = named_record("alice", 1);
++		let (outputs, names) = rich_committed(70, &[(alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 71,
++		};
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		let small = paying(69..70, 60 * per);
++		assert_eq!(pool.take(small.clone(), state, 14, 0), Ok(small.id()));
++		// Sixty-one inputs, an output and a reveal: 68 units.
++		let copied = revealing(1..62, 50 * per * 68, vec![reveal.clone()], 2);
++		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
++		// One input, an output and a reveal: 8 units, at a fifth of that.
++		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
++		let _ = pool.take(makers, state, 14, 0);
++		let block = pool.chosen(60, body::MOST);
++		assert!(
++			block
++				.iter()
++				.any(|transaction| transaction.operations.contains(&reveal)),
++			"no block has the reveal: the copy is too wide for one, and the maker's is kept out"
++		);
++	}
++
+ 	#[test]
+ 	fn pool_update_not_dropped_by_copier() {
+ 		// An update is signed by the owner of the name, and not with the

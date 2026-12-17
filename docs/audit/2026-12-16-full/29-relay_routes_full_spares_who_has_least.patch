@@ -1,0 +1,56 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 72affaa..9d06c95 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1752,6 +1752,51 @@ mod test {
+ 		assert!(relay.routes.is_empty() && relay.routed.is_empty());
+ 	}
+ 
++	#[test]
++	fn relay_routes_full_spares_who_has_least() {
++		// Where as many routes are remembered as may be, the one let go is
++		// of the giver that has the most: so that one who gives many, down
++		// many ways, does not have the routes of everybody else forgotten,
++		// and Alice's answer goes back to her all the same.
++		let limits = super::Limits {
++			routes: 4,
++			routes_each: 2,
++			..super::Limits::default()
++		};
++		let mut relay = Relay::with(limits);
++		let bob = wallet(2);
++		let bob_at = addr(2, 1);
++		hold(&mut relay, &bob, bob_at, 1);
++		let sent = sent_to(&bob);
++		let given = |relay: &mut Relay, way: (SocketAddr, u64), count: u32| {
++			let bytes = nth(&sent, count);
++			let id = sealed::sealed_id(&bytes);
++			let acts = relay.give(way, bytes, 1000 + u64::from(count));
++			assert!(matches!(acts[..], [Act::Offer(..)]), "{}", count);
++			assert!(relay.noticed(bob_at, &id, Notice::Taken).is_some());
++			id
++		};
++		// Alice gives one, the first of all.
++		let alices = given(&mut relay, (addr(1, 1), 0), 0);
++		// Mallory gives two down each of two ways: five in all, one more
++		// than are remembered.
++		let mut count = 1;
++		for circuit in 1..=2 {
++			for _ in 0..2 {
++				given(&mut relay, (addr(9, 1), circuit), count);
++				count += 1;
++			}
++		}
++		assert_eq!(relay.routes.len(), 4);
++		let (from, answer) = (addr(5, 1), sealed::sealed_id(b"answer"));
++		let len = sealed::ANSWER_OVERHEAD as u32;
++		assert_ne!(
++			relay.offered(from, (alices, answer, len), 5000),
++			Some(Act::Notice(from, answer, Notice::Offline)),
++			"Alice's route was let go for Mallory's, though Mallory had the most"
++		);
++	}
++
+ 	#[test]
+ 	fn relay_ways_room() {
+ 		// No more sessions are held at the end of one way than a wallet

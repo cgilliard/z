@@ -1,0 +1,46 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index bb06b0e..7a4a500 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2256,6 +2256,41 @@ mod test {
+ 		assert_eq!(pool.chosen(60, body::MOST), [broad, old, low]);
+ 	}
+ 
++	#[test]
++	fn pool_puts_out_what_no_block_has_before_what_pays_less() {
++		// Those of more inputs than a block has room for are had only
++		// first and alone: so while one small one pays a little more,
++		// none of them is ever in a block, nor pays what it says. A full
++		// pool of them is no more than a pool of nothing, and should not
++		// put out, nor turn away, one that a block would have for them.
++		let outputs = rich(185);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let wide: Vec<Transaction> = (0..3)
++			.map(|at| paying(61 * at..61 * at + 61, 50 * per))
++			.collect();
++		let small = paying(183..184, 60 * per);
++		let capacity = wide.iter().map(pool::size_of).sum::<usize>() + pool::size_of(&small);
++		let mut pool = Pool::with_policy(pool::Policy {
++			capacity,
++			protect_bytes: 0,
++			..pool::Policy::MAIN
++		});
++		for transaction in wide.iter().chain([&small]) {
++			pool.take(transaction.clone(), state, 2, 0).unwrap();
++		}
++		// A block has the small one alone: none of the wide ones.
++		assert_eq!(pool.chosen(60, body::MOST), std::slice::from_ref(&small));
++		// One that pays less than they say, of one input, which a block
++		// would have beside the small one.
++		let honest = paying(184..185, 5 * per);
++		assert_eq!(
++			pool.take(honest.clone(), state, 2, 0),
++			Ok(honest.id()),
++			"a pool full of what no block has turned away one that a block would have"
++		);
++	}
++
+ 	#[test]
+ 	fn pool_would_take_full() {
+ 		// Whether a full pool would take one goes by whether it would put

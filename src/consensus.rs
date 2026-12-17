@@ -43,16 +43,35 @@
 //! other, and wins like any other.
 //!
 //! A node that lacks a file that could be in force, or the votes of
-//! blocks that could change the count, does not decide
+//! blocks that could change the count, does not decide at once
 //! ([`Current::undecided`]). It keeps to what it went by, asks for
-//! what it lacks, and says so: to decide without them would be to go
-//! by another file than the rest do, or by none, for as long as a peer
-//! cared to keep them back.
+//! what it lacks, and says so: not every node has every block's leaves
+//! and every file the moment the boundary comes. But it waits so only
+//! for [`WAIT`] blocks from the boundary, by the chain's height and not
+//! by its own clock. From then on it goes by what it has: a vote it has
+//! not counts for nothing, as a block that voted for nothing does, and
+//! a file it has not counts as no file, as one that is not a file does.
+//! What a peer keeps back to itself, leaves or a file, then says no
+//! more than its miner could have said openly by voting for nothing or
+//! for what is no file; and every node, however long it has run, or if
+//! it began a moment ago, decides by the same rule from the chain and
+//! what it has, and not from what it went by before. What one node has
+//! and another has not yet, each gives to whoever asks, and asks for
+//! again and again, so that they come to have the same, and to decide
+//! the same: what comes late is counted when it comes.
 //!
 //! When the file in force changes, not every node has the block that
 //! decided it at the same moment: the one before stands too, for
 //! [`GRACE`] blocks from the boundary, and from [`SWITCH`] blocks on
-//! the new one is preferred.
+//! the new one is preferred. What is decided when the wait is over,
+//! at [`WAIT`], is so too: the old one still stands beside it, and the
+//! new one is preferred from then, as it would have been. What changes
+//! later what was decided at the same boundary, as votes or a file that
+//! came late do, changes it as a boundary at that height would: the one
+//! before stands beside the new for [`GRACE`] blocks from that height,
+//! and the new one is preferred from [`SWITCH`] blocks on. It is not let
+//! go of at once, at a moment that whoever kept back what came late
+//! chose.
 //!
 //! # What a node holds
 //!
@@ -61,7 +80,10 @@
 //! before it while a change lasts, and the one it votes for itself. It
 //! keeps them in its store, gives them to peers that ask (GET_PARTS, by
 //! the file's hash), and lets go of the rest. It asks its peers for
-//! one that it lacks, the most voted first, one at a time.
+//! those that it lacks in turn, the one asked for the fewest times
+//! first, and of those the most voted ([`Consensus::wanted`]): so that a
+//! hash that nobody has the file of, however voted for, does not keep
+//! the rest from being asked for.
 
 use crate::auxiliary::{self, Aux};
 use crate::chain::Chain;
@@ -83,6 +105,12 @@ pub const EPOCH: u32 = WINDOW;
 pub const GRACE: u32 = 6;
 /// From `B + SWITCH` on, the new file is preferred.
 pub const SWITCH: u32 = 2;
+/// For how many blocks from a boundary `B` a node waits for votes and
+/// files that it lacks and that could change what is in force: from
+/// `B + WAIT` on, it decides by what it has. The same as [`SWITCH`], so
+/// that what is decided when the wait is over is preferred from when it
+/// would have been, and the old file stands beside it as long.
+pub const WAIT: u32 = SWITCH;
 /// The most bytes that a file may be.
 pub const MOST: usize = 1 << 20;
 /// The most relays that a file may list, and the fewest that one of
@@ -357,6 +385,12 @@ pub struct Current {
 	/// no winner) that do not count, the most voted first, and why: one
 	/// that is not had is to be asked for, as it may yet win.
 	pub skipped: Vec<(Digest, u32, Skip)>,
+	/// By how many votes the winner leads the first voted for under it
+	/// that could yet pass it, as many votes as that being missing: one
+	/// that is a file, or that is not had. Of one that is had and is no
+	/// file, nothing could. With no winner, none: any vote that is
+	/// missing could make one.
+	pub lead: u32,
 }
 
 impl Default for Current {
@@ -366,6 +400,7 @@ impl Default for Current {
 			winner: None,
 			file: None,
 			skipped: Vec::new(),
+			lead: 0,
 		}
 	}
 }
@@ -386,17 +421,25 @@ impl Current {
 	) -> Current {
 		let mut skipped = Vec::new();
 		let (needed, cast) = (Self::needed(of), votes.cast());
-		for &(hash, count, _) in &votes.counts {
+		for (at, &(hash, count, _)) in votes.counts.iter().enumerate() {
 			match held(&hash).map(|bytes| File::parse(&bytes)) {
 				None => skipped.push((hash, count, Skip::NotHeld)),
 				Some(Err(invalid)) => skipped.push((hash, count, Skip::Invalid(invalid))),
 				Some(Ok(_)) if cast < needed => skipped.push((hash, count, Skip::TooFew(needed))),
 				Some(Ok(file)) => {
+					// The lead is of the first under it that could pass it:
+					// what is had and is no file never could.
+					let rival = (votes.counts[at + 1..].iter())
+						.find(|under| {
+							held(&under.0).is_none_or(|bytes| File::parse(&bytes).is_ok())
+						})
+						.map_or(0, |under| under.1);
 					return Current {
 						mode: file.mode,
 						winner: Some((hash, count)),
 						file: Some(file),
 						skipped,
+						lead: count - rival,
 					};
 				}
 			}
@@ -417,19 +460,19 @@ impl Current {
 	/// Where no more than half the window could have voted, counting
 	/// those whose votes are missing, nothing is in force and nothing
 	/// is waited for: as when a network begins.
+	///
+	/// This is what is waited for: and that only for [`WAIT`] blocks from
+	/// the boundary ([`Consensus::look`]).
 	pub fn undecided(&self, votes: &Votes, of: u32) -> Option<(Vec<Digest>, u32)> {
 		let (needed, cast, missing) = (Self::needed(of), votes.cast(), votes.missing.len() as u32);
 		if cast + missing < needed {
 			return None;
 		}
 		// Missing votes matter if they could bring the count to what is
-		// needed, or take the first place from whichever has it.
-		let lead = match votes.counts[..] {
-			[] => 0,
-			[first] => first.1,
-			[first, second, ..] => first.1 - second.1,
-		};
-		let wanted = match missing > 0 && (cast < needed || lead <= missing) {
+		// needed, or take the first place from the winner: of whatever
+		// under it could pass it, which is not what is no file, though
+		// voted for more.
+		let wanted = match missing > 0 && (cast < needed || self.lead <= missing) {
 			true => missing,
 			false => 0,
 		};
@@ -496,9 +539,11 @@ pub struct Looked {
 	/// and those that are to be taken out of it.
 	pub keep: Vec<(Digest, Vec<u8>)>,
 	pub drop: Vec<Digest>,
-	/// The file that is wanted and is not had, if any is: to be asked
-	/// of a peer.
-	pub wanted: Option<Digest>,
+	/// The files that are wanted and are not had, the one to be asked
+	/// for first first: to be asked of peers, as many as there is room
+	/// for, each one that is then asked for told of
+	/// ([`Consensus::asked`]).
+	pub wanted: Vec<Digest>,
 }
 
 /// What a node has of the consensus: the files it holds, what is in
@@ -519,7 +564,8 @@ pub struct Consensus {
 	/// decided again.
 	decided_at: u32,
 	/// The file before, and its hash, while a change lasts: none for
-	/// init mode.
+	/// init mode. With the height that the change lasts from: the
+	/// boundary, or the height at which what came late made it.
 	before: Option<(Option<(Digest, File)>, u32)>,
 	/// What is lacking to know what is in force, as it was last said.
 	lacking: Option<(Vec<Digest>, u32)>,
@@ -527,6 +573,13 @@ pub struct Consensus {
 	/// decided.
 	running: Votes,
 	decided: Votes,
+	/// The files voted for in the window that decided that are not had,
+	/// and that could be in force if they were: as last counted.
+	deciding: Vec<Digest>,
+	/// How many times each file that is wanted has been asked for: the
+	/// one asked for the fewest times is asked for next. Of the files
+	/// voted for that are not had, and no others.
+	asked: HashMap<Digest, u32>,
 	/// Whether anything has been decided since the node started: the
 	/// first decision is no change, if it is init mode.
 	known: bool,
@@ -555,6 +608,8 @@ impl Consensus {
 			lacking: None,
 			running: Votes::default(),
 			decided: Votes::default(),
+			deciding: Vec::new(),
+			asked: HashMap::new(),
 			known: false,
 			counted: None,
 			changes: 0,
@@ -573,6 +628,7 @@ impl Consensus {
 			winner: Some((hash, 0)),
 			file: Some(file),
 			skipped: Vec::new(),
+			lead: 0,
 		};
 		(self.before, self.known, self.forced) = (None, true, true);
 	}
@@ -616,17 +672,45 @@ impl Consensus {
 		true
 	}
 
-	/// The file that is to be asked for: of those voted for that are
-	/// not had, the first, the most voted first. Of the window that
-	/// decided, none with fewer votes than the most: it decides nothing,
-	/// and one that nobody has, voted for by a block or two, would else be
-	/// asked for again and again in place of the running window's.
-	fn wanted(&self) -> Option<Digest> {
-		let most = self.decided.counts.first().map_or(0, |counted| counted.1);
-		let deciding = (self.decided.counts.iter()).filter(|counted| counted.1 >= most);
-		(deciding.chain(&self.running.counts))
-			.map(|counted| counted.0)
-			.find(|hash| !self.held.contains(hash))
+	/// The files that are to be asked for, the first first: of those
+	/// voted for that are not had, the one asked for the fewest times
+	/// first, and of those, of the window that decided those that could
+	/// be in force, and then of the window that runs, the most voted
+	/// first. Of the window that decided, none that could not be in
+	/// force if it were had: it decides nothing.
+	///
+	/// A file that is asked for and does not come is asked for again
+	/// when the rest have been asked for as often: one that nobody has,
+	/// however voted for, keeps none from being asked for (the votes
+	/// cost its miners blocks, and there are no more of them than there
+	/// are blocks of two windows).
+	fn wanted(&mut self) -> Vec<Digest> {
+		let (mut wanted, mut seen) = (Vec::new(), HashSet::new());
+		let voted = (self.running.counts.iter()).map(|counted| &counted.0);
+		for hash in self.deciding.iter().chain(voted) {
+			if !self.held.contains(hash) && seen.insert(*hash) {
+				wanted.push(*hash);
+			}
+		}
+		(self.asked).retain(|hash, _| seen.contains(hash));
+		// (Stable: as often asked for, the first stays first.)
+		wanted.sort_by_key(|hash| self.asked.get(hash).copied().unwrap_or(0));
+		wanted
+	}
+
+	/// The file of the hash `hash`, which was wanted, has been asked for
+	/// of a peer: it is asked for again only after the rest that are
+	/// wanted are as often.
+	pub fn asked(&mut self, hash: &Digest) {
+		let times = self.asked.entry(*hash).or_insert(0);
+		*times = times.saturating_add(1);
+	}
+
+	/// How many times the file of the hash `hash` has been asked for:
+	/// by which it is asked of the next peer each time
+	/// ([`crate::sync::Sync::fetch_file`]).
+	pub fn times_asked(&self, hash: &Digest) -> u32 {
+		self.asked.get(hash).copied().unwrap_or(0)
 	}
 
 	/// What is in force, and the boundary that it was decided at.
@@ -640,9 +724,10 @@ impl Consensus {
 		self.decided_at
 	}
 
-	/// The file in force before, while a change lasts, and the boundary
-	/// at which it was no longer: with whether the new one is preferred
-	/// at the height `height`.
+	/// The file in force before, while a change lasts, and the height
+	/// from which it was no longer: the boundary, or the height at which
+	/// what came late changed what that boundary decided. With whether
+	/// the new one is preferred at the height `height`.
 	pub fn before(&self, height: u32) -> Option<(Option<&Digest>, u32, bool)> {
 		let (file, at) = self.before.as_ref()?;
 		let hash = file.as_ref().map(|(hash, _)| hash);
@@ -685,6 +770,9 @@ impl Consensus {
 			.collect();
 		let key = (chain.best(), aux.changes(), self.changes);
 		if self.counted == Some(key) {
+			// What is wanted is asked for in turn, whether or not anything
+			// has changed: one that did not come is asked for again.
+			looked.wanted = self.wanted();
 			return looked;
 		}
 		self.counted = Some(key);
@@ -701,7 +789,14 @@ impl Consensus {
 			end => votes(chain, aux, end, WINDOW),
 		};
 		let current = Current::decide(&self.decided, WINDOW, |hash| self.file(chain, hash));
+		self.deciding = current.unfetched().copied().collect();
+		// What is lacking is waited for only so long, by the height: then
+		// what is had decides, what is not counting for nothing. The
+		// same for every node, whatever it went by before.
+		let waited = height >= end + WAIT;
 		let lacking = current.undecided(&self.decided, WINDOW);
+		let given_up = waited && lacking.is_some();
+		let lacking = lacking.filter(|_| !waited);
 		let was_lacking = self.lacking.is_some();
 		// Told once, when it comes not to be known, and not again as
 		// what is wanted comes in: a node that began from a proof has
@@ -725,15 +820,33 @@ impl Consensus {
 			));
 		}
 		self.lacking = lacking;
+		// Decided without what was waited for: which is told, as its
+		// being waited for was.
+		if given_up && was_lacking {
+			looked.said.push(format!(
+				"Consensus decided at block {} by the votes and files that are had: \
+				 what was lacking did not come by block {}",
+				display::commas(u64::from(end)),
+				display::commas(u64::from(end + WAIT))
+			));
+		}
 		let now = (current.mode, current.winner.map(|(hash, _)| hash));
 		let was = (self.current.mode, self.current.winner.map(|(hash, _)| hash));
 		if self.lacking.is_none() && (now != was || !self.known) {
 			// What was in force stands for a while beside it: but not
 			// what a node finds in force when it starts, which is no
-			// change.
+			// change. From the boundary, if it is the first that this
+			// boundary decides; from now, if it changes what was decided
+			// at this boundary already, as what comes late does, after the
+			// wait: at a moment that whoever kept it back chose, and it is
+			// not to go at once then.
 			if self.known {
 				let file = self.current.winner.zip(self.current.file.take());
-				self.before = Some((file.map(|((hash, _), file)| (hash, file)), end));
+				let from = match self.decided_at == end {
+					true => height.max(end),
+					false => end,
+				};
+				self.before = Some((file.map(|((hash, _), file)| (hash, file)), from));
 			}
 			if self.known || now != (Mode::Init, None) {
 				let at = display::commas(u64::from(end));
@@ -742,7 +855,7 @@ impl Consensus {
 					.push(format!("Consensus at block {}: {}", at, current.said()));
 			}
 			(self.current, self.at, self.known) = (current, end, true);
-		} else if self.lacking.is_none() && was_lacking {
+		} else if self.lacking.is_none() && was_lacking && !given_up {
 			// Known again, and as it was: which is told, as its not
 			// being known was.
 			let at = display::commas(u64::from(end));
@@ -762,11 +875,8 @@ impl Consensus {
 		{
 			self.before = None;
 		}
-		// The files that are voted for, the most voted first: the first
-		// of those that is not had is asked for. Of the window that
-		// decided, none with fewer votes than the most: it decides
-		// nothing, and one that nobody has, voted for by a block or two,
-		// would else be asked for in place of the running window's.
+		// The files that are voted for and are not had are asked for, in
+		// turn ([`Consensus::wanted`]).
 		looked.wanted = self.wanted();
 		let voted: Vec<Digest> = (self.decided.counts.iter())
 			.chain(&self.running.counts)
@@ -1093,6 +1203,35 @@ mod test {
 		assert_eq!(undecided(&tally(4, 3, 2), &[a, b]), Some((vec![], 2)));
 		assert_eq!(undecided(&tally(6, 1, 2), &[a, b]), None);
 		assert_eq!(undecided(&tally(6, 0, 2), &[a]), None);
+		// The lead is the winner's, over what could pass it: not that of
+		// the most voted, which is had and is no file, over the winner.
+		let lead = |for_a: u32, for_b: u32, missing: u32| {
+			let votes = tally(for_a, for_b, missing);
+			let current = Current::decide(&votes, 10, |hash| {
+				Some(match hash == &a {
+					true => b"no file".to_vec(),
+					false => file.clone(),
+				})
+			});
+			(current.winner, current.lead, current.undecided(&votes, 10))
+		};
+		assert_eq!(lead(6, 1, 2), (Some((b, 1)), 1, Some((vec![], 2))));
+		assert_eq!(lead(5, 4, 1), (Some((b, 4)), 4, None));
+		// With no winner, though enough voted, any missing vote could
+		// make one.
+		assert_eq!(lead(8, 0, 1), (None, 0, Some((vec![], 1))));
+		// What is had and is no file, under the winner, could not pass
+		// it: what is not had could.
+		let under = |held: &[u8]| {
+			let votes = tally(4, 3, 2);
+			let current = Current::decide(&votes, 10, |hash| match hash == &a {
+				true => Some(file.clone()),
+				false => (!held.is_empty()).then(|| held.to_vec()),
+			});
+			(current.lead, current.undecided(&votes, 10))
+		};
+		assert_eq!(under(b"no file"), (4, None));
+		assert_eq!(under(b""), (1, Some((vec![], 2))));
 	}
 
 	/// Leaves that vote for `hash`.
@@ -1114,18 +1253,51 @@ mod test {
 
 	#[test]
 	fn consensus_wanted() {
-		// The file asked for: of the window that decided, one that may
-		// decide; then the running window's, the most voted first.
+		// The files asked for: of the window that decided, those that could
+		// be in force; then the running window's, the most voted first.
 		let (won, stray, next, other) = ([1; 32], [2; 32], [3; 32], [4; 32]);
 		let mut consensus = Consensus::new(vec![won]);
 		consensus.decided.counts = vec![(won, 80, 140), (stray, 1, 100)];
-		consensus.running.counts = vec![(next, 50, 200), (other, 2, 201)];
-		assert_eq!(consensus.wanted(), Some(next));
+		consensus.running.counts = vec![(next, 50, 200), (other, 2, 201), (stray, 1, 202)];
+		assert_eq!(consensus.wanted(), [next, other, stray]);
 		consensus.held.insert(next);
-		assert_eq!(consensus.wanted(), Some(other));
-		// One that ties with the most may decide, and comes first.
-		consensus.decided.counts = vec![(won, 80, 140), (stray, 80, 100)];
-		assert_eq!(consensus.wanted(), Some(stray));
+		assert_eq!(consensus.wanted(), [other, stray]);
+		// One that could be in force in the window that decided comes
+		// first, and is not asked for twice.
+		consensus.deciding = vec![stray];
+		assert_eq!(consensus.wanted(), [stray, other]);
+		// What has been asked for is asked for again after the rest.
+		consensus.asked(&stray);
+		assert_eq!(consensus.wanted(), [other, stray]);
+		consensus.asked(&other);
+		assert_eq!(consensus.wanted(), [stray, other]);
+		// And what is had, or voted for no longer, is let go of.
+		consensus.held.insert(stray);
+		assert_eq!(consensus.wanted(), [other]);
+		assert_eq!(consensus.asked.len(), 1);
+	}
+
+	#[test]
+	fn consensus_unfetchable_file_does_not_keep_the_rest() {
+		// A hash that nobody has the file of, voted for more than the file
+		// that is to be in force: it is asked for, and does not come; then
+		// the other is asked for, and not the first again and again.
+		let mut chain = Chain::new(network());
+		let mut aux = Aux::new(NONE);
+		let mut consensus = Consensus::new(Vec::new());
+		let (nobody, file) = ([7; 32], file_hash(onion().as_bytes()));
+		for at in 0..30 {
+			let vote = if at < 20 { nobody } else { file };
+			grow(&mut chain, &mut aux, Some(&vote));
+		}
+		let looked = consensus.look(&chain, &aux);
+		assert_eq!(looked.wanted, [nobody, file]);
+		consensus.asked(&nobody);
+		// Nothing has changed: it is asked for in turn all the same.
+		let looked = consensus.look(&chain, &aux);
+		assert_eq!(looked.wanted, [file, nobody]);
+		consensus.asked(&file);
+		assert_eq!(consensus.look(&chain, &aux).wanted, [nobody, file]);
 	}
 
 	#[test]
@@ -1152,13 +1324,13 @@ mod test {
 			grow(&mut chain, &mut aux, Some(&onion_hash));
 		}
 		let looked = consensus.look(&chain, &aux);
-		assert_eq!((looked.wanted, looked.said.len()), (Some(onion_hash), 0));
+		assert_eq!((looked.wanted, looked.said.len()), (vec![onion_hash], 0));
 		assert_eq!(consensus.votes().0.counts, [(onion_hash, 90, 100)]);
 		// It comes: and is to be kept. What is not the file is not taken.
 		assert!(!consensus.came(&onion_hash, init.clone()));
 		assert!(consensus.came(&onion_hash, onion.clone().into_bytes()));
 		let looked = consensus.look(&chain, &aux);
-		assert_eq!((looked.wanted, looked.keep.len()), (None, 1));
+		assert_eq!((looked.wanted, looked.keep.len()), (vec![], 1));
 		assert_eq!(
 			consensus.file(&chain, &onion_hash),
 			Some(onion.clone().into_bytes())
@@ -1266,6 +1438,238 @@ mod test {
 		let again = format!("Consensus known again at block {}: ", EPOCH);
 		assert!(looked.said[0].starts_with(&again), "{:?}", looked.said);
 		assert_eq!(consensus.current().0.winner, Some((hash, EPOCH)));
+	}
+
+	#[test]
+	fn consensus_withheld_leaves_keep_lapsed_file() {
+		// A file is in force; in the next window fewer than half vote for
+		// it, so that it lapses, but a few blocks are mined whose leaves
+		// their miner keeps to himself. A node that ran all along and one
+		// that starts then are to come to the same thing in force: and
+		// that not forever waiting on leaves that nobody will tell.
+		let mut chain = Chain::new(network());
+		let mut aux = Aux::new(NONE);
+		let onion = onion().into_bytes();
+		let hash = file_hash(&onion);
+		let mut running = Consensus::new(Vec::new());
+		running.hold(onion.clone()).unwrap();
+		while chain.height() < EPOCH {
+			grow(&mut chain, &mut aux, Some(&hash));
+		}
+		running.look(&chain, &aux);
+		assert_eq!(running.current().0.winner, Some((hash, EPOCH)));
+		// The next window: sixty for the file, thirteen withheld, and the
+		// rest for nothing. Sixty and thirteen are seventy-three, which is
+		// what is needed, so the withheld are waited for.
+		let withheld = auxiliary::root(&voting(&[5; 32]));
+		for at in 0..WINDOW {
+			let _ = match at {
+				at if at < 60 => grow(&mut chain, &mut aux, Some(&hash)),
+				at if at < 73 => grown_with(&mut chain, withheld),
+				_ => grow(&mut chain, &mut aux, None),
+			};
+		}
+		assert_eq!(chain.height(), 2 * EPOCH);
+		// And well on past the boundary, past the grace of a change, the
+		// leaves never coming.
+		while chain.height() < 2 * EPOCH + 4 * GRACE {
+			grow(&mut chain, &mut aux, None);
+		}
+		running.look(&chain, &aux);
+		// A node that starts now, with the file in its store.
+		let mut fresh = Consensus::new(Vec::new());
+		fresh.hold(onion.clone()).unwrap();
+		fresh.look(&chain, &aux);
+		let (ran, began) = (running.current().0, fresh.current().0);
+		assert_eq!(
+			(ran.mode, ran.winner.map(|(hash, _)| hash)),
+			(began.mode, began.winner.map(|(hash, _)| hash)),
+			"the running node goes by the lapsed file, the new one by init: lacking {:?}",
+			running.votes().2
+		);
+	}
+
+	/// Grows `chain` to the first boundary by blocks that vote for `hash`,
+	/// and then by a window of blocks that each vote as `vote` says of
+	/// its place in the window, and on past the grace of a change: and
+	/// gives what a node that ran all along has in force, and what one
+	/// that is new then has, with the files `files` in its store.
+	fn ran_and_new(
+		files: &[Vec<u8>],
+		hash: &Digest,
+		vote: impl Fn(u32, &mut Chain, &mut Aux),
+	) -> (Consensus, Consensus) {
+		let mut chain = Chain::new(network());
+		let mut aux = Aux::new(NONE);
+		let mut running = Consensus::new(Vec::new());
+		for file in files {
+			running.came(&file_hash(file), file.clone());
+		}
+		while chain.height() < EPOCH {
+			grow(&mut chain, &mut aux, Some(hash));
+		}
+		running.look(&chain, &aux);
+		assert_eq!(running.current().0.winner, Some((*hash, EPOCH)));
+		for at in 0..WINDOW {
+			vote(at, &mut chain, &mut aux);
+		}
+		assert_eq!(chain.height(), 2 * EPOCH);
+		while chain.height() < 2 * EPOCH + 4 * GRACE {
+			grow(&mut chain, &mut aux, None);
+		}
+		// The files it let go of, nobody voting for them, it has again
+		// from a peer: it is not them that are waited for.
+		for file in files {
+			running.came(&file_hash(file), file.clone());
+		}
+		running.look(&chain, &aux);
+		let mut fresh = Consensus::new(Vec::new());
+		for file in files {
+			fresh.came(&file_hash(file), file.clone());
+		}
+		fresh.look(&chain, &aux);
+		(running, fresh)
+	}
+
+	#[test]
+	fn consensus_one_withheld_block_holds_a_close_count() {
+		// The other way of it: enough voted, and two files are near level.
+		// One block whose leaves its miner keeps to himself is as many as
+		// the lead, so it is waited for, and that forever: the node that
+		// ran keeps the file of the window before, which no block of this
+		// window voted for, and a new node has nothing in force.
+		let old = onion().into_bytes();
+		let new = format!("{}# another\n", onion()).into_bytes();
+		let (old_hash, new_hash) = (file_hash(&old), file_hash(&new));
+		let withheld = auxiliary::root(&voting(&[5; 32]));
+		let (running, fresh) =
+			ran_and_new(&[old.clone(), new.clone()], &old_hash, |at, chain, aux| {
+				let _ = match at {
+					at if at < 41 => grow(chain, aux, Some(&new_hash)),
+					at if at < 81 => grow(chain, aux, Some(&old_hash)),
+					81 => grown_with(chain, withheld),
+					_ => grow(chain, aux, None),
+				};
+			});
+		let (ran, began) = (running.current().0, fresh.current().0);
+		assert_eq!(
+			(
+				ran.winner.map(|(hash, _)| hash),
+				began.winner.map(|(hash, _)| hash)
+			),
+			(Some(new_hash), Some(new_hash)),
+			"one withheld block of 144 holds what is in force: the old file is {:?}, lacking {:?}",
+			display::hex(&old_hash[..8]),
+			running.votes().2
+		);
+	}
+
+	#[test]
+	fn consensus_unpublished_file_holds_what_is_in_force() {
+		// Not the leaves this time, but the file: blocks vote, with their
+		// leaves told to all, for the hash of a file that their miner
+		// never gives to anyone. As many as vote for the file that is
+		// had, and later, put it first: it is asked for, and waited for,
+		// forever. The node that ran keeps the file of the window before;
+		// a new node has nothing in force.
+		let old = onion().into_bytes();
+		let new = format!("{}# another\n", onion()).into_bytes();
+		let (old_hash, new_hash) = (file_hash(&old), file_hash(&new));
+		let unpublished = file_hash(b"mode init\n# never told\n");
+		let (running, fresh) =
+			ran_and_new(&[old.clone(), new.clone()], &old_hash, |at, chain, aux| {
+				let _ = match at {
+					at if at < 37 => grow(chain, aux, Some(&new_hash)),
+					at if at < 74 => grow(chain, aux, Some(&unpublished)),
+					_ => grow(chain, aux, None),
+				};
+			});
+		let (ran, began) = (running.current().0, fresh.current().0);
+		assert_eq!(
+			(
+				ran.winner.map(|(hash, _)| hash),
+				began.winner.map(|(hash, _)| hash)
+			),
+			(Some(new_hash), Some(new_hash)),
+			"a file nobody has holds what is in force: the old file is {:?}, lacking {:?}",
+			display::hex(&old_hash[..8]),
+			running.votes().2
+		);
+	}
+
+	#[test]
+	fn consensus_changed_late_stands_beside() {
+		// Decided when the wait was over by the votes that were had; and
+		// then, well after, the leaves that were kept back come, and
+		// change what is in force. The file that was stands beside the
+		// new for a while from then, as at a boundary: it does not go at
+		// once, at a moment that whoever kept the leaves chose.
+		let old = onion().into_bytes();
+		let new = format!("{}# another\n", onion()).into_bytes();
+		let (old_hash, new_hash) = (file_hash(&old), file_hash(&new));
+		let mut chain = Chain::new(network());
+		let mut aux = Aux::new(NONE);
+		let mut running = Consensus::new(Vec::new());
+		for file in [&old, &new] {
+			running.came(&file_hash(file), file.clone());
+		}
+		while chain.height() < EPOCH {
+			grow(&mut chain, &mut aux, Some(&old_hash));
+		}
+		running.look(&chain, &aux);
+		// The next window: forty-one for the new file, forty for the old,
+		// and one more for the old whose leaves are kept back, which as
+		// the later would win the tie.
+		let kept_back = voting(&old_hash);
+		let mut withheld = None;
+		for at in 0..WINDOW {
+			let _ = match at {
+				at if at < 41 => grow(&mut chain, &mut aux, Some(&new_hash)),
+				at if at < 81 => grow(&mut chain, &mut aux, Some(&old_hash)),
+				81 => *withheld.insert(grown_with(&mut chain, auxiliary::root(&kept_back))),
+				_ => grow(&mut chain, &mut aux, None),
+			};
+		}
+		// (The new file, let go of while nobody voted for it, had again
+		// from a peer.)
+		running.came(&new_hash, new.clone());
+		while chain.height() < 2 * EPOCH + 4 * GRACE {
+			grow(&mut chain, &mut aux, None);
+			running.look(&chain, &aux);
+		}
+		assert_eq!(
+			running.current().0.winner.map(|(hash, _)| hash),
+			Some(new_hash)
+		);
+		assert_eq!(running.before(chain.height()), None);
+		// The leaves come.
+		aux.mined(&withheld.unwrap(), &kept_back);
+		running.look(&chain, &aux);
+		let height = chain.height();
+		assert_eq!(
+			running.current().0.winner.map(|(hash, _)| hash),
+			Some(old_hash)
+		);
+		assert_eq!(
+			running.before(height),
+			Some((Some(&new_hash), height, false)),
+			"the file that was goes at once, mid-epoch"
+		);
+		assert_eq!(running.before_file().map(|file| file.relays.len()), Some(3));
+		// Preferred from SWITCH blocks on, and alone from GRACE - 1.
+		for _ in 0..SWITCH {
+			grow(&mut chain, &mut aux, None);
+		}
+		running.look(&chain, &aux);
+		assert_eq!(
+			running.before(chain.height()),
+			Some((Some(&new_hash), height, true))
+		);
+		while chain.height() < height + GRACE - 1 {
+			grow(&mut chain, &mut aux, None);
+		}
+		running.look(&chain, &aux);
+		assert_eq!(running.before(chain.height()), None);
 	}
 
 	#[test]

@@ -2312,7 +2312,23 @@ minutes on this machine, and sixty inputs, or fifteen and some
 1,500 outputs; one is a block as it was before there were parts.
 A transaction that is more than that by itself is taken all the
 same, as the first of a block and with nothing after it but the
-miner's own, and is not left for ever. The prototype has the same
+miner's own, and is not left for ever. While a little pays more it
+waits all the same, so a full pool counts such a one (and one of more
+than half of what a block has beside its reserve, 27 inputs of the
+54, which a first that pays more and the reserve keep out as well) as
+paying nothing, unless it is the first, and puts it out before what a
+block would have. What keeps out one of no more than that is larger
+than it and pays more for its weight, so costs more than it says it
+pays. One of 28 to 53 inputs, which a block has beside a small first,
+counts as nothing all the same: to count it by the first that the
+pool has at that time would let a little that pays more keep it out
+for nothing again. Of the transactions that commit to a name, a block
+has one: so of those that a block has beside others, the first by
+what they pay counts for that, and after it the next five (an hour of
+blocks) that are small, of no more inputs and bytes than the reserve's
+share; the rest count as nothing. (Only small ones, so that a little
+commit that pays more, sent each block, keeps out no more than a few
+small ones.) The prototype has the same
 setting by another count (`--max-block-signatures`, 256): here it
 is leaves, since a leaf is what the time goes by, whatever is in
 it.
@@ -2433,8 +2449,25 @@ with each block after that one taken back: a view that costs what
 those blocks did, and no more. A piece is read from the store as
 one run of positions. The last pieces that were made are kept as
 they were made (32 of them), for the parts that are asked for
-after; the view is let go when the chain goes on, and made again if
-it is wanted, being the same whenever it is made.
+after, apart from the blocks that are kept so: so pieces, which are
+many and small, do not push out blocks, which are long to read
+again. The view is let go when the chain goes on, and made again if
+it is wanted, being the same whenever it is made. Four views are
+made in eight seconds at the most, one for a host, and none for a
+network (the first 16 bits of an address) that one is in use for
+already; a view that was read in the last sixteen seconds, or is
+being made, is not put out to keep another, and one made when all
+are in use is given once and not kept. But a view of one of the four
+blocks about the sync point under the last (a day of blocks under it,
+one above and two below), which nodes that begin from a proof ask of,
+is made for any host that asks, of whatever network, though four were
+made already; it is one for all that ask, and where all are in use it
+is kept in the place of the one of a network that was read the
+longest ago. So a host that keeps a view of its own in use keeps no
+other node of its network from beginning. A piece that is not kept is
+read for a host as the parts of a block are, within the same bytes
+a second, and only where its line has room: and it is counted as a
+whole piece, however few outputs it has.
 
 **The peer is not trusted, and one bad piece costs one piece.**
 Roots that are not what the header states are not that chain's:
@@ -3450,7 +3483,14 @@ costs whoever guesses memory as well as time (the numbers are kept
 with it, and none is taken that says more than a gibibyte). A wallet
 that was locked before, under the password and the salt hashed a
 million times with BLAKE3, is opened still, and is locked so when its
-password is next set. The
+password is next set. When the password is set, the whole wallet is
+written into a new file beside its own (beside the file that a link is
+to, where the wallet is reached by one, and the link stays), which then
+takes its place: the old file's cells, and its meta to fall back to,
+held the secret as it was. If that cannot be done, the wallet is kept
+where it was, as it was; and if that file cannot be opened again, each
+time the wallet is next to be kept it says that it is not, until it
+can be. The
 rest of the store is as it was: what all may know of the keys, the
 outputs, and so on. A node asks for a new wallet's password as it
 starts, twice and not seen as it is typed, nothing being none; and for
@@ -3586,9 +3626,14 @@ user:
   if it still holds): its row says "sent", and what it spends is held
   by it, not the wallet's to spend twice. When a block of the chain
   that is kept has it, its row says that block. One whose inputs went
-  with the blocks taken back can never be: its row says "given up".
-  (The wallet remembers what landed for as many blocks as it can take
-  back, in its file.)
+  with the blocks taken back can never be on this branch: its row says
+  "given up". But the chain may come back to a branch that has it, as
+  a miner may have one that the node did not take: so the wallet keeps
+  what it gave up (64 at the most) for as many blocks as it can take
+  back, in its file, and a block that has one all the same has its row
+  say that block, its payment proven, and what was signed in its place
+  of the same coins given up in its turn. (The wallet remembers what
+  landed for as many blocks as it can take back, in its file.)
 - **A block taken back that paid a slate the wallet answered** has the
   slate be waited for again: its row says "in a block that was taken
   back", and then the block that has it again.
@@ -3663,11 +3708,18 @@ passes it on, and what its miner puts in a block first.
   besides. This is how a payment is sped up (`bump`: the same, with
   the fee taken from its change) or taken back (`cancel`: what it
   spent, all back to the wallet). What it adds keeps anyone from
-  having the network pass on replacements for nothing. A name that a
-  transaction of the pool reveals or updates is had only by one that
-  takes that one's place; and one that takes the place of a reveal
-  keeps it, and spends an input of what it replaces, as none but its
-  maker can.
+  having the network pass on replacements for nothing. A reveal is
+  signed by nobody, and an update not with its transaction, so anyone
+  may copy one into a transaction of their own. Of two that have the
+  same reveal or update, the pool holds the one that pays more for
+  its weight, by 25,000 a unit, counting as nothing one that no block
+  has beside others (too wide, with a commit, or with another name):
+  not the one that came first. The one put out is kept aside (a few a
+  name, 256 in all) and had again if the other is let go and it still
+  holds. Two that have to do with one name otherwise, as another's
+  reveal of it, are not held together, and the first holds. One that
+  takes the place of a reveal or update by spending what it spends
+  keeps it, and counts for no less for that name.
 - The pool holds 64 MiB. A full pool puts out what pays least for its
   weight, for what pays more; the least it takes then rises to what it
   put out paid and the increment, and falls by halves back to the
@@ -3908,7 +3960,10 @@ made known): so what is written for a block a miner's wallet is paid
 by is that output, and not all the wallet. A store is one node's
 while it runs: the file is locked, and a second node that would open
 it is refused. It is made for its owner alone to read (0600), under
-another name, and given its own once all of the wallet is in it.
+another name, and given its own once all of the wallet is in it. The
+logs are made so too, as the main log tells of the wallet's payments,
+and one that is there already is made so when it is opened; one that
+the node cannot make so, being another's, is not written to.
 
 **Every form is the first.** What the node keeps and sends is of one
 form, numbered 1 where it has a number (a store's layout, the table of
@@ -4373,8 +4428,17 @@ it, as anyone may send that in another's name. A host whose strikes
 reach `--ban-strikes` (5), with no more than ten minutes between one
 and the next, is banned for `--ban-seconds` (an hour): its peers are
 dropped, live and tried, and none of it is taken again until the ban
-ends. A host is an address, of any port, except on the machine itself,
-where it is the address and port. Seeds are never banned.
+ends: it is told nothing but the answer to a HELLO, which any address
+is given, and is not tried, though a peer tell of it. A host is an
+address, of any port, except on the machine itself, where it is the
+address and port. Seeds are never banned. A node that asks for the
+peers is told of 64 of them, and in five minutes of the same 64, for
+every node that asks, but for any that are peers no more: so the
+whole of a node's peers is not had by asking again and again. The
+HELLO that a node sends a peer it has, to ask it again for its peers
+or to begin with it again, has a cookie of its own: the answer to it
+makes no peer, and so one that came to the node, and was dropped,
+does not come back by it as one that the node sought.
 
 **Serving at a pace.** The parts of what peers ask for, which are most
 of what a node sends, are not sent as they are made: they wait in a
@@ -4726,6 +4790,7 @@ whose leaves are not had has a vote that is not known.
 | `EPOCH` | the file in force changes only at heights that are multiples of this | 144 |
 | `GRACE` | blocks from a boundary for which the old file stands beside the new | 6 |
 | `SWITCH` | blocks from a boundary after which the new file is preferred | 2 |
+| `WAIT` | blocks from a boundary for which a node waits for votes and files it lacks | 2 |
 | `MOST` | the most bytes a file may be | 1 MiB |
 
 At each boundary the window that ends there decides. If more than
@@ -4739,15 +4804,31 @@ vote for a file of `mode init` is a vote like any other. Before the
 first boundary nothing is decided.
 
 A node that lacks a file that could be in force, or the votes of
-blocks that could change the count, does not decide: it keeps to what
-it went by, asks for what it lacks, and says so once in its main log
-("Consensus not known yet: asking peers for the votes of 137 earlier
-blocks"), as a node does that began from a proof and has none of the
-blocks before it; and says so again when it has them
-("Consensus known again at block 720: ..."), if what is in force is as
-it was. Deciding without them would have it go by another file than the
-rest do, or none, for as long as a peer cared to keep them back. The
-same file is decided again at each boundary while the votes keep to it:
+blocks that could change the count, does not decide at once: it keeps
+to what it went by, asks for what it lacks, and says so once in its
+main log ("Consensus not known yet: asking peers for the votes of 3
+earlier blocks"); and says so again when it has them ("Consensus known
+again at block 720: ..."), if what is in force is as it was. But it
+waits so only for `WAIT` blocks from the boundary, counted by the
+chain's height, not by its clock. From then on it decides by what it
+has: a vote it has not counts for nothing, as a block's that voted for
+nothing, and a file it has not counts as no file, as one that is not a
+file ("Consensus decided at block 720 by the votes and files that are
+had: what was lacking did not come by block 722"). A miner that keeps
+its leaves or its file back to itself then says no more than it could
+have said openly, by voting for nothing or for what is no file; and it
+cannot hold the decision back, nor have the nodes that ran on go by
+one file and those that start afresh by another. Every node decides by
+the same rule from the chain and what it has, not from what it went by
+before, so a node that began a moment ago, or from a proof, decides as
+one that ran all along does once it has what that one has: and each
+gives what it has to whoever asks, and asks again and again for what
+it lacks, so that they come to have the same. What comes late is
+counted when it comes, and may change what is in force then, as a
+change at a boundary would: the one before stands beside the new for
+`GRACE` blocks from the height at which it changes, the new one
+preferred from `SWITCH` blocks on, and does not go at once, at a moment
+that whoever kept back what came late chose. The same file is decided again at each boundary while the votes keep to it:
 `consensus` says when it came to be in force, and the last boundary
 that decided it ("decided at block 144, and again at block 720"). When what is in force changes, it says so
 ("Consensus at block 288: onion mode, by the file ... of 120 votes,
@@ -4761,9 +4842,16 @@ lasts, and the one it votes for itself: in its store, not in mind,
 so that many votes for many files cost disk and not memory. It gives
 them to peers that ask with GET_PARTS, by the file's hash, as it
 gives a block, and lets go of the rest. Each second it asks for the
-most voted file that it does not have, of one peer, the next peer in
-turn the next time: a file comes in parts as a block does, and is
-taken only if it is the file of that hash. What came and is no file
+files voted for that it does not have, four at the most at once (`FILES_MOST`),
+each of one peer, and of the next peer the next time that file is
+asked for, by the file's own count (from a place that its hash gives),
+so that no file is asked of one peer every time, however many others
+are asked for between: those
+asked for the fewest times first, and of those the most voted, so a
+hash that nobody has the file of, however many blocks vote for it, is
+asked for in its turn and keeps no other from being asked for. A file
+comes in parts as a block does, and is taken only if it is the file of
+that hash. What came and is no file
 is held all the same while it is voted for, so it is not asked for
 again and again.
 
@@ -4924,7 +5012,12 @@ where it says it is there with its announcement and the certificate
 after it. A node holds that as the announcement of the point if the
 certificate holds and is signed by the key the name stands for on its
 chain; a later certificate takes the place of an earlier one, of
-whatever wallet, and one that runs out is let go. Whoever pays
+whatever wallet, and one that runs out is let go. The node keeps the
+highest number that it held for a point, of the key that signed it,
+apart from the session, for as long as a certificate may hold (90
+days): so one that was ended by a later one is not held again when the
+later one's holder is quiet, its way gone, or its certificate run
+out. (A node that never saw the later one cannot know of it.) Whoever pays
 `pay@shop` asks for the point's announcement, checks the same, and
 seals the slate to the holder's key, for the point, which the node
 passes it on by; the answer is the holder's, signed by it. A wallet is
@@ -5069,7 +5162,12 @@ goes from one peer to the next.
 
 **A way** is of three relays: two drawn by chance from the file (the
 first a peer of the node that opens it), and the node that it goes
-to; or fewer, where there are not so many others. It is opened a relay
+to; or fewer, where there are not so many others. The first, which
+sees where the node is, is never a node that knows its wallet by its
+id (the one the way goes to, or another that the wallet is reached
+at) while another relay is listed: if none such is a peer yet, the
+way waits until one is, and no way is ever opened to the node it goes
+to alone. It is opened a relay
 at a time. Whoever opens it sends the first relay a key to seal to
 (ML-KEM-768) made for the purpose; the relay seals a secret to it, and
 sends with what it sealed a certificate of its **handshake key**
@@ -5084,7 +5182,15 @@ nothing as a way is opened. Of the secrets both have their keys, for
 the way alone. Whoever opened the way then tells the first,
 under those, to go on to the second, and agrees keys with the second
 through the first, which learns nothing of them; and so on to the
-last. What is said along the way is sealed for the last relay
+last. A relay goes on from a way no farther than three relays in
+all: each is told by the one before it, as the way is opened, how
+many more it may go on to (two, from the first), holds itself to no
+more than that whatever it is told, and tells the next one fewer. So
+whoever opens a way, and says what it likes along it, has no more
+than three relays carry it, nor make keys for it. Every way is opened
+so, whatever it is to be, and a relay after the first learns by it
+only how many relays are before it on the way, which in a way of
+three it knows near enough already. What is said along the way is sealed for the last relay
 (ChaCha20-Poly1305) and wrapped once for each relay before it, each of
 which takes its wrapping off and passes on what is left, which is to it
 nothing that it was given; what comes back is sealed by the last and
@@ -5097,7 +5203,15 @@ transaction as long as a node takes of a peer unless it is told
 otherwise), and saying that a wallet is there, asking after one and
 going on to another relay are all of the second, both ways, so that
 they look alike to the relays between. What a node keeps to be asked
-for by the next along a way is 64 MiB at the most, and 4,096 things. A relay passes
+for by the next along a way is 64 MiB at the most, and 4,096 things;
+an eighth of each for one neighbour, and 32 things along one way.
+Where there is no more room, in all or for that neighbour, the way
+that holds the most (of all, or of that neighbour's; each thing
+weighed as its bytes, and as no fewer than sixteen thousand) lets go
+of its oldest, while it holds more than the way of what is to be kept
+would: so that whoever opens many ways, to one neighbour or to many of
+its naming, loses its own first, and keeps out no way that holds
+little. A relay passes
 nothing along a way twice, nor out of a way's count by more than 64.
 The count that a thing has is another on every stretch of the way,
 which only the relay between two stretches can tell is of the same
@@ -5134,7 +5248,13 @@ under the wallet's signature: so that nobody who has the announcement,
 which anyone may ask for, can say it along a way of their own, to be
 taken for the wallet. (One said from an address carries none.) A relay
 holds the wallet's session at the end of its way, and passes what is
-for it down that way (TAKE), and the wallet says when it came (TAKEN).
+for it down that way (TAKE), and the wallet says when it came (TAKEN),
+or that it will not take it, as what it cannot open or what is no
+slate (TAKEN with a refusal after the id): either way the relay keeps
+it no more. What a relay keeps for one wallet is a share of what it
+keeps; where the share is full, it makes room of it, the oldest of the
+giver that has most there, so that whoever gives a wallet what it never
+takes, of one way or of many, does not keep it from being paid.
 A way that is made anew, as when one goes nowhere any more (nothing
 said along it is answered in ten seconds), has the wallet say that it
 is there along the new one at once.

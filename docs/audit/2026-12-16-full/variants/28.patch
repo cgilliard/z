@@ -1,0 +1,46 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index bccad9b..ff83686 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1540,6 +1540,41 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn relay_message_given_again_down_a_way_keeps_its_answer_route() {
++		// So also of one given again down a way, and not offered: Mallory,
++		// who saw it go by, gives it down a way she opened, after Bob took
++		// it of Alice. Bob's answer goes back to Alice, and not down
++		// Mallory's way.
++		let mut relay = Relay::new(10);
++		let bob = wallet(2);
++		let (alice_at, bob_at, mallory) = (addr(1, 1), addr(2, 1), (addr(9, 1), 7));
++		hold(&mut relay, &bob, bob_at, 1);
++		let sent = sent_to(&bob);
++		let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
++		relay.offered(alice_at, (bob.2, id, len), 1000);
++		relay.came(alice_at, &id, sent.clone(), 1000);
++		assert_eq!(
++			relay.noticed(bob_at, &id, Notice::Taken),
++			Some(Act::Notice(alice_at, id, Notice::Passed))
++		);
++		// Given again down Mallory's way.
++		relay.give(mallory, sent.clone(), 1500);
++		// Bob answers.
++		let opened = sealed::open(&bob.1, &bob.2, &sent).unwrap();
++		let answer =
++			sealed::seal_answer(&bob.0, &opened.reply, &id, KIND_SLATE, b"answer", &[2; 32])
++				.unwrap();
++		let (answer_id, answer_len) = (sealed::sealed_id(&answer), answer.len() as u32);
++		relay.offered(bob_at, (id, answer_id, answer_len), 2000);
++		let passed = relay.came(bob_at, &answer_id, answer, 2000);
++		assert_eq!(
++			passed,
++			[Act::Offer(alice_at, id, answer_id, answer_len)],
++			"the answer went down the way of whoever gave the message again, not to Alice"
++		);
++	}
++
+ 	#[test]
+ 	fn relay_refused() {
+ 		let mut relay = Relay::new(10);

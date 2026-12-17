@@ -1,0 +1,76 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 2e628c6..30eeab3 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -8095,6 +8095,71 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn sync_relay_few_peers_hold_every_slot() {
++		// Eight peers that tell of many transactions, send none, and
++		// tell of new ones as the old are given up, hold every asking
++		// between them, their share each: so that one transaction that
++		// an honest peer tells of is never asked of it, though it waits
++		// for two minutes.
++		let mut net = Net::new(2);
++		let peers: Vec<(SocketAddr, Cookie)> =
++			(2..=10).map(|node| (addr(node), [node as u8; 16])).collect();
++		let honest = addr(10);
++		let mut fresh = 0u32;
++		let mut ids = |count: usize| -> Vec<Digest> {
++			(0..count)
++				.map(|_| {
++					fresh += 1;
++					let mut id = [7; 32];
++					id[..4].copy_from_slice(&fresh.to_le_bytes());
++					id
++				})
++				.collect()
++		};
++		let tell = |net: &mut Net, from: SocketAddr, ids: Vec<Digest>| {
++			let node = &mut net.nodes[1];
++			let have = Message::Have { echo: [0; 16], ids };
++			let now = net.now;
++			(node.sync).handle(&mut node.chain, &mut node.pool, &peers, from, have, now)
++		};
++		for node in 2..=9 {
++			tell(&mut net, addr(node), ids(64));
++		}
++		assert_eq!(net.nodes[1].sync.loose.len(), super::LOOSE_FETCHES);
++		let wanted = [9; 32];
++		let mut asked = tell(&mut net, honest, vec![wanted]).send;
++		let mut asked_honest = false;
++		for _ in 0..1200 {
++			asked_honest |= asked
++				.iter()
++				.any(|(to, message)| *to == honest && message.name() == "GET_PARTS");
++			if asked_honest {
++				break;
++			}
++			net.now += 100;
++			let node = &mut net.nodes[1];
++			asked = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now).send;
++			// (Each of the eight tells of as many new ones as room was
++			// made for.)
++			for node in 2..=9 {
++				let waits = (net.nodes[1].sync.waiting.iter())
++					.filter(|(_, by)| *by == addr(node))
++					.count();
++				let more = super::WAITING_EACH - waits;
++				if more > 0 {
++					asked.extend(tell(&mut net, addr(node), ids(more)).send);
++				}
++			}
++		}
++		assert!(
++			asked_honest,
++			"the honest peer's transaction was not asked for in two minutes: {} asked, {} waiting",
++			net.nodes[1].sync.loose.len(),
++			net.nodes[1].sync.waiting.len()
++		);
++	}
++
+ 	#[test]
+ 	fn sync_relay_flow() {
+ 		// A peer that tells of transactions, and sends a part of each at a

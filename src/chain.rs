@@ -2550,7 +2550,7 @@ impl Chain {
 	}
 
 	/// Whether the header `id` is of the chain that is kept to.
-	fn kept(&self, id: &Digest) -> bool {
+	pub fn kept(&self, id: &Digest) -> bool {
 		match self.known.get(id) {
 			// (None in mind that is under the floor is: those of the
 			// chain there are settled, and not in mind.)

@@ -1,0 +1,139 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index c46baf4..2c4641a 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -6800,6 +6800,134 @@ mod test {
+ 		);
+ 	}
+ 
++	/// Two chains that part after the second block: the first of five
++	/// blocks, which the second node has whole; and the second, of
++	/// more work, of seven, whose headers only it is told of by the
++	/// ninth peer. The eight before it tell of the last of the first.
++	/// The node's chain, and the headers of the second, as told of.
++	fn parted_crew() -> (Chain, Vec<Digest>, Vec<(SocketAddr, Cookie)>, Sync) {
++		let mut net = Net::new(2);
++		for memo in 1..=2 {
++			let id = net.grow(0, vec![reward(memo)]);
++			let (header, body) = {
++				let chain = &net.nodes[0].chain;
++				(*chain.header(&id).unwrap(), chain.body(&id).unwrap())
++			};
++			let chain = &mut net.nodes[1].chain;
++			chain.take_header(&header, NOW / 1000).unwrap();
++			assert_eq!(chain.take_body(&id, body), Ok(true));
++		}
++		let theirs: Vec<Digest> = (3..=7u8)
++			.map(|memo| net.grow(0, vec![reward(memo)]))
++			.collect();
++		let ours = (103..=105u8)
++			.map(|memo| net.grow(1, vec![reward(memo)]))
++			.last();
++		let ours = *net.nodes[1].chain.header(&ours.unwrap()).unwrap();
++		let theirs: Vec<Header> = (theirs.iter())
++			.map(|id| *net.nodes[0].chain.header(id).unwrap())
++			.collect();
++		let mut chain = std::mem::replace(&mut net.nodes[1].chain, Chain::new(network()));
++		assert_eq!(chain.height(), 5);
++		let mut pool = Pool::with_policy(crate::pool::Policy::NONE);
++		let mut sync = Sync::new();
++		let peers: Vec<(SocketAddr, Cookie)> =
++			(0..9).map(|node| (addr(node), [node as u8; 16])).collect();
++		let tip = |header: Header| Message::Tip {
++			echo: [0; 16],
++			header,
++		};
++		for node in 0..8 {
++			sync.handle(&mut chain, &mut pool, &peers, addr(node), tip(ours), NOW);
++		}
++		for header in &theirs {
++			sync.handle(&mut chain, &mut pool, &peers, addr(8), tip(*header), NOW);
++		}
++		assert_eq!(sync.tips.get(&addr(0)), Some(&5));
++		assert_eq!(sync.tips.get(&addr(8)), Some(&7));
++		let ids = theirs.iter().map(Header::id).collect();
++		(chain, ids, peers, sync)
++	}
++
++	#[test]
++	fn sync_block_crew_not_filled_by_peers_of_another_chain_as_high() {
++		// The eight that tell of the node's own chain tell of one as
++		// high as the first blocks of the other: yet they have none of
++		// those, which are of the other chain, and only the ninth, that
++		// told of it, has. That they are high enough is not that they
++		// can give them: they are not to fill the crew of blocks so that
++		// the one that has them is never asked.
++		let (mut chain, ids, peers, mut sync) = parted_crew();
++		let pool = Pool::with_policy(crate::pool::Policy::NONE);
++		let outcome = sync.tick(&mut chain, &pool, &peers, NOW + ASK_AGAIN);
++		let asked: Vec<(SocketAddr, Digest)> = (outcome.send.into_iter())
++			.filter_map(|(peer, message)| match message {
++				Message::GetParts { id, .. } => Some((peer, id)),
++				_ => None,
++			})
++			.collect();
++		assert!(
++			asked
++				.iter()
++				.any(|(peer, id)| *peer == addr(8) && *id == ids[0]),
++			"the first block of the other chain was not asked of the one that has it: \
++			 its blocks asked of {:?}, the crew being {:?}",
++			asked.iter().map(|(peer, _)| *peer).collect::<Vec<_>>(),
++			sync.crew.peers()
++		);
++	}
++
++	#[test]
++	fn sync_block_crew_not_filled_by_peers_whose_tips_are_low_when_beginning() {
++		// A node with nothing, that is to begin from a proof, knows the
++		// headers of nine blocks. Eight peers, the first by their
++		// addresses, told of no chain but the first block; the ninth
++		// told of all nine. The block that the node is to begin from is
++		// asked for of the same crew as any block: and is to be asked
++		// of the ninth, that has it, and not wait on the eight for ever.
++		let (mut net, ..) = proven(9, true);
++		let headers: Vec<Header> = (1..=9)
++			.map(|height| {
++				let chain = &net.nodes[0].chain;
++				*chain.header(&chain.at(height).unwrap()).unwrap()
++			})
++			.collect();
++		let node = &mut net.nodes[1];
++		for header in &headers {
++			node.chain.take_header(header, NOW / 1000).unwrap();
++		}
++		assert_eq!(node.chain.height(), 0);
++		let peers: Vec<(SocketAddr, Cookie)> =
++			(0..9).map(|node| (addr(node), [node as u8; 16])).collect();
++		for node in 0..8 {
++			net.nodes[1].sync.tips.insert(addr(node), 0);
++		}
++		net.nodes[1].sync.tips.insert(addr(8), 9);
++		let seventh = net.nodes[0].chain.at(7);
++		let node = &mut net.nodes[1];
++		let mut asked = Vec::new();
++		for tick in 0..4 {
++			let outcome =
++				node.sync
++					.tick(&mut node.chain, &node.pool, &peers, NOW + tick * ASK_AGAIN);
++			asked.extend(
++				outcome
++					.send
++					.into_iter()
++					.filter(|(_, message)| message.name() == "GET_PARTS")
++					.map(|(peer, _)| peer),
++			);
++		}
++		let target = node.sync.quick_to.as_ref().map(|quick| quick.target);
++		assert_eq!(target, seventh, "the node is to begin from the seventh");
++		assert!(
++			asked.contains(&addr(8)),
++			"the block to begin from was not asked of the peer that has it: asked of {asked:?}, \
++			 the crew being {:?}",
++			node.sync.crew.peers()
++		);
++	}
++
+ 	#[test]
+ 	fn sync_follows() {
+ 		// A node with a chain, and one with none: the second is told

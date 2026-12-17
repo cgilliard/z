@@ -257,6 +257,24 @@ As today: the last is the relay that the wallet is reached at; the
 two before are drawn by chance of the others, not this node's own,
 not one that lately did not answer, the first a peer. **[decided]**
 
+The first, which sees where the node is, is not a relay that knows
+the wallet by its id (the one the way goes to, or another that the
+wallet is reached at), while any other relay is listed. If no such
+other is a peer yet, the way, or the spare, waits for one; a relay
+that lately did not answer is gone by all the same, where it is the
+only one that will do. No way is opened to the node it goes to alone,
+with no relay before it: that node would have where the wallet is
+with its id. **[built]**
+
+A relay goes on from a way to three relays in all, and no farther.
+Each is told, in the count of the opening (OPEN), how many more it may
+go on to: two from the first, whatever whoever opens the way says,
+and one fewer from each after. So no relay carries what one opening
+says more than once, through however many relays it is told to go
+round. Every way is opened so, whatever it is to be: a relay after
+the first learns from it only how many relays are before it, which
+in a way of three it knows near enough already. **[built]**
+
 With three relays listed there is one way to each relay: by the other
 two. A node that is itself a relay has one other to go by, and its
 ways are two relays long, as today. Relays are not expected to be
@@ -366,6 +384,67 @@ would take a round trip more to the payee, and is not in this design.
   came: its wallet's own among them, that it had given to a relay to
   tell of, if the relay had not yet. They are told of no more until
   the relay has. **[built]**
+
+- **Found on the way, and mended**: a wallet said along its way that
+  a message came down it (TAKEN), and its relay answered nothing. A
+  way that what is said along it is not answered on within ten
+  seconds is given up as one that goes nowhere: so the wallet gave up
+  its way after each message that came down it, unless it happened to
+  say that it was there in that while, and was out of reach until it
+  had another. Anyone that knew its id could have it so as often as
+  they liked, with messages that it would not take. The relay answers
+  TAKEN now, with NOTED and the id, which says nothing more. **[built]**
+- **And**: a relay told a wallet the number of what it held for it,
+  along whatever way the wallet said it was there, though it was held
+  at the end of another. A wallet that took a new way, where the relay
+  did not move what it held to it, took itself to be reached along
+  it, and said only that it was still there: which keeps nothing at
+  the end of another way, so that what was held was let go when the
+  old way had been quiet long enough, and the wallet heard of it only
+  then. Now it is told none, unless what is held is at the end of the
+  way that it says it is there along, or is of a later number than it
+  said (another node's, of the same wallet); and it says that it is
+  here again. **[built]**
+- **And**: a message given again down a way, by whoever gave it,
+  while the relay kept it, was refused, and the payment given up. So
+  it was when it had gone down a way of the wallet's that the wallet
+  gave up before it came, and whoever paid gave it again, hearing
+  nothing. It is passed on anew now, where the wallet is at the end of
+  another way than it went down; and else nothing more is done of it.
+  **[built]**
+- **And**: whom a message came of was remembered for ten minutes,
+  though the way it came by was gone, and an answer could no longer go
+  down it. Whoever opened many ways, gave one message down each to a
+  wallet of their own, and let the ways go, filled what a relay
+  remembers with routes of one each, of which none had the most: and
+  every payer after was refused. And a payer whose way was made anew,
+  giving its message again down the new one, was refused it as another
+  would be. Now what is of a way is forgotten with it: the routes of
+  what came down it, and what was kept of it. Where routes
+  of ways that are open fill all, and no giver has the most, room is
+  made of the wallet that most are for, those of wallets that hold no
+  session here being counted as of one: so one who would hold them all
+  must keep as many ways open, each to a wallet of its own that is
+  there, as are remembered, which are more than the sessions a relay
+  holds. **[built]**
+- **And**: a message for a wallet that was passed on, and let go for
+  room before the wallet said that it took it, lost its route: the
+  answer was lost, and whoever paid was never told. Now its route is
+  kept; whoever gave it is told when the wallet says that it took it;
+  and given again by them, it is passed on again. What was never
+  passed on is let go first. **[built]**
+- **And**: two nodes that run the same wallet, saying so of the same
+  number, each had the relay hold it at the end of its own way in
+  turn: a signature checked each time, and neither told. Now where it
+  is held stays so while it is not quiet there (45 seconds): and once
+  both are seen to be there, the other is told that it is held
+  elsewhere (HELD with a byte more), and warns that the wallet runs
+  twice. A wallet whose way was made anew is held at the end of the
+  new one once the old is quiet, or gone. **[built]**
+- **And**: a way that waited for a relay to be a peer, rather than go
+  first by one that knows the wallet, waited in silence. It is said in
+  the log once, as it begins to wait. The listed relays are sought as
+  peers already, as the seeds are. **[built]**
 
 ## 10. What is not changed, and what is left
 

@@ -1,0 +1,55 @@
+diff --git a/src/way.rs b/src/way.rs
+index ca10685..d8f5df8 100644
+--- a/src/way.rs
++++ b/src/way.rs
+@@ -1691,6 +1691,50 @@ mod test {
+ 		assert!(!way.gone(crate::way::ANSWERED_WITHIN - 1) || way.gone(0));
+ 	}
+ 
++	#[test]
++	fn way_goes_not_round_again() {
++		// A way that goes round the same relays, again and again, is not
++		// carried round: else whoever opens it has each relay carry what
++		// it says as often as the way goes round, for the cost of saying
++		// it once.
++		let mut world = World::new();
++		let round = world.path();
++		let path: Vec<_> = round.iter().cycle().take(9).copied().collect();
++		let (mut way, mut step) =
++			Way::begin(7, path, Purpose::Send, (&[50; 96], &mut world.certs), 0);
++		let mut chance = 51u8;
++		// Gone on with, relay by relay, so long as the relays answer.
++		while let (Some(came), _) = world.carry(at(ME), step) {
++			chance += 1;
++			let mut certs = std::mem::take(&mut world.certs);
++			let with = (&[chance; 96], &mut certs);
++			let next = match came.kind {
++				OPENED => way.opened(&came.bytes, with, 0),
++				_ => way.back(came.count, &came.bytes, with, 0),
++			};
++			world.certs = certs;
++			match next {
++				Came::Step(next) => step = next,
++				_ => break,
++			}
++		}
++		if !way.ready() {
++			return;
++		}
++		// Open round three times: one thing said along it, and what each
++		// relay was given of it.
++		world.given.iter_mut().for_each(Vec::clear);
++		let step = way.say(&[PING; 10]).unwrap();
++		world.carry(at(ME), step);
++		let given: Vec<usize> = world.given.iter().map(Vec::len).collect();
++		assert!(
++			given.iter().all(|given| *given <= 1),
++			"a way of {} relays through three is open, and each relay carried one thing said along it so many times: {:?}",
++			way.relays().len(),
++			given
++		);
++	}
++
+ 	#[test]
+ 	fn way_agrees_beside() {
+ 		// Where keys are agreed beside, nothing of it is done as it is

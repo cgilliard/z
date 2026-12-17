@@ -1,0 +1,152 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index 0c60d55..e8d0b13 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -5283,6 +5283,147 @@ mod test {
+ 		assert_eq!(stages, [Stage::Confirmed(3), Stage::Cancelled]);
+ 	}
+ 
++	#[test]
++	fn wallet_replaced_middle_lands_after_restart() {
++		// A payment sped up, and then taken back, and the wallet read
++		// again from its store: and a miner that had the one sped up
++		// puts that in a block. It is that one, the middle of the three,
++		// that is confirmed: not the first, nor the last.
++		let mut chain = Chain::new(network());
++		let mut wallet = Wallet::new([4; 16]);
++		wallet.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut wallet, Vec::new());
++			wallet.follow(&chain);
++		}
++		wallet.pay(&[9; 32], COIN, Fee::PerUnit(30_000)).unwrap();
++		let bumped = wallet.bump(1, None).unwrap();
++		let back = wallet.cancel(2, None).unwrap().unwrap();
++		let _ = wallet.take_settled();
++		let mut wallet = Wallet::from_records(&wallet.records()).unwrap();
++		grow(&mut chain, &[8; 32], 0, vec![bumped.clone()]);
++		wallet.follow(&chain);
++		let settled = wallet.take_settled();
++		assert!(
++			matches!(settled[..], [Settled::Sent(id, _, 3)] if id == bumped.id()),
++			"the one sped up landed, but the wallet says {:?} did (that one is {:?}, its taking back {:?})",
++			settled,
++			bumped.id(),
++			back.id()
++		);
++		let stages: Vec<Stage> = wallet.rows().iter().map(|row| row.stage).collect();
++		assert_eq!(stages[1..], [Stage::Confirmed(3), Stage::Cancelled]);
++	}
++
++	#[test]
++	fn wallet_replaced_scan_finds_the_first() {
++		// A payment taken back, before either is in a block: and a miner
++		// that had the first puts that in one, which the wallet comes to
++		// by reading the chain all again, not block by block. It is the
++		// first that is confirmed, at the height of that block, and not
++		// what took its place, as being in some block or other.
++		let mut chain = Chain::new(network());
++		let mut wallet = Wallet::new([4; 16]);
++		wallet.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut wallet, Vec::new());
++			wallet.follow(&chain);
++		}
++		let first = wallet.pay(&[9; 32], COIN, Fee::PerUnit(30_000)).unwrap();
++		let back = wallet.cancel(1, None).unwrap().unwrap();
++		let _ = wallet.take_settled();
++		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
++		wallet.scan(&chain);
++		let settled: Vec<Settled> = (wallet.take_settled().into_iter())
++			.filter(|settled| matches!(settled, Settled::Sent(..) | Settled::SentBy(..)))
++			.collect();
++		assert!(
++			matches!(settled[..], [Settled::Sent(id, _, 3)] if id == first.id()),
++			"the first landed, but the scan says {:?} (the first is {:?}, its taking back {:?})",
++			settled,
++			first.id(),
++			back.id()
++		);
++		let stages: Vec<Stage> = wallet.rows().iter().map(|row| row.stage).collect();
++		assert_eq!(stages, [Stage::Confirmed(3), Stage::Cancelled]);
++	}
++
++	#[test]
++	fn wallet_replacement_taken_back_then_first_lands() {
++		// A payment taken back, and the taking back put in a block: and
++		// then the chain goes over to a branch whose block of the same
++		// height has the first instead. The wallet, taking back the one
++		// block and going through the other, says that the first landed,
++		// and not the taking back, which no block of this chain has.
++		let mut chain = Chain::new(network());
++		let mut wallet = Wallet::new([4; 16]);
++		wallet.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut wallet, Vec::new());
++			wallet.follow(&chain);
++		}
++		let mut other = branch(&chain, 2);
++		let first = wallet.pay(&[9; 32], COIN, Fee::PerUnit(30_000)).unwrap();
++		let back = wallet.cancel(1, None).unwrap().unwrap();
++		grow(&mut chain, &[8; 32], 0, vec![back.clone()]);
++		wallet.follow(&chain);
++		let _ = wallet.take_settled();
++		assert_eq!(wallet.rows()[1].stage, Stage::Confirmed(3));
++		grow(&mut other, &[8; 32], 1, vec![first.clone()]);
++		grow(&mut other, &[8; 32], 2, Vec::new());
++		assert!(wallet.follow(&other));
++		let settled: Vec<Settled> = (wallet.take_settled().into_iter())
++			.filter(|settled| matches!(settled, Settled::Sent(..) | Settled::SentBy(..)))
++			.collect();
++		assert!(
++			matches!(settled[..], [Settled::Sent(id, _, 3)] if id == first.id()),
++			"the first landed on this branch, but the wallet says {:?} did (the first is {:?}, its taking back {:?})",
++			settled,
++			first.id(),
++			back.id()
++		);
++		assert_eq!(wallet.rows()[0].stage, Stage::Confirmed(3));
++		assert_ne!(wallet.rows()[1].stage, Stage::Confirmed(3));
++	}
++
++	#[test]
++	fn wallet_first_taken_back_then_replacement_lands() {
++		// The other way about: a payment taken back, and a miner that
++		// had the first puts that in a block; and then the chain goes
++		// over to a branch whose block of the same height has the taking
++		// back instead. It is the taking back that landed, and the coins
++		// came back: the first is in no block of this chain.
++		let mut chain = Chain::new(network());
++		let mut wallet = Wallet::new([4; 16]);
++		wallet.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut wallet, Vec::new());
++			wallet.follow(&chain);
++		}
++		let mut other = branch(&chain, 2);
++		let first = wallet.pay(&[9; 32], COIN, Fee::PerUnit(30_000)).unwrap();
++		let back = wallet.cancel(1, None).unwrap().unwrap();
++		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
++		wallet.follow(&chain);
++		let _ = wallet.take_settled();
++		assert_eq!(wallet.rows()[0].stage, Stage::Confirmed(3));
++		grow(&mut other, &[8; 32], 1, vec![back.clone()]);
++		grow(&mut other, &[8; 32], 2, Vec::new());
++		assert!(wallet.follow(&other));
++		let settled: Vec<Settled> = (wallet.take_settled().into_iter())
++			.filter(|settled| matches!(settled, Settled::Sent(..) | Settled::SentBy(..)))
++			.collect();
++		assert!(
++			matches!(settled[..], [Settled::Sent(id, _, 3)] if id == back.id()),
++			"the taking back landed on this branch, but the wallet says {:?} did (the first is {:?}, its taking back {:?})",
++			settled,
++			first.id(),
++			back.id()
++		);
++		assert_eq!(wallet.rows()[1].stage, Stage::Confirmed(3));
++		assert_ne!(wallet.rows()[0].stage, Stage::Confirmed(3));
++	}
++
+ 	#[test]
+ 	fn wallet_replaces() {
+ 		// A payment in no block yet: sped up, from its change; taken back,

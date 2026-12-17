@@ -1,0 +1,82 @@
+diff --git a/src/peers.rs b/src/peers.rs
+index c173b1c..1654d92 100644
+--- a/src/peers.rs
++++ b/src/peers.rs
+@@ -1637,6 +1637,77 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn peers_banned_host_is_not_tried_when_told_of() {
++		// A host that is banned is not tried while the ban holds: not
++		// though a peer, or one that it has made to be a peer, tells of
++		// it, at the port that it was banned at or at any other. Else
++		// the node seeks out the very host it turned away.
++		let node = node(1).with_limits(Limits {
++			ban_strikes: 1,
++			ban_for: 60_000,
++			..Limits::default()
++		});
++		let (good, bad) = (addr(2), addr(3));
++		// The node seeks the good one, and asks it for its peers.
++		assert!(answer_at(&node, good, NOW).confirmed.is_some());
++		comes(&node, bad, NOW);
++		assert_eq!(node.strike(&bad, NOW), Some(bad.ip()));
++		assert_eq!((node.len(), node.banned(NOW)), (1, 1));
++		// The good one tells of the banned host, at two ports.
++		let other_port = SocketAddr::new(bad.ip(), 4000);
++		let told = peers_to(&node, good, vec![bad, other_port]);
++		let mut sent: Vec<SocketAddr> = (node.handle(good, told, NOW + 1).send.iter())
++			.map(|(to, _)| *to)
++			.collect();
++		// Nor is it tried afterwards, while the ban holds.
++		for second in 1..=30u64 {
++			let tick = node.tick(NOW + second * 1000);
++			sent.extend(tick.send.iter().map(|(to, _)| *to));
++		}
++		let to_banned: Vec<&SocketAddr> = (sent.iter()).filter(|to| to.ip() == bad.ip()).collect();
++		assert!(
++			to_banned.is_empty(),
++			"the banned host was tried: {:?}",
++			to_banned
++		);
++	}
++
++	#[test]
++	fn peers_asked_again_tell_no_more_than_a_message_holds() {
++		// With more peers than a message holds, one that asks is told of
++		// some of them, and not the same ones each time. But one that
++		// asks again and again, as fast as it will, is not to be told of
++		// them all so: else any, a peer or one the node has no room
++		// for, has the whole of the node's peers in a few asks, which
++		// the sample is there to keep from it.
++		let a = node(0);
++		let at = |n: usize| -> SocketAddr {
++			format!("10.1.{}.{}:3737", n / 250, n % 250)
++				.parse()
++				.unwrap()
++		};
++		for n in 0..200 {
++			assert!(comes(&a, at(n), NOW).confirmed.is_some());
++		}
++		let asker = at(0);
++		let mut told: Vec<SocketAddr> = Vec::new();
++		for _ in 0..10 {
++			for (_, message) in comes(&a, asker, NOW + 1).send {
++				if let Message::Peers { peers, .. } = message {
++					told.extend(peers);
++				}
++			}
++		}
++		told.sort();
++		told.dedup();
++		assert!(
++			told.len() <= MAX_PEERS,
++			"one that asked ten times at once was told of {} of 199 peers",
++			told.len()
++		);
++	}
++
+ 	#[test]
+ 	fn peers_handshake() {
+ 		let (a, b) = (node(1), node(2));

@@ -1,0 +1,49 @@
+diff --git a/src/online.rs b/src/online.rs
+index c68f2e6..bbfe98c 100644
+--- a/src/online.rs
++++ b/src/online.rs
+@@ -1510,6 +1510,44 @@ mod test {
+ 		assert!(!events.iter().any(|(w, _)| *w == 0));
+ 	}
+ 
++	#[test]
++	fn online_taken_is_bounded() {
++		// Whoever knows a wallet's id may seal to it as many slates as he
++		// will, each sealed anew and so of a new id: each that comes is
++		// kept as taken, for as long as a key holds. The wallet keeps no
++		// more of them than so many, as a relay keeps no more than
++		// TAKEN_MOST; else its memory is the sender's to fill.
++		use crate::routed::TAKEN_MOST;
++		let now = 1_000_000;
++		let mut bob = online(2, now);
++		let from = addr(66);
++		let bobs = bob.object(&bob.hash).unwrap().to_vec();
++		let to = sealed::Announced::read(&bobs, now / 1000).unwrap();
++		let reply = crate::mlkem::keygen(&[5; 64]);
++		let body = slate(5).to_bytes();
++		let mut chance = chance();
++		let sent = 2 * TAKEN_MOST + 2;
++		for _ in 0..sent {
++			let bytes = sealed::seal(
++				&to,
++				reply.public_key(),
++				sealed::KIND_SLATE,
++				&body,
++				&chance().unwrap(),
++			)
++			.unwrap();
++			let id = sealed::sealed_id(&bytes);
++			let (_, events) = bob.sealed(from, &id, &bytes, now);
++			assert!(matches!(&events[..], [Event::Asked(_)]), "{:?}", events);
++		}
++		assert!(
++			bob.taken.len() <= TAKEN_MOST + 1,
++			"the wallet keeps {} messages as taken, of {} that one sender sealed to it",
++			bob.taken.len(),
++			sent
++		);
++	}
++
+ 	#[test]
+ 	fn online_named() {
+ 		// Carol, whose address `@shop` stands for, gives `pay@shop` to Bob:

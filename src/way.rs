@@ -63,14 +63,22 @@ const SAID: u8 = 0x80;
 /// - HERE, from a wallet: "here I am, and this is what I announce" (an
 ///   announcement); STILL: "still here" (its id, and the number of what
 ///   it announced). HELD, and HERE_HELD in answer to HERE: the id, and
-///   the number of the announcement held for it, none being nothing.
+///   the number of the announcement held for it at the end of this way,
+///   or of a later one held anywhere; none being nothing; and after it,
+///   1, where the same is held at the end of another way, for another
+///   node that has the same wallet and says so as this one does
+///   ([`crate::relay::Relay::still`]).
 /// - ASK, from whoever pays a wallet: "what does the wallet of this id
 ///   announce?", answered ANNOUNCED with the announcement, or ABSENT with
 ///   the id. GIVE: "pass this on" (a sealed message), answered NOTICE
 ///   with the message's id and what became of it
 ///   ([`crate::relay::Notice`]).
 /// - TAKE, from the node, down a wallet's way: a sealed message for it;
-///   TAKEN, from the wallet: its id, that it came. REPLY, from the
+///   TAKEN, from the wallet: its id, that it came; and after it, if the
+///   wallet would not take it (as what it cannot open, or does not
+///   take), the code of a refusal ([`crate::relay::Notice`]), so that
+///   the node keeps it no more; answered NOTED with the id, which says
+///   nothing more than that the way still goes there. REPLY, from the
 ///   wallet: the answer to a message that came to it there, which the
 ///   node passes back to whoever gave the message, as ANSWER down their
 ///   way.
@@ -95,6 +103,7 @@ pub const REPLY: u8 = 16;
 pub const ANSWER: u8 = 17;
 pub const PUBLISH: u8 = 18;
 pub const PUBLISHED: u8 = 19;
+pub const NOTED: u8 = 20;
 
 /// How many bytes of a step are carried in its own datagram, and not
 /// asked for in parts ([`crate::message::Message::Step`]).
@@ -139,6 +148,21 @@ pub const ANSWERED_WITHIN: u64 = 10_000;
 
 /// How long a way may take to open.
 pub const OPENING: u64 = 10_000;
+
+/// How many relays a way goes on to from its first, at the most: so that
+/// no way is of more than three, as none that a node opens is. Each relay
+/// is told by the one before it, in the count of the opening, how many it
+/// may still go on to; holds itself to no more than this, whatever it is
+/// told; and tells the next one fewer. So that whoever opens a way, even
+/// a relay that opens it, has no more than three relays carry what it
+/// says, and make keys for it, for one opening.
+///
+/// Every way is opened with this, whatever it is to be: so what a relay
+/// is told tells it how many relays are before it on the way, and
+/// nothing of whoever opened it. A relay after the first knows as much
+/// already, near enough: it is not the first, as the one before it is a
+/// relay; and ways are of three.
+pub const FARTHEST: u64 = 2;
 
 /// `whole` filled out to the least of [`SIZES`] that holds it and is no
 /// less than `least`: its length, itself, and nothing.
@@ -308,6 +332,9 @@ struct Through {
 	/// Whether the relay it went on to was told to open it, and has not
 	/// answered: it answers once.
 	extending: bool,
+	/// How many relays more the way may go on to from this one
+	/// ([`FARTHEST`]).
+	left: u64,
 }
 
 impl Through {
@@ -471,6 +498,7 @@ impl Relayed {
 			out_left: Allowance::full(&self.limits, now),
 			back_left: Allowance::full(&self.limits, now),
 			extending: false,
+			left: 0,
 		});
 	}
 
@@ -546,12 +574,14 @@ impl Relayed {
 
 	/// Whoever is at `from` opens a way through this relay, known between
 	/// the two as `circuit`, with `hello`, at the time `now`: the answer,
-	/// to be sent back. `handshakes` are the relay's keys; `chance` 32 random
-	/// bytes; `listed` whether `from` is a relay of the list, which is
-	/// held to no number of ways. None, if it is no hello, the way is
-	/// open already, or there is no room: or if the answer is to be made
-	/// beside first (`bench`), with nothing changed, for this to be asked
-	/// again once it is.
+	/// to be sent back. `left` is how many relays more the way may go on
+	/// to from this one, as the opening says (its count), and no more than
+	/// [`FARTHEST`] whatever it says. `handshakes` are the relay's keys;
+	/// `chance` 32 random bytes; `listed` whether `from` is a relay of the
+	/// list, which is held to no number of ways. None, if it is no hello,
+	/// the way is open already, or there is no room: or if the answer is
+	/// to be made beside first (`bench`), with nothing changed, for this
+	/// to be asked again once it is.
 	///
 	/// Whether there is room is seen before anything is made, so that a
 	/// relay that has none is at no cost to say so. With as many ways
@@ -565,7 +595,7 @@ impl Relayed {
 		&mut self,
 		(handshakes, bench): (&Handshakes, &mut Bench),
 		from: SocketAddr,
-		circuit: u64,
+		(circuit, left): (u64, u64),
 		hello: &[u8],
 		chance: &[u8; 32],
 		listed: bool,
@@ -612,6 +642,7 @@ impl Relayed {
 			out_left: Allowance::full(&self.limits, now),
 			back_left: Allowance::full(&self.limits, now),
 			extending: false,
+			left: left.min(FARTHEST),
 		});
 		Some(Step {
 			to: from,
@@ -626,8 +657,8 @@ impl Relayed {
 	/// `count`-th of its way: passed on to the next relay, less this
 	/// one's wrapping. Or, of a way that this relay is the last of,
 	/// opened: and gone on with to another relay, if that is what it
-	/// says (`fresh` is a number to know that stretch by), or given to
-	/// whoever uses the way. The first thing said to it is what it has
+	/// says and the way may go on so far (`fresh` is a number to know that
+	/// stretch by), or given to whoever uses the way. The first thing said to it is what it has
 	/// the keys of, with `handshakes`, and whatever else under those:
 	/// which are made beside first, where that is done (`bench`), with
 	/// nothing changed, and what came given back to come again.
@@ -714,8 +745,10 @@ impl Relayed {
 			Some((&TELL_EXTEND, rest)) if rest.len() == 6 + onion::HELLO_LEN => {
 				let ip: [u8; 4] = rest[..4].try_into().expect("four bytes");
 				let to = SocketAddr::from((ip, u16::from_le_bytes([rest[4], rest[5]])));
-				// (Not back the way it came.)
-				if to == from {
+				// (Not back the way it came; and not farther than the way may
+				// go, which is checked before the next relay is told
+				// anything, so that it makes no keys for it.)
+				if to == from || way.left == 0 {
 					return Out::Nothing;
 				}
 				way.after = Some((to, fresh));
@@ -725,7 +758,7 @@ impl Relayed {
 					to,
 					circuit: fresh,
 					kind: OPEN,
-					count: 0,
+					count: way.left - 1,
 					bytes: rest[6..].to_vec(),
 				})
 			}
@@ -944,7 +977,8 @@ pub struct Way {
 impl Way {
 	/// Begins a way through `path` (the nearest first, and not empty),
 	/// for `purpose`, known to its first relay as `circuit`, at the time
-	/// `now`: and the opening to send to that relay. `chance` is 96
+	/// `now`: and the opening to send to that relay, which may go on to
+	/// [`FARTHEST`] relays more, and no farther. `chance` is 96
 	/// random bytes, and `certs` what is held of relays' handshake keys.
 	pub fn begin(
 		circuit: u64,
@@ -959,7 +993,7 @@ impl Way {
 			to: path[0].1,
 			circuit,
 			kind: OPEN,
-			count: 0,
+			count: FARTHEST,
 			bytes: opening.hello().to_vec(),
 		};
 		let way = Self {
@@ -1114,14 +1148,17 @@ impl Way {
 	}
 
 	/// Goes on from a way that is open, to one relay more: what is to be
-	/// sent. It is open again when that relay has answered.
+	/// sent. It is open again when that relay has answered. Not to a relay
+	/// that it passes through already, nor farther than a way goes
+	/// ([`FARTHEST`]).
 	pub fn extend(
 		&mut self,
 		to: (Digest, SocketAddr),
 		(chance, certs): (&[u8; 96], &mut Certs),
 		now: u64,
 	) -> Option<Step> {
-		if !self.ready() || self.passes(&to.0) {
+		let far = self.path.len() as u64 > FARTHEST;
+		if !self.ready() || far || self.passes(&to.0) {
 			return None;
 		}
 		self.path.push(to);
@@ -1271,9 +1308,9 @@ mod test {
 	use crate::onion::{self, Bench, Handshakes, relay_of};
 	use crate::sealed;
 	use crate::way::{
-		ABSENT, ANNOUNCED, ASK, BACK, CLOSE, Came, Certs, FORWARD, GIVE, HELD, HERE, HERE_HELD,
-		Limits, MIDDLE, NOTICE, OPEN, OPENED, Out, PING, PONG, PUBLISH, PUBLISHED, Purpose,
-		Relayed, SIZES, STEPPED, STILL, Step, Way, emptied, filled,
+		ABSENT, ANNOUNCED, ASK, BACK, CLOSE, Came, Certs, FARTHEST, FORWARD, GIVE, HELD, HERE,
+		HERE_HELD, Limits, MIDDLE, NOTICE, OPEN, OPENED, Out, PING, PONG, PUBLISH, PUBLISHED,
+		Purpose, Relayed, SIZES, STEPPED, STILL, Step, Way, emptied, filled,
 	};
 	use std::net::SocketAddr;
 
@@ -1338,7 +1375,7 @@ mod test {
 					OPEN => relay.open(
 						(&self.keys[i].1, &mut Bench::new()),
 						from,
-						step.circuit,
+						(step.circuit, step.count),
 						&step.bytes,
 						&[i as u8; 32],
 						false,
@@ -1418,6 +1455,56 @@ mod test {
 		/// What came back along `way`, to whoever opened it.
 		fn back(&mut self, way: &mut Way, came: &Step) -> Came {
 			way.back(came.count, &came.bytes, (&[0; 96], &mut self.certs), 0)
+		}
+
+		/// As many relays as `many`, and whoever opens a way through
+		/// them: the relays at the hosts 1 and on.
+		fn of(many: u8) -> Self {
+			let keys: Vec<_> = (1..=many).map(|seed| relay_of(seed, 0)).collect();
+			let relays = (0..many).map(|_| Relayed::new(Limits::default())).collect();
+			Self {
+				keys,
+				certs: Certs::new(),
+				relays,
+				given: vec![Vec::new(); many.into()],
+				fresh: 1000,
+			}
+		}
+
+		/// The relays of the indexes `which`, in that order: a path.
+		fn through(&self, which: &[usize]) -> Vec<(Digest, SocketAddr)> {
+			let relay = |at_: &usize| (self.keys[*at_].0, at(*at_ as u8 + 1));
+			which.iter().map(relay).collect()
+		}
+
+		/// Begins a way through `path`, known to the first as `circuit`,
+		/// and goes on with it, relay by relay, so long as the relays
+		/// answer: the way, however far it came.
+		fn tried(&mut self, circuit: u64, path: Vec<(Digest, SocketAddr)>) -> Way {
+			let begun = Way::begin(
+				circuit,
+				path,
+				Purpose::Send,
+				(&[50; 96], &mut self.certs),
+				0,
+			);
+			let (mut way, mut step) = begun;
+			let mut chance = 51u8;
+			while let (Some(came), _) = self.carry(at(ME), step) {
+				chance = chance.wrapping_add(1);
+				let mut certs = std::mem::take(&mut self.certs);
+				let with = (&[chance; 96], &mut certs);
+				let next = match came.kind {
+					OPENED => way.opened(&came.bytes, with, 0),
+					_ => way.back(came.count, &came.bytes, with, 0),
+				};
+				self.certs = certs;
+				match next {
+					Came::Step(next) => step = next,
+					_ => break,
+				}
+			}
+			way
 		}
 	}
 
@@ -1692,6 +1779,122 @@ mod test {
 	}
 
 	#[test]
+	fn way_goes_not_round_again() {
+		// A way that goes round the same relays, again and again, is not
+		// carried round: else whoever opens it has each relay carry what
+		// it says as often as the way goes round, for the cost of saying
+		// it once.
+		let mut world = World::new();
+		let round = world.path();
+		let path: Vec<_> = round.iter().cycle().take(9).copied().collect();
+		let (mut way, mut step) =
+			Way::begin(7, path, Purpose::Send, (&[50; 96], &mut world.certs), 0);
+		let mut chance = 51u8;
+		// Gone on with, relay by relay, so long as the relays answer.
+		while let (Some(came), _) = world.carry(at(ME), step) {
+			chance += 1;
+			let mut certs = std::mem::take(&mut world.certs);
+			let with = (&[chance; 96], &mut certs);
+			let next = match came.kind {
+				OPENED => way.opened(&came.bytes, with, 0),
+				_ => way.back(came.count, &came.bytes, with, 0),
+			};
+			world.certs = certs;
+			match next {
+				Came::Step(next) => step = next,
+				_ => break,
+			}
+		}
+		if !way.ready() {
+			return;
+		}
+		// Open round three times: one thing said along it, and what each
+		// relay was given of it.
+		world.given.iter_mut().for_each(Vec::clear);
+		let step = way.say(&[PING; 10]).unwrap();
+		world.carry(at(ME), step);
+		let given: Vec<usize> = world.given.iter().map(Vec::len).collect();
+		assert!(
+			given.iter().all(|given| *given <= 1),
+			"a way of {} relays through three is open, and each relay carried one thing said along it so many times: {:?}",
+			way.relays().len(),
+			given
+		);
+	}
+
+	#[test]
+	fn way_goes_not_on_and_on() {
+		// A way of nine relays, each of them another, is not opened: no
+		// way that a node opens is of more than three, and through nine,
+		// whoever opens it has nine relays carry what it says, each its
+		// whole length, for the cost of saying it once. That no relay
+		// comes twice on it is nothing to that.
+		let mut world = World::of(9);
+		let path = world.through(&(0..9).collect::<Vec<_>>());
+		let way = world.tried(7, path);
+		assert!(
+			!way.ready(),
+			"a way of {} relays, none of them twice, is open to its end",
+			way.relays().len()
+		);
+	}
+
+	#[test]
+	fn way_goes_not_round_by_other_neighbours() {
+		// A way that goes round four relays, coming to each again but
+		// never from and to the same two as before, is not carried
+		// round either: that a relay is not gone through again between
+		// the same neighbours is no bound, where there are more than
+		// three to go round.
+		let mut world = World::of(4);
+		let round = [0, 1, 2, 0, 1, 3, 0, 2, 1, 0, 2, 3, 0, 1];
+		let path = world.through(&round);
+		let mut way = world.tried(7, path);
+		if !way.ready() {
+			return;
+		}
+		world.given.iter_mut().for_each(Vec::clear);
+		let step = way.say(&[PING; 10]).unwrap();
+		world.carry(at(ME), step);
+		let given: Vec<usize> = world.given.iter().map(Vec::len).collect();
+		assert!(
+			given.iter().all(|given| *given <= 1),
+			"a way of {} relays through four is open, and each relay carried one thing said along it so many times: {:?}",
+			way.relays().len(),
+			given
+		);
+	}
+
+	#[test]
+	fn way_holds_not_many_relays_for_one() {
+		// A way that is never said along costs the relays all the same:
+		// each relay it goes on to makes keys for it and holds it. So one
+		// opening at one relay is not to have the relays make keys and
+		// hold ways for it thirty times, going round three of them, nor
+		// many more times than the three of any way a node opens.
+		let mut world = World::new();
+		let path: Vec<_> = world.path().iter().cycle().take(30).copied().collect();
+		world.tried(7, path);
+		let held: Vec<usize> = world.relays.iter().map(Relayed::len).collect();
+		let opened: usize = world
+			.given
+			.iter()
+			.map(|given| {
+				given
+					.iter()
+					.filter(|bytes| bytes.len() == onion::HELLO_LEN)
+					.count()
+			})
+			.sum();
+		assert!(
+			held.iter().sum::<usize>() <= 8 && opened <= 8,
+			"one opening had the relays hold {:?} ways and answer {} openings",
+			held,
+			opened
+		);
+	}
+
+	#[test]
 	fn way_agrees_beside() {
 		// Where keys are agreed beside, nothing of it is done as it is
 		// asked for: a relay's answer to an opening, a relay's keys, and
@@ -1719,7 +1922,15 @@ mod test {
 		assert_eq!(open.bytes[..crate::mlkem::EK_LEN], *ready.public_key());
 		// The relay's answer.
 		let opened = |relay: &mut Relayed, bench: &mut Bench| {
-			relay.open((&keys, bench), at(ME), 41, &open.bytes, &[1; 32], false, 0)
+			relay.open(
+				(&keys, bench),
+				at(ME),
+				(41, open.count),
+				&open.bytes,
+				&[1; 32],
+				false,
+				0,
+			)
 		};
 		assert_eq!(opened(&mut relay, &mut bench), None);
 		assert!(relay.is_empty());
@@ -1783,7 +1994,7 @@ mod test {
 				.open(
 					(&key, &mut Bench::new()),
 					at(5),
-					u64::from(*n),
+					(u64::from(*n), FARTHEST),
 					&hello(*n),
 					&[0; 32],
 					false,
@@ -1797,7 +2008,7 @@ mod test {
 				.open(
 					(&key, &mut Bench::new()),
 					at(5),
-					50,
+					(50, FARTHEST),
 					&hello(50),
 					&[0; 32],
 					true,
@@ -1810,7 +2021,7 @@ mod test {
 				.open(
 					(&key, &mut Bench::new()),
 					at(5),
-					51,
+					(51, FARTHEST),
 					&hello(51),
 					&[0; 32],
 					false,
@@ -1823,7 +2034,7 @@ mod test {
 				.open(
 					(&key, &mut Bench::new()),
 					at(5),
-					52,
+					(52, FARTHEST),
 					&hello(52),
 					&[0; 32],
 					false,
@@ -1836,7 +2047,7 @@ mod test {
 				.open(
 					(&key, &mut Bench::new()),
 					at(5),
-					52,
+					(52, FARTHEST),
 					&hello(52),
 					&[0; 32],
 					true,
@@ -1849,7 +2060,7 @@ mod test {
 				.open(
 					(&key, &mut Bench::new()),
 					at(5),
-					52,
+					(52, FARTHEST),
 					&hello(52),
 					&[0; 32],
 					true,
@@ -1878,7 +2089,15 @@ mod test {
 		let open = |relay: &mut Relayed, host: u8, circuit: u8, now: u64| {
 			let from = (&key, &mut Bench::new());
 			let hello = hello(circuit);
-			let opened = relay.open(from, at(host), circuit.into(), &hello, &[0; 32], false, now);
+			let opened = relay.open(
+				from,
+				at(host),
+				(circuit.into(), FARTHEST),
+				&hello,
+				&[0; 32],
+				false,
+				now,
+			);
 			opened.is_some()
 		};
 		// Four of one host, the first of them the oldest, and two of

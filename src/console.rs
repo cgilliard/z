@@ -35,7 +35,7 @@ use crate::slate::Slate;
 use crate::subname;
 use crate::terminal::Prompt;
 use crate::wallet::{Fee, Given, Kind, Payee, Row, Stage, State, Unable, Wallet};
-use std::io::{BufRead, IsTerminal, Write};
+use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -2887,7 +2887,14 @@ pub enum Ended {
 /// what each asks, and writes what is said to `output`, until the node
 /// is told to stop or there is no more to read. That nothing can be
 /// written, or read, is the end of it, as there being no more is.
-pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write) -> Ended {
+/// `terminal`: whether `input` is a terminal's, where what is asked for
+/// is hidden as it is typed; stdin's is, when it is one.
+pub fn prompt(
+	console: &Console,
+	mut input: impl BufRead,
+	mut output: impl Write,
+	terminal: bool,
+) -> Ended {
 	let mut line = String::new();
 	loop {
 		let shown = write!(output, "{}", PROMPT).and_then(|()| output.flush());
@@ -2900,7 +2907,6 @@ pub fn prompt(console: &Console, mut input: impl BufRead, mut output: impl Write
 			// What is asked for is read as any line is: not shown, where
 			// it is typed at a terminal that this knows how to set.
 			Reply::Ask(asking) => {
-				let terminal = std::io::stdin().is_terminal();
 				let can = crate::platform::terminal::HIDES;
 				let mut warned = false;
 				let mut read = |asking: &str, hide: bool| {
@@ -3025,6 +3031,7 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			untold: crate::server::Untold::default(),
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,
 			resolved: std::collections::HashMap::new(),
@@ -3560,7 +3567,7 @@ mod test {
 		};
 		let run = |typed: &str| {
 			let mut written = Vec::new();
-			prompt(&at, Cursor::new(typed), &mut written);
+			prompt(&at, Cursor::new(typed), &mut written, false);
 			String::from_utf8(written).unwrap()
 		};
 		let told = run("seed\n");
@@ -3604,7 +3611,7 @@ mod test {
 		assert!(!purse(&wallet).locked());
 		// Nothing more to read, while it is asked for: the prompt ends.
 		let mut written = Vec::new();
-		let ended = prompt(&at, Cursor::new("password\n"), &mut written);
+		let ended = prompt(&at, Cursor::new("password\n"), &mut written, false);
 		assert_eq!(ended, Ended::Closed);
 		// A node with no wallet.
 		let none = console(&key);
@@ -3622,7 +3629,7 @@ mod test {
 		let console = console(&key);
 		let mut written = Vec::new();
 		let typed = "mine off\n\nsing\nquit\nmine on\n";
-		let ended = prompt(&console, Cursor::new(typed), &mut written);
+		let ended = prompt(&console, Cursor::new(typed), &mut written, false);
 		assert_eq!(ended, Ended::Quit);
 		let told = [
 			PROMPT,
@@ -3638,12 +3645,15 @@ mod test {
 		// With no more to read, the prompt ends: and the node is not
 		// told to stop. A last line with no end is done.
 		let mut written = Vec::new();
-		let ended = prompt(&console, Cursor::new("mine on"), &mut written);
+		let ended = prompt(&console, Cursor::new("mine on"), &mut written, false);
 		assert_eq!(ended, Ended::Closed);
 		assert!(chained(&console.chain).mining);
 		let told = [PROMPT, "The node mines.\n", PROMPT];
 		assert_eq!(String::from_utf8(written).unwrap(), told.concat());
-		assert_eq!(prompt(&console, Cursor::new(""), Vec::new()), Ended::Closed);
+		assert_eq!(
+			prompt(&console, Cursor::new(""), Vec::new(), false),
+			Ended::Closed
+		);
 	}
 
 	/// The console of [`console`], with a wallet of its own that the

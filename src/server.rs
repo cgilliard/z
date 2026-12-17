@@ -48,7 +48,7 @@ use crate::work::{self, Params};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, IsTerminal, Write};
-use std::net::{SocketAddr, ToSocketAddrs, UdpSocket};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -108,6 +108,10 @@ const SERVED: usize = 8;
 /// blocks. (Pieces of the state are small, and more of them are kept:
 /// [`sync::STATES_SERVED`].)
 const SERVED_BYTES: usize = 16 * body::BLOCK_MOST;
+/// How many bytes of what is not a block are kept at the most, apart
+/// from the blocks ([`Kind`]): as many as four full blocks, which is
+/// many more pieces of the state than are kept.
+const OTHERS_BYTES: usize = 4 * body::BLOCK_MOST;
 
 /// How many bytes of what is not kept already a host may have read for
 /// it, to be given in parts, in a second: and in a while, at once. More
@@ -128,7 +132,8 @@ const READS_HOSTS: usize = 1024;
 /// it takes to look.
 #[derive(Default)]
 pub(crate) struct Served {
-	wholes: Mutex<VecDeque<(Digest, Whole)>>,
+	/// Of each kind, apart ([`Kind`]).
+	wholes: Mutex<[VecDeque<(Digest, Whole)>; 2]>,
 	/// How many times something was forgotten: what was read before the
 	/// last of them is not kept, being perhaps what was forgotten
 	/// ([`Served::put`]).
@@ -143,19 +148,50 @@ pub(crate) struct Served {
 /// proof ([`Past`]).
 type Then = Arc<Past<FileBackend>>;
 
+/// What was read for a peer, to be given in parts ([`Listener::whole`]).
+struct Read {
+	bytes: Arc<Vec<u8>>,
+	/// The least that it is counted as having been read, in bytes: where
+	/// it was more work to read than it is long.
+	least: usize,
+	/// Which kind it is kept as, and how many things had been forgotten
+	/// when it was read ([`Served::put_as`]): or nothing, where it is
+	/// not kept, being of the peer alone.
+	kept: Option<(Kind, u64)>,
+}
+
 /// A thing as it is sent in parts: the first bytes of its hash, and
 /// its bytes.
 type Whole = (Check, Arc<Vec<u8>>);
 
+/// The kinds of what is kept to be given in parts, each kept apart, with
+/// room of its own: so that many small things, as the pieces of the
+/// state are, and the transactions of the pool, each of them a datagram
+/// to ask for and little to read by the count of bytes, do not push out
+/// the blocks, which are long to read again, for every peer that asks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+	/// A block, as the chain has it.
+	Block = 0,
+	/// Anything else: a piece of the state, a transaction of the pool, a
+	/// consensus file, or what wallets say through the node.
+	Other = 1,
+}
+
 impl Served {
-	/// What is known by `id`, if it is kept: and it is then the first.
+	/// What is known by `id`, if it is kept: and it is then the first of
+	/// its kind.
 	fn get(&self, id: &Digest) -> Option<Whole> {
 		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
-		let at = served.iter().position(|(of, _)| of == id)?;
-		let found = served.remove(at).expect("one that was found");
-		let whole = (found.1.0, Arc::clone(&found.1.1));
-		served.push_front(found);
-		Some(whole)
+		for served in served.iter_mut() {
+			if let Some(at) = served.iter().position(|(of, _)| of == id) {
+				let found = served.remove(at).expect("one that was found");
+				let whole = (found.1.0, Arc::clone(&found.1.1));
+				served.push_front(found);
+				return Some(whole);
+			}
+		}
+		None
 	}
 
 	/// Forgets what is known by `id`, if it is kept: by whoever has the
@@ -163,7 +199,9 @@ impl Served {
 	fn forget(&self, id: &Digest) {
 		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
 		self.forgot.fetch_add(1, Ordering::SeqCst);
-		served.retain(|(of, _)| of != id);
+		for served in served.iter_mut() {
+			served.retain(|(of, _)| of != id);
+		}
 	}
 
 	/// How many times something was forgotten: to be read with the chain
@@ -172,24 +210,47 @@ impl Served {
 		self.forgot.load(Ordering::SeqCst)
 	}
 
-	/// Keeps `bytes`, known by `id`, which were read from the chain when
-	/// `forgotten` things had been forgotten: unless something was
-	/// forgotten since, which may be what they are. (They are read with
-	/// the chain let go of, and hashed, which is long: a block that did
-	/// not hold may be forgotten the while, and would else be kept again,
-	/// and given.) What it is, as it is sent, either way.
-	fn put(&self, id: Digest, bytes: Vec<u8>, forgotten: u64) -> Whole {
-		let whole = (sync::check_of(&bytes), Arc::new(bytes));
+	/// Keeps `bytes`, known by `id`, which are not a block ([`Kind`]),
+	/// and were read from the chain when `forgotten` things had been
+	/// forgotten: as [`Served::put_as`] does. (For the tests, which put
+	/// things by hand.)
+	#[cfg(test)]
+	fn put(&self, id: Digest, bytes: impl Into<Arc<Vec<u8>>>, forgotten: u64) -> Whole {
+		self.put_as(Kind::Other, id, bytes, forgotten)
+	}
+
+	/// Keeps `bytes`, known by `id`, of the kind `kind`, which were read
+	/// from the chain when `forgotten` things had been forgotten: unless
+	/// something was forgotten since, which may be what they are. (They
+	/// are read with the chain let go of, and hashed, which is long: a
+	/// block that did not hold may be forgotten the while, and would else
+	/// be kept again, and given.) What it is, as it is sent, either way.
+	/// So many of a kind are kept, and so many bytes of it, at the most:
+	/// and those of one kind are never put out for another.
+	fn put_as(
+		&self,
+		kind: Kind,
+		id: Digest,
+		bytes: impl Into<Arc<Vec<u8>>>,
+		forgotten: u64,
+	) -> Whole {
+		let bytes = bytes.into();
+		let whole = (sync::check_of(&bytes), bytes);
 		let mut served = self.wholes.lock().unwrap_or_else(PoisonError::into_inner);
 		if self.forgotten() != forgotten {
 			return whole;
 		}
+		let most = match kind {
+			Kind::Block => SERVED_BYTES,
+			Kind::Other => OTHERS_BYTES,
+		};
+		let served = &mut served[kind as usize];
 		served.push_front((id, (whole.0, Arc::clone(&whole.1))));
 		served.truncate(sync::STATES_SERVED.max(SERVED));
 		let mut bytes = 0;
 		let within = served.iter().position(|(_, (_, of))| {
 			bytes += of.len();
-			bytes > SERVED_BYTES
+			bytes > most
 		});
 		// (The one that was asked for now is kept, however long.)
 		let within = within.unwrap_or(served.len()).max(1);
@@ -288,6 +349,8 @@ pub(crate) struct Chained {
 	/// is a sixth of a second and more of work.
 	pub(crate) asked: VecDeque<u64>,
 	pub(crate) asked_most: usize,
+	/// Of those that were not, how many were told of ([`Untold`]).
+	pub(crate) untold: Untold,
 	/// How long an invoice that the wallet makes is open, in seconds
 	/// ([`crate::wallet::DEFAULT_INVOICE_FOR`], unless the node is told
 	/// otherwise); and whether a slate that is of no invoice of the
@@ -1833,8 +1896,9 @@ enum Turned {
 /// answered, whatever came; and is not counted, none being able to send
 /// one but whom the invoice was given to, and it being answered once.
 /// Any other of an invoice's number is counted, as one of none is, so
-/// many a minute: one answered again as it was, which is a signature
-/// each time; and one that is to be refused, which is a line told
+/// many a minute: one answered again as it was, of the payer that it was
+/// answered for, which is a signature each time; and one that is to be
+/// refused, of another payer or another amount, which is a line told
 /// each time; for whoever was given the invoice, or paid it, may send
 /// as many as they would.
 fn answers(
@@ -1861,10 +1925,101 @@ fn answers(
 	Ok(())
 }
 
+/// Of the payments asked of the wallet that were not answered
+/// ([`Turned`]): when each of those told of in the main log in the last
+/// minute was, and how many were not told of since one last was. Each
+/// is a line, and whoever knows the wallet's id may seal to it as many
+/// as they like: so no more are told of in a minute than are answered
+/// ([`ASKED_A_MINUTE`]), and the next that is told says how many were
+/// not.
+#[derive(Debug, Default)]
+pub(crate) struct Untold {
+	told: VecDeque<u64>,
+	since: u64,
+}
+
+impl Untold {
+	/// Whether one more that was not answered, at `now` (in
+	/// milliseconds), is told of: and if it is, how many were not since
+	/// one last was.
+	fn tell(&mut self, now: u64) -> Option<u64> {
+		while self
+			.told
+			.front()
+			.is_some_and(|at| now.saturating_sub(*at) >= 60_000)
+		{
+			self.told.pop_front();
+		}
+		if self.told.len() >= ASKED_A_MINUTE {
+			self.since = self.since.saturating_add(1);
+			return None;
+		}
+		self.told.push_back(now);
+		Some(std::mem::take(&mut self.since))
+	}
+}
+
 /// In how long a node makes no more views of the state as it was after
 /// a block than it keeps ([`sync::VIEWS`]): each is long to make, of a
 /// state of many outputs, and is made for whoever asks.
 const VIEWS_EVERY: Duration = Duration::from_secs(8);
+/// How long after a view was last given to any that asked, or begun to
+/// be made, it is in use: and is not put out for another to be kept.
+const VIEW_USED: Duration = Duration::from_secs(16);
+
+/// How many blocks there are, about the sync point under the chain's
+/// last block as a node begins from it by default
+/// ([`crate::config::DEFAULT_SYNC_POINT`]), that a view is made of for any
+/// that asks: one block above it, as the node that asks may not have
+/// the last block yet, and two below, as the chain may have gone on
+/// since it chose. ([`common_view`].)
+const COMMON_VIEWS: u32 = 4;
+
+/// Whether a view of the state after the block at `height` is one that
+/// nodes that begin from a proof ask for, the chain's last block being
+/// at `tip`: one of the [`COMMON_VIEWS`] about the sync point. Such a
+/// view is the same for all that ask, and all of them read the one:
+/// so it is not one host's or one network's, and is made for any.
+fn common_view(height: u32, tip: u32) -> bool {
+	let point = tip.saturating_sub(crate::config::DEFAULT_SYNC_POINT as u32);
+	height <= point + 1 && point < height + COMMON_VIEWS - 1
+}
+
+/// A view of the state as it was after a block ([`Updates::past`]).
+struct View {
+	/// The block.
+	block: Digest,
+	/// The view: or nothing yet, while it is being made.
+	past: Option<Then>,
+	/// The network of the host that it was made for ([`network_of`]):
+	/// none, if it is a common one ([`common_view`]), which is made for
+	/// all.
+	network: Option<SocketAddr>,
+	/// When it was last given to any that asked, or begun to be made.
+	used: Instant,
+}
+
+impl View {
+	/// Whether it is in use: being made, or given of late.
+	fn in_use(&self) -> bool {
+		self.past.is_none() || self.used.elapsed() < VIEW_USED
+	}
+}
+
+/// What network `addr` is in, as a view is made for one ([`View`]): the
+/// 16 bits that it begins with, of whatever network, as an address costs
+/// something to have and those of many networks cost more. Of the
+/// machine itself, where every node is at one address, the address and
+/// its port, as a host is ([`serve::host`]).
+fn network_of(addr: &SocketAddr) -> SocketAddr {
+	match addr.ip() {
+		IpAddr::V4(ip) if !ip.is_loopback() => {
+			let [a, b, _, _] = ip.octets();
+			SocketAddr::from(([a, b, 0, 0], 0))
+		}
+		_ => serve::host(addr),
+	}
+}
 
 /// The tag that the headers a peer is sent wait their turn under
 /// ([`crate::serve`]): no asking's, which are numbers that the peers
@@ -1930,8 +2085,10 @@ struct Pending {
 
 impl Waiting {
 	/// Whether a state as it was after a block is to be made now for the
-	/// host of `from`: if so, it is counted.
-	fn may_make(&mut self, from: &SocketAddr) -> bool {
+	/// host of `from`: if so, it is counted. A common one ([`common_view`])
+	/// is made though as many as may be have been made in the while: it
+	/// is one of a few, and made once for all that ask.
+	fn may_make(&mut self, from: &SocketAddr, common: bool) -> bool {
 		let host = serve::host(from);
 		let made = match self.made {
 			Some((since, made)) if since.elapsed() < VIEWS_EVERY => made,
@@ -1942,7 +2099,7 @@ impl Waiting {
 		};
 		self.made_for
 			.retain(|_, since| since.elapsed() < VIEWS_EVERY);
-		if made >= sync::VIEWS || self.made_for.contains_key(&host) {
+		if (made >= sync::VIEWS && !common) || self.made_for.contains_key(&host) {
 			return false;
 		}
 		if let Some((_, made)) = self.made.as_mut() {
@@ -1996,8 +2153,9 @@ struct Waiting {
 	/// asked about, made of the state as it was last written: and let go
 	/// when it is written again, so that no state is held for long. (One
 	/// is long to make: one thread makes it, and another that is asked
-	/// meanwhile gives no answer, to be asked again.)
-	pasts: VecDeque<(Digest, Option<Then>)>,
+	/// meanwhile gives no answer, to be asked again.) No more are kept
+	/// than [`sync::VIEWS`], but for those being made.
+	pasts: Vec<View>,
 	/// Since when those were made that were made of late, and how many:
 	/// no more are made in a while than are kept ([`VIEWS_EVERY`]). And
 	/// when each host that had one made last had: one in that while.
@@ -2093,44 +2251,86 @@ impl Updates {
 	/// `make` makes it, which is then kept until the state is written
 	/// again. None, too, while another thread is making it. `from` is
 	/// the peer that asks: a host has one made in a while at the most.
+	/// The block is one that nodes that begin from a proof ask of, if
+	/// `common` is set ([`common_view`]).
 	fn past(
 		&self,
 		block: &Digest,
 		from: &SocketAddr,
+		common: bool,
 		make: impl FnOnce(&Arc<Snapshot<FileBackend>>) -> Option<Past<FileBackend>>,
 	) -> Option<Then> {
+		let network = (!common).then(|| network_of(from));
 		let state = {
 			let mut waiting = self.0.waiting();
-			if let Some((_, past)) = waiting.pasts.iter().find(|(of, _)| of == block) {
+			if let Some(view) = waiting.pasts.iter_mut().find(|view| view.block == *block) {
 				// Kept: or being made by another thread, with nothing
-				// to give yet.
-				return past.clone();
+				// to give yet. Either way, in use.
+				view.used = Instant::now();
+				return view.past.clone();
 			}
 			let (_, state) = waiting.written.clone()?;
+			// (Nor is one made for a network that one is in use for: so
+			// that whoever has the addresses of one network has no more
+			// of them kept, nor made, than one, however many its hosts.
+			// But a common one is made for any: it is no network's, and
+			// one host of a network that keeps one of its own in use
+			// keeps no other node of that network from beginning.)
+			let ours = |view: &View| network.is_some() && view.network == network && view.in_use();
+			if waiting.pasts.iter().any(ours) {
+				return None;
+			}
 			// (No more of them in a while than are kept: a peer that
 			// asks about one block after another, each a datagram, has
 			// the node make one for each no oftener. What is not made is
 			// not answered, and is asked for again. Nor more than one for
 			// a host: so that one does not have them all made for it, and
 			// none for a node that begins from a proof.)
-			if !waiting.may_make(from) {
+			if !waiting.may_make(from, common) {
 				return None;
 			}
-			waiting.pasts.truncate(sync::VIEWS - 1);
-			waiting.pasts.push_front((*block, None));
+			waiting.pasts.push(View {
+				block: *block,
+				past: None,
+				network,
+				used: Instant::now(),
+			});
 			state
 		};
 		// Made with nothing held.
 		let past = make(&state).map(Arc::new);
 		let mut waiting = self.0.waiting();
 		let pasts = &mut waiting.pasts;
-		match (&past, pasts.iter().position(|(of, _)| of == block)) {
-			(Some(past), Some(at)) => pasts[at].1 = Some(Arc::clone(past)),
+		match (&past, pasts.iter().position(|view| view.block == *block)) {
+			(Some(past), Some(at)) => {
+				pasts[at].past = Some(Arc::clone(past));
+				// With more than are kept, the one that it is longest
+				// since any used is put out, of those that are not in
+				// use: so a node that begins from a proof, and reads its
+				// view the while, keeps it, however many hosts have one
+				// made. If all are in use, it is this one that is not
+				// kept, though it is given to the one that asked: unless
+				// it is a common one, which all that begin read, and the
+				// one put out is then the one of a network that it is
+				// longest since any used.
+				// (Not one that is being made: that work is another's.)
+				if pasts.len() > sync::VIEWS {
+					let oldest = |out: &dyn Fn(&View) -> bool| {
+						let out = pasts.iter().enumerate().filter(|(_, view)| out(view));
+						out.min_by_key(|(_, view)| view.used).map(|(at, _)| at)
+					};
+					let idle = oldest(&|view: &View| !view.in_use());
+					let common = pasts[at].network.is_none();
+					let theirs = |view: &View| view.network.is_some() && view.past.is_some();
+					let theirs = || common.then(|| oldest(&theirs)).flatten();
+					drop(pasts.swap_remove(idle.or_else(theirs).unwrap_or(at)));
+				}
+			}
 			// Written again since: what was made is of a state that is
 			// let go, and is not kept.
 			(Some(_), None) => {}
 			// There is none to be had: it is being made no longer.
-			(None, Some(at)) => drop(pasts.remove(at)),
+			(None, Some(at)) => drop(pasts.swap_remove(at)),
 			(None, None) => {}
 		}
 		// (One that there was none of is not counted: it is little work
@@ -2574,7 +2774,14 @@ impl Server {
 					io::stdout(),
 				),
 				false => self.prompt(
-					|console, output| console::prompt(console, io::stdin().lock(), output),
+					|console, output| {
+						console::prompt(
+							console,
+							io::stdin().lock(),
+							output,
+							io::stdin().is_terminal(),
+						)
+					},
 					io::stdout(),
 				),
 			};
@@ -3107,6 +3314,7 @@ impl Server {
 			aside: Vec::new(),
 			asked: VecDeque::new(),
 			asked_most: self.config.max_slates_per_minute,
+			untold: Untold::default(),
 			invoice_for: self.config.invoice_expiry / 1000,
 			auto_receive: !self.config.no_auto_receive,
 			resolved: HashMap::new(),
@@ -4406,70 +4614,97 @@ impl Listener {
 	) -> Option<()> {
 		let echo = sync::echo(reachable, &from)?;
 		let now = time::now();
-		let (check, bytes) = match self.served.get(id) {
-			Some(served) => served,
-			None => {
-				// (What was forgotten so far, as of the chain that it is read
-				// from: [`Served::put`].)
-				let forgotten;
-				let held = {
-					let mut guard = chained(shared);
-					forgotten = self.served.forgotten();
-					// A step told of to the node that asks: not kept to be
-					// given again, being of that node alone.
-					if let Some(step) = guard.routed.object(&from, id) {
-						drop(guard);
-						let check = sync::check_of(&step);
-						self.send_parts((from, echo), (tag, check), &step, runs, request);
-						return Some(());
-					}
-					// (Not, where the peer's host had much read for it of
-					// late, or there is no room for what it asks to be
-					// sent: it asks again.)
-					let takes = |serving: &Arc<Serving>| {
-						let serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
-						serve.takes(&from, tag)
-					};
-					let room = self.serving.as_ref().is_none_or(takes);
-					if !room || !self.served.may_read(&from, now) {
-						self.log_debug(|| format!("GETPARTS of {} not read: too much was", from));
-						return None;
-					}
-					let guard = guard;
-					let loose = || {
-						let transaction = guard.pool.get(id)?;
-						let bytes = body::encode(std::slice::from_ref(transaction));
-						Some(Held::Bytes(bytes))
-					};
-					// Or a consensus file, by its hash.
-					let file = || guard.consensus.file(&guard.chain, id).map(Held::Bytes);
-					// Or what wallets say through the node: an
-					// announcement, by its hash, or a sealed message, by
-					// its id, of the relay or of the wallet.
-					let relayed = || guard.relay.as_ref()?.object(id);
-					let own = || guard.online.as_ref()?.object(id);
-					let said = || {
-						relayed()
-							.or_else(own)
-							.map(|bytes| Held::Bytes(bytes.to_vec()))
-					};
-					guard
-						.chain
-						.held(id)
-						.or_else(loose)
-						.or_else(file)
-						.or_else(said)
+		let read = |this: &Self| {
+			// (What was forgotten so far, as of the chain that it is read
+			// from: [`Served::put`].)
+			let forgotten;
+			let held = {
+				let mut guard = chained(shared);
+				forgotten = this.served.forgotten();
+				// A step told of to the node that asks: not kept to be
+				// given again, being of that node alone.
+				if let Some(step) = guard.routed.object(&from, id) {
+					return Some(Read {
+						bytes: step,
+						least: 0,
+						kept: None,
+					});
+				}
+				let guard = guard;
+				// A block, as the chain has it, is kept apart from the rest.
+				let block = guard.chain.held(id).map(|held| (held, Kind::Block));
+				let as_other = |held: Held| (held, Kind::Other);
+				let loose = || {
+					let transaction = guard.pool.get(id)?;
+					let bytes = body::encode(std::slice::from_ref(transaction));
+					Some(Held::Bytes(bytes))
 				};
-				let bytes = match held? {
-					Held::Bytes(bytes) => bytes,
-					Held::Kept(blocks) => blocks.block(id)?,
+				// Or a consensus file, by its hash.
+				let file = || guard.consensus.file(&guard.chain, id).map(Held::Bytes);
+				// Or what wallets say through the node: an
+				// announcement, by its hash, or a sealed message, by
+				// its id, of the relay or of the wallet.
+				let relayed = || guard.relay.as_ref()?.object(id);
+				let own = || guard.online.as_ref()?.object(id);
+				let said = || {
+					relayed()
+						.or_else(own)
+						.map(|bytes| Held::Bytes(bytes.to_vec()))
 				};
-				self.served.read(&from, bytes.len(), now);
-				self.served.put(*id, bytes, forgotten)
-			}
+				let other = || loose().or_else(file).or_else(said).map(as_other);
+				block.or_else(other)
+			};
+			let (held, kind) = held?;
+			let bytes = match held {
+				Held::Bytes(bytes) => bytes,
+				Held::Kept(blocks) => blocks.block(id)?,
+			};
+			Some(Read {
+				bytes: Arc::new(bytes),
+				least: 0,
+				kept: Some((kind, forgotten)),
+			})
 		};
+		let (check, bytes) = self.whole((from, tag, now), id, "GETPARTS", read)?;
 		self.send_parts((from, echo), (tag, check), &bytes, runs, request);
 		Some(())
+	}
+
+	/// What is known by `id`, to be given in parts to the peer at `from`
+	/// under the tag `tag`, at `now`: as it is kept, if it is. If not,
+	/// as `read` reads it, which is then kept as it says, and counted
+	/// against `from`'s host as read ([`Served::read`]): but only where
+	/// that host has not had too much read for it of late, and there is
+	/// room for what it asks to be sent. Else nothing is read, and it
+	/// asks again. Everything that is given in parts and is not kept
+	/// comes by this, of whatever kind it is: so that none is read for a
+	/// peer without being held to that. `name` is what asked for it, for
+	/// the log.
+	fn whole(
+		&mut self,
+		(from, tag, now): (SocketAddr, u64, u64),
+		id: &Digest,
+		name: &str,
+		read: impl FnOnce(&Self) -> Option<Read>,
+	) -> Option<Whole> {
+		if let Some(whole) = self.served.get(id) {
+			return Some(whole);
+		}
+		let takes = |serving: &Arc<Serving>| {
+			let serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
+			serve.takes(&from, tag)
+		};
+		let room = self.serving.as_ref().is_none_or(takes);
+		if !room || !self.served.may_read(&from, now) {
+			self.log_debug(|| format!("{} of {} not read: too much was", name, from));
+			return None;
+		}
+		let Read { bytes, least, kept } = read(self)?;
+		self.served.read(&from, bytes.len().max(least), now);
+		Some(match kept {
+			Some((kind, forgotten)) => self.served.put_as(kind, *id, bytes, forgotten),
+			None => (sync::check_of(&bytes), bytes),
+		})
 	}
 
 	/// Sends the peer at `to`, whose echo is `echo`, the parts of
@@ -4565,28 +4800,37 @@ impl Listener {
 			message::ROOTS => sync::state_id(block),
 			piece => sync::piece_id(block, piece),
 		};
-		let (check, bytes) = match self.served.get(&id) {
-			Some(served) => served,
-			None => {
-				// (Of a block of the chain that is kept to, and of no other
-				// header that is known: none is made of the state after a
-				// block that the state was never after.)
-				let height = {
-					let guard = chained(shared);
-					let height = guard.chain.header(block)?.height;
-					(guard.chain.at(height) == Some(*block)).then_some(height)?
-				};
-				// Of the state as it was after that block, if it is the
-				// block of that height that the state was after.
-				let then = |state: &Arc<Snapshot<FileBackend>>| {
-					let past = state.past(height).ok()??;
-					(past.tip() == (height, *block)).then_some(past)
-				};
-				let past = self.updates.past(block, &from, then)?;
-				let bytes = sync::state_bytes(&past, piece).ok()??;
-				self.served.put(id, bytes, self.served.forgotten())
-			}
+		let now = time::now();
+		let read = |this: &Self| {
+			// (Of a block of the chain that is kept to, and of no other
+			// header that is known: none is made of the state after a
+			// block that the state was never after.)
+			// (And whether it is one that nodes that begin from a proof
+			// ask of: [`common_view`].)
+			let (height, common) = {
+				let guard = chained(shared);
+				let height = guard.chain.header(block)?.height;
+				(guard.chain.at(height) == Some(*block)).then_some(())?;
+				(height, common_view(height, guard.chain.height()))
+			};
+			// Of the state as it was after that block, if it is the
+			// block of that height that the state was after.
+			let then = |state: &Arc<Snapshot<FileBackend>>| {
+				let past = state.past(height).ok()??;
+				(past.tip() == (height, *block)).then_some(past)
+			};
+			let past = this.updates.past(block, &from, common, then)?;
+			let bytes = sync::state_bytes(&past, piece).ok()??;
+			// A piece is counted as one of the most bytes, however few it
+			// has: the trie is gone through for all of its positions, and
+			// those whose outputs were spent too.
+			Some(Read {
+				bytes: Arc::new(bytes),
+				least: sync::PIECE_MOST as usize,
+				kept: Some((Kind::Other, this.served.forgotten())),
+			})
 		};
+		let (check, bytes) = self.whole((from, tag, now), &id, "GETSTATE", read)?;
 		self.send_parts((from, echo), (tag, check), &bytes, runs, request);
 		Some(())
 	}
@@ -4695,7 +4939,7 @@ impl Listener {
 				Message::SessionState { id, seq, .. } => {
 					let state = online
 						.as_mut()
-						.and_then(|online| online.state(from, &id, seq));
+						.and_then(|online| online.state(from, &id, seq, false));
 					events.extend(state);
 				}
 				Message::GetAnnounce { id, .. } => {
@@ -5014,15 +5258,20 @@ impl Listener {
 					// file, for whoever knows the wallet's address and cares
 					// to send one.
 					let invoiced = purse(&wallet).invoicing(&asked.slate, now / 1000);
-					let answers = {
+					// (And of those that are not, so many are told of a
+					// minute: [`Untold`].)
+					let (answers, untold) = {
 						let mut guard = chained(shared);
 						let Chained {
 							asked: of_late,
 							asked_most,
 							auto_receive,
+							untold,
 							..
 						} = &mut *guard;
-						answers(of_late, (*asked_most, *auto_receive), invoiced, now)
+						let answers = answers(of_late, (*asked_most, *auto_receive), invoiced, now);
+						let untold = answers.is_err().then(|| untold.tell(now)).flatten();
+						(answers, untold)
 					};
 					let why = match answers {
 						Ok(()) => None,
@@ -5034,11 +5283,19 @@ impl Listener {
 						}
 					};
 					if let Some(why) = why {
+						let Some(untold) = untold else {
+							continue;
+						};
+						let others = match untold {
+							0 => String::new(),
+							count => format!(" (and {} more since, not told of)", count),
+						};
 						let told = format!(
-							"Payment {} of {} came, and was not answered: {}",
+							"Payment {} of {} came, and was not answered: {}{}",
 							payment(&asked.slate),
 							console::coins(asked.slate.amount),
-							why
+							why,
+							others
 						);
 						self.main_log.log(&told);
 						continue;
@@ -6854,8 +7111,8 @@ impl Listener {
 					self.updates.keep(Keep::OwnLeaves(own));
 				}
 				// The votes are followed: the files that came are kept,
-				// those voted for no longer let go, and one that is
-				// wanted asked for.
+				// those voted for no longer let go, and those that are
+				// wanted asked for in turn, as many as there is room for.
 				let looked = consensus.look(chain, aux);
 				for (hash, bytes) in looked.keep {
 					self.updates.keep(Keep::File(hash, bytes));
@@ -6863,8 +7120,12 @@ impl Listener {
 				for hash in looked.drop {
 					self.updates.keep(Keep::Unfile(hash));
 				}
-				if let Some(hash) = looked.wanted {
-					let asked = sync.fetch_file(&reachable, &hash, now);
+				for hash in looked.wanted.iter().take(crate::sync::FILES_MOST) {
+					let times = consensus.times_asked(hash);
+					let asked = sync.fetch_file(&reachable, hash, times, now);
+					if !asked.send.is_empty() {
+						consensus.asked(hash);
+					}
 					outcome.send.extend(asked.send);
 				}
 				// The relay lets go of what is old, and of the wallets at the
@@ -6944,6 +7205,7 @@ impl Listener {
 					chance: &mut random,
 				};
 				let mut moved = routed.keep(&plan, &mut ctx, now);
+				let unpeered = routed.unpeered();
 				moved.extend(republished);
 				let (outs, mut events) = match online.as_mut() {
 					Some(online) => online.tick(&nodes, now, &mut chance),
@@ -6965,6 +7227,15 @@ impl Listener {
 				drop(guard);
 				for told in given_up {
 					self.tell(&told);
+				}
+				// (A way waits, rather than begin at a relay that knows the
+				// wallet: which is said once, as it begins to.)
+				if let Some(count) = unpeered {
+					let told = format!(
+						"Ways wait for a relay to be a peer: none of the {} listed relays that may be first on them is connected",
+						count
+					);
+					self.main_log.log(&told);
 				}
 				// The relays are to be peers, as the seeds are: what goes
 				// along a way goes from one peer to the next. And a relay
@@ -7200,6 +7471,83 @@ mod test {
 			assert_eq!(answered, Err(Turned::Many(3)));
 		}
 		assert_eq!(none.len(), 3);
+	}
+
+	/// The lines of the main logs in `dir`, rotated or not, that tell of
+	/// a payment that came and was not answered.
+	fn turned_lines(dir: &Path) -> usize {
+		let logs = fs::read_dir(dir).unwrap().flatten();
+		let logs = logs.filter(|entry| entry.file_name().to_string_lossy().starts_with("main"));
+		logs.map(|entry| fs::read_to_string(entry.path()).unwrap_or_default())
+			.map(|text| text.matches("came, and was not answered").count())
+			.sum()
+	}
+
+	/// A wallet that `many` payments are asked of, by whoever knows its
+	/// id, each a slate of its own, where the chain is set by `set`: the
+	/// lines told of them in the main log.
+	fn turned_told(test: &str, many: usize, set: impl FnOnce(&mut Chained)) -> usize {
+		let (dir, mut listener, _) = listening(test, false);
+		let shared = listener.chain.clone().unwrap();
+		set(&mut chained(&shared));
+		listener.wallet = Some(Arc::new(Mutex::new(Wallet::new([1; 16]))));
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let events = (0..many as u32)
+			.map(|n| {
+				let mut id = [0; 16];
+				id[..4].copy_from_slice(&n.to_le_bytes());
+				let slate = crate::slate::Slate::begun(id, (5, 1), [2; 32], b"", b"");
+				let id = crate::blake3::hash(&id);
+				let asked = crate::online::Asked {
+					slate,
+					reply: Vec::new(),
+					id,
+					by: from,
+				};
+				crate::online::Event::Asked(asked)
+			})
+			.collect();
+		listener.wallet_events(&shared, &[], events);
+		let told = turned_lines(&dir);
+		let _ = fs::remove_dir_all(&dir);
+		told
+	}
+
+	#[test]
+	fn server_uninvoiced_payments_not_each_logged() {
+		// Where only invoices are answered, each payment that comes of
+		// none is turned away before it is counted: and each was a line in
+		// the main log, of whoever knows the wallet's id and cares to seal
+		// slates to it. Those lines are not each the sender's to write, or
+		// the log is his to fill; so many are told, and no more.
+		let many = 1000;
+		let told = turned_told("server_uninvoiced_not_each_logged", many, |chained| {
+			chained.auto_receive = false;
+		});
+		assert!(
+			told <= crate::server::ASKED_A_MINUTE,
+			"{} lines in the main log, of {} payments of no invoice that one sender sent",
+			told,
+			many
+		);
+	}
+
+	#[test]
+	fn server_too_many_payments_not_each_logged() {
+		// Of payments of no invoice, no more are answered in a minute than
+		// so many: and each of the rest is turned away, and was a line in
+		// the main log. Those lines are not each the sender's to write
+		// either.
+		let many = 1000;
+		let told = turned_told("server_too_many_not_each_logged", many, |chained| {
+			chained.asked_most = 0;
+		});
+		assert!(
+			told <= crate::server::ASKED_A_MINUTE,
+			"{} lines in the main log, of {} payments, more than were answered, that one sender sent",
+			told,
+			many
+		);
 	}
 
 	#[test]
@@ -10676,7 +11024,9 @@ mod test {
 		let written = Written::default();
 		server
 			.prompt(
-				|console, output| console::prompt(console, io::Cursor::new("mine\n"), output),
+				|console, output| {
+					console::prompt(console, io::Cursor::new("mine\n"), output, false)
+				},
 				written.clone(),
 			)
 			.unwrap();
@@ -10699,7 +11049,9 @@ mod test {
 		let typed = "mine off\nstatus\nquit\nmine on\n";
 		server
 			.prompt(
-				move |console, output| console::prompt(console, io::Cursor::new(typed), output),
+				move |console, output| {
+					console::prompt(console, io::Cursor::new(typed), output, false)
+				},
 				written.clone(),
 			)
 			.unwrap();
@@ -11236,15 +11588,15 @@ mod test {
 		// in a while: so many in all. One that could not be made is not
 		// counted.
 		let mut waiting = Waiting::default();
-		assert!(waiting.may_make(&at(1, 1)));
-		assert!(!waiting.may_make(&at(1, 2)));
+		assert!(waiting.may_make(&at(1, 1), false));
+		assert!(!waiting.may_make(&at(1, 2), false));
 		for host in 2..=sync::VIEWS as u8 {
-			assert!(waiting.may_make(&at(host, 1)));
+			assert!(waiting.may_make(&at(host, 1), false));
 		}
-		assert!(!waiting.may_make(&at(9, 1)));
+		assert!(!waiting.may_make(&at(9, 1), false));
 		waiting.not_made(&at(2, 1));
-		assert!(waiting.may_make(&at(9, 1)));
-		assert!(!waiting.may_make(&at(2, 1)));
+		assert!(waiting.may_make(&at(9, 1), false));
+		assert!(!waiting.may_make(&at(2, 1), false));
 	}
 
 	/// A thread of a node that listens, as the node makes one, whose
@@ -11274,6 +11626,7 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			untold: crate::server::Untold::default(),
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,
 			resolved: std::collections::HashMap::new(),
@@ -11353,6 +11706,177 @@ mod test {
 	}
 
 	#[test]
+	fn server_state_paced() {
+		// A piece of the state that is not kept already is made for a
+		// peer that asks for parts of it only where its host has not had
+		// too much read for it of late, and where there is room for what
+		// it asks to be sent: as a block is. Else a peer that asks for
+		// one piece after another, each a datagram, has the node read
+		// the trie and hash it for each, and pushes all else out of
+		// what is kept.
+		use crate::serve::{self, Serve};
+		let (dir, mut listener, _) = listening("server_state_paced", false);
+		let shared = listener.chain.clone().unwrap();
+		let first = chained(&shared).chain.at(0).unwrap();
+		// The state as it was written, as a node that begins has it: of
+		// the first block. (The store that is told of is none of the
+		// chain's, which holds that: the state is not read by it.)
+		let store = Store::open(&dir.join("other")).unwrap();
+		fs::create_dir_all(dir.join("kept")).unwrap();
+		let kept = state_in(&dir.join("kept"), first);
+		let (updates, queue) = updates(100);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		listener.updates = updates;
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = sender.local_addr().unwrap();
+		let reachable = [(from, [5; 16])];
+		let id = sync::state_id(&first);
+		let asked = |listener: &mut Listener| {
+			let mut request = Request::new(0, from, 0);
+			let runs = [(0, 1)];
+			let asks = (&first, crate::message::ROOTS, 1, &runs[..]);
+			listener.state(&shared, &reachable, from, asks, &mut request);
+		};
+		// The roots can be made, for a host that had nothing read for it.
+		asked(&mut listener);
+		assert!(listener.served.get(&id).is_some(), "not made at all");
+		// Of a host that had much read for it of late: nothing.
+		listener.served = Arc::default();
+		listener
+			.served
+			.read(&from, 4 * READ_BURST as usize, time::now());
+		asked(&mut listener);
+		assert!(listener.served.get(&id).is_none(), "made too often");
+		// Where what waits to be sent leaves no room for what it asks:
+		// nothing is made either.
+		listener.served = Arc::default();
+		let mut serve = Serve::new(serve::DEFAULT_RATE, (1, 1), 1);
+		assert!(serve.offer(from, 9, vec![0; 10]));
+		assert!(!serve.takes(&from, 1));
+		let serve = Mutex::new(serve);
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		asked(&mut listener);
+		assert!(listener.served.get(&id).is_none(), "made with no room");
+		drop((store, kept));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_state_spares_blocks() {
+		// A block that was read for a peer is kept, to be given to the
+		// next that asks, however many pieces of the state another peer
+		// has had made since: the pieces are many and small, and are
+		// not to push out what is long to read. Here the pieces that were
+		// asked for before are put by hand, the state having few.
+		let (dir, mut listener, block) = listening("server_state_spares_blocks", false);
+		let shared = listener.chain.clone().unwrap();
+		let first = chained(&shared).chain.at(0).unwrap();
+		let store = Store::open(&dir.join("other")).unwrap();
+		fs::create_dir_all(dir.join("kept")).unwrap();
+		let kept = state_in(&dir.join("kept"), first);
+		let (updates, queue) = updates(100);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		listener.updates = updates;
+		let (honest, other) = (
+			UdpSocket::bind("127.0.0.1:0").unwrap(),
+			UdpSocket::bind("127.0.0.2:0").unwrap(),
+		);
+		let (honest, other) = (honest.local_addr().unwrap(), other.local_addr().unwrap());
+		let reachable = [(honest, [5; 16]), (other, [6; 16])];
+		let runs = [(0, 1)];
+		// The block, as an honest peer has it read.
+		let id = block.header.id();
+		let mut request = Request::new(0, honest, 0);
+		listener.parts(&shared, &reachable, honest, (&id, 1, &runs), &mut request);
+		assert!(listener.served.get(&id).is_some(), "not read at all");
+		// Then the other has as many pieces made as are kept, and one more.
+		for piece in 0..sync::STATES_SERVED as u32 - 1 {
+			let piece_id = sync::piece_id(&first, 1000 + piece);
+			listener
+				.served
+				.put(piece_id, vec![0; 100], listener.served.forgotten());
+		}
+		let mut request = Request::new(0, other, 0);
+		let asks = (&first, crate::message::ROOTS, 1, &runs[..]);
+		listener.state(&shared, &reachable, other, asks, &mut request);
+		assert!(
+			listener.served.get(&sync::state_id(&first)).is_some(),
+			"roots not made"
+		);
+		assert!(
+			listener.served.get(&id).is_some(),
+			"block pushed out by pieces"
+		);
+		drop((store, kept));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_parts_small_spare_blocks() {
+		// Nor do the small things of the pool push out a block that was
+		// read: a peer that asks for one part of each of many of them,
+		// each a datagram, has little read for it by the count of bytes,
+		// and would else have the node read every block again for every
+		// other peer that asks.
+		let (dir, mut listener, block) = listening("server_parts_small_spare_blocks", false);
+		let shared = listener.chain.clone().unwrap();
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let signature = secret.sign(0, &[0; 32]);
+		let amount = 100 * COIN;
+		let mut pooled = Vec::new();
+		{
+			let mut guard = chained(&shared);
+			for position in 0..sync::STATES_SERVED as u64 {
+				let transaction = Transaction {
+					inputs: vec![Input {
+						key,
+						amount,
+						position: 100 + position,
+						signature: signature.clone(),
+					}],
+					outputs: Vec::new(),
+					..Transaction::default()
+				};
+				let id = guard
+					.pool
+					.take_checked(transaction, time::now() / 1000)
+					.unwrap();
+				pooled.push(id);
+			}
+		}
+		let (honest, other) = (
+			UdpSocket::bind("127.0.0.1:0").unwrap(),
+			UdpSocket::bind("127.0.0.2:0").unwrap(),
+		);
+		let (honest, other) = (honest.local_addr().unwrap(), other.local_addr().unwrap());
+		let reachable = [(honest, [5; 16]), (other, [6; 16])];
+		let runs = [(0, 1)];
+		let id = block.header.id();
+		let mut request = Request::new(0, honest, 0);
+		listener.parts(&shared, &reachable, honest, (&id, 1, &runs), &mut request);
+		assert!(listener.served.get(&id).is_some(), "not read at all");
+		// The other asks for each of the pool's: all are given it.
+		for pooled in &pooled {
+			let mut request = Request::new(0, other, 0);
+			listener.parts(&shared, &reachable, other, (pooled, 1, &runs), &mut request);
+			assert_eq!(request.sent[0].kind, Some("PART"));
+		}
+		assert!(listener.served.may_read(&other, time::now()));
+		assert!(
+			listener.served.get(&id).is_some(),
+			"block pushed out by the pool's"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn server_tick_unbound() {
 		// A relay holds a session of a name under a name while the name
 		// stands for the key that signed its certificate: and lets go of
@@ -11409,7 +11933,7 @@ mod test {
 		let tried = std::cell::Cell::new(0);
 		let at = |host: u8| SocketAddr::from(([10, 0, 0, host], 1));
 		for block in 0..2 * sync::VIEWS as u8 {
-			let made = updates.past(&[block; 32], &at(1), |_| {
+			let made = updates.past(&[block; 32], &at(1), false, |_| {
 				tried.set(tried.get() + 1);
 				None
 			});
@@ -11418,6 +11942,273 @@ mod test {
 		}
 		drop(store);
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_view_in_use_not_put_out_by_other_hosts() {
+		// A node that begins from a proof has a view made of the state
+		// after a block, and asks for piece after piece of it. When the
+		// while is out, four other hosts have each one made of another
+		// block, and between each the node asks again of its own: its
+		// view, being used the whole time, should be kept, and not put
+		// out by the hosts that only had theirs made.
+		let dir = fresh("server_view_in_use_not_put_out_by_other_hosts");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let at = |host: u8| SocketAddr::from(([10, host, 0, 1], 1));
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let ours = [100; 32];
+		assert!(updates.past(&ours, &at(100), false, make).is_some());
+		// The while is out: as though what was made was made long ago.
+		{
+			let mut waiting = updates.0.waiting();
+			let long_ago = Instant::now()
+				.checked_sub(super::VIEWS_EVERY + Duration::from_secs(1))
+				.unwrap();
+			waiting.made = Some((long_ago, sync::VIEWS));
+			for since in waiting.made_for.values_mut() {
+				*since = long_ago;
+			}
+		}
+		for host in 1..=sync::VIEWS as u8 {
+			let theirs = updates.past(&[host; 32], &at(host), false, make);
+			assert!(theirs.is_some(), "host {}", host);
+			// The node asks for a piece of its own between each: it is
+			// given what is kept, and nothing is made for it.
+			let made = std::cell::Cell::new(false);
+			let again = updates.past(&ours, &at(100), false, |s| {
+				made.set(true);
+				make(s)
+			});
+			assert!(
+				again.is_some() && !made.get(),
+				"the view in use was put out after host {} had one made",
+				host
+			);
+		}
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// Makes the while of the views made of late be out, for `updates`:
+	/// as though all that was made was made long ago.
+	fn views_while_out(updates: &super::Updates) {
+		let mut waiting = updates.0.waiting();
+		let long_ago = Instant::now()
+			.checked_sub(super::VIEWS_EVERY + Duration::from_secs(1))
+			.unwrap();
+		waiting.made = Some((long_ago, sync::VIEWS));
+		for since in waiting.made_for.values_mut() {
+			*since = long_ago;
+		}
+	}
+
+	#[test]
+	fn server_view_in_use_not_put_out_by_hosts_all_at_once() {
+		// A node that begins from a proof has a view made, and reads it.
+		// When the while is out, four hosts of four networks have each a
+		// view made, one straight after another, before the node asks
+		// again: as they would, sending all at the while's start. The
+		// view that the node reads should be kept still: had it been
+		// used last of all before they came, it was in use no less.
+		let dir = fresh("server_view_in_use_not_put_out_by_hosts_all_at_once");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let at = |host: u8| SocketAddr::from(([10, host, 0, 1], 1));
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let ours = [100; 32];
+		assert!(updates.past(&ours, &at(100), false, make).is_some());
+		// It reads it once more, before the while is out.
+		assert!(updates.past(&ours, &at(100), false, |_| None).is_some());
+		views_while_out(&updates);
+		for host in 1..=sync::VIEWS as u8 {
+			assert!(
+				updates.past(&[host; 32], &at(host), false, make).is_some(),
+				"host {}",
+				host
+			);
+		}
+		let made = std::cell::Cell::new(false);
+		let again = updates.past(&ours, &at(100), false, |s| {
+			made.set(true);
+			make(s)
+		});
+		assert!(
+			again.is_some() && !made.get(),
+			"the view in use was put out by {} hosts that came all at once",
+			sync::VIEWS
+		);
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_view_being_made_not_put_out_by_other_hosts() {
+		// A view is long to make. While the node's is being made, the
+		// while runs out, and four other hosts have each one made: what
+		// was made for the node, all that work, should be kept for it,
+		// and not let go for being put out before it was done.
+		let dir = fresh("server_view_being_made_not_put_out_by_other_hosts");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let at = |host: u8| SocketAddr::from(([10, host, 0, 1], 1));
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let ours = [100; 32];
+		let first = updates.past(&ours, &at(100), false, |s| {
+			// Meanwhile, with nothing held.
+			views_while_out(&updates);
+			for host in 1..=sync::VIEWS as u8 {
+				assert!(
+					updates.past(&[host; 32], &at(host), false, make).is_some(),
+					"host {}",
+					host
+				);
+			}
+			make(s)
+		});
+		assert!(first.is_some());
+		let made = std::cell::Cell::new(false);
+		let again = updates.past(&ours, &at(100), false, |s| {
+			made.set(true);
+			make(s)
+		});
+		assert!(
+			again.is_some() && !made.get(),
+			"the view was let go, being put out while it was made"
+		);
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_views_not_all_made_for_one_network() {
+		// Four hosts of one network have each a view made, as many as
+		// are made in a while: a node of another network, that begins
+		// from a proof, asks then of its own block, and has nothing. One
+		// network, of a few addresses, should not have every view that
+		// is made in a while made for it.
+		let dir = fresh("server_views_not_all_made_for_one_network");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		// (Whether the network's later hosts have theirs made or not is
+		// none of this test's.)
+		for host in 1..=sync::VIEWS as u8 {
+			let _ = updates.past(
+				&[host; 32],
+				&SocketAddr::from(([10, 1, 0, host], 1)),
+				false,
+				make,
+			);
+		}
+		let ours = SocketAddr::from(([10, 2, 0, 1], 1));
+		assert!(
+			updates.past(&[100; 32], &ours, false, make).is_some(),
+			"one network had every view of the while made for it"
+		);
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_view_not_refused_to_a_network_for_one_host_of_it() {
+		// One host keeps a view of its own in use, asking of it again and
+		// again, and has it made again first each time the state is
+		// written. A node of the same network, that begins from a proof,
+		// asks of the block that such nodes ask of: it is to have that
+		// made, and not be turned away for the other's sake.
+		let dir = fresh("server_view_not_refused_to_a_network_for_one_host_of_it");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let theirs = SocketAddr::from(([10, 1, 0, 1], 1));
+		assert!(updates.past(&[1; 32], &theirs, false, make).is_some());
+		assert!(updates.past(&[1; 32], &theirs, false, |_| None).is_some());
+		let ours = SocketAddr::from(([10, 1, 0, 2], 1));
+		assert!(
+			updates.past(&[100; 32], &ours, true, make).is_some(),
+			"a node was refused the view that a node begins from, as another host of its \
+			 network had one of its own"
+		);
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_common_view_made_and_kept_though_all_are_in_use() {
+		// Four hosts of four networks have each a view of their own made,
+		// as many as are made in a while and kept, and keep them in use.
+		// A node that begins from a proof asks of the block that such
+		// nodes ask of: it is made for it all the same, and kept, so that
+		// it is not made again for each piece it asks for.
+		let dir = fresh("server_common_view_made_and_kept_though_all_are_in_use");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let at = |host: u8| SocketAddr::from(([10, host, 0, 1], 1));
+		for host in 1..=sync::VIEWS as u8 {
+			assert!(updates.past(&[host; 32], &at(host), false, make).is_some());
+		}
+		let ours = at(100);
+		assert!(updates.past(&[100; 32], &ours, true, make).is_some());
+		let made = std::cell::Cell::new(false);
+		let again = updates.past(&[100; 32], &ours, true, |s| {
+			made.set(true);
+			make(s)
+		});
+		assert!(
+			again.is_some() && !made.get(),
+			"the common view was not kept"
+		);
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_common_views_about_the_sync_point() {
+		// The views that are made for any that asks are of the blocks
+		// about the sync point under the last: and of no others.
+		let point = crate::config::DEFAULT_SYNC_POINT as u32;
+		let tip = 1000;
+		let common: Vec<u32> = (0..=tip)
+			.filter(|height| super::common_view(*height, tip))
+			.collect();
+		let at = tip - point;
+		assert_eq!(
+			common,
+			(at + 2 - super::COMMON_VIEWS..=at + 1).collect::<Vec<_>>()
+		);
+		assert!(super::common_view(0, 10), "below the sync point, the first");
 	}
 
 	#[test]
@@ -12038,6 +12829,7 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			untold: crate::server::Untold::default(),
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,
 			resolved: std::collections::HashMap::new(),

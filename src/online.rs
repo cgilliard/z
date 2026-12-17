@@ -47,12 +47,13 @@
 use crate::hash::Digest;
 use crate::mlkem;
 use crate::relay::{Notice, Values};
+use crate::routed::TAKEN_MOST;
 use crate::sealed::{self, KIND_NAME, KIND_SLATE};
 use crate::slate::Slate;
 use crate::slhdsa;
 use crate::subname;
 use crate::sync::Object;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
 use std::sync::Arc;
 
@@ -295,8 +296,15 @@ pub struct Online {
 	/// The answers among them, by id, that no node has said what became
 	/// of yet.
 	answering: HashMap<Digest, Answering>,
-	/// The messages that came, and when: each is taken once.
+	/// The messages that came, and when: each is taken once. And their
+	/// ids, with when they came, in that order: so that no more are kept
+	/// than so many ([`TAKEN_MOST`]), the first to come let go first.
+	/// Anyone that knows the wallet's id may seal to it as many as they
+	/// like, each of a new id; and one let go that comes again is opened
+	/// again, and is nothing more, as a slate that was answered is not
+	/// answered again.
 	taken: HashMap<Digest, u64>,
+	took: VecDeque<(u64, Digest)>,
 	/// Whether another node was told of, as announcing this wallet.
 	twin: bool,
 }
@@ -340,6 +348,7 @@ impl Online {
 			giving: HashMap::new(),
 			answering: HashMap::new(),
 			taken: HashMap::new(),
+			took: VecDeque::new(),
 			twin: false,
 		};
 		online.renew(now, chance)?;
@@ -620,13 +629,12 @@ impl Online {
 			.retain(|(_, made)| now.saturating_sub(*made) < LASTS + RENEW);
 		self.giving
 			.retain(|_, (_, made)| now.saturating_sub(*made) < KEPT);
-		let giving = &self.giving;
-		self.answering.retain(|id, _| giving.contains_key(id));
 		// (For as long as a key holds that a message may be sealed to: one
 		// that came is not taken again of whoever kept it and sends it
 		// later, while it can still be opened.)
-		self.taken
-			.retain(|_, came| now.saturating_sub(*came) < LASTS + RENEW);
+		self.forget_taken(now);
+		let giving = &self.giving;
+		self.answering.retain(|id, _| giving.contains_key(id));
 		self.points.retain(|at, _| nodes.contains(at));
 		for (node, id) in nodes {
 			let Some((hash, len)) = self.announced_for(id) else {
@@ -710,8 +718,10 @@ impl Online {
 	}
 
 	/// The node at `from` holds, for the wallet `id`, the announcement
-	/// of the number `seq`.
-	pub fn state(&mut self, from: SocketAddr, id: &Digest, seq: u64) -> Option<Event> {
+	/// of the number `seq`: and, `twice`, holds it for another node that
+	/// has the same wallet, which says so as this one does
+	/// ([`crate::relay::Relay::still`]).
+	pub fn state(&mut self, from: SocketAddr, id: &Digest, seq: u64, twice: bool) -> Option<Event> {
 		let point = self.points.get_mut(&(from, *id))?;
 		point.held = seq;
 		point.answered = true;
@@ -719,9 +729,10 @@ impl Online {
 		if seq >= self.seq {
 			point.again = 0;
 		}
-		// Of a higher number than this wallet made: another node has
-		// it, which is told of once.
-		if *id == self.id && seq > self.seq && !self.twin {
+		// Of a higher number than this wallet made, or of the same for
+		// another node: another node has it, which is told of once.
+		let other = seq > self.seq || (twice && seq == self.seq);
+		if *id == self.id && other && !self.twin {
 			self.twin = true;
 			return Some(Event::Twin(from));
 		}
@@ -950,6 +961,31 @@ impl Online {
 		self.next(i, now, notice.name())
 	}
 
+	/// The message `id` came, at `now`, and was taken: it is not taken
+	/// again ([`Online::sealed`]).
+	fn took(&mut self, id: Digest, now: u64) {
+		self.taken.insert(id, now);
+		self.took.push_back((now, id));
+		self.forget_taken(now);
+	}
+
+	/// Lets go of the ids of messages that came, of those that came
+	/// longer ago than a key holds, and of the first that came while more
+	/// are kept than may be.
+	fn forget_taken(&mut self, now: u64) {
+		while let Some(&(at, first)) = self.took.front() {
+			let late = now.saturating_sub(at) >= LASTS + RENEW;
+			if !late && self.taken.len() <= TAKEN_MOST {
+				break;
+			}
+			self.took.pop_front();
+			// (Not of one that came again since, which is further on.)
+			if self.taken.get(&first) == Some(&at) {
+				self.taken.remove(&first);
+			}
+		}
+	}
+
 	/// The node at `from` offers the sealed message `id`, of `len`
 	/// bytes, for `whom`: asked for, if it is for this wallet, or is an
 	/// answer to a message that this wallet sent, and has not come. One
@@ -979,7 +1015,11 @@ impl Online {
 
 	/// The sealed message `bytes`, of the id `id`, came of `from`: a
 	/// slate for this wallet, to be answered, or the answer to one that
-	/// it sent. The node is told that it was taken.
+	/// it sent. The node is told that it was taken; or, of one for this
+	/// wallet that it does not take, that it would not be, so that the
+	/// node keeps it no more ([`crate::relay::Relay::noticed`]): one that
+	/// it cannot open, one of a kind that it does not take, and one that
+	/// is no slate to be answered, or no certificate.
 	pub fn sealed(
 		&mut self,
 		from: SocketAddr,
@@ -996,25 +1036,31 @@ impl Online {
 		// own id; or a slate.
 		let to = sealed::sealed_to(bytes);
 		if let Some(to) = to.filter(|to| *to == self.id || self.names.contains_key(to)) {
+			// (What anyone may seal to it, and is not taken, is not kept
+			// as taken either: else it is theirs to fill.)
+			let refused = vec![Out::Notice(from, *id, Notice::Refused)];
 			let opened = self
 				.keys
 				.iter()
 				.find_map(|(key, _)| sealed::open(key, &to, bytes));
 			let Some(opened) = opened else {
-				return (Vec::new(), Vec::new());
+				return (refused, Vec::new());
 			};
 			if opened.kind == KIND_NAME && to == self.id {
-				self.taken.insert(*id, now);
+				if opened.body.len() != subname::CERT_LEN {
+					return (refused, Vec::new());
+				}
+				self.took(*id, now);
 				return (taken, vec![Event::Named(opened.body)]);
 			}
 			if opened.kind != KIND_SLATE {
-				return (Vec::new(), Vec::new());
+				return (refused, Vec::new());
 			}
 			let slate = Slate::from_bytes(&opened.body).filter(|slate| slate.to.is_none());
 			let Some(slate) = slate else {
-				return (Vec::new(), Vec::new());
+				return (refused, Vec::new());
 			};
-			self.taken.insert(*id, now);
+			self.took(*id, now);
 			let asked = Asked {
 				slate,
 				reply: opened.reply,
@@ -1066,7 +1112,7 @@ impl Online {
 		let Some(answer) = answer.filter(same) else {
 			return (Vec::new(), Vec::new());
 		};
-		self.taken.insert(*id, now);
+		self.took(*id, now);
 		self.paying.remove(i);
 		(taken, vec![Event::Answered(answer, whom)])
 	}
@@ -1250,7 +1296,7 @@ mod test {
 		let mut said = Vec::new();
 		for second in 1..=100u64 {
 			let at = now + second * 1000;
-			assert_eq!(alice.state(addr(1), &id, 0), None);
+			assert_eq!(alice.state(addr(1), &id, 0, false), None);
 			if !alice.tick(&nodes, at, &mut chance()).0.is_empty() {
 				said.push(second);
 			}
@@ -1258,7 +1304,7 @@ mod test {
 		assert_eq!(said, [1, 3, 7, 15, 31, 61, 91]);
 		// It holds the last: and is told as often as any is.
 		let seq = alice.seq();
-		assert_eq!(alice.state(addr(1), &id, seq), None);
+		assert_eq!(alice.state(addr(1), &id, seq, false), None);
 		assert_eq!(alice.point(&addr(1), &id).unwrap().again, 0);
 		let later = now + 91_000 + SAY_EVERY;
 		assert!(alice.tick(&nodes, later - 1, &mut chance()).0.is_empty());
@@ -1266,7 +1312,7 @@ mod test {
 		// And of a later one, a second after it says that it holds
 		// the one before.
 		alice.renew(later, &mut chance()).unwrap();
-		assert_eq!(alice.state(addr(1), &id, seq), None);
+		assert_eq!(alice.state(addr(1), &id, seq, false), None);
 		assert!(alice.tick(&nodes, later + 999, &mut chance()).0.is_empty());
 		assert_eq!(alice.tick(&nodes, later + 1000, &mut chance()).0.len(), 1);
 	}
@@ -1292,14 +1338,14 @@ mod test {
 				.0
 				.is_empty()
 		);
-		assert_eq!(alice.state(addr(1), &alice.id(), now), None);
+		assert_eq!(alice.state(addr(1), &alice.id(), now, false), None);
 		assert_eq!(alice.point(&addr(1), &alice.id()).unwrap().held, now);
 		assert_eq!(
 			alice.tick(&nodes, now + SAY_EVERY, &mut chance()).0.len(),
 			2
 		);
 		// A node that holds an older one is told again soon.
-		assert_eq!(alice.state(addr(2), &alice.id(), now - 1), None);
+		assert_eq!(alice.state(addr(2), &alice.id(), now - 1, false), None);
 		let (out, _) = alice.tick(&nodes, now + SAY_EVERY + 1000, &mut chance());
 		assert_eq!(out.len(), 1);
 		// Renewed, of a higher number.
@@ -1310,13 +1356,34 @@ mod test {
 		// A node that holds one of a higher number than this wallet
 		// made: another copy of it is running, told of once.
 		assert_eq!(
-			alice.state(addr(1), &alice.id(), later + 5),
+			alice.state(addr(1), &alice.id(), later + 5, false),
 			Some(Event::Twin(addr(1)))
 		);
-		assert_eq!(alice.state(addr(1), &alice.id(), later + 6), None);
+		assert_eq!(alice.state(addr(1), &alice.id(), later + 6, false), None);
 		// A node it is no longer reached at is let go.
 		alice.tick(&nodes[..1], later + 1, &mut chance());
 		assert_eq!(alice.points().len(), 1);
+	}
+
+	#[test]
+	fn online_twin_of_the_same_number() {
+		// A relay that holds this wallet's announcement, of the number
+		// that it made, for another node that runs the same wallet, says so
+		// ([`crate::relay::Relay::still`]): which is told of once, as one of
+		// a higher number is. And the wallet is held there, as it is: it
+		// says no more than that it is still there.
+		let now = 1_000_000;
+		let mut alice = online(1, now);
+		let (id, nodes) = (alice.id(), [(addr(1), alice.id())]);
+		alice.tick(&nodes, now, &mut chance());
+		let seq = alice.seq();
+		assert_eq!(alice.state(addr(1), &id, seq, false), None);
+		assert_eq!(
+			alice.state(addr(1), &id, seq, true),
+			Some(Event::Twin(addr(1)))
+		);
+		assert_eq!(alice.state(addr(1), &id, seq, true), None);
+		assert_eq!(alice.point(&addr(1), &id).unwrap().held, seq);
 	}
 
 	/// Carries what `out` says to the relay `relay`, at `at`, of
@@ -1357,7 +1424,7 @@ mod test {
 					assert_eq!(to, at);
 					let (held, act) = relay.said(from, (id, seq, hash), now);
 					let w = who(from, wallets).unwrap();
-					if let Some(event) = wallets[w].0.state(at, &id, held) {
+					if let Some(event) = wallets[w].0.state(at, &id, held, false) {
 						events.push((w, event));
 					}
 					if let Some(Act::Fetch(of, _, hash)) = act {
@@ -1508,6 +1575,174 @@ mod test {
 			.unwrap();
 		let events = carry(&mut relay, relay_at, &mut wallets, vec![(bob_at, out)], now);
 		assert!(!events.iter().any(|(w, _)| *w == 0));
+	}
+
+	#[test]
+	fn online_taken_is_bounded() {
+		// Whoever knows a wallet's id may seal to it as many slates as he
+		// will, each sealed anew and so of a new id: each that comes is
+		// kept as taken, for as long as a key holds. The wallet keeps no
+		// more of them than so many, as a relay keeps no more than
+		// TAKEN_MOST; else its memory is the sender's to fill.
+		use crate::routed::TAKEN_MOST;
+		let now = 1_000_000;
+		let mut bob = online(2, now);
+		let from = addr(66);
+		let bobs = bob.object(&bob.hash).unwrap().to_vec();
+		let to = sealed::Announced::read(&bobs, now / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[5; 64]);
+		let body = slate(5).to_bytes();
+		let mut chance = chance();
+		let sent = 2 * TAKEN_MOST + 2;
+		for _ in 0..sent {
+			let bytes = sealed::seal(
+				&to,
+				reply.public_key(),
+				sealed::KIND_SLATE,
+				&body,
+				&chance().unwrap(),
+			)
+			.unwrap();
+			let id = sealed::sealed_id(&bytes);
+			let (_, events) = bob.sealed(from, &id, &bytes, now);
+			assert!(matches!(&events[..], [Event::Asked(_)]), "{:?}", events);
+		}
+		assert!(
+			bob.taken.len() <= TAKEN_MOST + 1,
+			"the wallet keeps {} messages as taken, of {} that one sender sealed to it",
+			bob.taken.len(),
+			sent
+		);
+	}
+
+	#[test]
+	fn online_opened_but_unread_is_said() {
+		// Whoever knows a wallet's announcement may seal to it what opens,
+		// and is yet no slate that it takes: of another kind, or of a body
+		// that is no slate, or of a slate that was answered. The wallet
+		// says nothing of such a one, and so the relay keeps it, counted
+		// to the wallet, until it runs out of its time: as many as may be
+		// kept for it, and no payment is passed on to it. It ought to say
+		// that it came, as of one it cannot open.
+		let now = 1_000_000;
+		let mut bob = online(2, now);
+		let from = addr(66);
+		let bobs = bob.object(&bob.hash).unwrap().to_vec();
+		let to = sealed::Announced::read(&bobs, now / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[5; 64]);
+		let answered = with_answer(slate(5), [7; 32]).to_bytes();
+		let unread: [(&str, u8, &[u8]); 3] = [
+			("of no kind", 9, b"slate"),
+			("no slate", sealed::KIND_SLATE, b"slate"),
+			("answered", sealed::KIND_SLATE, &answered),
+		];
+		let mut chance = chance();
+		for (what, kind, body) in unread {
+			let bytes =
+				sealed::seal(&to, reply.public_key(), kind, body, &chance().unwrap()).unwrap();
+			let id = sealed::sealed_id(&bytes);
+			assert!(sealed::open(&bob.keys[0].0, &bob.id, &bytes).is_some());
+			let (out, _) = bob.sealed(from, &id, &bytes, now);
+			assert!(
+				matches!(out[..], [Out::Notice(at, said, _)] if at == from && said == id),
+				"{}: nothing said of it to the relay: {:?}",
+				what,
+				out
+			);
+		}
+	}
+
+	#[test]
+	fn online_taken_is_bounded_of_names() {
+		// The same, of messages that say they are certificates of names:
+		// whatever they hold, each that opens is kept as taken, before it
+		// is known whether it is a certificate at all. The wallet keeps no
+		// more of them than so many either, of one that seals nothing
+		// but those.
+		use crate::routed::TAKEN_MOST;
+		let now = 1_000_000;
+		let mut bob = online(2, now);
+		let from = addr(66);
+		let bobs = bob.object(&bob.hash).unwrap().to_vec();
+		let to = sealed::Announced::read(&bobs, now / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[5; 64]);
+		let mut chance = chance();
+		let sent = 2 * TAKEN_MOST + 2;
+		for _ in 0..sent {
+			let bytes = sealed::seal(
+				&to,
+				reply.public_key(),
+				sealed::KIND_NAME,
+				b"no certificate",
+				&chance().unwrap(),
+			)
+			.unwrap();
+			let id = sealed::sealed_id(&bytes);
+			bob.sealed(from, &id, &bytes, now);
+		}
+		assert!(
+			bob.taken.len() <= TAKEN_MOST + 1,
+			"the wallet keeps {} messages as taken, of {} that one sender sealed to it as names",
+			bob.taken.len(),
+			sent
+		);
+	}
+
+	#[test]
+	fn online_taken_after_many() {
+		// Of the messages kept as taken, the first to come are let go
+		// when more come than are kept: not those that come after. So a
+		// true slate that comes after as many as one sender cared to seal
+		// is asked of the wallet all the same, and is then taken once;
+		// and what was let go, coming again, is opened again, and is
+		// nothing more to the wallet than a slate that came again.
+		use crate::routed::TAKEN_MOST;
+		let now = 1_000_000;
+		let mut bob = online(2, now);
+		let from = addr(66);
+		let bobs = bob.object(&bob.hash).unwrap().to_vec();
+		let to = sealed::Announced::read(&bobs, now / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[5; 64]);
+		let mut chance = chance();
+		let mut seal = |amount: u64| {
+			let body = slate(amount).to_bytes();
+			let kind = sealed::KIND_SLATE;
+			sealed::seal(&to, reply.public_key(), kind, &body, &chance().unwrap()).unwrap()
+		};
+		let first = seal(1);
+		let first_id = sealed::sealed_id(&first);
+		assert!(matches!(
+			bob.sealed(from, &first_id, &first, now).1[..],
+			[Event::Asked(_)]
+		));
+		for _ in 0..TAKEN_MOST + 1 {
+			let bytes = seal(5);
+			bob.sealed(from, &sealed::sealed_id(&bytes), &bytes, now);
+		}
+		assert!(bob.taken.len() <= TAKEN_MOST && bob.took.len() == bob.taken.len());
+		let true_one = seal(7);
+		let id = sealed::sealed_id(&true_one);
+		let (out, events) = bob.sealed(from, &id, &true_one, now + 1);
+		assert_eq!(out, [Out::Notice(from, id, Notice::Taken)]);
+		assert!(matches!(&events[..], [Event::Asked(asked)] if asked.slate == slate(7)));
+		assert_eq!(
+			bob.sealed(from, &id, &true_one, now + 2),
+			(Vec::new(), Vec::new())
+		);
+		assert_eq!(
+			bob.offered(from, &bob.id(), &id, true_one.len() as u32),
+			Some(Out::Notice(from, id, Notice::Taken))
+		);
+		// The first was let go: it is asked of the wallet again, which
+		// answers a slate once ([`crate::wallet::Wallet::answered_slate`]).
+		assert!(!bob.taken.contains_key(&first_id));
+		assert!(matches!(
+			bob.sealed(from, &first_id, &first, now + 3).1[..],
+			[Event::Asked(_)]
+		));
+		// And all are let go when no key that they were sealed to holds.
+		bob.tick(&[], now + 3 + super::LASTS + RENEW, &mut self::chance());
+		assert!(bob.taken.is_empty() && bob.took.is_empty());
 	}
 
 	#[test]
@@ -1853,7 +2088,10 @@ mod test {
 						let wallet = pick((&mut alice, alice_at), &mut bob, from);
 						(
 							Vec::new(),
-							wallet.state(relay_at, &id, held).into_iter().collect(),
+							wallet
+								.state(relay_at, &id, held, false)
+								.into_iter()
+								.collect(),
 							from,
 						)
 					}

@@ -1,0 +1,148 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index 544a9bd..2ec27ed 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2291,6 +2291,143 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A pool that holds the bytes of `all` and no more, keeps none from
++	/// being put out, and asks as the main pool does: with `all` taken
++	/// as checked, in that order.
++	fn filled_with(all: &[&Transaction]) -> Pool {
++		let capacity = all
++			.iter()
++			.map(|transaction| pool::size_of(transaction))
++			.sum();
++		let mut pool = Pool::with_policy(pool::Policy {
++			capacity,
++			protect_bytes: 0,
++			..pool::Policy::MAIN
++		});
++		for transaction in all {
++			pool.take_checked((*transaction).clone(), 0).unwrap();
++		}
++		pool
++	}
++
++	#[test]
++	fn pool_puts_out_what_fits_no_block_beside_the_first() {
++		// Those of fewer inputs than a block has room for, but more than
++		// it has room for beside one small one that pays a little more,
++		// are no more had than those of more inputs than a block: the
++		// small one is first, and there is no room left for any of them.
++		// So to count as nothing only those of more inputs than a block
++		// is not enough: one input fewer, and a small one of two, and
++		// they keep out what a block would have as before.
++		let per = pool::MIN_FEE_PER_UNIT;
++		let wide: Vec<Transaction> = (0..3)
++			.map(|at| paying(59 * at..59 * at + 59, 50 * per))
++			.collect();
++		let small = paying(177..179, 60 * per);
++		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
++		let block = pool.chosen(60, body::MOST);
++		assert_eq!(block, std::slice::from_ref(&small));
++		let honest = paying(179..180, 5 * per);
++		let had = block.iter().any(|transaction| wide.contains(transaction));
++		assert!(
++			had || pool.take_checked(honest.clone(), 0) == Ok(honest.id()),
++			"a pool full of what fits no block beside the first turned away one that a block would have"
++		);
++	}
++
++	#[test]
++	fn pool_would_take_past_what_no_block_has() {
++		// Whether a full pool would take one goes by what it would put
++		// out for it, as taking it does: so a pool full of what no block
++		// has, which should make room for one that a block would have,
++		// should say that it would, and not turn it away before it is
++		// checked. Else the node takes it, but never hears of it.
++		let per = pool::MIN_FEE_PER_UNIT;
++		let wide: Vec<Transaction> = (0..3)
++			.map(|at| paying(61 * at..61 * at + 61, 50 * per))
++			.collect();
++		let small = paying(183..184, 60 * per);
++		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
++		let block = pool.chosen(60, body::MOST);
++		assert_eq!(block, std::slice::from_ref(&small));
++		let honest = paying(184..185, 5 * per);
++		let had = block.iter().any(|transaction| wide.contains(transaction));
++		assert!(
++			had || pool.would_take(&honest, 0) == Ok(()),
++			"a pool full of what no block has would turn away one that a block would have"
++		);
++	}
++
++	#[test]
++	fn pool_puts_out_what_no_block_has_for_its_commit() {
++		// A block has but one commit of a name. Those that each commit to
++		// one, and pay more than the most of the pool, are had only while
++		// no commit pays more: so while one small one that commits pays a
++		// little more, none of them is in a block, whatever its inputs,
++		// and they keep out what a block would have, as those of too many
++		// inputs do.
++		let per = pool::MIN_FEE_PER_UNIT;
++		let commit = |mut transaction: Transaction, at: u8| {
++			transaction.operations.push(Op::Commit {
++				commit: [at; 32],
++				memo: [at; 20],
++			});
++			transaction
++		};
++		let wide: Vec<Transaction> = (0..3)
++			.map(|at| commit(paying(20 * at..20 * at + 20, 50 * per), at as u8))
++			.collect();
++		// (The small one pays 60 a unit with its commit, which weighs 3
++		// beside its 4; the others a little over 44.)
++		let small = commit(paying(60..61, 105 * per), 9);
++		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
++		let block = pool.chosen(60, body::MOST);
++		assert_eq!(block, std::slice::from_ref(&small));
++		let honest = paying(61..62, 5 * per);
++		let had = block.iter().any(|transaction| wide.contains(transaction));
++		assert!(
++			had || pool.take_checked(honest.clone(), 0) == Ok(honest.id()),
++			"a pool full of commits that no block has turned away one that a block would have"
++		);
++	}
++
++	#[test]
++	fn pool_puts_out_what_no_block_has_for_its_signers() {
++		// An input under a policy counts in a block for the keys that sign
++		// for it. One such input of more signers than a block has inputs
++		// is had only first and alone, as a transaction of so many inputs
++		// is: so what is put out first is not to go by the inputs of a
++		// key alone.
++		let per = pool::MIN_FEE_PER_UNIT;
++		let owner = key().public().hash();
++		let signed = Policy(vec![vec![Condition::Signed {
++			by: 61,
++			keys: vec![owner; 61],
++		}]]);
++		let signer = Some((key().public(), key().sign(0, &[0; 32])));
++		let under = |position: u64| {
++			let fee = 50 * per * pool::Weights::DEFAULT.of(61, 1);
++			let mut spend = Spend::of(&signed, 0, COIN, position).unwrap();
++			spend.shown = vec![Shown::Signers(vec![signer.clone(); 61])];
++			Transaction {
++				outputs: vec![paid(COIN - fee, position as u8)],
++				policies: vec![spend],
++				..Transaction::default()
++			}
++		};
++		let wide: Vec<Transaction> = (0..3).map(under).collect();
++		let small = paying(3..4, 60 * per);
++		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
++		let block = pool.chosen(60, body::MOST);
++		assert_eq!(block, std::slice::from_ref(&small));
++		let honest = paying(4..5, 5 * per);
++		let had = block.iter().any(|transaction| wide.contains(transaction));
++		assert!(
++			had || pool.take_checked(honest.clone(), 0) == Ok(honest.id()),
++			"a pool full of what has more signers than a block turned away one that a block would have"
++		);
++	}
++
+ 	#[test]
+ 	fn pool_would_take_full() {
+ 		// Whether a full pool would take one goes by whether it would put

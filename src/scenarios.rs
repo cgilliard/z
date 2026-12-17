@@ -108,7 +108,7 @@ fn started_at(
 fn stop(server: Server, running: Running) {
 	server
 		.prompt(
-			|console, output| console::prompt(console, io::Cursor::new("quit\n"), output),
+			|console, output| console::prompt(console, io::Cursor::new("quit\n"), output, false),
 			Written::default(),
 		)
 		.unwrap();

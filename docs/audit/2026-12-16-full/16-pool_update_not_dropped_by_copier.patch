@@ -1,0 +1,94 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index bb06b0e..85f351b 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2507,6 +2507,89 @@ mod test {
+ 		assert_eq!(pool.chosen(8, body::MOST), reveals[..5]);
+ 	}
+ 
++	#[test]
++	fn pool_update_not_dropped_by_copier() {
++		// An update is signed by the owner of the name, and not with the
++		// transaction that has it: anyone who sees it may put it in one
++		// of their own. So, as with a reveal, one that takes the place of
++		// such a one is not had if it leaves the update out: else the
++		// copier has the owner's update put out of the pool, which then
++		// refuses the owner's own transaction for the copy's sake.
++		let owner = Secret::new(&[9; 32], 2);
++		let alice = Record {
++			name: Name::new("alice").unwrap(),
++			owner: owner.public().hash(),
++			value: [3; 32],
++			memo: crate::name::unnumbered([4; 32]),
++		};
++		// The chain: four outputs of 100, a commitment to the name, and
++		// its reveal, which spends the first of the four.
++		let (mut outputs, mut names) = (outputs(), Names::new());
++		let committed = Transaction {
++			inputs: Vec::new(),
++			outputs: vec![paid(7, 0)],
++			operations: vec![Op::Commit {
++				commit: alice.commit(&[1; 32]),
++				memo: [1; 20],
++			}],
++			..Transaction::default()
++		};
++		outputs
++			.apply_with(&mut names, 2, 7, [0; 32], &[committed])
++			.unwrap();
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 5,
++		};
++		let revealed = [
++			naming(0, vec![reveal]),
++			Transaction {
++				inputs: Vec::new(),
++				outputs: vec![paid(10, 0)],
++				operations: Vec::new(),
++				..Transaction::default()
++			},
++		];
++		outputs
++			.apply_with(&mut names, 14, 0, [0; 32], &revealed)
++			.unwrap();
++		assert_eq!(names.record(&alice.name), Some(alice));
++		// The owner hands the name on, to the tests' key.
++		let later = Record {
++			owner: key().public().hash(),
++			value: [5; 32],
++			..alice
++		}
++		.with_serial(1);
++		let update = Op::Update {
++			record: later,
++			was: alice.hash(),
++			key: owner.public(),
++			signature: owner.sign(1, &later.to_sign(&alice.hash())),
++		};
++		let state = (&outputs, &names);
++		let mut open = Pool::with_policy(pool::Policy {
++			replacement_per_unit: 0,
++			..pool::Policy::NONE
++		});
++		// The copier's, first: it holds the name's place.
++		let copy = naming(2, vec![update.clone()]);
++		assert_eq!(open.take(copy.clone(), state, 15, 0), Ok(copy.id()));
++		let owners = naming(1, vec![update.clone()]);
++		assert_eq!(open.take(owners, state, 15, 0), Err(Unwanted::Named));
++		// And then one of the copier's that spends what the copy spends,
++		// without the update: it should not be had, as one that leaves
++		// a reveal out is not.
++		let dropped = naming(2, Vec::new());
++		assert_eq!(
++			open.take(dropped, state, 15, 0),
++			Err(Unwanted::Named),
++			"the update was put out of the pool by one that left it out"
++		);
++		assert!(open.get(&copy.id()).is_some());
++	}
++
+ 	#[test]
+ 	fn pool_policies() {
+ 		// Transactions with inputs under policies: taken if the

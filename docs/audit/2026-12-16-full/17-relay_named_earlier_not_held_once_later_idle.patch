@@ -1,0 +1,54 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 72affaa..6362c07 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -1382,6 +1382,49 @@ mod test {
+ 		assert!(relay.session(&point).is_none());
+ 	}
+ 
++	#[test]
++	fn relay_named_earlier_not_held_once_later_idle() {
++		// Bob was given pay@shop of the number 5, and Dave after him of
++		// the number 6, which takes its place. Dave says nothing for a
++		// while and his session is let go: Bob's, though it has not run
++		// out, is ended by Dave's, and is not to be held for the point
++		// again while Dave's holds.
++		let mut relay = Relay::new(10);
++		let (bob, dave, carol) = (wallet(2), wallet(4), wallet(3));
++		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
++		let values = |name: &Name| (*name == shop).then_some(carol.2);
++		let point = subname::point(&label, &shop);
++		let week = 1 + subname::HOLDS;
++		let cert = |holder: &Digest, seq: u64| {
++			subname::certify(&carol.0, (&label, &shop), holder, (seq, week))
++		};
++		let said = |w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest), seq: u64| {
++			let kyber = w.1.public_key().try_into().unwrap();
++			sealed::announce(&w.0, kyber, (1, 10_000), 5)
++				.into_iter()
++				.chain(cert(&w.2, seq))
++				.collect::<Vec<u8>>()
++		};
++		let (bob_way, dave_way) = ((addr(2, 1), 7), (addr(4, 1), 8));
++		let daves = said(&dave, 6);
++		relay.here(dave_way, Some(5), &daves, &values, 1000).unwrap();
++		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
++		// Bob's, while Dave's is held, is not.
++		relay.here(bob_way, Some(5), &said(&bob, 5), &values, 2000).unwrap();
++		assert_eq!(relay.ask(&point), super::made(way::ANNOUNCED, &[&daves]));
++		// Dave is quiet, and let go.
++		relay.tick(1000 + IDLE);
++		assert!(relay.session(&point).is_none());
++		// Bob's, of the earlier number, comes again: it is not to be what
++		// whoever pays pay@shop is given.
++		let bobs = said(&bob, 5);
++		relay.here(bob_way, Some(5), &bobs, &values, 2000 + IDLE).unwrap();
++		assert!(
++			relay.ask(&point) != super::made(way::ANNOUNCED, &[&bobs]),
++			"the earlier certificate, ended by a later one, is held again"
++		);
++	}
++
+ 	#[test]
+ 	fn relay_room() {
+ 		// No more sessions than the relay holds, nor of one host.

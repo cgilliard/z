@@ -1,0 +1,155 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index 46367ce..69ae75b 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -2591,6 +2591,150 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn routed_send_way_not_to_point_alone() {
++		// The same, of a way that the wallet sends by: it asks after a
++		// wallet at the one relay that is its node's peer as yet, and
++		// has no spare to go on. No way is opened to that relay straight,
++		// which would give it where the asker is, and whom it asks after.
++		let net = Net::new();
++		let relays = net.relays.clone();
++		let point = relays[0];
++		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
++		let mut random = chance();
++		let mut ctx = Ctx {
++			handshakes: None,
++			listed: &listed,
++			chance: &mut random,
++		};
++		let plan = Plan {
++			relays: &relays,
++			sessions: &[],
++			peers: &[point.1],
++			own: None,
++			spares: false,
++		};
++		let mut routed = Routed::new(10 << 32);
++		let asked = [&[way::ASK][..], &[7; 32]].concat();
++		routed.say(Purpose::Send, point, asked, T);
++		routed.keep(&plan, &mut ctx, T);
++		let paths = routed.paths(Purpose::Send);
++		assert!(
++			paths.iter().all(|path| path.len() >= 2),
++			"a way to send by straight to the node it is sent to: {:?}",
++			paths
++		);
++	}
++
++	#[test]
++	fn routed_session_way_not_to_point_when_others_suspect() {
++		// The wallet's node has two relays for peers: the node that it is
++		// reached at, and one other. Its way goes by that other, which
++		// does not answer: and when that one is held suspect, the other
++		// relays listed being no peers, the way is not opened again to
++		// the point straight. So that whoever makes the one other peer
++		// not answer for a while is not given where the wallet is.
++		let net = Net::new();
++		let relays = net.relays.clone();
++		let point = relays[0];
++		let other = relays[1];
++		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
++		let mut random = chance();
++		let mut ctx = Ctx {
++			handshakes: None,
++			listed: &listed,
++			chance: &mut random,
++		};
++		let plan = Plan {
++			relays: &relays,
++			sessions: &[point],
++			peers: &[point.1, other.1],
++			own: None,
++			spares: false,
++		};
++		let mut routed = Routed::new(10 << 32);
++		routed.keep(&plan, &mut ctx, T);
++		let paths = routed.paths(Purpose::Session);
++		assert_eq!(paths.len(), 1);
++		assert_eq!(paths[0][0], other.1);
++		// Nothing came back: the way goes nowhere, and another is begun.
++		routed.keep(&plan, &mut ctx, T + way::OPENING);
++		let paths = routed.paths(Purpose::Session);
++		assert!(
++			paths.iter().all(|path| path.len() >= 2),
++			"a way straight to the node the wallet is reached at, its other peer suspect: {:?}",
++			paths
++		);
++	}
++
++	#[test]
++	fn routed_session_way_not_begun_at_other_point() {
++		// The wallet is reached at two relays, and its node has those two
++		// for peers as yet. Its way to the one does not begin at the
++		// other: that node knows the wallet by its id, at the end of its
++		// own way, and is not to see where the wallet is (as a spare does
++		// not begin there).
++		let net = Net::new();
++		let relays = net.relays.clone();
++		let points = [relays[0], relays[1]];
++		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
++		let mut random = chance();
++		let mut ctx = Ctx {
++			handshakes: None,
++			listed: &listed,
++			chance: &mut random,
++		};
++		let plan = Plan {
++			relays: &relays,
++			sessions: &points,
++			peers: &[points[0].1, points[1].1],
++			own: None,
++			spares: false,
++		};
++		let mut routed = Routed::new(10 << 32);
++		routed.keep(&plan, &mut ctx, T);
++		let paths = routed.paths(Purpose::Session);
++		let reached = |addr: &SocketAddr| points.iter().any(|point| point.1 == *addr);
++		assert!(
++			paths.iter().all(|path| !reached(&path[0])),
++			"a way that begins at a node the wallet is reached at: {:?}",
++			paths
++		);
++	}
++
++	#[test]
++	fn routed_spare_not_begun_at_point() {
++		// The wallet keeps spares, and its node's one relay peer as yet is
++		// the node that the wallet is reached at. No spare begins there:
++		// that node knows the wallet by its id, and is not to see where
++		// it is, while other relays are listed to wait for.
++		let net = Net::new();
++		let relays = net.relays.clone();
++		let point = relays[0];
++		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
++		let mut random = chance();
++		let mut ctx = Ctx {
++			handshakes: None,
++			listed: &listed,
++			chance: &mut random,
++		};
++		let plan = Plan {
++			relays: &relays,
++			sessions: &[point],
++			peers: &[point.1],
++			own: None,
++			spares: true,
++		};
++		let mut routed = Routed::new(10 << 32);
++		routed.keep(&plan, &mut ctx, T);
++		let paths = routed.paths(Purpose::Spare);
++		assert!(
++			paths.iter().all(|path| path[0] != point.1),
++			"a spare that begins at the node the wallet is reached at: {:?}",
++			paths
++		);
++	}
++
+ 	/// The node of `routed` looks to its ways at `now`, having none, and
+ 	/// none to open.
+ 	fn kept(routed: &mut Routed, now: u64) -> Vec<Moved> {
