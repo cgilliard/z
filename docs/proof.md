@@ -2461,10 +2461,14 @@ are in use is given once and not kept. But a view of one of the four
 blocks about the sync point under the last (a day of blocks under it,
 one above and two below), which nodes that begin from a proof ask of,
 is made for any host that asks, of whatever network, though four were
-made already; it is one for all that ask, and where all are in use it
-is kept in the place of the one of a network that was read the
-longest ago. So a host that keeps a view of its own in use keeps no
-other node of its network from beginning. A piece that is not kept is
+made already, and is not counted among those four; it is one for all
+that ask. Those four views have room of their own, apart from the
+views of networks: neither is put out for the other, and one that is
+made is kept. (Where four such are kept, the chain having gone on, one
+of another block is made only in the place of one that is not in use.)
+So a host that keeps a view of its own in use keeps no other node of
+its network from beginning, and hosts that ask for the four keep no
+network from having a view of its own. A piece that is not kept is
 read for a host as the parts of a block are, within the same bytes
 a second, and only where its line has room: and it is counted as a
 whole piece, however few outputs it has.
@@ -3714,9 +3718,11 @@ passes it on, and what its miner puts in a block first.
   same reveal or update, the pool holds the one that pays more for
   its weight, by 25,000 a unit, counting as nothing one that no block
   has beside others (too wide, with a commit, or with another name):
-  not the one that came first. The one put out is kept aside (a few a
-  name, 256 in all) and had again if the other is let go and it still
-  holds. Two that have to do with one name otherwise, as another's
+  not the one that came first. The one put out is kept aside (the
+  first four of a name to come, so that later copies do not put out
+  the maker's; 256 in all, the names that have the most kept giving
+  way first) and had again, the best for the name first, if the other
+  is let go and it still holds. Two that have to do with one name otherwise, as another's
   reveal of it, are not held together, and the first holds. One that
   takes the place of a reveal or update by spending what it spends
   keeps it, and counts for no less for that name.
@@ -3724,8 +3730,10 @@ passes it on, and what its miner puts in a block first.
   weight, for what pays more; the least it takes then rises to what it
   put out paid and the increment, and falls by halves back to the
   floor, a half every twelve hours (sooner, while the pool is less
-  than half full). The oldest 4 MiB of transactions are not put out,
-  and are taken whatever is asked.
+  than half full). The oldest 4 MiB of transactions that the reserve
+  has room for (of its share of a block's inputs and bytes) are not put
+  out, and are taken whatever is asked; one of more is never kept so,
+  as the reserve never has it.
 - A miner puts first in each block what pays most for its weight,
   however large; then gives a tenth of the block besides (of its
   inputs, and of its bytes) to the transactions that have waited
@@ -4434,8 +4442,16 @@ address, of any port, except on the machine itself, where it is the
 address and port. Seeds are never banned. A node that asks for the
 peers is told of 64 of them, and in five minutes of the same 64, for
 every node that asks, but for any that are peers no more: so the
-whole of a node's peers is not had by asking again and again. The
-HELLO that a node sends a peer it has, to ask it again for its peers
+whole of a node's peers is not had by asking again and again. What a
+peer tells of is tried only where it is no nearer than the peer
+itself: a peer of the networks that all can reach is not heard of
+addresses of this machine (127/8), nor of the networks about it
+(private ones, those of a link, a carrier's shared ones, and those set
+aside for testing), nor of those that no node is at; a peer of a
+private network is heard of the others of such networks, and one of
+this machine of all. And none is told of to a peer that it would not
+try so. Seeds and the peers the store has are tried whatever they are.
+The HELLO that a node sends a peer it has, to ask it again for its peers
 or to begin with it again, has a cookie of its own: the answer to it
 makes no peer, and so one that came to the node, and was dropped,
 does not come back by it as one that the node sought.
@@ -4451,7 +4467,12 @@ peer) are one job. No more than `--serve-queue` (256) jobs wait in all,
 `--serve-queue-per-peer` (32) of one host, and 4,096 parts of one host:
 what is asked for past that is not answered, and is asked for again as
 a lost part is. So one peer that asks for much gets no more than its
-turn, and the node sends no faster for it.
+turn, and the node sends no faster for it. No more than 65,536 parts
+wait in all, however many hosts ask (some eighty megabytes): where as
+many wait, a host with fewer than another still has its part, and the
+host with the most lets go of the last of its own, up to 256 at a
+time. Headers that are asked for are not read where the host's line
+has no room for them, as the parts of a block are not.
 
 Not every host that waits has its turn at once: only the first
 `--serve-peers-at-once` (8), in the order they began to ask, each until
@@ -4537,9 +4558,29 @@ with how many blocks it waits, and a payment that needs it says so.
 
 **All of it.** `pay all …` and `send all …` pay all that can be spent,
 less the fee, in one output with no change: of the keys that hold the
-most first, thirty inputs at the most ([`Wallet::all`](../src/wallet.rs)),
-half of what a block of a miner as it is by default has room for, so
-that it is mined beside others. What is past that is left for another.
+most first, each whose outputs there is room for, 27 inputs at the most
+([`Wallet::all`](../src/wallet.rs)), as many as the pool counts one that
+a block of a miner as it is by default has beside others to have
+([`BESIDE_INPUTS`](../src/pool.rs)), so that it is mined beside others.
+A key of more outputs is passed over (a key's outputs are spent all at
+once). What is left out is said, with what it comes to, and sending
+again once the first is in a block pays it; if every key has more, that
+is said. A payment of a set amount spends no more than 27 inputs if
+that is enough, and else as many as it takes, saying that it may wait
+while blocks are full.
+
+**Paying itself.** `pay AMOUNT|all` to the wallet's own address (or a
+name that stands for it, or a name under a name that it holds) is made
+at once, with no slate, to a key of its own that is given to nothing
+else ([`Wallet::pay_own`](../src/wallet.rs)): so a miner's wallet, paid
+by block after block each to a key of its own, gathers its outputs, 27
+at a time. By files it is `send`, then `receive` of that slate at the
+same wallet, then `finalize`: only `receive` of a file answers a slate
+that the wallet itself began ([`Wallet::answer_own`](../src/wallet.rs)),
+on the row it was begun on, which is then of a payment to itself; one
+that comes over the network of a payment that the wallet makes is the
+payee's, and is refused as before. No row of a payment to the wallet is
+made of either.
 
 **The supply.** Nothing makes coins but what each block is given, and
 nothing ends them but their being spent: so what is unspent is, to the

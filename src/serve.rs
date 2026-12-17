@@ -23,7 +23,11 @@
 //! is not answered at all, and whoever asked asks again, as for a part
 //! that was lost. Where as many jobs wait in all as may, a host with
 //! fewer than another still has one, and the other's last is let go of:
-//! so that a few hosts that ask for much do not keep the rest out.
+//! so that a few hosts that ask for much do not keep the rest out. And
+//! no more parts wait in all than so many ([`PARTS_ALL`]), however many
+//! hosts ask: where as many wait, a host with fewer than another still
+//! has its part, and the one with the most lets go of the last of its
+//! own. So what the node holds is not set by how many hosts ask of it.
 //!
 //! Nothing here sends anything, nor has a clock: what is to be sent is
 //! given ([`Serve::offer`]), and taken at a time, in microseconds, when
@@ -41,6 +45,15 @@ pub const DEFAULT_QUEUE: usize = 256;
 pub const DEFAULT_QUEUE_EACH: usize = 32;
 /// How many parts of one host's jobs wait at the most.
 pub const PARTS_EACH: usize = 4096;
+/// How many parts wait at the most, of all hosts: as many as sixteen
+/// hosts' full lines, twice those that are served at once by default,
+/// and some eight seconds of what is sent at the default rate. (Some
+/// eighty megabytes, of parts of the most bytes.)
+pub const PARTS_ALL: usize = 16 * PARTS_EACH;
+/// How many parts, at the most, the host with the most that wait has let
+/// go of at a time, where as many wait in all as may ([`PARTS_ALL`]): so
+/// that it is not looked for again for each part that another is given.
+const LET_GO: usize = 256;
 /// How many parts may go out at once, after a while that none did.
 const BURST: u64 = 32;
 /// How long, in microseconds, the sending of parts may be behind, while
@@ -168,6 +181,8 @@ impl Serve {
 		}
 		let (same, jobs, room) = self.room(&to, tag);
 		let room = room && (same || self.jobs < self.most || self.make_room(&host, jobs));
+		// (A job that was let go of for this one let go of its parts too.)
+		let room = room && (self.waiting < PARTS_ALL || self.make_part_room(&host));
 		if !room {
 			self.refused += 1;
 			return false;
@@ -229,7 +244,51 @@ impl Serve {
 		let host = host(to);
 		let most =
 			|(other, line): (&SocketAddr, &Line)| *other != host && line.jobs.len() > jobs + 1;
-		room && (same || self.jobs < self.most || self.lines.iter().any(most))
+		let jobs_room = same || self.jobs < self.most || self.lines.iter().any(most);
+		room && jobs_room && (self.waiting < PARTS_ALL || self.most_parts(&host).is_some())
+	}
+
+	/// Of the hosts but `host`, the one with the most parts waiting, where
+	/// it has more than one more than `host` has: and how many more.
+	fn most_parts(&self, host: &SocketAddr) -> Option<(SocketAddr, usize)> {
+		let own = self.lines.get(host).map_or(0, |line| line.parts);
+		let most = self.lines.iter().filter(|(other, _)| *other != host);
+		let (other, line) = most.max_by_key(|(_, line)| line.parts)?;
+		(line.parts > own + 1).then_some((*other, line.parts - own))
+	}
+
+	/// Room for a part of `host`, where as many parts wait in all as may
+	/// ([`PARTS_ALL`]): the host with the most lets go of the last of its
+	/// parts, where it has more than one more than this, of as many as
+	/// half of what it has more, and no more than so many ([`LET_GO`]).
+	/// Whether there is room now. So hosts that each ask for a line full
+	/// do not, however many, have the node hold more than so much; and
+	/// whoever holds the most is refused first, and each comes to have a
+	/// like share. What is let go of is not sent, and is asked for again,
+	/// as what was lost. (The host keeps more than this has, and so its
+	/// first job.)
+	fn make_part_room(&mut self, host: &SocketAddr) -> bool {
+		let Some((other, more)) = self.most_parts(host) else {
+			return false;
+		};
+		let line = self.lines.get_mut(&other).expect("a line that was found");
+		let mut gone = (more / 2).clamp(1, LET_GO);
+		while gone > 0 {
+			let job = line.jobs.back_mut().expect("a line keeps a part");
+			let (key, _) = job.parts.pop_back().expect("a job has a part");
+			if let Some(key) = key {
+				line.keys.remove(&key);
+			}
+			if job.parts.is_empty() {
+				line.jobs.pop_back();
+				self.jobs -= 1;
+			}
+			line.parts -= 1;
+			self.waiting -= 1;
+			self.refused += 1;
+			gone -= 1;
+		}
+		true
 	}
 
 	/// Room for a job of `host`, which has `jobs` waiting, where as many
@@ -358,7 +417,7 @@ impl Serve {
 
 #[cfg(test)]
 mod test {
-	use crate::serve::{BURST, HOLD, PARTS_EACH, SHARE, Serve};
+	use crate::serve::{BURST, HOLD, LET_GO, PARTS_ALL, PARTS_EACH, SHARE, Serve};
 
 	const AT_ONCE: usize = 8;
 	use std::net::SocketAddr;
@@ -539,6 +598,51 @@ mod test {
 		}
 		assert!(!serve.offer(at(1, 1), 1, vec![1]));
 		assert!(serve.offer(at(2, 1), 1, vec![1]));
+	}
+
+	#[test]
+	fn serve_parts_all() {
+		// Many hosts, each of which asks for a line full of parts under
+		// one tag: no more wait in all than so many, however many hosts
+		// ask. And where as many wait, a host with fewer still has its
+		// parts, and the one with the most is refused first.
+		let mut serve = Serve::new(1000, (256, 32), AT_ONCE);
+		let at = |host: u16| SocketAddr::from(([10, 0, (host >> 8) as u8, host as u8], 1));
+		let hosts = 64u16;
+		for host in 1..=hosts {
+			for n in 0..PARTS_EACH {
+				serve.offer(at(host), 1, vec![n as u8; 1]);
+				assert!(serve.waiting().0 <= PARTS_ALL, "host {} part {}", host, n);
+			}
+		}
+		assert_eq!(serve.waiting().0, PARTS_ALL);
+		// The last, which asked when all was full, has a like share.
+		let share = PARTS_ALL / hosts as usize;
+		let last = serve.lines[&super::host(&at(hosts))].parts;
+		assert!(last + 2 * LET_GO >= share, "{} of {}", last, share);
+		// One that has none has room, and takes it of the one with the
+		// most: who is refused, having the most.
+		let new = at(hosts + 1);
+		assert!(serve.takes(&new, 1));
+		assert!(serve.offer(new, 1, vec![0]));
+		while serve.waiting().0 < PARTS_ALL {
+			assert!(serve.offer(new, 1, vec![0]));
+		}
+		let most = serve.lines.iter().max_by_key(|(_, line)| line.parts);
+		let most = *most.unwrap().0;
+		assert!(!serve.takes(&most, 1));
+		assert!(!serve.offer(most, 1, vec![0]));
+		// And all of what waits is sent, each part once.
+		let mut sent = 0;
+		let mut now = 1_000_000;
+		while serve.waiting().0 > 0 {
+			match serve.next(now) {
+				Some(_) => sent += 1,
+				None => now += 1000,
+			}
+		}
+		assert_eq!(sent, PARTS_ALL);
+		assert_eq!(serve.waiting(), (0, 0));
 	}
 
 	#[test]

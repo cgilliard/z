@@ -121,6 +121,17 @@ const OTHERS_BYTES: usize = 4 * body::BLOCK_MOST;
 /// not have the node read and hash megabytes for each, all the time.
 const READ_RATE: u64 = 16 << 20;
 const READ_BURST: u64 = 3 * READ_RATE;
+/// How many bytes a piece of the state is counted as having read, at
+/// the least, however few it has: the trie is gone through for all of
+/// its positions, those whose outputs were spent too, and that is not
+/// nothing. But no more than a sixteenth of the most that a piece has
+/// ([`sync::PIECE_MOST`]): so that a host that takes the state from
+/// this node alone is let have as many pieces in a second (some four
+/// thousand) as the node sends parts of small ones ([`serve::DEFAULT_RATE`]),
+/// and is held by what goes on the wire and not by this. Counted as the
+/// most, a node that took a large state from one peer took it at some
+/// two hundred and fifty pieces a second, four times slower and more.
+const PIECE_LEAST: usize = sync::PIECE_MOST as usize / 16;
 /// How many hosts are noted with what they had read before those that
 /// owe nothing any more are let go of.
 const READS_HOSTS: usize = 1024;
@@ -479,13 +490,16 @@ impl Chained {
 		}
 	}
 
-	/// The relays of either file: those that ways go through.
+	/// The relays of the file in force and of every one that stands
+	/// beside it while a change lasts ([`consensus::Consensus::before_files`]):
+	/// those that ways go through.
 	pub(crate) fn onion_relays(&self) -> Vec<Listed> {
-		let (now, before, _) = self.listed();
-		let mut all = now;
-		for relay in before {
-			if !all_has(&all, &relay) {
-				all.push(relay);
+		let mut all = self.relays_of(self.consensus.current().0.file.as_ref());
+		for file in self.consensus.before_files() {
+			for relay in self.relays_of(file) {
+				if !all_has(&all, &relay) {
+					all.push(relay);
+				}
 			}
 		}
 		all
@@ -496,7 +510,10 @@ impl Chained {
 	/// ([`RESOLVE_AGAIN`]).
 	pub(crate) fn unresolved(&self, now: u64) -> Vec<String> {
 		let (current, _) = self.consensus.current();
-		let files = current.file.iter().chain(self.consensus.before_file());
+		let files = current
+			.file
+			.iter()
+			.chain(self.consensus.before_files().flatten());
 		let names = files.flat_map(|file| file.relays.iter().map(|relay| relay.addr.clone()));
 		let due = |addr: &String| {
 			addr.parse::<SocketAddr>().is_err() && resolve_due(self.resolved.get(addr), now)
@@ -560,26 +577,28 @@ impl Chained {
 	}
 
 	/// Where this node's wallet, of the id `id`, is to be reached, by the
-	/// peers `peers`: at relays of either file, by ways; and at the seeds,
-	/// as they are, where a file of init mode is in force, or was before
-	/// it while a change lasts.
+	/// peers `peers`: at relays of the file in force and of every one
+	/// that stands beside it, by ways; and at the seeds, as they are,
+	/// where a file of init mode is in force, or stands beside it while
+	/// a change lasts.
 	pub(crate) fn own_points(
 		&self,
 		id: &Digest,
 		peers: &[SocketAddr],
 	) -> (Vec<Listed>, Vec<SocketAddr>) {
 		let height = self.chain.height();
-		let (now, before, _) = self.all_listed();
-		let changing = self.consensus.before(height).is_some();
+		let now = self.all_relays_of(self.consensus.current().0.file.as_ref());
+		let before = self.consensus.before_files();
+		let before: Vec<_> = before.map(|file| self.all_relays_of(file)).collect();
 		let mut by_ways: Vec<Listed> = Vec::new();
-		for list in [&now, &before] {
+		for list in std::iter::once(&now).chain(&before) {
 			for point in points_of(list, id, height) {
 				if !by_ways.contains(&point) {
 					by_ways.push(point);
 				}
 			}
 		}
-		let init = now.is_empty() || (changing && before.is_empty());
+		let init = now.is_empty() || before.iter().any(Vec::is_empty);
 		let seeds: Vec<SocketAddr> = self.seeds.iter().flatten().copied().collect();
 		let direct = match init {
 			true => sealed::reached_points(id, height, seeds.len())
@@ -1972,7 +1991,8 @@ const VIEW_USED: Duration = Duration::from_secs(16);
 /// ([`crate::config::DEFAULT_SYNC_POINT`]), that a view is made of for any
 /// that asks: one block above it, as the node that asks may not have
 /// the last block yet, and two below, as the chain may have gone on
-/// since it chose. ([`common_view`].)
+/// since it chose. ([`common_view`].) As many of them are kept, apart from
+/// those made for networks: neither is put out for the other.
 const COMMON_VIEWS: u32 = 4;
 
 /// Whether a view of the state after the block at `height` is one that
@@ -2086,8 +2106,11 @@ struct Pending {
 impl Waiting {
 	/// Whether a state as it was after a block is to be made now for the
 	/// host of `from`: if so, it is counted. A common one ([`common_view`])
-	/// is made though as many as may be have been made in the while: it
-	/// is one of a few, and made once for all that ask.
+	/// is made though as many as may be have been made in the while, and
+	/// is not counted among them: it is one of a few, which have room of
+	/// their own ([`Waiting::common_room`]), and is made once for all that
+	/// ask. So whoever asks for the common ones uses up nothing of what
+	/// may be made for the rest.
 	fn may_make(&mut self, from: &SocketAddr, common: bool) -> bool {
 		let host = serve::host(from);
 		let made = match self.made {
@@ -2102,7 +2125,7 @@ impl Waiting {
 		if (made >= sync::VIEWS && !common) || self.made_for.contains_key(&host) {
 			return false;
 		}
-		if let Some((_, made)) = self.made.as_mut() {
+		if let Some((_, made)) = self.made.as_mut().filter(|_| !common) {
 			*made += 1;
 		}
 		self.made_for.insert(host, Instant::now());
@@ -2110,12 +2133,34 @@ impl Waiting {
 	}
 
 	/// That one that was to be made for the host of `from` was not, there
-	/// being none to be had: it is not counted.
-	fn not_made(&mut self, from: &SocketAddr) {
-		if let Some((_, made)) = self.made.as_mut() {
+	/// being none to be had, or no room: it is not counted. (`common` as
+	/// it was asked.)
+	fn not_made(&mut self, from: &SocketAddr, common: bool) {
+		if let Some((_, made)) = self.made.as_mut().filter(|_| !common) {
 			*made = made.saturating_sub(1);
 		}
 		self.made_for.remove(&serve::host(from));
+	}
+
+	/// Whether there is room for a common view ([`common_view`]) to be
+	/// made. The common ones have room of their own, of as many as there
+	/// are common blocks ([`COMMON_VIEWS`]), and none is put out for one
+	/// of a network, nor one of a network for them. Where as many are
+	/// kept, or are being made, the one that it is longest since any used
+	/// is put out, if it is not in use, and there is room then; else
+	/// there is none. There are no more common blocks than that but where
+	/// the chain has gone on since the state was written, and the one
+	/// asked for is had once another is done with: so one that is made is
+	/// kept, and not made again for whoever asks next.
+	fn common_room(&mut self) -> bool {
+		let commons = self.pasts.iter().filter(|view| view.network.is_none());
+		if commons.count() < COMMON_VIEWS as usize {
+			return true;
+		}
+		let idle = |view: &View| view.network.is_none() && !view.in_use();
+		let idle = self.pasts.iter().enumerate().filter(|(_, view)| idle(view));
+		let idle = idle.min_by_key(|(_, view)| view.used).map(|(at, _)| at);
+		idle.map(|at| drop(self.pasts.swap_remove(at))).is_some()
 	}
 }
 
@@ -2153,8 +2198,10 @@ struct Waiting {
 	/// asked about, made of the state as it was last written: and let go
 	/// when it is written again, so that no state is held for long. (One
 	/// is long to make: one thread makes it, and another that is asked
-	/// meanwhile gives no answer, to be asked again.) No more are kept
-	/// than [`sync::VIEWS`], but for those being made.
+	/// meanwhile gives no answer, to be asked again.) No more of networks
+	/// are kept than [`sync::VIEWS`], but for those being made; and apart
+	/// from those, no more common ones than [`COMMON_VIEWS`], made or
+	/// being made ([`Waiting::common_room`]).
 	pasts: Vec<View>,
 	/// Since when those were made that were made of late, and how many:
 	/// no more are made in a while than are kept ([`VIEWS_EVERY`]). And
@@ -2289,6 +2336,10 @@ impl Updates {
 			if !waiting.may_make(from, common) {
 				return None;
 			}
+			if common && !waiting.common_room() {
+				waiting.not_made(from, common);
+				return None;
+			}
 			waiting.pasts.push(View {
 				block: *block,
 				past: None,
@@ -2304,26 +2355,21 @@ impl Updates {
 		match (&past, pasts.iter().position(|view| view.block == *block)) {
 			(Some(past), Some(at)) => {
 				pasts[at].past = Some(Arc::clone(past));
-				// With more than are kept, the one that it is longest
-				// since any used is put out, of those that are not in
-				// use: so a node that begins from a proof, and reads its
-				// view the while, keeps it, however many hosts have one
-				// made. If all are in use, it is this one that is not
-				// kept, though it is given to the one that asked: unless
-				// it is a common one, which all that begin read, and the
-				// one put out is then the one of a network that it is
-				// longest since any used.
-				// (Not one that is being made: that work is another's.)
-				if pasts.len() > sync::VIEWS {
-					let oldest = |out: &dyn Fn(&View) -> bool| {
-						let out = pasts.iter().enumerate().filter(|(_, view)| out(view));
-						out.min_by_key(|(_, view)| view.used).map(|(at, _)| at)
-					};
-					let idle = oldest(&|view: &View| !view.in_use());
-					let common = pasts[at].network.is_none();
-					let theirs = |view: &View| view.network.is_some() && view.past.is_some();
-					let theirs = || common.then(|| oldest(&theirs)).flatten();
-					drop(pasts.swap_remove(idle.or_else(theirs).unwrap_or(at)));
+				// With more of networks than are kept, the one that it
+				// is longest since any used is put out, of those of
+				// networks that are not in use: so a node that begins
+				// from a proof, and reads its view the while, keeps it,
+				// however many hosts have one made. If all are in use, it
+				// is this one that is not kept, though it is given to the
+				// one that asked. (Not one that is being made: that work
+				// is another's. Nor a common one, which has room of its
+				// own, and is kept once made: [`Waiting::common_room`].)
+				let networks = pasts.iter().filter(|view| view.network.is_some());
+				if !common && networks.count() > sync::VIEWS {
+					let idle = |view: &View| view.network.is_some() && !view.in_use();
+					let idle = pasts.iter().enumerate().filter(|(_, view)| idle(view));
+					let idle = idle.min_by_key(|(_, view)| view.used).map(|(at, _)| at);
+					drop(pasts.swap_remove(idle.unwrap_or(at)));
 				}
 			}
 			// Written again since: what was made is of a state that is
@@ -2336,7 +2382,7 @@ impl Updates {
 		// (One that there was none of is not counted: it is little work
 		// to find that.)
 		if past.is_none() {
-			waiting.not_made(from);
+			waiting.not_made(from, common);
 		}
 		past
 	}
@@ -4230,6 +4276,15 @@ impl Listener {
 					self.ways(&shared, &reachable, from, message);
 					return;
 				}
+				// The headers that are asked for are read with the chain
+				// held, and sent at the node's pace: so they are not read
+				// where they would not be sent, there being no room for
+				// them, as the parts of a block are not. The peer asks
+				// again, as for what was lost.
+				Message::GetHeaders { .. } if !self.takes(&from, HEADERS_TAG) => {
+					self.log_debug(|| format!("GET_HEADERS of {} not read: too much waits", from));
+					return;
+				}
 				message => message,
 			};
 			// The work of headers is done before the chain is taken.
@@ -4380,13 +4435,25 @@ impl Listener {
 				// of the work, and a peer would else have it done for
 				// nothing, and as often as it liked. One that it has no room
 				// for is told of, as it is when that is found after.)
-				let would = chained(&shared).pool.would_take(&transaction, now / 1000);
-				if let Err(unwanted) = would {
-					if unwanted == pool::Unwanted::Full {
+				// (So many of those it has no room for are told of a minute,
+				// as a peer may send any number that are never checked:
+				// [`pool::Pool::tell_full`].)
+				let (would, untold) = {
+					let pool = &mut chained(&shared).pool;
+					let would = pool.would_take(&transaction, now / 1000);
+					let full = would == Err(pool::Unwanted::Full);
+					(would, full.then(|| pool.tell_full(now / 1000)).flatten())
+				};
+				if would.is_err() {
+					if let Some(untold) = untold {
 						let id = display::hex(&transaction.id()[..8]);
+						let others = match untold {
+							0 => String::new(),
+							untold => format!(" ({} more not told of)", untold),
+						};
 						let told = format!(
-							"Transaction {} from {} not taken: the pool has no room for it",
-							id, peer
+							"Transaction {} from {} not taken: the pool has no room for it{}",
+							id, peer, others
 						);
 						self.main_log.log(&told);
 					}
@@ -4400,20 +4467,24 @@ impl Listener {
 					self.strike(&peer, now);
 				}
 				let held = holds.is_ok();
-				let outcome = {
+				let (outcome, untold) = {
 					let mut guard = chained(&shared);
 					let Chained {
 						chain, sync, pool, ..
 					} = &mut *guard;
 					let checked = Some((tip.best(), held));
 					let seconds = now / 1000;
-					sync.loosed(
+					let outcome = sync.loosed(
 						chain,
 						pool,
 						&reachable,
 						(transaction, peer),
 						(checked, seconds),
-					)
+					);
+					let untold: Vec<Option<u64>> = (outcome.crowded.iter())
+						.map(|_| pool.tell_full(seconds))
+						.collect();
+					(outcome, untold)
 				};
 				// One that is in the pool is told of; and one that the
 				// pool had no room for.
@@ -4422,11 +4493,18 @@ impl Listener {
 					let told = format!("Transaction {} taken from {}", id, peer);
 					self.main_log.log(&told);
 				}
-				for id in &outcome.crowded {
+				for (id, untold) in outcome.crowded.iter().zip(untold) {
+					let Some(untold) = untold else {
+						continue;
+					};
 					let id = display::hex(&id[..8]);
+					let others = match untold {
+						0 => String::new(),
+						untold => format!(" ({} more not told of)", untold),
+					};
 					let told = format!(
-						"Transaction {} from {} not taken: the pool has no room for it",
-						id, peer
+						"Transaction {} from {} not taken: the pool has no room for it{}",
+						id, peer, others
 					);
 					self.main_log.log(&told);
 				}
@@ -4670,6 +4748,18 @@ impl Listener {
 		Some(())
 	}
 
+	/// Whether what is sent to `to` at its pace under the tag `tag` would
+	/// be taken to wait its turn now ([`Serve::takes`]): so that nothing
+	/// is read or made for a peer that would not be sent. Where the node
+	/// has no pace, all is.
+	fn takes(&self, to: &SocketAddr, tag: u64) -> bool {
+		let takes = |serving: &Arc<Serving>| {
+			let serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
+			serve.takes(to, tag)
+		};
+		self.serving.as_ref().is_none_or(takes)
+	}
+
 	/// What is known by `id`, to be given in parts to the peer at `from`
 	/// under the tag `tag`, at `now`: as it is kept, if it is. If not,
 	/// as `read` reads it, which is then kept as it says, and counted
@@ -4690,12 +4780,7 @@ impl Listener {
 		if let Some(whole) = self.served.get(id) {
 			return Some(whole);
 		}
-		let takes = |serving: &Arc<Serving>| {
-			let serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
-			serve.takes(&from, tag)
-		};
-		let room = self.serving.as_ref().is_none_or(takes);
-		if !room || !self.served.may_read(&from, now) {
+		if !self.takes(&from, tag) || !self.served.may_read(&from, now) {
 			self.log_debug(|| format!("{} of {} not read: too much was", name, from));
 			return None;
 		}
@@ -4821,12 +4906,12 @@ impl Listener {
 			};
 			let past = this.updates.past(block, &from, common, then)?;
 			let bytes = sync::state_bytes(&past, piece).ok()??;
-			// A piece is counted as one of the most bytes, however few it
-			// has: the trie is gone through for all of its positions, and
-			// those whose outputs were spent too.
+			// A piece is counted as its bytes, and as no fewer than so
+			// many ([`PIECE_LEAST`]): the trie is gone through for all of
+			// its positions, those whose outputs were spent too.
 			Some(Read {
 				bytes: Arc::new(bytes),
-				least: sync::PIECE_MOST as usize,
+				least: PIECE_LEAST,
 				kept: Some((Kind::Other, this.served.forgotten())),
 			})
 		};
@@ -11594,7 +11679,7 @@ mod test {
 			assert!(waiting.may_make(&at(host, 1), false));
 		}
 		assert!(!waiting.may_make(&at(9, 1), false));
-		waiting.not_made(&at(2, 1));
+		waiting.not_made(&at(2, 1), false);
 		assert!(waiting.may_make(&at(9, 1), false));
 		assert!(!waiting.may_make(&at(2, 1), false));
 	}
@@ -11706,6 +11791,73 @@ mod test {
 	}
 
 	#[test]
+	fn server_headers_not_read_with_no_room() {
+		// A peer asks for headers, which are read with the chain held:
+		// where what waits to be sent to its host leaves no room for
+		// them, they are not read at all, and the chain is not taken for
+		// them. Here the chain is held by another thread the while: a
+		// node that took it would wait for it.
+		use crate::serve::{self, Serve};
+		let (dir, mut listener, _) = listening("server_headers_not_read_with_no_room", false);
+		let shared = listener.chain.clone().unwrap();
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender.set_read_timeout(Some(PATIENCE)).unwrap();
+		let from = sender.local_addr().unwrap();
+		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [5; 16],
+		};
+		listener.take(&mut Request::new(0, from, 0), &ack.encode());
+		assert_eq!(listener.peers.len(), 1);
+		let mut ours = None;
+		for _ in 0..2 {
+			let mut datagram = [0u8; 1500];
+			let (len, _) = sender.recv_from(&mut datagram).unwrap();
+			if let Ok(Message::GetPeers { cookie, .. }) = Message::decode(&datagram[..len]) {
+				ours = Some(cookie);
+			}
+		}
+		let ours = ours.expect("a GET_PEERS");
+		let mut serve = Serve::new(serve::DEFAULT_RATE, (1, 1), 1);
+		assert!(serve.offer(from, 9, vec![0; 10]));
+		assert!(!serve.takes(&from, super::HEADERS_TAG));
+		let serve = Mutex::new(serve);
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		let (held, holding) = mpsc::channel();
+		let (done, until) = mpsc::channel::<()>();
+		let holder = {
+			let shared = Arc::clone(&shared);
+			thread::spawn(move || {
+				let guard = chained(&shared);
+				held.send(()).unwrap();
+				let _ = until.recv_timeout(Duration::from_secs(3));
+				drop(guard);
+			})
+		};
+		holding.recv().unwrap();
+		let asks = Message::GetHeaders {
+			echo: ours,
+			from: 0,
+			count: 64,
+		};
+		let began = Instant::now();
+		listener.take(&mut Request::new(0, from, 0), &asks.encode());
+		let took = began.elapsed();
+		let _ = done.send(());
+		holder.join().unwrap();
+		assert!(
+			took < Duration::from_secs(2),
+			"the chain was taken to read headers that there was no room to send: {:?}",
+			took
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn server_state_paced() {
 		// A piece of the state that is not kept already is made for a
 		// peer that asks for parts of it only where its host has not had
@@ -11785,7 +11937,7 @@ mod test {
 		listener.updates = updates;
 		let (honest, other) = (
 			UdpSocket::bind("127.0.0.1:0").unwrap(),
-			UdpSocket::bind("127.0.0.2:0").unwrap(),
+			UdpSocket::bind("127.0.0.1:0").unwrap(),
 		);
 		let (honest, other) = (honest.local_addr().unwrap(), other.local_addr().unwrap());
 		let reachable = [(honest, [5; 16]), (other, [6; 16])];
@@ -11853,7 +12005,7 @@ mod test {
 		}
 		let (honest, other) = (
 			UdpSocket::bind("127.0.0.1:0").unwrap(),
-			UdpSocket::bind("127.0.0.2:0").unwrap(),
+			UdpSocket::bind("127.0.0.1:0").unwrap(),
 		);
 		let (honest, other) = (honest.local_addr().unwrap(), other.local_addr().unwrap());
 		let reachable = [(honest, [5; 16]), (other, [6; 16])];
@@ -12189,6 +12341,147 @@ mod test {
 		assert!(
 			again.is_some() && !made.get(),
 			"the common view was not kept"
+		);
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_common_views_leave_room_for_networks() {
+		// Just after the state is written, four hosts of anywhere ask
+		// of the four common blocks, and read them again and again. Four
+		// nodes of four networks, that begin from proofs of their own,
+		// ask then of theirs: each is to have its own made, and kept. The
+		// common ones are no network's, and should use up neither the
+		// room of the networks' views nor how many of them are made.
+		let dir = fresh("server_common_views_leave_room_for_networks");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let anywhere = |host: u8| SocketAddr::from(([20, host, 0, 1], 1));
+		for host in 1..=super::COMMON_VIEWS as u8 {
+			assert!(
+				updates
+					.past(&[host; 32], &anywhere(host), true, make)
+					.is_some()
+			);
+		}
+		let at = |host: u8| SocketAddr::from(([10, host, 0, 1], 1));
+		for host in 1..=sync::VIEWS as u8 {
+			let block = [100 + host; 32];
+			assert!(
+				updates.past(&block, &at(host), false, make).is_some(),
+				"host {} was refused its view: the common ones took what may be made",
+				host
+			);
+			// The common ones are read again between each.
+			for common in 1..=super::COMMON_VIEWS as u8 {
+				let read = updates.past(&[common; 32], &anywhere(common), true, |_| None);
+				assert!(read.is_some(), "common view {} was put out", common);
+			}
+		}
+		for host in 1..=sync::VIEWS as u8 {
+			let made = std::cell::Cell::new(false);
+			let again = updates.past(&[100 + host; 32], &at(host), false, |s| {
+				made.set(true);
+				make(s)
+			});
+			assert!(
+				again.is_some() && !made.get(),
+				"the view of host {} was put out for a common one",
+				host
+			);
+		}
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_common_views_put_out_no_view_in_use() {
+		// Four nodes of four networks have each a view of their own
+		// made, and read it. Then four hosts ask of the four common
+		// blocks: those are made, but none of the views in use is put
+		// out for them.
+		let dir = fresh("server_common_views_put_out_no_view_in_use");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let at = |host: u8| SocketAddr::from(([10, host, 0, 1], 1));
+		for host in 1..=sync::VIEWS as u8 {
+			assert!(
+				updates
+					.past(&[100 + host; 32], &at(host), false, make)
+					.is_some()
+			);
+		}
+		let anywhere = |host: u8| SocketAddr::from(([20, host, 0, 1], 1));
+		for host in 1..=super::COMMON_VIEWS as u8 {
+			assert!(
+				updates
+					.past(&[host; 32], &anywhere(host), true, make)
+					.is_some()
+			);
+		}
+		for host in 1..=sync::VIEWS as u8 {
+			let made = std::cell::Cell::new(false);
+			let again = updates.past(&[100 + host; 32], &at(host), false, |s| {
+				made.set(true);
+				make(s)
+			});
+			assert!(
+				again.is_some() && !made.get(),
+				"the view of host {}, in use, was put out for a common one",
+				host
+			);
+		}
+		drop(store);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_common_view_not_made_to_be_let_go() {
+		// Where as many common views are kept as there are common blocks,
+		// and all are in use, one of yet another block (the chain having
+		// gone on) is not made only to be let go of, and made again for
+		// each that asks: it is made once, and kept, or not made until
+		// there is room.
+		let dir = fresh("server_common_view_not_made_to_be_let_go");
+		let store = Store::open(&dir.join("store")).unwrap();
+		let (updates, queue) = updates(100);
+		let kept = state_in(&dir, [0; 32]);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		let make = |s: &Arc<super::Snapshot<FileBackend>>| s.past(0).ok().flatten();
+		let anywhere = |host: u8| SocketAddr::from(([20, host, 0, 1], 1));
+		for host in 1..=super::COMMON_VIEWS as u8 {
+			assert!(
+				updates
+					.past(&[host; 32], &anywhere(host), true, make)
+					.is_some()
+			);
+		}
+		let more = [50; 32];
+		let first = updates.past(&more, &anywhere(50), true, make);
+		let made = std::cell::Cell::new(false);
+		let _ = updates.past(&more, &anywhere(51), true, |s| {
+			made.set(true);
+			make(s)
+		});
+		assert!(
+			!(first.is_some() && made.get()),
+			"a common view was made, let go of, and made again"
 		);
 		drop(store);
 		let _ = fs::remove_dir_all(&dir);

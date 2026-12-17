@@ -64,9 +64,12 @@
 //!   transaction that pays more for its weight puts out the one that
 //!   pays least, and the least that the pool takes rises to what that
 //!   one paid and the increment, and falls back to the floor by halves
-//!   ([`Pool::admission_fee`]). The oldest transactions, so many bytes
-//!   of them ([`PROTECT_BYTES`]), are not put out, and are taken
-//!   whatever that least is: they are what the reserve is for.
+//!   ([`Pool::admission_fee`]). The oldest transactions that the
+//!   reserve has room for, so many bytes of them ([`PROTECT_BYTES`]),
+//!   are not put out, and are taken whatever that least is: they are
+//!   what the reserve is for. (One of more inputs or bytes than the
+//!   reserve's share of a block is never kept so: the reserve never
+//!   has it, and it would hold that room for nothing.)
 //! - A miner fills a block first with the one that pays most for its
 //!   weight, however large; then with the transactions that have
 //!   waited longest, oldest first, for a share of it besides
@@ -144,6 +147,13 @@ pub const BLOCK_INPUTS: usize = 60;
 /// share ([`Pool::chosen`]).
 const BESIDE_RESERVE: usize = BLOCK_INPUTS - BLOCK_INPUTS * RESERVE_PERCENT / 100;
 const BYTES_BESIDE_RESERVE: usize = body::MOST - body::MOST * RESERVE_PERCENT / 100;
+
+/// The most inputs of a transaction that such a block has beside others,
+/// by the pool's count: half of what it has beside its reserve. One of
+/// more is had only first ([`Takes::wide`]), and counts as paying
+/// nothing in a full pool: so a wallet puts no more in one payment that
+/// it makes of all that it has ([`crate::wallet::ALL_INPUTS`]).
+pub const BESIDE_INPUTS: usize = BESIDE_RESERVE / 2;
 
 /// How many of those that commit to a name, the most first, count for
 /// what they pay in a full pool ([`Pool::worth`]): a block has one, so
@@ -462,9 +472,8 @@ struct Takes {
 fn takes(transaction: &Transaction, size: usize) -> Takes {
 	let (commits, reveals) = counted(transaction);
 	let inputs = inputs_of(transaction);
-	let wide = 2 * inputs > BESIDE_RESERVE
-		|| 2 * reveals > name::REVEALS
-		|| 2 * size > BYTES_BESIDE_RESERVE;
+	let wide =
+		inputs > BESIDE_INPUTS || 2 * reveals > name::REVEALS || 2 * size > BYTES_BESIDE_RESERVE;
 	let small =
 		inputs <= BLOCK_INPUTS - BESIDE_RESERVE && size <= body::MOST - BYTES_BESIDE_RESERVE;
 	Takes {
@@ -590,16 +599,27 @@ pub struct Pool {
 	/// hold and nothing has that name, as when a block spent what the
 	/// other spent ([`Pool::settled`]). Else whoever copied a reveal or
 	/// an update would have it out of every pool for the cost of one
-	/// payment. (A few of a name, the newest; so many in all, and so
-	/// many bytes: each was taken, its signatures checked, and is had
-	/// again only as it holds and there is room.)
+	/// payment. (A few of a name, the first to come, so that later copies
+	/// do not put out the maker's; so many in all, and so many bytes, the
+	/// names that have the most kept giving way first; each was taken,
+	/// its signatures checked, and is had again only as it holds and
+	/// there is room, the best for the name first.)
 	ousted: VecDeque<Entry>,
 	ousted_bytes: usize,
 	/// How many it let go of to make room for others that paid more; and
 	/// how many it did not take, having no room for them.
 	evicted: u64,
 	full: u64,
+	/// Of those it did not take, having no room, when each of those
+	/// told of in the last minute was (in seconds), and how many were
+	/// not told of since one last was ([`Pool::tell_full`]).
+	full_told: VecDeque<u64>,
+	full_untold: u64,
 }
+
+/// How many that the pool had no room for are told of in a minute, at
+/// the most ([`Pool::tell_full`]).
+const FULL_TOLD_A_MINUTE: usize = 10;
 
 /// How many transactions the shelf holds at the most; and, of the pool's
 /// bytes, what part.
@@ -825,7 +845,29 @@ impl Pool {
 			ousted_bytes: 0,
 			evicted: 0,
 			full: 0,
+			full_told: VecDeque::new(),
+			full_untold: 0,
 		}
+	}
+
+	/// Whether one more transaction that the pool had no room for, at
+	/// `now` (in seconds), is to be told of in the main log: and if it is,
+	/// how many were not since one last was. A peer may send as many as it
+	/// likes that say they pay enough and are never checked, as what they
+	/// spend is looked at only for one that there is room for: so no more
+	/// are told of in a minute than [`FULL_TOLD_A_MINUTE`], and the next
+	/// that is told says how many were not. (They are counted all the
+	/// same: [`Pool::crowded`].)
+	pub fn tell_full(&mut self, now: u64) -> Option<u64> {
+		while (self.full_told.front()).is_some_and(|at| now.saturating_sub(*at) >= 60) {
+			self.full_told.pop_front();
+		}
+		if self.full_told.len() >= FULL_TOLD_A_MINUTE {
+			self.full_untold = self.full_untold.saturating_add(1);
+			return None;
+		}
+		self.full_told.push_back(now);
+		Some(std::mem::take(&mut self.full_untold))
 	}
 
 	pub fn policy(&self) -> &Policy {
@@ -920,12 +962,17 @@ impl Pool {
 	}
 
 	/// The age of the youngest of those kept from being put out: the
-	/// oldest, while their bytes fit what is kept. (Of the pool without
-	/// those of the ids `without`.)
+	/// oldest of those that the reserve has room for ([`Takes::small`]),
+	/// while their bytes fit what is kept. (Of the pool without those of
+	/// the ids `without`.) What the reserve has no room for is never
+	/// kept so, whatever its age ([`Pool::protects`]): the reserve never
+	/// serves it, and it would hold what is kept for as long as it may
+	/// wait, without paying.
 	fn protected_until(&self, without: &[Digest]) -> Option<(u64, u64)> {
 		let budget = self.protect_budget();
 		let (mut used, mut last) = (0, None);
-		for entry in self.oldest().filter(|entry| !without.contains(&entry.id)) {
+		let kept = |entry: &&Entry| entry.takes.small && !without.contains(&entry.id);
+		for entry in self.oldest().filter(kept) {
 			used += entry.size;
 			if used > budget {
 				break;
@@ -935,13 +982,26 @@ impl Pool {
 		last
 	}
 
-	/// Whether a transaction of `size` bytes, of the age `age`, would be
-	/// among those kept from being put out.
-	fn would_protect(&self, age: (u64, u64), size: usize) -> bool {
+	/// Whether `entry` is kept from being put out, the youngest of those
+	/// that are being of the age `until` ([`Pool::protected_until`]).
+	fn protects(entry: &Entry, until: Option<(u64, u64)>) -> bool {
+		entry.takes.small && until.is_some_and(|until| entry.age() <= until)
+	}
+
+	/// Whether a transaction of `size` bytes, of the age `age`, that takes
+	/// `takes`, would be among those kept from being put out.
+	fn would_protect(&self, age: (u64, u64), size: usize, takes: Takes) -> bool {
+		if !takes.small {
+			return false;
+		}
 		let budget = self.protect_budget();
 		let mut used = size;
 		for id in self.by_age.range(..age).map(|(_, id)| id) {
-			used += self.held[id].size;
+			let entry = &self.held[id];
+			if !entry.takes.small {
+				continue;
+			}
+			used += entry.size;
 			if used > budget {
 				return false;
 			}
@@ -1149,7 +1209,7 @@ impl Pool {
 		let until = self.protected_until(odds);
 		let out = self.held.values().filter(|entry| {
 			!odds.contains(&entry.id)
-				&& until.is_none_or(|until| entry.age() > until)
+				&& !Self::protects(entry, until)
 				&& Self::worth(&entry.id, entry.rate(), entry.takes, &firsts) < paying
 		});
 		for entry in out {
@@ -1192,16 +1252,19 @@ impl Pool {
 		}
 		// What it pays for its weight: the floor at the least, and as
 		// much as the pool asks now, unless it is to be among the
-		// oldest, which are taken whatever is asked.
+		// oldest that the reserve has room for, which are taken whatever
+		// is asked.
 		let (fee, weight) = (transaction.fee(), self.policy.weights.weigh(transaction));
 		let floor = self.policy.min_fee(weight);
 		if fee < floor {
 			return Err(Unwanted::FeeTooLow { min: floor });
 		}
 		let size = size_of(transaction);
+		let takes = takes(transaction, size);
 		self.settle_rolling(now);
 		let asked = self.rolling_rate(now);
-		if rate(fee, weight) < asked && !self.would_protect((arrived, self.next), size) {
+		let protected = || self.would_protect((arrived, self.next), size, takes);
+		if rate(fee, weight) < asked && !protected() {
 			let min = per_unit(asked).saturating_mul(weight);
 			return Err(Unwanted::FeeTooLow { min });
 		}
@@ -1215,7 +1278,6 @@ impl Pool {
 			.collect();
 		odds.sort();
 		odds.dedup();
-		let takes = takes(transaction, size);
 		let mut replaced: Option<u64> = None;
 		let mut vied = Vec::new();
 		if !odds.is_empty() {
@@ -1307,7 +1369,7 @@ impl Pool {
 		let mut least: Vec<(u128, &Entry)> = self
 			.held
 			.values()
-			.filter(|entry| until.is_none_or(|until| entry.age() > until))
+			.filter(|entry| !Self::protects(entry, until))
 			.map(|entry| {
 				let worth = Self::worth(&entry.id, entry.rate(), entry.takes, &firsts);
 				(worth, entry)
@@ -1564,7 +1626,12 @@ impl Pool {
 		// place is gone and it holds: else it is kept aside while what
 		// has that name is held, and let go once it holds no more (as
 		// when a block has had the name, or what it spends).
-		let ousted = std::mem::take(&mut self.ousted);
+		// The best for the name first, by what each counts for it
+		// ([`Entry::vies`]), and of those that count for as much, the
+		// first to come: not the first kept, as a stale copy that no
+		// block has soon, ahead of the maker's.
+		let mut ousted = Vec::from(std::mem::take(&mut self.ousted));
+		ousted.sort_by_key(|entry| (Reverse(entry.vies()), entry.age()));
 		self.ousted_bytes = 0;
 		for entry in ousted {
 			if self.held.contains_key(&entry.id) {
@@ -1582,10 +1649,16 @@ impl Pool {
 		gone
 	}
 
-	/// Keeps `entry`, which a name's contest put out, aside, the newest
-	/// ([`Pool::ousted`]): letting go of the oldest of the same name while
-	/// there are more of it than it keeps, and of the oldest there while
-	/// there are more than it holds, or more bytes.
+	/// Keeps `entry`, which a name's contest put out, aside
+	/// ([`Pool::ousted`]): the first few of a name to come, and no other
+	/// of it. So one who copies a reveal or an update again and again,
+	/// each copy paying a little more, puts out none that came before the
+	/// copies, as the maker's own, which is the first of its name to
+	/// come: only later copies. And while there are more kept than it
+	/// holds, or more bytes, it lets go of the youngest of the name that
+	/// has the most kept (by how many, or by bytes, as there are too many
+	/// or too many bytes): so that a few names, copied many times or in
+	/// large copies, put out of it only their own.
 	fn oust(&mut self, entry: Entry) {
 		if self.ousted.iter().any(|ousted| ousted.id == entry.id) {
 			return;
@@ -1594,21 +1667,64 @@ impl Pool {
 			names_of(&ousted.transaction)
 				.any(|place| names_of(&entry.transaction).any(|at| at == place))
 		};
-		if self.ousted.iter().filter(|ousted| same(ousted)).count() >= OUSTED_EACH
-			&& let Some(at) = self.ousted.iter().position(same)
-			&& let Some(gone) = self.ousted.remove(at)
+		let (mut count, mut youngest) = (0, None);
+		for (at, ousted) in self.ousted.iter().enumerate() {
+			if same(ousted) {
+				count += 1;
+				if youngest.is_none_or(|(_, age)| ousted.age() > age) {
+					youngest = Some((at, ousted.age()));
+				}
+			}
+		}
+		if count >= OUSTED_EACH
+			&& let Some((at, age)) = youngest
 		{
-			self.ousted_bytes -= gone.size;
+			if entry.age() > age {
+				return;
+			}
+			if let Some(gone) = self.ousted.remove(at) {
+				self.ousted_bytes -= gone.size;
+			}
 		}
 		self.ousted_bytes += entry.size;
 		self.ousted.push_back(entry);
 		let most = self.policy.capacity / OUSTED_PART;
 		while self.ousted.len() > OUSTED || self.ousted_bytes > most {
-			let Some(oldest) = self.ousted.pop_front() else {
+			let by_bytes = self.ousted.len() <= OUSTED;
+			let Some(at) = self.most_ousted(by_bytes) else {
 				break;
 			};
-			self.ousted_bytes -= oldest.size;
+			if let Some(gone) = self.ousted.remove(at) {
+				self.ousted_bytes -= gone.size;
+			}
 		}
+	}
+
+	/// Of what is kept aside ([`Pool::ousted`]), where the youngest of
+	/// the name that has the most kept is: by bytes, if `by_bytes`, else
+	/// by how many (and then by bytes). A transaction is counted for the
+	/// least of the places of the names that it has to do with.
+	fn most_ousted(&self, by_bytes: bool) -> Option<usize> {
+		let name = |entry: &Entry| names_of(&entry.transaction).min();
+		let mut kept: HashMap<Option<u128>, (usize, usize)> = HashMap::new();
+		for entry in &self.ousted {
+			let (count, bytes) = kept.entry(name(entry)).or_default();
+			*count += 1;
+			*bytes += entry.size;
+		}
+		let (most, _) = kept.into_iter().max_by_key(|(place, (count, bytes))| {
+			let by = match by_bytes {
+				true => (*bytes, *count),
+				false => (*count, *bytes),
+			};
+			(by, *place)
+		})?;
+		self.ousted
+			.iter()
+			.enumerate()
+			.filter(|(_, entry)| name(entry) == most)
+			.max_by_key(|(_, entry)| entry.age())
+			.map(|(at, _)| at)
 	}
 
 	/// Whether `entry` is at odds with nothing that the pool holds.
@@ -1751,10 +1867,15 @@ impl Pool {
 			.filter(lately)
 			.map(|(rate, waited, _)| (*rate, *waited <= target))
 			.collect();
-		let waiting = self
-			.held
-			.values()
-			.filter(|entry| now.saturating_sub(entry.arrived) > target);
+		// (Of those that wait, only those that a block has beside others,
+		// by what they pay: not one that a block has only first, nor one
+		// that commits to a name, which waits behind any commit that pays
+		// more. What those pay says nothing of what a rate buys: and a few
+		// of them, at a rate above all else, would else be the first
+		// samples, all late, and have it said that no rate is in time.)
+		let waiting = self.held.values().filter(|entry| {
+			!entry.takes.wide && !entry.takes.commits && now.saturating_sub(entry.arrived) > target
+		});
 		samples.extend(waiting.map(|entry| (entry.per_unit(), false)));
 		samples.sort_unstable_by_key(|(rate, _)| Reverse(*rate));
 		let (mut total, mut in_time, mut best) = (0usize, 0usize, None);
@@ -2168,6 +2289,75 @@ mod test {
 		let late = leaving(2, 8 * per);
 		assert_eq!(pool.take(late.clone(), state, 2, 2), Ok(late.id()));
 		assert_eq!(pool.ids(8), [old.id(), late.id()]);
+	}
+
+	#[test]
+	fn pool_protects_only_what_the_reserve_has_room_for() {
+		// The oldest are kept from being put out, as the reserve is for
+		// them. One of more inputs than the reserve's share of a block, at
+		// the floor, is never had by the reserve, nor by what pays: kept
+		// so, it would hold what is kept for as long as it may wait,
+		// without paying. It is put out of a full pool as any that pays
+		// as little, though it is the oldest.
+		let outputs = rich(9);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let old = paying(0..7, per);
+		let young = paying(7..8, 5 * per);
+		let mut pool = Pool::with_policy(pool::Policy {
+			capacity: pool::size_of(&old) + pool::size_of(&young),
+			protect_bytes: pool::size_of(&old),
+			..pool::Policy::MAIN
+		});
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		pool.take(young.clone(), state, 2, 1).unwrap();
+		let late = paying(8..9, 8 * per);
+		assert_eq!(pool.take(late.clone(), state, 2, 2), Ok(late.id()));
+		assert_eq!(
+			pool.ids(8),
+			[young.id(), late.id()],
+			"one that the reserve never has was kept from being put out, as the oldest"
+		);
+	}
+
+	#[test]
+	fn pool_estimates_past_what_no_block_has_beside_others() {
+		// Twenty went into blocks in time at a rate. Twenty more wait in
+		// the pool at a far higher rate, which no block has beside others:
+		// of more inputs than a block has room for beside them, or each
+		// with a commit, of which a block has one. They wait for ever,
+		// whatever they say that they pay. What they say is not what a
+		// rate buys: the rate is what the twenty paid, and not, as all
+		// the highest samples are late, nothing.
+		let outputs = rich(320);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut seen = Pool::new();
+		for at in 0..20 {
+			seen.take(paying(at..at + 1, 4 * per), state, 2, 0).unwrap();
+		}
+		let gone = seen.all();
+		let made: Vec<Output> = (gone.iter())
+			.flat_map(|entry| entry.transaction.outputs.clone())
+			.collect();
+		let mut pool = Pool::new();
+		pool.confirmed(&gone, &made, 300);
+		for at in 0..10 {
+			let from = 20 + 28 * at;
+			let wide = paying(from..from + 28, 50 * per);
+			assert_eq!(pool.take_checked(wide.clone(), 0), Ok(wide.id()));
+		}
+		for at in 0..10 {
+			let from = 300 + at;
+			let commits = committing(paying(from..from + 1, 50 * per), at as u8);
+			assert_eq!(pool.take_checked(commits.clone(), 0), Ok(commits.id()));
+		}
+		assert_eq!(
+			pool.estimate(pool::TARGET_BLOCK, 10_000),
+			Some(4 * per),
+			"what no block has beside others, waiting at a high rate, had it said that no rate is in time"
+		);
+		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 10_000), 4 * per);
 	}
 
 	#[test]
@@ -3668,9 +3858,10 @@ mod test {
 
 	#[test]
 	fn pool_ousted_kept_few_of_a_name() {
-		// What a name's contest put out is kept aside, but only the newest
-		// few of a name: so that copies of one reveal, each paying a little
-		// more, keep no more of the pool's room aside than that.
+		// What a name's contest put out is kept aside, but only the first
+		// few of a name to come: so that copies of one reveal, each paying
+		// a little more, keep no more of the pool's room aside than that,
+		// and put out none that came before them, as the maker's.
 		let alice = named_record("alice", 1);
 		let (outputs, names) = rich_committed(8, &[(alice, 1)]);
 		let reveal = Op::Reveal {
@@ -3689,10 +3880,131 @@ mod test {
 		}
 		assert_eq!(pool.len(), 1);
 		let kept: Vec<_> = pool.ousted.iter().map(|entry| entry.id).collect();
-		let newest: Vec<_> = copies[2..6].iter().map(Transaction::id).collect();
-		assert_eq!(kept, newest);
-		let bytes: usize = copies[2..6].iter().map(pool::size_of).sum();
+		let first: Vec<_> = copies[..4].iter().map(Transaction::id).collect();
+		assert_eq!(kept, first);
+		let bytes: usize = copies[..4].iter().map(pool::size_of).sum();
 		assert_eq!(pool.ousted_bytes, bytes);
+	}
+
+	#[test]
+	fn pool_copies_do_not_put_the_makers_reveal_out_of_what_is_kept() {
+		// The maker's reveal is put out by a copy, and that by another, and
+		// so on, each on a coin of its own and paying the increment more:
+		// more copies than are kept aside of a name. Then one plain payment
+		// spends what the copies spend. The maker's is to be had again:
+		// were it let go of as the oldest of the name kept aside, the copier
+		// would have the reveal out of every pool for one payment.
+		let alice = named_record("alice", 1);
+		let (outputs, names) = rich_committed(8, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 9,
+		};
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
+		assert_eq!(pool.take(makers.clone(), state, 14, 0), Ok(makers.id()));
+		for at in 1..6 {
+			let copy = revealing(at..at + 1, (10 + 2 * at) * per * 8, vec![reveal.clone()], 2);
+			assert_eq!(pool.take(copy.clone(), state, 14, 0), Ok(copy.id()));
+		}
+		assert!(pool.get(&makers.id()).is_none());
+		let (mut after, mut named) = (outputs.clone(), names.clone());
+		let coins: Vec<(u64, u64)> = (1..6).map(|at| (at, COIN)).collect();
+		let spent = spending(&coins, vec![paid(5 * COIN, 7)], 3);
+		after
+			.apply_with(&mut named, 14, 0, [0; 32], &[spent])
+			.unwrap();
+		pool.settle((&after, &named), 15);
+		assert!(
+			pool.get(&makers.id()).is_some(),
+			"copies of a reveal put the maker's out of what is kept aside, and one payment had it out of the pool"
+		);
+	}
+
+	#[test]
+	fn pool_large_copies_of_another_name_do_not_put_out_what_is_kept() {
+		// The maker's reveal of one name is kept aside. A copier then has
+		// large copies of a reveal of another name put out, one by another,
+		// until what is kept aside is more bytes than are kept. It is the
+		// copies that are let go: not the maker's reveal of the other name.
+		let (alice, bob) = (named_record("alice", 1), named_record("bob", 2));
+		let (outputs, names) = rich_committed(30, &[(alice, 1), (bob, 2)]);
+		let reveal = |record: Record, salt: u8, position: u64| Op::Reveal {
+			record,
+			salt: [salt; 32],
+			position,
+		};
+		let (of_alice, of_bob) = (reveal(alice, 1, 31), reveal(bob, 2, 33));
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let makers = revealing(0..1, 10 * per * 8, vec![of_alice.clone()], 1);
+		let copy = revealing(1..2, 12 * per * 8, vec![of_alice], 2);
+		// Of five inputs each: 12 units.
+		let large: Vec<Transaction> = (0..4)
+			.map(|at| {
+				let from = 2 + 5 * at;
+				revealing(
+					from..from + 5,
+					(10 + 2 * at) * per * 12,
+					vec![of_bob.clone()],
+					3,
+				)
+			})
+			.collect();
+		// Room aside for the maker's and two of the large copies.
+		let room = pool::size_of(&makers) + 2 * pool::size_of(&large[0]) + 64;
+		let mut pool = Pool::with_policy(pool::Policy::sized(16 * room));
+		assert_eq!(pool.take(makers.clone(), state, 14, 0), Ok(makers.id()));
+		assert_eq!(pool.take(copy.clone(), state, 14, 0), Ok(copy.id()));
+		for each in &large {
+			assert_eq!(pool.take(each.clone(), state, 14, 0), Ok(each.id()));
+		}
+		let kept: Vec<_> = pool.ousted.iter().map(|entry| entry.id).collect();
+		assert!(
+			kept.contains(&makers.id()),
+			"large copies of another name put the maker's reveal out of what is kept aside"
+		);
+		assert!(kept.contains(&large[0].id()) && !kept.contains(&large[2].id()));
+	}
+
+	#[test]
+	fn pool_ousted_come_back_best_first() {
+		// A wide copy of a reveal, of more inputs than a block has beside
+		// others, is held while nothing else has the name, and is put out
+		// by the maker's, which a block has. Then a copy of the maker's
+		// puts that out, and a block spends what the copy spends. What
+		// comes back is the maker's: not the wide one, as the first kept.
+		let alice = named_record("alice", 1);
+		let (outputs, names) = rich_committed(40, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 41,
+		};
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// Thirty inputs, an output and the reveal: 37 units.
+		let wide = revealing(0..30, 10 * per * 37, vec![reveal.clone()], 1);
+		assert_eq!(pool.take(wide.clone(), state, 14, 0), Ok(wide.id()));
+		let makers = revealing(30..31, 10 * per * 8, vec![reveal.clone()], 2);
+		assert_eq!(pool.take(makers.clone(), state, 14, 1), Ok(makers.id()));
+		let copy = revealing(31..32, 12 * per * 8, vec![reveal], 3);
+		assert_eq!(pool.take(copy.clone(), state, 14, 2), Ok(copy.id()));
+		let (mut after, mut named) = (outputs.clone(), names.clone());
+		let spent = spending(&[(31, COIN)], vec![paid(COIN, 7)], 4);
+		after
+			.apply_with(&mut named, 14, 0, [0; 32], &[spent])
+			.unwrap();
+		pool.settle((&after, &named), 15);
+		assert!(
+			pool.get(&makers.id()).is_some(),
+			"a stale wide copy came back ahead of the maker's reveal"
+		);
+		assert!(pool.get(&wide.id()).is_none());
 	}
 
 	/// `transaction`, with a commit to a name of its own besides.

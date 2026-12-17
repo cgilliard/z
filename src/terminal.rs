@@ -20,6 +20,12 @@
 //!   file, a pipe, a test), lines are read whole. (A Windows console
 //!   recalls and edits lines itself.)
 //!
+//! From the end of a line read until the next is asked for, nothing
+//! typed is shown ([`Hush`]): what a line leads to may be a password
+//! asked for, and what is typed before it is asked for is the
+//! beginning of it. Where a line leads to nothing asked for, what is
+//! typed is shown again once that is known.
+//!
 //! What other threads say while a line is being typed ([`say`]) is
 //! written above it, and the line drawn again under it.
 
@@ -394,15 +400,20 @@ impl Prompt {
 		// What was read already, as keys, and not yet taken is the
 		// beginning of it: all of it, if it has the end of a line in it.
 		let end = self.pending.iter().position(|b| *b == b'\r' || *b == b'\n');
-		// (Hidden before it is asked for: so that nothing typed once it
-		// is asked for is seen. Where it cannot be, whoever types is told
-		// so first.)
+		// (Hidden before it is asked for, as it was since the line that
+		// led to it: so that nothing typed once it is asked for, or
+		// before, is seen. Where it cannot be, whoever types is told so
+		// first.)
 		let terminal = io::stdin().is_terminal();
-		let (hidden, shown) = hiding((end.is_none(), terminal, sys::HIDES), Raw::hidden);
+		// (What was read whole already is not waited for: what is typed
+		// is left as it was, hidden since the line before.)
+		let (hide, shown) = match end {
+			Some(_) => (false, false),
+			None => self.hush.next(true, terminal),
+		};
 		if shown {
 			eprintln!("{}", SHOWN_AS_TYPED);
 		}
-		let hide = hidden.is_some();
 		print!("{}", prompt);
 		io::stdout().flush()?;
 		let mut line = String::new();
@@ -420,7 +431,9 @@ impl Prompt {
 				read + begun.len()
 			}
 		};
-		drop(hidden);
+		// (Kept hidden until the next is asked for: another password may
+		// be.)
+		self.hush.hold(terminal);
 		// (The end of the line was not shown either.)
 		match (self.edited, hide) {
 			(true, _) => println!(),
@@ -470,6 +483,71 @@ pub fn hiding<R>(
 	match can.then(set) {
 		Some(Ok(hidden)) => (Some(hidden), false),
 		Some(Err(_)) | None => (None, true),
+	}
+}
+
+/// What is typed kept hidden from the end of a line read at the prompt
+/// until the next line is asked for: the line may lead to a password
+/// being asked for, and whoever knows that it will may type it before
+/// it is. What keeps it hidden ([`Raw`]) is kept here, and is the same
+/// one that the password is then read under: the terminal does not show
+/// what is typed for a moment between.
+pub struct Hush<R = Raw>(Option<R>);
+
+impl<R> Default for Hush<R> {
+	fn default() -> Self {
+		Hush(None)
+	}
+}
+
+impl Hush {
+	/// Hidden from now, at a `terminal` where the system can hide it,
+	/// until the next line is asked for ([`Hush::next`]), or it is known
+	/// that nothing is to be ([`Hush::show`]).
+	pub fn hold(&mut self, terminal: bool) {
+		self.hold_by((terminal, sys::HIDES), Raw::hidden);
+	}
+
+	/// For the next line, which is to be hidden if `hide`: hidden from
+	/// before, if it is held so, or hidden now. Whether it is hidden; and
+	/// whether whoever types is to be told that it is shown, where it
+	/// cannot be hidden ([`hiding`]).
+	pub fn next(&mut self, hide: bool, terminal: bool) -> (bool, bool) {
+		self.next_by(hide, (terminal, sys::HIDES), Raw::hidden)
+	}
+}
+
+impl<R> Hush<R> {
+	/// What is typed shown again: what the line read led to is known,
+	/// and nothing is to be hidden.
+	pub fn show(&mut self) {
+		self.0 = None;
+	}
+
+	/// [`Hush::hold`], hidden by `set` where the system `can`.
+	fn hold_by(&mut self, (terminal, can): (bool, bool), set: impl FnOnce() -> io::Result<R>) {
+		if self.0.is_none() {
+			self.0 = hiding((true, terminal, can), set).0;
+		}
+	}
+
+	/// [`Hush::next`], hidden by `set` where the system `can`.
+	fn next_by(
+		&mut self,
+		hide: bool,
+		(terminal, can): (bool, bool),
+		set: impl FnOnce() -> io::Result<R>,
+	) -> (bool, bool) {
+		if !hide {
+			self.show();
+			return (false, false);
+		}
+		if self.0.is_some() {
+			return (true, false);
+		}
+		let (hidden, shown) = hiding((true, terminal, can), set);
+		self.0 = hidden;
+		(self.0.is_some(), shown)
 	}
 }
 
@@ -559,6 +637,9 @@ pub struct Prompt {
 	edited: bool,
 	/// What was read and is not yet a key.
 	pending: Vec<u8>,
+	/// What is typed hidden from the end of a line read until the next
+	/// is asked for, or it is known that nothing is to be.
+	hush: Hush,
 }
 
 impl Prompt {
@@ -572,6 +653,7 @@ impl Prompt {
 			line: Some(Line::new(complete)),
 			edited,
 			pending: Vec::new(),
+			hush: Hush::default(),
 		}
 	}
 
@@ -581,19 +663,33 @@ impl Prompt {
 		self.edited
 	}
 
+	/// What the line last read led to is known, and asks for nothing that
+	/// is to be hidden: what is typed is shown again ([`Hush`]).
+	pub fn settled(&mut self) {
+		self.hush.show();
+	}
+
 	/// Reads a line, after `prompt`: `None` when there is no more to
 	/// read.
 	pub fn read(&mut self, prompt: &str) -> io::Result<Option<String>> {
 		if !self.edited {
+			self.hush.show();
 			print!("{prompt}");
 			io::stdout().flush()?;
 			let mut line = String::new();
-			return Ok(match io::stdin().read_line(&mut line)? {
+			let read = io::stdin().read_line(&mut line)?;
+			self.hush.hold(io::stdin().is_terminal());
+			return Ok(match read {
 				0 => None,
 				_ => Some(line.trim_end_matches(['\n', '\r']).to_string()),
 			});
 		}
-		let _raw = Raw::enter()?;
+		// (From what was hidden since the last line, if it was, with
+		// nothing shown between.)
+		let mut raw = match self.hush.0.take() {
+			Some(mut raw) => raw.keys().map(|()| raw)?,
+			None => Raw::enter()?,
+		};
 		let line = self.line.take().expect("no line is being read");
 		let (draw, drawn) = line.draw(prompt, sys::columns(), (0, 0));
 		*shown() = Some(Shown {
@@ -607,6 +703,11 @@ impl Prompt {
 		// (Whatever came of it, the line is this prompt's again.)
 		let was = shown().take().expect("the line being read");
 		self.line = Some(was.line);
+		// Nothing typed from here is shown until what the line leads to
+		// is known: it may be a password asked for.
+		if raw.hide().is_ok() {
+			self.hush.0 = Some(raw);
+		}
 		came
 	}
 
@@ -721,6 +822,51 @@ mod test {
 		// Not to be hidden, or no terminal's: read as any line is.
 		assert_eq!(hiding((false, true, true), never), (None, false));
 		assert_eq!(hiding((true, false, true), never), (None, false));
+	}
+
+	#[test]
+	fn terminal_hush_keeps_typed_ahead_hidden() {
+		// A line is read, and what it leads to is a password asked for:
+		// what is typed from the end of the line is hidden, and the
+		// password is read under the same setting, the terminal not
+		// showing what is typed for a moment between. Where the line
+		// leads to nothing, or to a line that is to be seen, what is
+		// typed is shown again.
+		use crate::terminal::Hush;
+		use std::cell::RefCell;
+		use std::io;
+		let told = RefCell::new(Vec::new());
+		/// Hidden while this is kept, as the terminal's [`Raw`] is.
+		struct Hidden<'a>(&'a RefCell<Vec<&'static str>>);
+		impl Drop for Hidden<'_> {
+			fn drop(&mut self) {
+				self.0.borrow_mut().push("shown");
+			}
+		}
+		let set = || {
+			told.borrow_mut().push("hidden");
+			Ok(Hidden(&told))
+		};
+		let never = || -> io::Result<Hidden> { panic!("not to be hidden again") };
+		let mut hush = Hush::default();
+		// The command line read: hidden from its end.
+		hush.hold_by((true, true), set);
+		// A password asked for, and another after it: the same setting.
+		assert_eq!(hush.next_by(true, (true, true), never), (true, false));
+		hush.hold_by((true, true), never);
+		assert_eq!(hush.next_by(true, (true, true), never), (true, false));
+		assert_eq!(*told.borrow(), ["hidden"]);
+		// A line to be seen: shown for it.
+		assert_eq!(hush.next_by(false, (true, true), never), (false, false));
+		assert_eq!(*told.borrow(), ["hidden", "shown"]);
+		// Known to lead to nothing: shown again.
+		hush.hold_by((true, true), set);
+		hush.show();
+		assert_eq!(*told.borrow(), ["hidden", "shown", "hidden", "shown"]);
+		// No terminal's, or a system that cannot hide: nothing held.
+		hush.hold_by((false, true), never);
+		hush.hold_by((true, false), never);
+		assert_eq!(hush.next_by(true, (true, false), never), (false, true));
 	}
 
 	/// What is typed is the line; it is edited where the cursor is,

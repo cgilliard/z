@@ -163,6 +163,55 @@ fn is_v4(addr: &SocketAddr) -> bool {
 	addr.ip().to_canonical().is_ipv4()
 }
 
+/// How far off an address is, of those that a node can be at
+/// ([`usable`]): of this machine; of the networks about it, which only
+/// those in them reach (the private ones, those of a link, and those of
+/// a carrier's shared ones, which are behind its translation of
+/// addresses, as are the ones set aside for the testing of networks);
+/// or of the networks that all can reach. The nearer is the less.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Reach {
+	Machine,
+	Local,
+	All,
+}
+
+/// How far off `addr` is: none, for an address that is not IPv4, or
+/// that is of no network that a node is at (of this network, set aside
+/// for writing of, or kept back).
+fn reach(addr: &SocketAddr) -> Option<Reach> {
+	let IpAddr::V4(ip) = addr.ip().to_canonical() else {
+		return None;
+	};
+	let [a, b, c, _] = ip.octets();
+	let shared = a == 100 && (64..128).contains(&b);
+	let testing = a == 198 && (b & 0xfe) == 18;
+	let kept_back = a == 0 || a >= 240 || (a, b, c) == (192, 0, 0);
+	if ip.is_loopback() {
+		Some(Reach::Machine)
+	} else if kept_back || ip.is_documentation() {
+		None
+	} else if ip.is_private() || ip.is_link_local() || shared || testing {
+		Some(Reach::Local)
+	} else {
+		Some(Reach::All)
+	}
+}
+
+/// Whether `addr`, which the peer at `teller` tells of, is to be tried:
+/// whether a node can be at it, and it is no nearer than the teller. A
+/// peer of the networks that all can reach has no addresses of this
+/// machine to tell of, nor of the networks about it, which it is not
+/// in: one that tells of them would only have the node send to its own
+/// machine and those about it, where it would not else. But a node of a
+/// network of a few machines, or of one, as is tried, tells of the
+/// others of it; and is itself known to be there, the node having heard
+/// it.
+fn heard_usable(addr: &SocketAddr, teller: &SocketAddr) -> bool {
+	let near = |addr| reach(addr).unwrap_or(Reach::All);
+	usable(addr) && reach(addr).is_some_and(|reach| reach >= near(teller))
+}
+
 /// Whether `addr` is one that a node can be at, and so is to be tried
 /// when a peer tells of it: it is an IPv4 address, has a port, and is the
 /// address of one machine.
@@ -815,7 +864,7 @@ impl Peers {
 							state.live.contains_key(&addr) || state.tried.contains_key(&addr);
 						// (Nor one of a host that is banned, at any port.)
 						let banned = state.is_banned(&addr, now, ban_for);
-						if addr == from || known || banned || !usable(&addr) {
+						if addr == from || known || banned || !heard_usable(&addr, &from) {
 							continue;
 						}
 						if told >= MAX_PEERS {
@@ -1376,7 +1425,9 @@ impl Peers {
 	/// places others take: so that one that asks again and again, at one
 	/// address or many, is told of no more in a while than a message
 	/// holds, and of a few more for those that go. In the next while they
-	/// are others.
+	/// are others. None is told of that is nearer to this node than the
+	/// one that asks ([`heard_usable`]): the peers of this machine and of
+	/// the networks about it are not told of to a peer of elsewhere.
 	fn sample(&self, to: &SocketAddr, now: u64) -> Vec<SocketAddr> {
 		let mut guard = self.state.lock().unwrap();
 		let State { live, told, .. } = &mut *guard;
@@ -1395,7 +1446,11 @@ impl Peers {
 			let others: Vec<SocketAddr> = others.copied().collect();
 			told.extend(self.some_of(others, most - told.len()));
 		}
-		let others = told.iter().filter(|addr| *addr != to);
+		// (Nor is one told of that it would not try: one nearer to this
+		// node than it is, as of this machine to a peer of another.)
+		let others = told
+			.iter()
+			.filter(|addr| *addr != to && heard_usable(addr, to));
 		others.take(MAX_PEERS).copied().collect()
 	}
 
@@ -2647,6 +2702,99 @@ mod test {
 		assert_eq!(
 			told(&["10.5.0.1:1", "10.5.0.1:2", "10.5.0.1:3", "10.5.0.2:1"]),
 			["10.5.0.1:1", "10.5.0.1:2", "10.5.0.2:1"]
+		);
+	}
+
+	#[test]
+	fn peers_heard_no_nearer_than_teller() {
+		// A peer of the networks that all can reach tells of addresses
+		// of this machine, of the networks about it, and of none that a
+		// node is at: none of them is tried, nor kept to be. Only what
+		// is no nearer than the peer that tells of it is: a peer of a
+		// private network, or of this machine, tells of others of it.
+		let tried = |teller: SocketAddr, peers: &[&str]| -> Vec<String> {
+			let a = node(1).with_limits(Limits {
+				per_host: 100,
+				..Limits::default()
+			});
+			answer_at(&a, teller, NOW);
+			let peers = peers.iter().map(|addr| addr.parse().unwrap()).collect();
+			let outcome = a.handle(teller, peers_to(&a, teller, peers), NOW);
+			let hellos = outcome.send.iter().filter(|(_, m)| m.name() == "HELLO");
+			let state = a.state.lock().unwrap();
+			for (to, _) in hellos {
+				assert!(state.tried.contains_key(to), "{}", to);
+			}
+			let tried = state.tried.keys().filter(|addr| **addr != teller);
+			let mut tried: Vec<String> = tried.map(|addr| addr.to_string()).collect();
+			tried.sort();
+			tried
+		};
+		let all = [
+			"127.0.0.1:3737",
+			"127.5.0.1:3737",
+			"10.5.0.1:3737",
+			"172.16.0.1:3737",
+			"192.168.1.1:3737",
+			"169.254.0.1:3737",
+			"100.64.0.1:3737",
+			"198.18.0.1:3737",
+			"192.0.0.1:3737",
+			"192.0.2.1:3737",
+			"198.51.100.1:3737",
+			"203.0.113.1:3737",
+			"0.1.2.3:3737",
+			"240.0.0.1:3737",
+			"44.9.0.1:3737",
+		];
+		assert_eq!(tried(public(2, 1), &all), ["44.9.0.1:3737"]);
+		let local = [
+			"10.5.0.1:3737",
+			"172.16.0.1:3737",
+			"192.168.1.1:3737",
+			"169.254.0.1:3737",
+			"100.64.0.1:3737",
+			"198.18.0.1:3737",
+			"44.9.0.1:3737",
+		];
+		let mut expected = local.map(String::from).to_vec();
+		expected.sort();
+		assert_eq!(tried("10.9.0.1:3737".parse().unwrap(), &all), expected);
+		expected.extend(["127.0.0.1:3737", "127.5.0.1:3737"].map(String::from));
+		expected.sort();
+		assert_eq!(tried("127.0.0.9:3737".parse().unwrap(), &all), expected);
+	}
+
+	#[test]
+	fn peers_told_no_nearer_than_asker() {
+		// A node that has peers of this machine, of a network about it,
+		// and of elsewhere, tells a peer of elsewhere only of those of
+		// elsewhere; and one of the network about it of all but those of
+		// this machine.
+		let a = node(1).with_limits(Limits {
+			per_host: 100,
+			..Limits::default()
+		});
+		let peers = ["127.0.0.1:5", "10.1.0.1:5", "44.1.0.1:5", "44.2.0.1:5"];
+		for peer in peers {
+			assert!(
+				answer_at(&a, peer.parse().unwrap(), NOW)
+					.confirmed
+					.is_some()
+			);
+		}
+		let told = |to: &str| {
+			let mut told: Vec<String> = (a.sample(&to.parse().unwrap(), NOW).iter())
+				.map(|addr| addr.to_string())
+				.collect();
+			told.sort();
+			told
+		};
+		assert_eq!(told("44.2.0.1:5"), ["44.1.0.1:5"]);
+		assert_eq!(told("10.1.0.1:5"), ["44.1.0.1:5", "44.2.0.1:5"]);
+		assert_eq!(
+			told("127.0.0.1:5"),
+			["10.1.0.1:5", "44.1.0.1:5", "44.2.0.1:5"]
 		);
 	}
 

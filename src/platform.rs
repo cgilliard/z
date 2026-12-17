@@ -17,6 +17,8 @@
 //! one at a time while a line is typed at the prompt
 //! ([`crate::terminal`]), and how wide it is. On Linux and macOS; on any
 //! other system the prompt reads whole lines, as the system edits them.
+//! On Linux and macOS they are put back while the node is stopped from
+//! the terminal (Ctrl-Z), and changed again when it goes on.
 //!
 //! And [`memory`]: how the system's library gives out memory, where that
 //! is to be other than it would be. On Linux with the GNU library; on
@@ -247,6 +249,18 @@ mod sys {
 /// terminal give keys one at a time, and the system is called for it.
 /// What is unsafe is no more than the calls themselves, each with what
 /// makes it sound beside it.
+///
+/// And the handlers of signals, which are the system's to call: those
+/// that end the node put the terminal back as it was; the one that stops
+/// it from the terminal (Ctrl-Z, `SIGTSTP`) puts it back too, and then
+/// stops it; and the one that has it go on (`fg`, `SIGCONT`) changes it
+/// again as it was changed, as a shell that puts back its own settings
+/// while the node is stopped does not. Without that, a password typed
+/// after `fg` would be shown. Nothing is done in them but what may be
+/// done when a signal comes: the settings are read from statics that are
+/// written before the handlers could read them, and the calls are those
+/// that the system lets a handler make (`tcsetattr`, `signal`, `raise`),
+/// which touch `errno` only where they fail.
 #[cfg(any(
 	all(
 		target_os = "linux",
@@ -263,7 +277,7 @@ mod sys {
 #[allow(unsafe_code)]
 pub mod terminal {
 	use std::io;
-	use std::sync::atomic::{AtomicBool, Ordering};
+	use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 	/// Whether the line can be edited here: and whether what is typed
 	/// can be hidden ([`Raw::hidden`]).
@@ -293,6 +307,8 @@ pub mod terminal {
 		pub const VMIN: usize = 17 + 6;
 		pub const VTIME: usize = 17 + 5;
 		pub const WINSZ: core::ffi::c_ulong = 0x5413;
+		pub const SIGTSTP: i32 = 20;
+		pub const SIGCONT: i32 = 18;
 	}
 	#[cfg(target_os = "macos")]
 	mod at {
@@ -303,6 +319,8 @@ pub mod terminal {
 		pub const VMIN: usize = 32 + 16;
 		pub const VTIME: usize = 32 + 17;
 		pub const WINSZ: core::ffi::c_ulong = 0x4008_7468;
+		pub const SIGTSTP: i32 = 18;
+		pub const SIGCONT: i32 = 19;
 	}
 
 	/// Room for the settings, whatever the system's layout of them: more
@@ -316,6 +334,12 @@ pub mod terminal {
 	static mut WERE: Settings = Settings([0; 256]);
 	static KEPT: AtomicBool = AtomicBool::new(false);
 	static CHANGED: AtomicBool = AtomicBool::new(false);
+	/// The flags that are off while the terminal is changed: what it is
+	/// changed to again when the node goes on after being stopped.
+	static OFF: AtomicU64 = AtomicU64::new(0);
+	/// Whether the node stops itself when it is told to from the
+	/// terminal, having put the terminal back: and not the system for it.
+	static STOPS: AtomicBool = AtomicBool::new(false);
 
 	/// Puts the terminal back as it was. (Nothing here but what may be
 	/// done when a signal comes.)
@@ -340,9 +364,72 @@ pub mod terminal {
 		}
 	}
 
+	/// Stopped from the terminal (Ctrl-Z): the terminal is put back as it
+	/// was, as for whoever has it while the node is stopped, and the node
+	/// then stops, as it would have without this. That it was changed is
+	/// not forgotten: it is changed again when the node goes on
+	/// ([`continued`]).
+	extern "C" fn stopped(_: i32) {
+		if CHANGED.load(Ordering::SeqCst) {
+			// SAFETY: as in `put_back`.
+			unsafe { tcsetattr(0, 0, (&raw const WERE).cast()) };
+		}
+		// SAFETY: both may be called when a signal comes. The signal is
+		// held back while its handler runs, and comes as soon as this
+		// returns: the system's own handling of it (zero) then stops the
+		// node.
+		unsafe {
+			signal(at::SIGTSTP, 0);
+			raise(at::SIGTSTP);
+		}
+	}
+
+	/// Going on, after being stopped: the terminal is changed again as it
+	/// was ([`OFF`]), whatever whoever had it meanwhile left it as; and
+	/// the node stops itself again when it is told to.
+	extern "C" fn continued(_: i32) {
+		if STOPS.load(Ordering::SeqCst) {
+			// SAFETY: may be called when a signal comes.
+			unsafe { signal(at::SIGTSTP, stopped as extern "C" fn(i32) as usize) };
+		}
+		if CHANGED.load(Ordering::SeqCst) {
+			let now = changed(OFF.load(Ordering::SeqCst));
+			// SAFETY: settings that the system gave ([`changed`]).
+			unsafe { tcsetattr(0, 0, now.0.as_ptr()) };
+			// (Put back meanwhile, by the thread that changed it: it stays
+			// put back.)
+			if !CHANGED.load(Ordering::SeqCst) {
+				// SAFETY: as in `put_back`.
+				unsafe { tcsetattr(0, 0, (&raw const WERE).cast()) };
+			}
+		}
+	}
+
+	/// The settings as they were ([`WERE`]), with the flags `off` off:
+	/// once they have been kept ([`KEPT`]). (Nothing here but what may be
+	/// done when a signal comes.)
+	fn changed(off: u64) -> Settings {
+		// SAFETY: written once, before `KEPT` is set, and never after.
+		let mut now = unsafe { WERE };
+		let mut flags = [0u8; 8];
+		let local = at::LOCAL..at::LOCAL + at::FLAG_BYTES;
+		flags[..at::FLAG_BYTES].copy_from_slice(&now.0[local.clone()]);
+		let flags = (u64::from_ne_bytes(flags) & !off).to_ne_bytes();
+		now.0[local].copy_from_slice(&flags[..at::FLAG_BYTES]);
+		// (A read of keys one at a time returns as soon as there is a
+		// byte.)
+		if off & at::ICANON != 0 {
+			(now.0[at::VMIN], now.0[at::VTIME]) = (1, 0);
+		}
+		now
+	}
+
 	/// The terminal giving keys one at a time, with nothing shown of
 	/// them, for as long as this is kept: or whole lines, with nothing
-	/// shown of them, for a password ([`Raw::hidden`]).
+	/// shown of them, for a password ([`Raw::hidden`]). One is kept at a
+	/// time: it is changed from the one to the other in place
+	/// ([`Raw::keys`], [`Raw::hide`]), and when it is let go of the
+	/// terminal is put back as it was.
 	pub struct Raw;
 
 	impl Raw {
@@ -355,47 +442,69 @@ pub mod terminal {
 			Self::with(at::ECHO)
 		}
 
+		/// Keys one at a time, as [`Raw::enter`], from whatever this was.
+		pub fn keys(&mut self) -> io::Result<()> {
+			Self::set(at::ECHO | at::ICANON)
+		}
+
+		/// Whole lines and nothing shown, as [`Raw::hidden`], from
+		/// whatever this was: with nothing shown between.
+		pub fn hide(&mut self) -> io::Result<()> {
+			Self::set(at::ECHO)
+		}
+
 		/// The terminal with the flags `off` off.
 		fn with(off: u64) -> io::Result<Raw> {
-			let mut now = Settings([0; 256]);
-			// SAFETY: room for more than the system writes.
-			if unsafe { tcgetattr(0, now.0.as_mut_ptr()) } != 0 {
-				return Err(io::Error::last_os_error());
-			}
-			if !KEPT.swap(true, Ordering::SeqCst) {
-				// SAFETY: written once, here, before anything reads it
-				// (`CHANGED` is not yet set); the handlers are the
-				// system's to call.
+			Self::set(off).map(|()| Raw)
+		}
+
+		/// The terminal as it was before the node changed it, with the
+		/// flags `off` off.
+		fn set(off: u64) -> io::Result<()> {
+			if !KEPT.load(Ordering::SeqCst) {
+				let mut now = Settings([0; 256]);
+				// SAFETY: room for more than the system writes.
+				if unsafe { tcgetattr(0, now.0.as_mut_ptr()) } != 0 {
+					return Err(io::Error::last_os_error());
+				}
+				// SAFETY: written once, here, by the one thread that
+				// prompts, before anything reads it (`KEPT` and `CHANGED`
+				// are not yet set); the handlers are the system's to call.
 				unsafe {
 					WERE = now;
+					KEPT.store(true, Ordering::SeqCst);
 					atexit(put_back);
-					// (Interrupt, quit, hang-up and terminate. One that the
-					// node was begun ignoring, as by whoever began it so that
-					// it outlives the terminal, it goes on ignoring: one is
-					// the system's ignoring of it.)
-					for sig in [2, 3, 1, 15] {
-						if signal(sig, ended as extern "C" fn(i32) as usize) == 1 {
+					// (Interrupt, quit, hang-up and terminate; and stopped
+					// from the terminal, and going on. One that the node was
+					// begun ignoring, as by whoever began it so that it
+					// outlives the terminal, it goes on ignoring: one is the
+					// system's ignoring of it.)
+					let ending = ended as extern "C" fn(i32);
+					let handlers = [
+						(2, ending),
+						(3, ending),
+						(1, ending),
+						(15, ending),
+						(at::SIGTSTP, stopped as extern "C" fn(i32)),
+						(at::SIGCONT, continued as extern "C" fn(i32)),
+					];
+					for (sig, handler) in handlers {
+						if signal(sig, handler as usize) == 1 {
 							signal(sig, 1);
+						} else if sig == at::SIGTSTP {
+							STOPS.store(true, Ordering::SeqCst);
 						}
 					}
 				}
 			}
-			let mut flags = [0u8; 8];
-			let local = at::LOCAL..at::LOCAL + at::FLAG_BYTES;
-			flags[..at::FLAG_BYTES].copy_from_slice(&now.0[local.clone()]);
-			let flags = (u64::from_ne_bytes(flags) & !off).to_ne_bytes();
-			now.0[local].copy_from_slice(&flags[..at::FLAG_BYTES]);
-			// (A read of keys one at a time returns as soon as there is
-			// a byte.)
-			if off & at::ICANON != 0 {
-				(now.0[at::VMIN], now.0[at::VTIME]) = (1, 0);
-			}
+			let now = changed(off);
+			OFF.store(off, Ordering::SeqCst);
 			CHANGED.store(true, Ordering::SeqCst);
-			// SAFETY: the settings the system gave, changed in place.
+			// SAFETY: the settings that the system gave, changed in a copy.
 			if unsafe { tcsetattr(0, 0, now.0.as_ptr()) } != 0 {
 				return Err(io::Error::last_os_error());
 			}
-			Ok(Raw)
+			Ok(())
 		}
 	}
 
@@ -450,6 +559,14 @@ pub mod terminal {
 		pub fn hidden() -> io::Result<Raw> {
 			Ok(Raw)
 		}
+
+		pub fn keys(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+
+		pub fn hide(&mut self) -> io::Result<()> {
+			Ok(())
+		}
 	}
 
 	pub fn columns() -> usize {
@@ -498,6 +615,23 @@ pub mod terminal {
 
 		/// Whole lines, as the console edits them, and nothing shown.
 		pub fn hidden() -> io::Result<Raw> {
+			let mut raw = Raw(None);
+			raw.hide()?;
+			Ok(raw)
+		}
+
+		/// As [`Raw::enter`], from whatever this was: the console's mode
+		/// as it was.
+		pub fn keys(&mut self) -> io::Result<()> {
+			self.put_back();
+			Ok(())
+		}
+
+		/// As [`Raw::hidden`], from whatever this was.
+		pub fn hide(&mut self) -> io::Result<()> {
+			if self.0.is_some() {
+				return Ok(());
+			}
 			// SAFETY: asks for a handle, of no memory of the node's. One
 			// that is no console's is refused by the call after.
 			let input = unsafe { GetStdHandle(INPUT) };
@@ -511,16 +645,22 @@ pub mod terminal {
 			if unsafe { SetConsoleMode(input, mode & !ECHO) } == 0 {
 				return Err(io::Error::last_os_error());
 			}
-			Ok(Raw(Some(mode)))
+			self.0 = Some(mode);
+			Ok(())
+		}
+
+		/// The console's mode put back as it was, if it was changed.
+		fn put_back(&mut self) {
+			if let Some(mode) = self.0.take() {
+				// SAFETY: the handle as before, and the mode it had.
+				unsafe { SetConsoleMode(GetStdHandle(INPUT), mode) };
+			}
 		}
 	}
 
 	impl Drop for Raw {
 		fn drop(&mut self) {
-			if let Some(mode) = self.0 {
-				// SAFETY: the handle as before, and the mode it had.
-				unsafe { SetConsoleMode(GetStdHandle(INPUT), mode) };
-			}
+			self.put_back();
 		}
 	}
 

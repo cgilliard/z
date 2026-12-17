@@ -73,6 +73,25 @@
 //! go of at once, at a moment that whoever kept back what came late
 //! chose.
 //!
+//! Nor is any file that went before it and still stands: a node keeps
+//! every file whose grace has not ended ([`Consensus::before_files`]),
+//! and not only the last. What changes again before the new one is
+//! preferred brings in no file of its own to stand: none went by the
+//! one that goes, and the one that was gone by before it stands on as
+//! at a boundary at that height, the next preferred [`SWITCH`] blocks
+//! from then. So whoever keeps back leaves to change what is in force
+//! twice, or more, lets go of nothing sooner by it. As every file that
+//! stands was preferred for [`SWITCH`] blocks before the next, and
+//! stands [`GRACE`] blocks, no more than a few stand at once.
+//!
+//! When what comes late makes the change, it is from the height at
+//! which it came to this node that the old file stands: what came late
+//! is no part of the chain, and nothing in the chain says when it came.
+//! So nodes differ in it by as long as what came late took to go from
+//! one to the next: each, as it comes to it, has the old file stand
+//! for [`GRACE`] blocks from then. What each decides, from the same
+//! votes and files, is the same.
+//!
 //! # What a node holds
 //!
 //! A node holds the files voted for in the window that decided what is
@@ -563,10 +582,13 @@ pub struct Consensus {
 	/// the same as [`Consensus::at`] or later, the same file being
 	/// decided again.
 	decided_at: u32,
-	/// The file before, and its hash, while a change lasts: none for
-	/// init mode. With the height that the change lasts from: the
-	/// boundary, or the height at which what came late made it.
-	before: Option<(Option<(Digest, File)>, u32)>,
+	/// The files before, and their hashes, while a change lasts: none
+	/// for init mode. With the height that each change lasts from: the
+	/// boundary, or the height at which what came late made it. The
+	/// oldest first, the one gone by last last; each preferred over by
+	/// [`SWITCH`] blocks from the one before it, so that no more than
+	/// [`GRACE`] / [`SWITCH`] stand at once.
+	before: Vec<(Option<(Digest, File)>, u32)>,
 	/// What is lacking to know what is in force, as it was last said.
 	lacking: Option<(Vec<Digest>, u32)>,
 	/// The votes of the window that runs now, and of the one that
@@ -604,7 +626,7 @@ impl Consensus {
 			current: Current::default(),
 			at: 0,
 			decided_at: 0,
-			before: None,
+			before: Vec::new(),
 			lacking: None,
 			running: Votes::default(),
 			decided: Votes::default(),
@@ -630,7 +652,8 @@ impl Consensus {
 			skipped: Vec::new(),
 			lead: 0,
 		};
-		(self.before, self.known, self.forced) = (None, true, true);
+		self.before.clear();
+		(self.known, self.forced) = (true, true);
 	}
 
 	/// The file of the hash `hash`, if it is held.
@@ -728,16 +751,46 @@ impl Consensus {
 	/// from which it was no longer: the boundary, or the height at which
 	/// what came late changed what that boundary decided. With whether
 	/// the new one is preferred at the height `height`.
+	///
+	/// Of the files that stand beside the one in force, the one gone by
+	/// last: whoever sends goes by it until the new one is preferred.
+	/// Those before it stand too ([`Consensus::before_files`]).
 	pub fn before(&self, height: u32) -> Option<(Option<&Digest>, u32, bool)> {
-		let (file, at) = self.before.as_ref()?;
+		let (file, at) = self.before.last()?;
 		let hash = file.as_ref().map(|(hash, _)| hash);
 		Some((hash, *at, height >= at + SWITCH))
 	}
 
-	/// The file in force before, while a change lasts: none, if nothing
-	/// was (init mode), or no change lasts.
+	/// The file in force before, while a change lasts, the one gone by
+	/// last ([`Consensus::before`]): none, if nothing was (init mode),
+	/// or no change lasts.
 	pub fn before_file(&self) -> Option<&File> {
-		self.before.as_ref()?.0.as_ref().map(|(_, file)| file)
+		self.before.last()?.0.as_ref().map(|(_, file)| file)
+	}
+
+	/// Every file that stands beside the one in force while a change
+	/// lasts, the one gone by last first: none for one where nothing was
+	/// (init mode).
+	pub fn before_files(&self) -> impl Iterator<Item = Option<&File>> {
+		(self.before.iter().rev()).map(|(file, _)| file.as_ref().map(|(_, file)| file))
+	}
+
+	/// What was in force, `file`, gives way at the height `from` to what
+	/// is now, of the hash `now`: and stands beside it, while its grace
+	/// lasts, as do those that went before it and still stand.
+	///
+	/// If what gives way was not yet preferred, none went by it: it does
+	/// not stand, and the one gone by before it stands on, as at a
+	/// boundary at `from`. So what changes twice, or more, before the
+	/// new is preferred lets go of nothing sooner.
+	fn give_way(&mut self, file: Option<(Digest, File)>, from: u32, now: Option<Digest>) {
+		match self.before.last_mut() {
+			Some((_, at)) if from < *at + SWITCH => *at = from.max(*at),
+			_ => self.before.push((file, from)),
+		}
+		// What is in force again does not stand beside itself.
+		let hash = |file: &Option<(Digest, File)>| file.as_ref().map(|(hash, _)| *hash);
+		self.before.retain(|(file, _)| hash(file) != now);
 	}
 
 	/// The votes of the window that runs now, and of the one that
@@ -846,7 +899,8 @@ impl Consensus {
 					true => height.max(end),
 					false => end,
 				};
-				self.before = Some((file.map(|((hash, _), file)| (hash, file)), from));
+				let file = file.map(|((hash, _), file)| (hash, file));
+				self.give_way(file, from, now.1);
 			}
 			if self.known || now != (Mode::Init, None) {
 				let at = display::commas(u64::from(end));
@@ -868,13 +922,9 @@ impl Consensus {
 		if self.lacking.is_none() {
 			self.decided_at = end;
 		}
-		if self
-			.before
-			.as_ref()
-			.is_some_and(|(_, at)| height >= at + GRACE - 1)
-		{
-			self.before = None;
-		}
+		// Each that stands goes when its grace ends.
+		(self.before).retain(|(_, at)| height < at + GRACE - 1);
+		debug_assert!(self.before.len() <= (GRACE / SWITCH) as usize);
 		// The files that are voted for and are not had are asked for, in
 		// turn ([`Consensus::wanted`]).
 		looked.wanted = self.wanted();
@@ -883,14 +933,12 @@ impl Consensus {
 			.map(|counted| counted.0)
 			.collect();
 		// And those that nobody votes for are let go: but not the one in
-		// force, the one before it, or the one this node votes for.
+		// force, those that stand beside it, or the one this node votes
+		// for.
 		let mut wanted: HashSet<Digest> = voted.into_iter().collect();
 		wanted.extend(self.current.winner.map(|(hash, _)| hash));
 		wanted.extend(
-			self.before
-				.as_ref()
-				.and_then(|(file, _)| file.as_ref())
-				.map(|(hash, _)| *hash),
+			(self.before.iter()).filter_map(|(file, _)| file.as_ref().map(|(hash, _)| *hash)),
 		);
 		wanted.insert(aux.own()[VOTE]);
 		let gone: Vec<Digest> = self
@@ -1670,6 +1718,167 @@ mod test {
 		}
 		running.look(&chain, &aux);
 		assert_eq!(running.before(chain.height()), None);
+	}
+
+	/// Three files, `A`, `B` and `C`, and a node that ran all along: the
+	/// first window votes for `A`; the next forty for `B`, thirty-nine
+	/// for `A`, thirty-eight for `C`, and two more for `A` and four more
+	/// for `C` whose leaves are kept back, and are given to `aux` only
+	/// when [`Kept::come`] is called. Grown on well past the grace of the
+	/// change, `B` being in force.
+	struct Kept {
+		chain: Chain,
+		aux: Aux,
+		running: Consensus,
+		hashes: [Digest; 3],
+		kept: Vec<Vec<(Digest, Leaves)>>,
+	}
+
+	impl Kept {
+		fn new() -> Kept {
+			let files = [
+				onion().into_bytes(),
+				format!("{}# another\n", onion()).into_bytes(),
+				format!("{}# third\n", onion()).into_bytes(),
+			];
+			let hashes = files.each_ref().map(|file| file_hash(file));
+			let [a, b, c] = hashes;
+			let mut chain = Chain::new(network());
+			let mut aux = Aux::new(NONE);
+			let mut running = Consensus::new(Vec::new());
+			running.came(&a, files[0].clone());
+			while chain.height() < EPOCH {
+				grow(&mut chain, &mut aux, Some(&a));
+			}
+			running.look(&chain, &aux);
+			let mut kept = vec![Vec::new(), Vec::new()];
+			for at in 0..WINDOW {
+				let mut keep = |chain: &mut Chain, which: usize, hash: &Digest| {
+					let leaves = voting(hash);
+					let id = grown_with(chain, auxiliary::root(&leaves));
+					kept[which].push((id, leaves));
+					id
+				};
+				let _ = match at {
+					at if at < 40 => grow(&mut chain, &mut aux, Some(&b)),
+					at if at < 79 => grow(&mut chain, &mut aux, Some(&a)),
+					at if at < 117 => grow(&mut chain, &mut aux, Some(&c)),
+					at if at < 119 => keep(&mut chain, 0, &a),
+					at if at < 123 => keep(&mut chain, 1, &c),
+					_ => grow(&mut chain, &mut aux, None),
+				};
+			}
+			for (hash, file) in hashes.iter().zip(&files) {
+				running.came(hash, file.clone());
+			}
+			while chain.height() < 2 * EPOCH + 4 * GRACE {
+				grow(&mut chain, &mut aux, None);
+				running.look(&chain, &aux);
+			}
+			assert_eq!(running.current().0.winner, Some((b, 40)));
+			assert_eq!(running.before(chain.height()), None);
+			Kept {
+				chain,
+				aux,
+				running,
+				hashes,
+				kept,
+			}
+		}
+
+		/// The leaves kept back of the batch `which` come: and the node
+		/// looks again. What is in force then.
+		fn come(&mut self, which: usize) -> Option<Digest> {
+			for (id, leaves) in &self.kept[which] {
+				self.aux.mined(id, leaves);
+			}
+			self.running.look(&self.chain, &self.aux);
+			self.running.current().0.winner.map(|(hash, _)| hash)
+		}
+
+		/// Grows the chain by `blocks` blocks, the node looking at each.
+		fn grow(&mut self, blocks: u32) {
+			for _ in 0..blocks {
+				grow(&mut self.chain, &mut self.aux, None);
+				self.running.look(&self.chain, &self.aux);
+			}
+		}
+
+		/// The hashes of the files that stand beside the one in force,
+		/// the one gone by last first.
+		fn standing(&self) -> Vec<Digest> {
+			let files = self.running.before.iter().rev();
+			files
+				.filter_map(|(file, _)| file.as_ref().map(|(hash, _)| *hash))
+				.collect()
+		}
+	}
+
+	#[test]
+	fn consensus_changed_twice_late_keeps_gone_by() {
+		// What came late changes what is in force from B to A, and at the
+		// next block more that came late changes it from A to C: A was
+		// never preferred, and nobody went by it. B, which everyone went
+		// by, stands beside C as at a boundary at that height: it is not
+		// let go of at once because the change came twice.
+		let mut kept = Kept::new();
+		let [a, b, c] = kept.hashes;
+		assert_eq!(kept.come(0), Some(a));
+		let h = kept.chain.height();
+		assert_eq!(kept.running.before(h), Some((Some(&b), h, false)));
+		kept.grow(1);
+		assert_eq!(kept.come(1), Some(c));
+		let height = kept.chain.height();
+		assert_eq!(
+			kept.running.before(height),
+			Some((Some(&b), height, false)),
+			"the file gone by, B, is let go of at once for A, which nobody went by"
+		);
+		assert_eq!(kept.standing(), [b]);
+		// C is preferred SWITCH blocks from the second change, and B
+		// stands until GRACE - 1 from it.
+		kept.grow(SWITCH);
+		assert_eq!(
+			kept.running.before(kept.chain.height()),
+			Some((Some(&b), height, true))
+		);
+		while kept.chain.height() < height + GRACE - 2 {
+			kept.grow(1);
+		}
+		assert_eq!(kept.standing(), [b]);
+		kept.grow(1);
+		assert_eq!(kept.running.before(kept.chain.height()), None);
+	}
+
+	#[test]
+	fn consensus_changed_again_late_keeps_each() {
+		// The same, but the second change comes when A is preferred: A
+		// stands beside C, as the one gone by last, and B too, until its
+		// own grace is over.
+		let mut kept = Kept::new();
+		let [a, b, c] = kept.hashes;
+		assert_eq!(kept.come(0), Some(a));
+		let first = kept.chain.height();
+		kept.grow(SWITCH);
+		assert_eq!(kept.come(1), Some(c));
+		let second = kept.chain.height();
+		assert_eq!(second, first + SWITCH);
+		assert_eq!(kept.running.before(second), Some((Some(&a), second, false)));
+		assert_eq!(
+			kept.standing(),
+			[a, b],
+			"B is let go of before its grace is over"
+		);
+		while kept.chain.height() < first + GRACE - 2 {
+			kept.grow(1);
+		}
+		assert_eq!(kept.standing(), [a, b]);
+		kept.grow(1);
+		assert_eq!(kept.standing(), [a]);
+		while kept.chain.height() < second + GRACE - 1 {
+			kept.grow(1);
+		}
+		assert_eq!(kept.standing(), Vec::<Digest>::new());
 	}
 
 	#[test]
