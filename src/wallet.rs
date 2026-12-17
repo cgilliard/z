@@ -2742,26 +2742,65 @@ impl Wallet {
 			let row = self.settle(id, sending, instead, height);
 			landing.extend(self.payment_of(row).map(|(number, _)| number));
 		}
-		// And what it gave up, that a block has all the same: as a block
-		// that it is in would have it ([`Wallet::take`]), with each output
-		// that it makes found, and nothing that it spends unspent. (Not by
-		// one output alone: anyone may pay the same to the same key, and a
-		// payment given up is paid again, as it was, by one that lands.)
-		let late: Vec<(Digest, u32)> = (self.given_up.iter())
-			.filter(|(id, (_, sending))| {
-				let transaction = &sending.transaction;
-				let is_found = |output: &Output| found.contains(&(**id, item(output)));
-				transaction.outputs.iter().all(is_found)
-					&& !transaction
-						.spends()
-						.any(|position| self.outputs.contains_key(&position))
+		// And what it gave up, that a block has all the same. Found as a
+		// block that it is in would have it ([`Wallet::take`]): each
+		// output that it makes found, and nothing that it spends unspent.
+		// Or, as what it made may be spent since, and the chain then has
+		// it no more: by what it spent, all of which was the wallet's and
+		// unspent before, and is spent now. (Not by what it made alone:
+		// anyone may pay the same to the same key, and a payment given up
+		// is paid again, as it was, by one that lands. But what the wallet
+		// had only the wallet spends; and what else of its own spends the
+		// same is a version of what is sent ([`Wallet::given_up_as_versions`]),
+		// or another given up.) It is then in the block that made what is
+		// found of what it alone makes; and where nothing is, all that it
+		// made being spent, in a block of no later than now, as what is
+		// sent is told then. Of those given up that spend the same, one
+		// found by what it made is the one, and the others are not; where
+		// none is, they are not told apart, and none is taken for landed.
+		let spent_since = |transaction: &Transaction| {
+			let mut spends = transaction.spends().peekable();
+			spends.peek().is_some()
+				&& spends.all(|at| had.contains_key(&at) && !self.outputs.contains_key(&at))
+		};
+		let mut late: Vec<(Digest, Option<u32>, Vec<u64>)> = Vec::new();
+		for (id, (_, sending)) in &self.given_up {
+			let transaction = &sending.transaction;
+			let is_found = |output: &Output| found.contains(&(*id, item(output)));
+			let whole = transaction.outputs.iter().all(is_found)
+				&& !transaction
+					.spends()
+					.any(|position| self.outputs.contains_key(&position));
+			let height = mined.get(id).map(|(_, made)| *made);
+			if (whole && height.is_some()) || spent_since(transaction) {
+				late.push((*id, height, transaction.spends().collect()));
+			}
+		}
+		let told: Vec<(Digest, Option<u32>)> = (late.iter())
+			.filter(|(id, height, spends)| {
+				let mut others = (late.iter()).filter(|(other, _, theirs)| {
+					other != id && theirs.iter().any(|at| spends.contains(at))
+				});
+				match height {
+					Some(_) => others.all(|(_, theirs, _)| theirs.is_none()),
+					None => others.next().is_none(),
+				}
 			})
-			.filter_map(|(id, _)| mined.get(id).map(|(_, made)| (*id, *made)))
+			.map(|(id, height, _)| (*id, *height))
 			.collect();
-		for (id, height) in late {
+		for (id, height) in told {
 			let (_, sending) = self.given_up.remove(&id).expect("one given up");
-			let row = self.settle(id, sending, None, height);
-			landing.extend(self.payment_of(row).map(|(number, _)| number));
+			match height {
+				Some(height) => {
+					let row = self.settle(id, sending, None, height);
+					landing.extend(self.payment_of(row).map(|(number, _)| number));
+				}
+				None => {
+					let height = chain.height();
+					self.settled.push(Settled::SentBy(id, sending.paid, height));
+					self.staged(sending.row, Stage::By(height));
+				}
+			}
 		}
 		// What those paid, where the chain has it.
 		for row in landing {
@@ -8239,6 +8278,81 @@ mod test {
 			Stage::Cancelled,
 			"a payment given up was taken for one in a block, by the output of its payment again"
 		);
+	}
+
+	#[test]
+	fn wallet_given_up_found_by_scan_once_its_output_is_spent() {
+		// A payment by slate, given up, that a miner puts in a block all
+		// the same; and the one paid spends what it was paid. Reading the
+		// chain again, the wallet finds it landed: what it spent is spent,
+		// and its change is found, made by it alone.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let none = |_: &Name| None;
+		let slate = payer.begin(700, Fee::Total(5), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &none, 0).unwrap();
+		let payment = payer.finish(&answer, None).unwrap();
+		assert_eq!(payment.outputs.len(), 2, "a payment with change");
+		let row = payer.rows().last().unwrap().number;
+		payer.release(&payment.id());
+		assert_eq!(payer.row_of(row).unwrap().stage, Stage::Cancelled);
+		let _ = payer.take_settled();
+		grow(&mut chain, &[8; 32], 0, vec![payment.clone()]);
+		paid.follow(&chain);
+		let onward = paid.pay(&[9; 32], 690, Fee::Total(10)).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![onward]);
+		payer.scan(&chain);
+		assert_eq!(
+			payer.row_of(row).unwrap().stage,
+			Stage::Confirmed(3),
+			"a payment given up that landed is not found once its output is spent"
+		);
+		let sent = Settled::Sent(payment.id(), 700, 3);
+		assert!(payer.take_settled().contains(&sent));
+	}
+
+	#[test]
+	fn wallet_given_up_sent_by_once_all_it_made_is_spent() {
+		// A payment given up that pays all of a coin, with no change, and
+		// lands all the same; and the one paid spends it. Reading the
+		// chain again, nothing that it made is found, but what it spent,
+		// which was the wallet's, is spent: it is told as in a block of no
+		// later than now, and not as given up.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		grow_own(&mut chain, &mut payer, Vec::new());
+		payer.follow(&chain);
+		paid.follow(&chain);
+		let each = subsidy(1);
+		let none = |_: &Name| None;
+		let slate = payer.begin(each - 5, Fee::Total(5), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &none, 0).unwrap();
+		let payment = payer.finish(&answer, None).unwrap();
+		assert_eq!(payment.outputs.len(), 1, "a payment with no change");
+		let row = payer.rows().last().unwrap().number;
+		payer.release(&payment.id());
+		let _ = payer.take_settled();
+		grow(&mut chain, &[8; 32], 0, vec![payment.clone()]);
+		paid.follow(&chain);
+		let onward = paid.pay(&[9; 32], each - 15, Fee::Total(10)).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![onward]);
+		payer.scan(&chain);
+		let height = chain.height();
+		assert_eq!(
+			payer.row_of(row).unwrap().stage,
+			Stage::By(height),
+			"a payment given up that landed is told as not sent"
+		);
+		let sent = Settled::SentBy(payment.id(), each - 5, height);
+		assert!(payer.take_settled().contains(&sent));
+		assert_eq!(payer.balance().spendable, 0);
 	}
 
 	#[test]

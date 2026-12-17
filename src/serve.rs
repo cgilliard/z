@@ -248,13 +248,30 @@ impl Serve {
 		room && jobs_room && (self.waiting < PARTS_ALL || self.most_parts(&host).is_some())
 	}
 
-	/// Of the hosts but `host`, the one with the most parts waiting, where
-	/// it has more than one more than `host` has: and how many more.
+	/// Of the hosts but `host` and but those served now ([`Serve::served`]),
+	/// the one with the most parts waiting, where it has more than one more
+	/// than `host` has: and how many more. Those served now are not made to
+	/// let go of what they are being sent, else the few that are served at
+	/// once, which hold the most, are those that let go, and are no sooner
+	/// done than the rest. (They hold half of what may wait in all, at the
+	/// most: so where it is full, others hold the rest.)
 	fn most_parts(&self, host: &SocketAddr) -> Option<(SocketAddr, usize)> {
 		let own = self.lines.get(host).map_or(0, |line| line.parts);
-		let most = self.lines.iter().filter(|(other, _)| *other != host);
+		let served = self.served();
+		let most = (self.lines.iter())
+			.filter(|(other, line)| *other != host && !served.contains(&line.place));
 		let (other, line) = most.max_by_key(|(_, line)| line.parts)?;
 		(line.parts > own + 1).then_some((*other, line.parts - own))
+	}
+
+	/// The places of the hosts served now: the first so many ([`Serve::next`])
+	/// whose lines are not done.
+	fn served(&self) -> Vec<u64> {
+		(self.places.iter())
+			.filter(|(_, host)| self.lines[*host].done.is_none())
+			.map(|(place, _)| *place)
+			.take(self.at_once)
+			.collect()
 	}
 
 	/// Room for a part of `host`, where as many parts wait in all as may
@@ -605,7 +622,9 @@ mod test {
 		// Many hosts, each of which asks for a line full of parts under
 		// one tag: no more wait in all than so many, however many hosts
 		// ask. And where as many wait, a host with fewer still has its
-		// parts, and the one with the most is refused first.
+		// parts, and the one with the most is refused first: but those
+		// served now let go of nothing, and are done as soon as they
+		// would have been.
 		let mut serve = Serve::new(1000, (256, 32), AT_ONCE);
 		let at = |host: u16| SocketAddr::from(([10, 0, (host >> 8) as u8, host as u8], 1));
 		let hosts = 64u16;
@@ -616,6 +635,10 @@ mod test {
 			}
 		}
 		assert_eq!(serve.waiting().0, PARTS_ALL);
+		for host in 1..=AT_ONCE as u16 {
+			let line = &serve.lines[&super::host(&at(host))];
+			assert_eq!(line.parts, PARTS_EACH, "host {} served first let go", host);
+		}
 		// The last, which asked when all was full, has a like share.
 		let share = PARTS_ALL / hosts as usize;
 		let last = serve.lines[&super::host(&at(hosts))].parts;

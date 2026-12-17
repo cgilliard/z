@@ -70,8 +70,9 @@ const SAID: u8 = 0x80;
 ///   ([`crate::relay::Relay::still`]).
 /// - ASK, from whoever pays a wallet: "what does the wallet of this id
 ///   announce?", answered ANNOUNCED with the announcement, or ABSENT with
-///   the id. GIVE: "pass this on" (a sealed message), answered NOTICE
-///   with the message's id and what became of it
+///   the id. GIVE: "pass this on" (32 bytes that claim it, which only the
+///   giver knows, and a sealed message: [`crate::relay::Claim`]), answered
+///   NOTICE with the message's id and what became of it
 ///   ([`crate::relay::Notice`]).
 /// - TAKE, from the node, down a wallet's way: a sealed message for it;
 ///   TAKEN, from the wallet: its id, that it came; and after it, if the
@@ -199,14 +200,59 @@ fn least(said: &[u8]) -> usize {
 	}
 }
 
-/// Where a relay's count of what it says back begins: a number of the
-/// hello that it answered, so that no two relays of a way count alike,
-/// and none knows by its count how far along the way it is.
-fn base(hello: &[u8]) -> u64 {
-	let at = crate::mlkem::EK_LEN;
-	u64::from(u32::from_le_bytes(
-		hello[at..at + 4].try_into().expect("four bytes"),
-	)) << 32
+/// What the count of an opening (OPEN) says: how many relays more the way
+/// may go on to from the one that it opens at, in its last two bits; and
+/// in the rest, after what that relay's count of what it says back is to
+/// begin ([`onion::Hop::begun_back`]), which is the count of the last that the
+/// relay before it said back, of its own ([`Relayed::forward`]): so that
+/// what the relay before passes back rises still. (Of whoever opens a
+/// way, which counts nothing back, nothing.)
+fn opening(left: u64, after: u64) -> u64 {
+	after << 2 | left.min(3)
+}
+
+/// The window that what passes a relay along a way, one way or the
+/// other, is held to, by its count: the highest block of the counts of
+/// late ([`onion::SLOT_BITS`]), and which places of that block, and of
+/// the one before it, have passed. What is of an older block does not
+/// pass, nor what passed before: so that nothing is peeled, or covered,
+/// twice with one stream, though it is sent again by whoever is before
+/// or after, however long after. (Counts are turned so as to rise by
+/// block on every stretch of a way: [`onion::Hop::turn`]. Two blocks
+/// hold what overtook another on the way.)
+#[derive(Clone, Copy, Debug, Default)]
+struct Window {
+	top: Option<u64>,
+	now: u64,
+	before: u64,
+}
+
+impl Window {
+	/// Whether nothing of the count `count` passed of late, nor is it of a
+	/// block before those: after which something has.
+	fn passes(&mut self, count: u64) -> bool {
+		let (block, place) = (count >> onion::SLOT_BITS, 1u64 << (count & 63));
+		let (seen, top) = match self.top {
+			None => (&mut self.now, block),
+			Some(top) if block > top => {
+				self.before = match block == top + 1 {
+					true => self.now,
+					false => 0,
+				};
+				self.now = 0;
+				(&mut self.now, block)
+			}
+			Some(top) if block == top => (&mut self.now, top),
+			Some(top) if block + 1 == top => (&mut self.before, top),
+			Some(_) => return false,
+		};
+		if *seen & place != 0 {
+			return false;
+		}
+		*seen |= place;
+		self.top = Some(top);
+		true
+	}
 }
 
 /// Something to send to a neighbour on a way.
@@ -319,10 +365,11 @@ struct Through {
 	out: u64,
 	window: u64,
 	/// Of a way that goes on from this relay: the counts of what passed
-	/// of late, which are in no order here. What has been here before
-	/// does not pass again.
-	passed: VecDeque<u64>,
-	/// How many things this relay itself has said back.
+	/// of late, going out and coming back ([`Window`]). What has been
+	/// here before does not pass again.
+	passed: Window,
+	passed_back: Window,
+	/// The count of the last thing that this relay itself said back.
 	said: u64,
 	seen: u64,
 	/// How many bytes may yet pass along it: going out, and coming
@@ -357,19 +404,6 @@ impl Through {
 		} else if self.out - count < 64 {
 			self.window |= 1 << (self.out - count);
 		}
-	}
-
-	/// Whether nothing of the count `count` has passed here of late:
-	/// after which something has.
-	fn passes(&mut self, count: u64) -> bool {
-		if self.passed.contains(&count) {
-			return false;
-		}
-		self.passed.push_back(count);
-		if self.passed.len() > 64 {
-			self.passed.pop_front();
-		}
-		true
 	}
 }
 
@@ -492,7 +526,8 @@ impl Relayed {
 			pending: None,
 			out: 0,
 			window: 1,
-			passed: VecDeque::new(),
+			passed: Window::default(),
+			passed_back: Window::default(),
 			said: 0,
 			seen: now,
 			out_left: Allowance::full(&self.limits, now),
@@ -629,6 +664,9 @@ impl Relayed {
 			self.evicted += 1;
 		}
 		*self.opened.1.entry(from.ip()).or_default() += 1;
+		// (What it says back is counted on from after what the relay before
+		// it said, as the opening says: [`opening`].)
+		let said = pending.first.begun_back(left >> 2);
 		self.hold(Through {
 			before: (from, circuit),
 			after: None,
@@ -636,13 +674,14 @@ impl Relayed {
 			pending: Some(pending),
 			out: 0,
 			window: 1,
-			passed: VecDeque::new(),
-			said: base(hello),
+			passed: Window::default(),
+			passed_back: Window::default(),
+			said,
 			seen: now,
 			out_left: Allowance::full(&self.limits, now),
 			back_left: Allowance::full(&self.limits, now),
 			extending: false,
-			left: left.min(FARTHEST),
+			left: (left & 3).min(FARTHEST),
 		});
 		Some(Step {
 			to: from,
@@ -682,7 +721,7 @@ impl Relayed {
 			return Out::Nothing;
 		}
 		if let Some((to, circuit)) = way.after {
-			if !way.passes(count) {
+			if !way.passed.passes(count) {
 				return Out::Nothing;
 			}
 			way.seen = now;
@@ -754,11 +793,13 @@ impl Relayed {
 				way.after = Some((to, fresh));
 				way.extending = true;
 				self.onward.insert((to, fresh), (from, circuit));
+				// (And after what the relay that it goes on to is to count
+				// what it says back: this one's, that it says next.)
 				Out::Step(Step {
 					to,
 					circuit: fresh,
 					kind: OPEN,
-					count: way.left - 1,
+					count: opening(way.left - 1, way.said + 1),
 					bytes: rest[6..].to_vec(),
 				})
 			}
@@ -798,7 +839,7 @@ impl Relayed {
 			to: way.before.0,
 			circuit: way.before.1,
 			kind: BACK,
-			count: way.said,
+			count: way.hop.turn_back(way.said),
 			bytes,
 		})
 	}
@@ -815,11 +856,11 @@ impl Relayed {
 	) -> Option<Step> {
 		let limits = self.limits;
 		let way = self.of_after(&(from, circuit))?;
-		if !way.back_left.passes(&limits, bytes.len(), now) {
+		if !way.back_left.passes(&limits, bytes.len(), now) || !way.passed_back.passes(count) {
 			return None;
 		}
 		way.seen = now;
-		let count = way.hop.turn(count);
+		let count = way.hop.turn_back(count);
 		way.hop.cover(count, &mut bytes);
 		Some(Step {
 			to: way.before.0,
@@ -846,7 +887,7 @@ impl Relayed {
 			to: way.before.0,
 			circuit: way.before.1,
 			kind: BACK,
-			count: way.said,
+			count: way.hop.turn_back(way.said),
 			bytes,
 		})
 	}
@@ -955,7 +996,9 @@ pub struct Way {
 	/// what is said to it before it has the keys says nothing to it, so
 	/// nothing more is said until it is known to have them.
 	keying: bool,
-	/// How many things have been sent out along it.
+	/// The count of the last thing that was sent out along it, to its
+	/// last relay: begun anew for each relay that it goes on to
+	/// ([`Way::grown`]).
 	sent: u64,
 	pub purpose: Purpose,
 	/// Of a way that the wallet sends by: what it is for, so that no two
@@ -1081,6 +1124,14 @@ impl Way {
 			}
 			certs.held.insert(relay, cert);
 		}
+		// What is sent to it is counted on from after what was sent to the
+		// last before it, and further by chance ([`onion::Hop::begun`]): so
+		// that what passes the relays before rises still, and the count
+		// tells it nothing of what went before it was on the way.
+		let mut sponge = crate::keccak::Sponge::shake256();
+		let further: [u8; 8] = sponge.absorb(b"tab way count").absorb(chance).squeezed();
+		let further = u64::from_le_bytes(further);
+		self.sent = agreed.first.begun(self.sent, further);
 		self.hops.push(agreed.first);
 		self.keyed = Some((agreed.keyed, agreed.hop));
 		if self.ready() {
@@ -2188,5 +2239,223 @@ mod test {
 		assert_eq!(world.back(&mut way, &came), Came::Said(b"back".to_vec()));
 		// The relays after the first were given none of what fell.
 		assert!(world.given[1].len() as u64 <= passed + 8);
+	}
+
+	#[test]
+	fn way_last_relay_count_says_nothing_of_what_went_before() {
+		// Two ways through the same two relays, one of which says it is
+		// there five times more than the other, go on to a third: the
+		// counts that the third has of what came to it are not five apart,
+		// nor of the relays before it: they tell it nothing of how much went
+		// along the way before it was on it, nor how far along the way it
+		// is; and are nothing that the first relay, which counted what
+		// passed it, can know it by.
+		let mut world = World::new();
+		let path = world.path();
+		let counts: Vec<u64> = [0u8, 5]
+			.iter()
+			.map(|pings| {
+				let mut way = world.open(10 + u64::from(*pings), path[..2].to_vec());
+				for _ in 0..*pings {
+					let step = way.say(&[PING]).unwrap();
+					assert!(world.carry(at(ME), step).1.is_some());
+				}
+				let mut certs = std::mem::take(&mut world.certs);
+				let step = way.extend(path[2], (&[60; 96], &mut certs), 0).unwrap();
+				let came = world.carry(at(ME), step).0.expect("it went on");
+				let next = way.back(came.count, &came.bytes, (&[61; 96], &mut certs), 0);
+				world.certs = certs;
+				assert_eq!(next, Came::Ready);
+				let step = way.say(&[PING]).unwrap();
+				let (known_by, _) = world.carry(at(ME), step).1.expect("it comes there");
+				world.relays[2].through[&known_by].out
+			})
+			.collect();
+		assert_ne!(
+			counts[1].abs_diff(counts[0]),
+			5,
+			"the last relay's count is of how much went before it was on the way"
+		);
+		assert!(counts.iter().all(|count| *count > 64), "{:?}", counts);
+	}
+
+	#[test]
+	fn way_middle_relay_peels_no_count_twice() {
+		// The first relay of a way keeps something that it passed on to the
+		// second, and sends it again, at once and after many more things
+		// have passed: the second peels it once, and not again, with the
+		// same stream. And what overtook another on the way passes all the
+		// same.
+		let mut world = World::new();
+		let path = world.path();
+		let mut way = world.open(7, path);
+		let first = |world: &mut World, step: Step| {
+			let keys = (Some(&world.keys[0].1), &mut Bench::new());
+			let (count, bytes) = (step.count, step.bytes);
+			match world.relays[0].forward(keys, at(ME), 7, count, bytes, 1, 0) {
+				Out::Step(step) => step,
+				_ => panic!("not passed on"),
+			}
+		};
+		let second = |world: &mut World, step: &Step| {
+			let keys = (Some(&world.keys[1].1), &mut Bench::new());
+			let (circuit, count, bytes) = (step.circuit, step.count, step.bytes.clone());
+			world.relays[1].forward(keys, at(1), circuit, count, bytes, 1, 0)
+		};
+		let kept = first(&mut world, way.say(b"kept").unwrap());
+		let other = first(&mut world, way.say(b"overtaken").unwrap());
+		assert!(matches!(second(&mut world, &other), Out::Step(_)));
+		assert!(
+			matches!(second(&mut world, &kept), Out::Step(_)),
+			"what was overtaken on the way did not pass"
+		);
+		assert!(matches!(second(&mut world, &kept), Out::Nothing));
+		for round in 0..200u8 {
+			let step = way.say(&[round; 8]).unwrap();
+			assert!(world.carry(at(ME), step).1.is_some(), "{}", round);
+		}
+		assert!(
+			matches!(second(&mut world, &kept), Out::Nothing),
+			"what passed long before was peeled again with the same stream"
+		);
+	}
+
+	#[test]
+	fn way_middle_relay_covers_no_count_twice() {
+		// The same, coming back: the last relay sends something back twice,
+		// with one count, at once and long after. The second relay covers
+		// it once, and not again.
+		let mut world = World::new();
+		let path = world.path();
+		let mut way = world.open(7, path);
+		let step = way.say(&[PING]).unwrap();
+		let (known_by, _) = world.carry(at(ME), step).1.unwrap();
+		let said = world.relays[2].say(known_by, b"once", 0).unwrap();
+		let back = |world: &mut World, step: &Step| {
+			let (circuit, count, bytes) = (step.circuit, step.count, step.bytes.clone());
+			world.relays[1].back(at(3), circuit, count, bytes, 0)
+		};
+		assert!(back(&mut world, &said).is_some());
+		assert!(back(&mut world, &said).is_none(), "covered twice at once");
+		for round in 0..200u8 {
+			let step = world.relays[2].say(known_by, &[round; 8], 0).unwrap();
+			let came = world.carry(at(3), step).0.unwrap();
+			assert_eq!(world.back(&mut way, &came), Came::Said(vec![round; 8]));
+		}
+		assert!(
+			back(&mut world, &said).is_none(),
+			"what came back long before was covered again with the same stream"
+		);
+	}
+
+	#[test]
+	fn way_first_and_last_relays_learn_not_what_the_middle_moves_by() {
+		// The first and the last relay of a way put together what they
+		// hold: where each opening told the relay after to begin what it
+		// says back, the hello that the first passed on to the middle one,
+		// and the counts that passed them. What the middle relay moves
+		// blocks by does not come out of where the openings began; and what
+		// goes out is not moved alike with what comes back, so that the one
+		// is no test of the other.
+		let mut world = World::new();
+		let path = world.path();
+		let mut way = world.open(7, path);
+		let blocks = 1u64 << (64 - onion::SLOT_BITS);
+		let block = |count: u64| count >> onion::SLOT_BITS;
+		let through = |world: &World, at: usize| {
+			let way = world.relays[at].through.values().next().unwrap();
+			(way.said, way.hop.offsets())
+		};
+		let ((after2, _), (_, (out2, back2))) = (through(&world, 0), through(&world, 1));
+		let after3 = through(&world, 1).0;
+		let hello = (world.given[1].iter())
+			.find(|bytes| bytes.len() == onion::HELLO_LEN)
+			.unwrap();
+		let ek = crate::mlkem::EK_LEN;
+		let base = u64::from(u32::from_le_bytes(hello[ek..ek + 4].try_into().unwrap()));
+		let known = (block(after2) + 1 + onion::SPAN + blocks - block(after3)) % blocks;
+		for guess in [known, (known + base) % blocks] {
+			assert!(
+				guess != out2 && guess != back2,
+				"what the middle relay moves blocks by came of what the others hold"
+			);
+		}
+		// Out: as it came to the middle, and went on from it.
+		let keys = (Some(&world.keys[0].1), &mut Bench::new());
+		let step = way.say(b"out").unwrap();
+		let Out::Step(into) =
+			world.relays[0].forward(keys, at(ME), 7, step.count, step.bytes, 1, 0)
+		else {
+			panic!("not passed on");
+		};
+		let keys = (Some(&world.keys[1].1), &mut Bench::new());
+		let (circuit, bytes) = (into.circuit, into.bytes.clone());
+		let Out::Step(onto) =
+			world.relays[1].forward(keys, at(1), circuit, into.count, bytes, 1, 0)
+		else {
+			panic!("not passed on");
+		};
+		// Back: as it came to the middle, and went on from it.
+		let step = way.say(&[PING]).unwrap();
+		let (known_by, _) = world.carry(at(ME), step).1.unwrap();
+		let said = world.relays[2].say(known_by, b"back", 0).unwrap();
+		let (circuit, bytes) = (said.circuit, said.bytes.clone());
+		let back = world.relays[1]
+			.back(at(3), circuit, said.count, bytes, 0)
+			.unwrap();
+		let moved = |nearer: u64, further: u64| (block(nearer) + blocks - block(further)) % blocks;
+		assert_ne!(
+			moved(into.count, onto.count),
+			moved(back.count, said.count),
+			"what goes out and what comes back are moved alike"
+		);
+	}
+
+	#[test]
+	fn way_first_and_last_relays_tell_not_one_way_from_another_by_range() {
+		// Two ways through the same three relays. The first and the last
+		// would pair a stretch of each, by whether what the first sends on
+		// is moved from what comes to the last by no more than the middle
+		// relay moves a block ([`onion::SPAN`]). Of ways that are not one,
+		// what comes to the last, and what the last says back, are apart
+		// by less than that: so that a pair of ways that are not one is
+		// moved by what is no further from the range than one that is.
+		let mut world = World::new();
+		let path = world.path();
+		let blocks = 1u64 << (64 - onion::SLOT_BITS);
+		let block = |count: u64| count >> onion::SLOT_BITS;
+		let apart = |one: u64, other: u64| {
+			let moved = (block(one) + blocks - block(other)) % blocks;
+			moved.min(blocks - moved)
+		};
+		let mut seen = Vec::new();
+		for circuit in [7, 8] {
+			let mut way = world.open(circuit, path.clone());
+			let keys = (Some(&world.keys[0].1), &mut Bench::new());
+			let step = way.say(b"out").unwrap();
+			let (count, bytes) = (step.count, step.bytes);
+			let Out::Step(into) =
+				world.relays[0].forward(keys, at(ME), circuit, count, bytes, 1, 0)
+			else {
+				panic!("not passed on");
+			};
+			let keys = (Some(&world.keys[1].1), &mut Bench::new());
+			let (on, bytes) = (into.circuit, into.bytes.clone());
+			let Out::Step(onto) = world.relays[1].forward(keys, at(1), on, into.count, bytes, 1, 0)
+			else {
+				panic!("not passed on");
+			};
+			let step = way.say(&[PING]).unwrap();
+			let (known_by, _) = world.carry(at(ME), step).1.unwrap();
+			let said = world.relays[2].say(known_by, b"back", 0).unwrap();
+			seen.push((into.count, onto.count, said.count));
+		}
+		let ((_, in_a, back_a), (_, in_b, back_b)) = (seen[0], seen[1]);
+		assert!(apart(in_a, in_b) < onion::SPAN, "{}", apart(in_a, in_b));
+		assert!(
+			apart(back_a, back_b) < onion::SPAN,
+			"{}",
+			apart(back_a, back_b)
+		);
 	}
 }

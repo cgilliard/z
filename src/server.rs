@@ -372,7 +372,12 @@ pub(crate) struct Chained {
 	/// What the names of relays that are no addresses were looked up as:
 	/// none, of one that could not be; and when they were last looked up
 	/// (in milliseconds), to be looked up again ([`RESOLVE_AGAIN`]).
+	/// Where one is found is noted by [`Chained::found_at`], which has
+	/// the relays that ways go through made again.
 	pub(crate) resolved: HashMap<String, (Option<SocketAddr>, u64)>,
+	/// The relays that ways go through, as they were last made
+	/// ([`Chained::onion_relays`]).
+	pub(crate) onion: Onion,
 	/// The transactions of the node's wallet that were given to a relay
 	/// to be told of, in onion mode, and that it has not said it took
 	/// ([`Publishing`]): by their ids.
@@ -390,6 +395,29 @@ pub(crate) struct Chained {
 	/// its height and its id: so that when the chain comes to be more
 	/// than a block on at once, the blocks between are told of too.
 	pub(crate) told: (u32, Digest),
+}
+
+/// The relays that ways go through ([`Chained::onion_relays`]), as they
+/// were last made, with what they were made of: the hash of the file in
+/// force, whether it is held, the hashes of those that stand beside it,
+/// and how many times a relay known by a name was found somewhere other
+/// than before. They are made again only when one of those is other: so
+/// not for each message, under the chain, from as many as four files of
+/// [`consensus::MAX_RELAYS`] each.
+#[derive(Default)]
+pub(crate) struct Onion {
+	of: Option<OnionOf>,
+	relays: Arc<[Listed]>,
+	found: u64,
+}
+
+/// What the relays of [`Onion`] were made of.
+#[derive(PartialEq, Eq)]
+struct OnionOf {
+	now: Option<Digest>,
+	held: bool,
+	before: Vec<Option<Digest>>,
+	found: u64,
 }
 
 /// A transaction of the wallet's, given along a way to a relay to be
@@ -492,17 +520,52 @@ impl Chained {
 
 	/// The relays of the file in force and of every one that stands
 	/// beside it while a change lasts ([`consensus::Consensus::before_files`]):
-	/// those that ways go through.
-	pub(crate) fn onion_relays(&self) -> Vec<Listed> {
-		let mut all = self.relays_of(self.consensus.current().0.file.as_ref());
+	/// those that ways go through. Each once, by its id: the first file
+	/// that has it says where it is. Made again only when what they are
+	/// made of is other ([`Onion`]): else they are as they were.
+	pub(crate) fn onion_relays(&mut self) -> Arc<[Listed]> {
+		let (current, _) = self.consensus.current();
+		let now = current.winner.map(|(hash, _)| hash);
+		let held = current.file.is_some();
+		let found = self.onion.found;
+		let same = self.onion.of.as_ref().is_some_and(|of| {
+			(of.now, of.held, of.found) == (now, held, found)
+				&& of.before.iter().copied().eq(self.consensus.before_hashes())
+		});
+		if same {
+			return Arc::clone(&self.onion.relays);
+		}
+		let mut all = self.relays_of(current.file.as_ref());
+		let mut seen: HashSet<Digest> = all.iter().map(|relay| relay.0).collect();
 		for file in self.consensus.before_files() {
 			for relay in self.relays_of(file) {
-				if !all_has(&all, &relay) {
+				if seen.insert(relay.0) {
 					all.push(relay);
 				}
 			}
 		}
-		all
+		let before = self.consensus.before_hashes().collect();
+		self.onion.of = Some(OnionOf {
+			now,
+			held,
+			before,
+			found,
+		});
+		self.onion.relays = Arc::from(all);
+		Arc::clone(&self.onion.relays)
+	}
+
+	/// The relay known by the name `name` was looked up at `now`, and
+	/// found at `at`, if it was: where it was found before is kept where
+	/// it was not now. Where it is found otherwise than before, the
+	/// relays that ways go through are made again ([`Onion`]).
+	pub(crate) fn found_at(&mut self, name: String, at: Option<SocketAddr>, now: u64) {
+		let entry = self.resolved.entry(name).or_insert((None, now));
+		let at = at.or(entry.0);
+		if at != entry.0 {
+			entry.0 = at;
+			self.onion.found += 1;
+		}
 	}
 
 	/// The names of relays of the files that are no addresses, and are to
@@ -641,11 +704,6 @@ fn resolve_due(looked: Option<&(Option<SocketAddr>, u64)>, now: u64) -> bool {
 		now.saturating_sub(*when) >= wait
 	};
 	looked.is_none_or(again)
-}
-
-/// Whether `all` has the relay `relay`, by its id.
-fn all_has(all: &[Listed], relay: &Listed) -> bool {
-	all.iter().any(|listed| listed.0 == relay.0)
 }
 
 /// What a node's wallet and relay act through: the chain's messages
@@ -3364,6 +3422,7 @@ impl Server {
 			invoice_for: self.config.invoice_expiry / 1000,
 			auto_receive: !self.config.no_auto_receive,
 			resolved: HashMap::new(),
+			onion: Onion::default(),
 			publishing: HashMap::new(),
 			max_names: self.config.max_names,
 			naming: HashMap::new(),
@@ -3667,6 +3726,12 @@ impl Server {
 		let c = &self.config;
 		let dir = &self.logs_path;
 		let quoted = |path: &Path| format!("'{}'", path.display());
+		let routes = (crate::relay::Limits {
+			sessions: c.max_sessions,
+			..c.relay_limits
+		})
+		.fitted()
+		.routes;
 		// A limit of 0 is no limit: the log is not rotated on that account.
 		let max_age = |millis: u64| match millis {
 			0 => String::from("none"),
@@ -3821,9 +3886,10 @@ impl Server {
 				"max_held_per_recipient",
 				display::commas(c.relay_limits.held_each_for as u64),
 			),
-			("max_routes", display::commas(c.relay_limits.routes as u64)),
+			// (As the relay holds them: no fewer than so many a session.)
+			("max_routes", display::commas(routes as u64)),
 			(
-				"max_routes_per_giver",
+				"max_routes_per_wallet",
 				display::commas(c.relay_limits.routes_each as u64),
 			),
 			("max_asked", display::commas(c.relay_limits.asked as u64)),
@@ -7335,9 +7401,7 @@ impl Listener {
 						let found = resolved(&name)
 							.ok()
 							.and_then(|addrs| addrs.first().copied());
-						let mut guard = chained(&shared);
-						let entry = guard.resolved.entry(name).or_insert((None, now));
-						entry.0 = found.or(entry.0);
+						chained(&shared).found_at(name, found, now);
 					});
 				}
 				(outcome, begun, (leaves, looked.said, wallets, events))
@@ -11715,6 +11779,7 @@ mod test {
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,
 			resolved: std::collections::HashMap::new(),
+			onion: Default::default(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			naming: std::collections::HashMap::new(),
@@ -11854,6 +11919,60 @@ mod test {
 			"the chain was taken to read headers that there was no room to send: {:?}",
 			took
 		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_onion_relays_made_again_only_when_other() {
+		// The relays that ways go through are had for each message, under
+		// the chain: they are made again only when the files in force are
+		// other, or a relay known by a name is found somewhere other than
+		// before. Else they are as they were, not made again from files
+		// of as many as thousands of relays each.
+		let (dir, listener, _) = listening("server_onion_relays_made_again", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let id = |at: u8| crate::address::encode(&[at; 32]);
+		let text = format!(
+			"mode onion\nrelay {} relay.example.org:3737\nrelay {} 10.0.0.2:3737\n\
+			 relay {} 10.0.0.4:3737\n",
+			id(1),
+			id(2),
+			id(4)
+		);
+		guard.consensus.force(text.as_bytes());
+		let first = guard.onion_relays();
+		let at = |relays: &[crate::routed::Listed]| {
+			relays.iter().map(|relay| relay.1).collect::<Vec<_>>()
+		};
+		let (two, four) = (
+			SocketAddr::from(([10, 0, 0, 2], 3737)),
+			SocketAddr::from(([10, 0, 0, 4], 3737)),
+		);
+		assert_eq!(at(&first), [two, four]);
+		assert!(
+			Arc::ptr_eq(&first, &guard.onion_relays()),
+			"the relays were made again, with nothing other"
+		);
+		// Looked up and not found: as it was.
+		guard.found_at(String::from("relay.example.org:3737"), None, 1);
+		assert!(Arc::ptr_eq(&first, &guard.onion_relays()));
+		// Found: it is there.
+		let found = SocketAddr::from(([10, 0, 0, 1], 3737));
+		guard.found_at(String::from("relay.example.org:3737"), Some(found), 2);
+		let second = guard.onion_relays();
+		assert_eq!(at(&second), [found, two, four]);
+		// Another file in force.
+		let other = format!(
+			"mode onion\nrelay {} 10.0.0.3:3737\nrelay {} 10.0.0.2:3737\nrelay {} 10.0.0.4:3737\n",
+			id(5),
+			id(2),
+			id(4)
+		);
+		guard.consensus.force(other.as_bytes());
+		let three = SocketAddr::from(([10, 0, 0, 3], 3737));
+		assert_eq!(at(&guard.onion_relays()), [two, four, three]);
+		drop(guard);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -13126,6 +13245,7 @@ mod test {
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,
 			resolved: std::collections::HashMap::new(),
+			onion: Default::default(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			naming: std::collections::HashMap::new(),

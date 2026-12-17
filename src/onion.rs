@@ -264,14 +264,40 @@ fn derived(label: &[u8], parts: &[&[u8]]) -> (Hop, [u8; 32], [u8; 32]) {
 	});
 	let keys: [u8; 224] = sponge.squeezed();
 	let key = |at: usize| keys[32 * at..32 * at + 32].try_into().expect("32 bytes");
+	let (turns, jump) = counted(&key(5));
 	let hop = Hop {
 		out: key(0),
 		out_seal: key(1),
 		back: key(2),
 		back_seal: key(3),
-		count: key(4),
+		turns,
+		jump,
 	};
 	(hop, key(5), key(6))
+}
+
+/// How a relay turns counts, going out and coming back, each with a key
+/// and a number of its own ([`Turn`]); and how far further on than it
+/// must it begins what it says back, less than [`JUMP`]
+/// ([`Hop::begun_back`]): of what both ends have, `chain`, and nobody
+/// else, so that they are the same of the first keys as of the keys,
+/// which are of it. (What is sent to a relay with the first keys, as the
+/// keys are, and then with the keys, is of one count, held to one window
+/// by the relays before it.)
+fn counted(chain: &[u8; 32]) -> ([Turn; 2], u64) {
+	let mut sponge = Sponge::shake256();
+	sponge.absorb(b"tab way count").absorb(chain);
+	let mut turn = || {
+		let key: [u8; 32] = sponge.squeezed();
+		let offset: [u8; 8] = sponge.squeezed();
+		Turn {
+			key,
+			offset: u64::from_le_bytes(offset) % SPAN,
+		}
+	};
+	let turns = [turn(), turn()];
+	let jump: [u8; 8] = sponge.squeezed();
+	(turns, u64::from_le_bytes(jump) % JUMP)
 }
 
 /// The first keys: of the secret sealed to the key of whoever opens
@@ -283,7 +309,12 @@ fn first_keys(secret: &[u8], hello: &[u8], sealed: &[u8]) -> (Hop, [u8; 32], [u8
 /// The keys: of the first, and of the secret sealed to the relay's
 /// handshake key.
 fn keys(chain: &[u8; 32], secret: &[u8], keyed: &[u8]) -> Hop {
-	derived(b"tab way 2", &[chain, secret, keyed]).0
+	let (turns, jump) = counted(chain);
+	Hop {
+		turns,
+		jump,
+		..derived(b"tab way 2", &[chain, secret, keyed]).0
+	}
 }
 
 /// Whoever opens a way's half of the agreeing of keys with a relay,
@@ -427,10 +458,100 @@ pub struct Hop {
 	out_seal: [u8; aead::KEY_LEN],
 	back: [u8; aead::KEY_LEN],
 	back_seal: [u8; aead::KEY_LEN],
-	/// And one that the count of a thing is turned by as it passes the
-	/// relay ([`Hop::turn`]).
-	count: [u8; 32],
+	/// And how the count of a thing is turned as it passes the relay:
+	/// going out, and coming back, each its own ([`Hop::turn`],
+	/// [`Hop::turn_back`]). And how far on the relay begins what it says
+	/// back ([`Hop::begun_back`]).
+	turns: [Turn; 2],
+	jump: u64,
 }
+
+/// How a count is turned at a relay, one way of a way: the key that the
+/// places of a block are shuffled by, and the number that its block is
+/// moved by ([`Hop::turn`]).
+#[derive(Clone, PartialEq, Eq)]
+struct Turn {
+	key: [u8; 32],
+	offset: u64,
+}
+
+impl Turn {
+	/// One of nothing, for the tests.
+	#[cfg(test)]
+	fn blank() -> Self {
+		Self {
+			key: [0; 32],
+			offset: 0,
+		}
+	}
+
+	/// How the places of the block `block` are shuffled, for each round:
+	/// of eight places each, for each half of a place.
+	fn rounds(&self, block: u64) -> [u8; 32] {
+		let mut sponge = Sponge::shake256();
+		sponge.absorb(&self.key).absorb(&block.to_le_bytes());
+		sponge.squeezed()
+	}
+
+	/// The count `count` on the nearer side, of what it is on the
+	/// further ([`Hop::turn`]).
+	fn turn(&self, count: u64) -> u64 {
+		let (block, slot) = (count >> SLOT_BITS, count as u8 & 63);
+		let rounds = self.rounds(block);
+		let (mut left, mut right) = (slot >> 3, slot & 7);
+		for round in 0..4 {
+			(left, right) = (right, left ^ (rounds[round * 8 + right as usize] & 7));
+		}
+		let block = (block + self.offset) % BLOCKS;
+		block << SLOT_BITS | u64::from(left << 3 | right)
+	}
+
+	/// The same, undone.
+	fn turned(&self, count: u64) -> u64 {
+		let (block, slot) = (count >> SLOT_BITS, count as u8 & 63);
+		let block = (block + BLOCKS - self.offset) % BLOCKS;
+		let rounds = self.rounds(block);
+		let (mut left, mut right) = (slot >> 3, slot & 7);
+		for round in (0..4).rev() {
+			(left, right) = (right ^ (rounds[round * 8 + left as usize] & 7), left);
+		}
+		block << SLOT_BITS | u64::from(left << 3 | right)
+	}
+
+	/// Where a stretch of counts that this turns is to begin, on its
+	/// further side, to come after `after` on its nearer: of a block that,
+	/// turned, is later than that of `after` by one, and by [`SPAN`], and
+	/// by `further` more.
+	fn begun(&self, after: u64, further: u64) -> u64 {
+		let block = (after >> SLOT_BITS) + 1 + SPAN - self.offset + further;
+		(block % BLOCKS) << SLOT_BITS
+	}
+}
+
+/// How many of the last bits of a count are its place in its block: the
+/// rest is the block ([`Hop::turn`]).
+pub const SLOT_BITS: u32 = 6;
+/// How much a relay moves a block by, at the most ([`Hop::turn`]); and
+/// how much further on than that, by chance, at the most, a stretch of
+/// counts is begun ([`Hop::begun`]). Each is wide against what the other
+/// hides. The jumps are wide against all that two relays of a way see of
+/// where stretches begin and end: so that by those they narrow what the
+/// relay between them moves blocks by to no less than a quarter of all
+/// that it may be. And what a relay moves blocks by is wider still
+/// against the jumps, by four times: so that two relays that would test
+/// whether a stretch of each is of one way, by whether one is moved from
+/// the other by no more than a relay moves, find that as much of ways
+/// that are not one as of ways that are, by half. (What they learn is a
+/// bit or two for each pair that they test; and that it holds over
+/// time; and timing, which no count hides.) Three relays, each moving
+/// and jumping by as much as may be, come nowhere near the last block
+/// there is, nor what the count of an opening holds
+/// ([`crate::way`]).
+pub const SPAN: u64 = 1 << 52;
+pub const JUMP: u64 = 1 << 50;
+const _: () = assert!(4 * (SPAN + JUMP) < BLOCKS >> 2);
+/// How many blocks there are.
+const BLOCKS: u64 = 1 << (64 - SLOT_BITS);
 
 impl fmt::Debug for Hop {
 	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -448,41 +569,80 @@ impl Hop {
 			out_seal: [0; aead::KEY_LEN],
 			back: [0; aead::KEY_LEN],
 			back_seal: [0; aead::KEY_LEN],
-			count: [0; 32],
+			turns: [Turn::blank(), Turn::blank()],
+			jump: 0,
 		}
 	}
 
-	/// Half of a count, made of the other half: for the `round`-th time.
-	fn half(&self, round: u8, half: u32) -> u32 {
-		let mut sponge = Sponge::shake256();
-		sponge.absorb(&self.count).absorb(&[round]);
-		sponge.absorb(&half.to_le_bytes());
-		u32::from_le_bytes(sponge.squeezed())
+	/// What its blocks are moved by, going out and coming back: for the
+	/// tests, which play two relays that would know them.
+	#[cfg(test)]
+	pub(crate) fn offsets(&self) -> (u64, u64) {
+		(self.turns[0].offset, self.turns[1].offset)
 	}
 
-	/// The count of a thing as it is on the side of the relay that is
-	/// nearer whoever opened the way, of what it is on the further side:
-	/// another number altogether, that only the two who have these keys
-	/// can tell is of the same thing. So no two relays of a way, and
-	/// nobody who watches two stretches of it, know it for one way by
-	/// the counts that pass. (A number of 64 bits to another, and each to
-	/// one only: four rounds of halves.)
+	/// The count of a thing going out, as it is on the side of the relay
+	/// that is nearer whoever opened the way, of what it is on the
+	/// further side: its block ([`SLOT_BITS`]) moved by a number that only
+	/// the two who have these keys know, and its place in the block
+	/// shuffled, by a keyed permutation (four rounds of halves) of that
+	/// block's own. So no two relays of a way, and nobody who watches two
+	/// stretches of it, know it for one way by the counts that pass: not
+	/// by the number of either, nor by the order that what goes in a block
+	/// goes in. What comes back is turned by another key and number
+	/// ([`Hop::turn_back`]): so that what goes out and what comes back,
+	/// seen on two stretches, are not moved alike either.
+	///
+	/// But what is of a later block on the further side is of a later
+	/// block on the nearer, and of no earlier one on any stretch: so that
+	/// a relay holds what passes it to a window of the blocks of late,
+	/// and nothing passes it twice with one count, as it would be peeled
+	/// or covered with one stream twice ([`crate::way`]). (Blocks are of
+	/// so many things each that what is so seen to rise together on two
+	/// stretches is no more than what is seen by counting what passes, or
+	/// timing it, which no count hides.)
 	pub fn turn(&self, count: u64) -> u64 {
-		let (mut left, mut right) = ((count >> 32) as u32, count as u32);
-		for round in 0..4 {
-			(left, right) = (right, left ^ self.half(round, right));
-		}
-		u64::from(left) << 32 | u64::from(right)
+		self.turns[0].turn(count)
 	}
 
 	/// The count on the further side, of what it is on the nearer:
 	/// [`Hop::turn`], undone.
 	pub fn turned(&self, count: u64) -> u64 {
-		let (mut left, mut right) = ((count >> 32) as u32, count as u32);
-		for round in (0..4).rev() {
-			(left, right) = (right ^ self.half(round, left), left);
-		}
-		u64::from(left) << 32 | u64::from(right)
+		self.turns[0].turned(count)
+	}
+
+	/// The same of what comes back: the count of it on the nearer side, of
+	/// what it is on the further.
+	pub fn turn_back(&self, count: u64) -> u64 {
+		self.turns[1].turn(count)
+	}
+
+	/// [`Hop::turn_back`], undone.
+	pub fn turned_back(&self, count: u64) -> u64 {
+		self.turns[1].turned(count)
+	}
+
+	/// Where the counts of what goes out to this relay are to begin, of
+	/// whoever opens a way that it is added to: of a block that, turned,
+	/// is later than that of `after`, the last that went out to the relay
+	/// before it, and further on by `chance` ([`JUMP`] of it, at the
+	/// most). So that what passes each relay before it rises still, block
+	/// by block, though the way goes on; and the count that comes to the
+	/// last tells it nothing of how much was sent before it was, nor how
+	/// far along it is.
+	pub fn begun(&self, after: u64, chance: u64) -> u64 {
+		self.turns[0].begun(after, chance % JUMP)
+	}
+
+	/// Where the counts of what this relay says back are to begin, after
+	/// `after`, the last that the relay before it said back, of its own: so
+	/// that what passes that one rises still. Further on by a number of the
+	/// keys, which only whoever opened the way knows beside, and which no
+	/// relay sees: so that the relays before it and after it, knowing
+	/// where it began and where the one before it ended, cannot tell by
+	/// them what it moves blocks by.
+	pub fn begun_back(&self, after: u64) -> u64 {
+		self.turns[1].begun(after, self.jump)
 	}
 
 	/// A number that both ends of these keys know, and nobody else: so
@@ -535,7 +695,7 @@ pub enum Work {
 	/// A relay's answer to an opening.
 	Answer(Handshakes, Vec<u8>, [u8; 32]),
 	/// A relay's keys, of what whoever opened the way sent for them.
-	Keyed(Pending, Handshakes, Vec<u8>),
+	Keyed(Box<Pending>, Handshakes, Vec<u8>),
 	/// What whoever opens a way agrees with a relay that answered.
 	Agree(Box<Agree>),
 }
@@ -706,7 +866,11 @@ impl Bench {
 		handshakes: &Handshakes,
 		keyed: &[u8],
 	) -> Option<Option<Hop>> {
-		let work = Work::Keyed(pending.clone(), handshakes.clone(), keyed.to_vec());
+		let work = Work::Keyed(
+			Box::new(pending.clone()),
+			handshakes.clone(),
+			keyed.to_vec(),
+		);
 		match self.done(work)? {
 			Made::Keyed(made) => Some(made),
 			_ => Some(None),
@@ -769,8 +933,8 @@ pub fn open(hop: &Hop, wire: u64, came: &[u8]) -> Option<Vec<u8>> {
 }
 
 /// The last relay of a way seals what it says back, the `count`-th that
-/// it says back: each relay nearer then turns the count and covers it
-/// ([`Hop::turn`], [`Hop::cover`]).
+/// it says back, which it sends turned ([`Hop::turn`]): each relay
+/// nearer then turns the count again and covers it ([`Hop::cover`]).
 pub fn seal_back(hop: &Hop, count: u64, said: &[u8]) -> Vec<u8> {
 	aead::seal(&hop.back_seal, &nonce(count), b"back", said)
 }
@@ -783,8 +947,9 @@ pub fn unwrap(hops: &[Hop], count: u64, came: &[u8]) -> Option<Vec<u8>> {
 	let (mut bytes, mut count) = (came.to_vec(), count);
 	for hop in before {
 		hop.cover(count, &mut bytes);
-		count = hop.turned(count);
+		count = hop.turned_back(count);
 	}
+	let count = last.turned_back(count);
 	aead::open(&last.back_seal, &nonce(count), b"back", &bytes)
 }
 
@@ -812,7 +977,8 @@ mod test {
 	use crate::mlkem;
 	use crate::onion::{
 		ANSWER_LEN, CERT_LEN, HANDSHAKE_FOR, HANDSHAKE_OVER, Handshakes, Held, Hop, KEYED_LEN,
-		Opening, SEAL, SEALED_LEN, answer, certified, open, relay_of, seal_back, unwrap, wrap,
+		Opening, SEAL, SEALED_LEN, SLOT_BITS, answer, certified, open, relay_of, seal_back, unwrap,
+		wrap,
 	};
 	use crate::slhdsa;
 
@@ -1085,21 +1251,38 @@ mod test {
 			wire = hop.turned(wire);
 		}
 		assert_eq!(open(&theirs[2], wire, &changed), None);
-		// The count of the next thing is nothing like this one's, at any
-		// relay: and a count is turned back to what it was.
-		let (next, _) = wrap(&mine, 6, said);
-		assert!(next.abs_diff(first) > 1 << 16);
+		// The counts of the things of one block go to the first relay in
+		// another order than they were sent in, of a block that is another:
+		// of a later block, of a later one. And a count is turned back to
+		// what it was.
+		let wires: Vec<u64> = (64..128).map(|count| wrap(&mine, count, said).0).collect();
+		assert!(wires.windows(2).any(|pair| pair[0] > pair[1]));
+		assert!(
+			wires
+				.iter()
+				.all(|wire| wire >> SLOT_BITS == wires[0] >> SLOT_BITS)
+		);
+		assert_ne!(wires[0] >> SLOT_BITS, 1);
+		let mut sorted = wires.clone();
+		sorted.sort();
+		sorted.dedup();
+		assert_eq!(sorted.len(), 64);
+		assert!(wrap(&mine, 128, said).0 > *wires.iter().max().unwrap());
 		for count in [0, 1, 5, u64::MAX, 1 << 40] {
 			assert_eq!(theirs[0].turned(theirs[0].turn(count)), count);
 			assert_ne!(theirs[0].turn(count), theirs[1].turn(count));
 		}
+		// A relay that begins counting after another: what it turns is of a
+		// later block.
+		let begun = theirs[1].begun(5 << SLOT_BITS, 7);
+		assert!(theirs[1].turn(begun) >> SLOT_BITS > 5);
 		// Back: sealed by the last, covered by the second and the first,
 		// each with the count turned.
 		let answered = b"its answer";
 		let mut back = seal_back(&theirs[2], 9, answered);
-		let second = theirs[1].turn(9);
+		let second = theirs[1].turn_back(theirs[2].turn_back(9));
 		theirs[1].cover(second, &mut back);
-		let first = theirs[0].turn(second);
+		let first = theirs[0].turn_back(second);
 		theirs[0].cover(first, &mut back);
 		assert!(first != 9 && second != 9 && first != second);
 		assert_eq!(unwrap(&mine, first, &back).as_deref(), Some(&answered[..]));
@@ -1122,7 +1305,7 @@ mod test {
 		);
 		assert_eq!(open(&theirs[2], wire, &for_second), None);
 		let mut back = seal_back(&theirs[1], 3, answered);
-		let count = theirs[0].turn(3);
+		let count = theirs[0].turn_back(theirs[1].turn_back(3));
 		theirs[0].cover(count, &mut back);
 		assert_eq!(
 			unwrap(&mine[..2], count, &back).as_deref(),

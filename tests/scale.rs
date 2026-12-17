@@ -1078,7 +1078,11 @@ fn a_node_takes_a_full_load_of_transactions() {
 	report(T, "pool_most_transactions", most(|p| p.0));
 	report(T, "pool_most_bytes", most(|p| p.1));
 	report(T, "pool_let_go", most(|p| p.2));
-	let full = crowded.len() as u64;
+	// How many it had no room for, by its own count: its log tells of
+	// some of them a minute, and how many more it did not tell of, so
+	// that a peer does not fill the log, and so names only those few.
+	let full = most(|p| p.3).max(crowded.len() as u64);
+	report(T, "pool_no_room", full);
 	// The blocks, and what they had.
 	let mined_lines = node.lines("Mined block ");
 	let counts: Vec<u64> = mined_lines
@@ -1108,10 +1112,13 @@ fn a_node_takes_a_full_load_of_transactions() {
 	// Of those made that the node neither took nor had no room for, and
 	// of those that it took long after they were made: how many, and what
 	// each node's log says of a few, so that where they were lost is seen.
+	// (By count: the log names only some of those it had no room for.
+	// Those it names are shown only where some are missing by count.)
+	let lost = made.saturating_sub(taken + full);
 	let missing: Vec<&String> = (sent.keys())
-		.filter(|id| !took.contains_key(*id) && !crowded.contains(*id))
+		.filter(|id| lost > 0 && !took.contains_key(*id) && !crowded.contains(*id))
 		.collect();
-	report(T, "missing", missing.len());
+	report(T, "missing", lost);
 	let late: Vec<&String> = (sent.iter())
 		.filter(|(id, made)| {
 			let at = took.get(*id).filter(|_| !crowded.contains(*id));

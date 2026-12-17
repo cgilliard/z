@@ -234,7 +234,7 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-held-per-giver"
 		| "--max-held-per-recipient"
 		| "--max-routes"
-		| "--max-routes-per-giver"
+		| "--max-routes-per-wallet"
 		| "--max-asked"
 		| "--max-asked-per-host"
 		| "--max-ways"
@@ -1143,9 +1143,9 @@ impl NodeConfig {
 				Some("--max-routes") => {
 					config.relay_limits.routes = count(a, "--max-routes", 1, MAX_COUNT)?
 				}
-				Some("--max-routes-per-giver") => {
+				Some("--max-routes-per-wallet") => {
 					config.relay_limits.routes_each =
-						count(a, "--max-routes-per-giver", 1, MAX_COUNT)?
+						count(a, "--max-routes-per-wallet", 1, MAX_COUNT)?
 				}
 				Some("--max-asked") => {
 					config.relay_limits.asked = count(a, "--max-asked", 1, MAX_COUNT)?
@@ -1573,7 +1573,7 @@ General node configuration options:
   --max-held-per-giver <n>        With --relay: most of them kept of one giver [default: {l3}]
   --max-held-per-recipient <n>    With --relay: most of them kept for one wallet [default: {l4}]
   --max-routes <n>                With --relay: most messages kept track of [default: {l5}]
-  --max-routes-per-giver <n>      With --relay: most of those kept of one giver [default: {l6}]
+  --max-routes-per-wallet <n>     With --relay: most of those for one wallet [default: {l6}]
   --max-asked <n>                 With --relay: most announcements asked for [default: {l7}]
   --max-asked-per-host <n>        With --relay: most of them asked for of one host [default: {l8}]
   --max-ways <n>                  Most ways of others held through this node [default: {l9}]

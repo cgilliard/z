@@ -3649,7 +3649,12 @@ user:
   the blocks would have found it; what it sends that no block has is
   still sent. One all that it made of which was spent since, it finds
   in no block: which block had it is not known, the blocks not being
-  had, and its row says "in a block, no later than block N".
+  had, and its row says "in a block, no later than block N". So too
+  with one that it gave up, that a block has all the same: found by
+  what it alone made, or, where what it made is spent since, by what
+  it spent, which was the wallet's and is spent now; never by an output
+  alone, which another may make the same. Where nothing that it made is
+  found, its row says "in a block, no later than block N".
 
 A block has no transaction whole, its signatures being in its proof:
 so a payment of a block taken back is had whole by the wallet that made
@@ -3732,13 +3737,15 @@ passes it on, and what its miner puts in a block first.
   floor, a half every twelve hours (sooner, while the pool is less
   than half full). The oldest 4 MiB of transactions that the reserve
   has room for (of its share of a block's inputs and bytes) are not put
-  out, and are taken whatever is asked; one of more is never kept so,
-  as the reserve never has it.
+  out, and are taken whatever is asked; one of more, or one that
+  commits to a name, is never kept so, as the reserve never has it.
 - A miner puts first in each block what pays most for its weight,
   however large; then gives a tenth of the block besides (of its
   inputs, and of its bytes) to the transactions that have waited
-  longest, oldest first, whatever they pay: and the rest to what pays
-  most for its weight. So what pays only the floor is in a block in
+  longest, oldest first, whatever they pay, but for those that commit
+  to a name: a block has one commit, which goes to the one that pays
+  most, so that commits at the floor do not have every block's one
+  after another. The rest goes to what pays most for its weight. So what pays only the floor is in a block in
   time, however full the pool; and one that is more than a block has
   room for beside others is in one alone once nothing pays more, and
   pays for that. A transaction that has no room, of inputs, bytes or

@@ -329,6 +329,9 @@ pub struct Routed {
 	/// Random bytes kept, to go on from a spare with as soon as the
 	/// wallet pays, and not when the ways are next looked to.
 	chance: Option<[u8; 96]>,
+	/// A secret of this node's, at random, that what it gives along a way
+	/// is claimed by ([`Routed::claim`]): once it has given anything.
+	claim_key: Option<[u8; 32]>,
 	/// The steps that came, of which something of the agreeing of keys
 	/// is to be made beside first ([`crate::onion::Bench`]): each to be
 	/// made by whoever has let go of the ways, and to come again
@@ -358,7 +361,7 @@ fn tag_of(purpose: Purpose, said: &[u8]) -> Digest {
 	};
 	let whom = match *code {
 		way::ASK => rest.try_into().ok(),
-		way::GIVE => sealed::sealed_to(rest),
+		way::GIVE => rest.get(32..).and_then(sealed::sealed_to),
 		_ => None,
 	};
 	whom.unwrap_or_else(|| blake3::hash(said))
@@ -416,6 +419,7 @@ impl Routed {
 			next: start,
 			made: 0,
 			chance: None,
+			claim_key: None,
 			again: Vec::new(),
 			unpeered: None,
 			told_unpeered: false,
@@ -1339,11 +1343,14 @@ impl Routed {
 					let Some(bytes) = online.object(&id) else {
 						continue;
 					};
-					let (purpose, code) = match sealed::sealed_answers(&bytes) {
-						Some(_) => (Purpose::Session, way::REPLY),
-						None => (Purpose::Send, way::GIVE),
+					let said = match sealed::sealed_answers(&bytes) {
+						Some(_) => (Purpose::Session, made(way::REPLY, &[&bytes])),
+						None => {
+							let claim = self.claim(&id, &point.0, ctx);
+							(Purpose::Send, made(way::GIVE, &[&claim, &bytes]))
+						}
 					};
-					moved.extend(self.say(purpose, point, made(code, &[&bytes]), now));
+					moved.extend(self.say(said.0, point, said.1, now));
 				}
 				// That a message that came down the wallet's way was taken; or
 				// that it would not be, which is said after its id, so many times a
@@ -1401,6 +1408,22 @@ impl Routed {
 			}
 			_ => None,
 		}
+	}
+
+	/// What this node claims the message `id` by, that it gives along a
+	/// way to the relay `relay` ([`crate::relay::Claim`]): of its secret,
+	/// which nobody else knows, of the id, so that what it claims one
+	/// message by says nothing of another, and of the relay, so that what
+	/// one relay was given it by is no claim at another. The same each time
+	/// that it gives it there, down whatever way; nothing, if there is no
+	/// chance to make the secret of.
+	fn claim(&mut self, id: &Digest, relay: &Digest, ctx: &mut Ctx) -> Digest {
+		if self.claim_key.is_none() {
+			self.claim_key = (ctx.chance)();
+		}
+		self.claim_key.map_or([0; 32], |key| {
+			blake3::keyed_hash(&key, &[*relay, *id].concat())
+		})
 	}
 
 	/// Whether the wallet's way to be reached by at `point` is open.
@@ -1598,7 +1621,14 @@ impl Routed {
 					acts.push(Act::Say(way, relay.ask(&id)));
 				}
 			}
-			way::GIVE | way::REPLY => acts.extend(relay.give(way, rest.to_vec(), now)),
+			way::GIVE => {
+				if let Some((claim, bytes)) = rest.split_first_chunk::<32>() {
+					// (Nothing, of one that claims it by nothing.)
+					let claim = Some(*claim).filter(|claim| *claim != [0; 32]);
+					acts.extend(relay.give_claimed(way, bytes.to_vec(), claim, now));
+				}
+			}
+			way::REPLY => acts.extend(relay.give(way, rest.to_vec(), now)),
 			way::TAKEN => {
 				let said = match rest.get(32) {
 					None => Some(Notice::Taken),

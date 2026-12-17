@@ -68,14 +68,16 @@
 //!   reserve has room for, so many bytes of them ([`PROTECT_BYTES`]),
 //!   are not put out, and are taken whatever that least is: they are
 //!   what the reserve is for. (One of more inputs or bytes than the
-//!   reserve's share of a block is never kept so: the reserve never
-//!   has it, and it would hold that room for nothing.)
+//!   reserve's share of a block, or one that commits to a name, is
+//!   never kept so: the reserve never has it, and it would hold that
+//!   room for nothing.)
 //! - A miner fills a block first with the one that pays most for its
 //!   weight, however large; then with the transactions that have
 //!   waited longest, oldest first, for a share of it besides
-//!   ([`RESERVE_PERCENT`], the reserve), whatever they pay; and the
-//!   rest by what they pay for their weight, most first
-//!   ([`Pool::chosen`]).
+//!   ([`RESERVE_PERCENT`], the reserve), whatever they pay, but for
+//!   those that commit to a name, of which a block has one, the one
+//!   that pays most; and the rest by what they pay for their weight,
+//!   most first ([`Pool::chosen`]).
 //! - A transaction that has waited [`EXPIRY_SECS`] is let go, and its
 //!   id is refused for as long again ([`Pool::expire`]).
 //! - The pool remembers what the transactions that went into blocks
@@ -466,6 +468,20 @@ struct Takes {
 	small: bool,
 	/// It reveals or updates more than one name.
 	many: bool,
+}
+
+impl Takes {
+	/// Whether the reserve of a block has it ([`Pool::chosen`]): one that
+	/// is small, and commits to no name. A block has one commit, which
+	/// goes by what each pays, as [`Pool::firsts`] counts them: were it
+	/// the oldest's, commits at the floor, one a block, would have every
+	/// block's, and hold what is kept for the reserve
+	/// ([`Pool::protected_until`]) for as long as they may wait. (A
+	/// reveal is had by the reserve: there are no more of them than
+	/// commits that blocks had, which went by what they paid.)
+	fn reserved(&self) -> bool {
+		self.small && !self.commits
+	}
 }
 
 /// What `transaction`, of `size` bytes, takes of a block's room.
@@ -962,16 +978,17 @@ impl Pool {
 	}
 
 	/// The age of the youngest of those kept from being put out: the
-	/// oldest of those that the reserve has room for ([`Takes::small`]),
-	/// while their bytes fit what is kept. (Of the pool without those of
-	/// the ids `without`.) What the reserve has no room for is never
-	/// kept so, whatever its age ([`Pool::protects`]): the reserve never
+	/// oldest of those that the reserve has ([`Takes::reserved`]), while
+	/// their bytes fit what is kept. (Of the pool without those of the
+	/// ids `without`.) What the reserve has no room for, or does not have,
+	/// as a commit, is never kept so, whatever its age
+	/// ([`Pool::protects`]): the reserve never
 	/// serves it, and it would hold what is kept for as long as it may
 	/// wait, without paying.
 	fn protected_until(&self, without: &[Digest]) -> Option<(u64, u64)> {
 		let budget = self.protect_budget();
 		let (mut used, mut last) = (0, None);
-		let kept = |entry: &&Entry| entry.takes.small && !without.contains(&entry.id);
+		let kept = |entry: &&Entry| entry.takes.reserved() && !without.contains(&entry.id);
 		for entry in self.oldest().filter(kept) {
 			used += entry.size;
 			if used > budget {
@@ -985,20 +1002,20 @@ impl Pool {
 	/// Whether `entry` is kept from being put out, the youngest of those
 	/// that are being of the age `until` ([`Pool::protected_until`]).
 	fn protects(entry: &Entry, until: Option<(u64, u64)>) -> bool {
-		entry.takes.small && until.is_some_and(|until| entry.age() <= until)
+		entry.takes.reserved() && until.is_some_and(|until| entry.age() <= until)
 	}
 
 	/// Whether a transaction of `size` bytes, of the age `age`, that takes
 	/// `takes`, would be among those kept from being put out.
 	fn would_protect(&self, age: (u64, u64), size: usize, takes: Takes) -> bool {
-		if !takes.small {
+		if !takes.reserved() {
 			return false;
 		}
 		let budget = self.protect_budget();
 		let mut used = size;
 		for id in self.by_age.range(..age).map(|(_, id)| id) {
 			let entry = &self.held[id];
-			if !entry.takes.small {
+			if !entry.takes.reserved() {
 				continue;
 			}
 			used += entry.size;
@@ -1516,9 +1533,10 @@ impl Pool {
 		// The reserve: the oldest, while they fit its share, which is
 		// besides the first. (The wait for it is by age alone: it stops
 		// at the first that does not fit, which goes by its fee; and
-		// goes past one that never fits in it, as one more commit of a
+		// goes past one that never fits in it, as one more reveal of a
 		// name than a block may have, or one of more inputs than the
-		// share: that does not stop the rest.)
+		// share: that does not stop the rest. And past every commit: the
+		// block's one commit is had by what it pays ([`Takes::reserved`]).)
 		let percent = self.policy.reserve_percent;
 		let reserve_inputs = inputs * percent / 100;
 		let reserve_bytes = bytes.saturating_sub(empty) * percent / 100;
@@ -1526,7 +1544,7 @@ impl Pool {
 			filling.began = (filling.inputs, filling.size);
 			let most = (filling.inputs + reserve_inputs).min(inputs);
 			let bytes = (filling.size + reserve_bytes).min(bytes);
-			for entry in self.oldest() {
+			for entry in self.oldest().filter(|entry| !entry.takes.commits) {
 				if filling.inputs >= most || filling.add(entry, most, bytes, false) == Fit::Room {
 					break;
 				}
@@ -4077,6 +4095,54 @@ mod test {
 			"the oldest, which a block has, was put out before one that the first and the reserve keep out"
 		);
 		assert!(pool.get(&kept.id()).is_none());
+	}
+
+	#[test]
+	fn pool_protects_no_commit() {
+		// A block has one commit, which goes by what each pays: the
+		// reserve has none of them. So a commit, small and the oldest, is
+		// not kept from being put out as what the reserve is for: else
+		// commits at the floor, a block taking one of them, would hold
+		// what is kept for as long as they may wait.
+		let per = pool::MIN_FEE_PER_UNIT;
+		let old = committing(paying(0..1, 2 * per), 1);
+		let young = paying(1..3, 5 * per);
+		let mut pool = Pool::with_policy(pool::Policy {
+			capacity: pool::size_of(&old) + pool::size_of(&young),
+			protect_bytes: pool::size_of(&old),
+			..pool::Policy::MAIN
+		});
+		pool.take_checked(old.clone(), 0).unwrap();
+		pool.take_checked(young.clone(), 1).unwrap();
+		let late = paying(3..4, 8 * per);
+		assert_eq!(pool.take_checked(late.clone(), 2), Ok(late.id()));
+		assert_eq!(
+			pool.ids(8),
+			[young.id(), late.id()],
+			"a commit at the floor was kept from being put out, as the oldest"
+		);
+	}
+
+	#[test]
+	fn pool_reserve_has_no_commit() {
+		// A block has one commit: the one that pays most for its weight,
+		// as the pool counts them ([`Pool::firsts`]). The reserve does
+		// not give that to the oldest commit, at the floor: else the
+		// oldest of many such would have each block's, and none that pays
+		// more would be had.
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let old = committing(paying(0..1, 2 * per), 1);
+		let top = paying(1..2, 50 * per);
+		let best = committing(paying(2..3, 10 * per), 2);
+		pool.take_checked(old.clone(), 0).unwrap();
+		pool.take_checked(top.clone(), 10).unwrap();
+		pool.take_checked(best.clone(), 10).unwrap();
+		let block = pool.chosen(60, body::MOST);
+		assert!(
+			block.contains(&best) && !block.contains(&old),
+			"the reserve gave a block's commit to the oldest, at the floor, before the one that pays most"
+		);
 	}
 
 	#[test]

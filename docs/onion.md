@@ -368,6 +368,48 @@ would take a round trip more to the payee, and is not in this design.
   true count of what is sent to it, and holds it to a window of 64, as
   before; a relay between remembers the last 64 counts that passed,
   and passes none twice.
+- **And, since**: a relay between that passed none of the last 64
+  twice passed an older one again, as whoever was before it, or after
+  it, could send whenever they liked: and peeled or covered it with
+  the stream it had before. The count is now a block and a place in
+  it (the last six bits). A relay moves the block by a number of its
+  keys, and shuffles the place by a keyed permutation of that block's
+  own: so a count is still another on every stretch, and the order
+  that the things of a block go in is another too. But what is of a
+  later block is of a later block on every stretch, and each relay
+  holds what passes it, either way, to a window of the block of late
+  and the one before: nothing older passes, and nothing passes twice.
+  What rises together on two stretches so is a block of 64 things,
+  which is no more than counting what passes tells. Whoever opens a
+  way counts what it sends to each relay that it adds anew, from a
+  block after what it sent to the last before it, and further by
+  chance; and a relay counts what it says back from after what the
+  relay before it said, which that one tells it in the opening's
+  count. So what passes each relay rises still as the way goes on, and
+  the last relay's count says nothing of how much went before it was
+  on the way, nor how far along it is: as it did, being the count of
+  all that was ever sent along it, which the first relay could count
+  too. **[built]**
+- **And, after**: a relay moved blocks by one number both ways, and
+  began what it said back further on by a number of the hello, which
+  the relay before it passed on: so the first and the last relay of a
+  way, putting together where the openings began, had what the middle
+  one moves by, and every count of the way on both their stretches
+  told them it was one. Now each relay turns what goes out and what
+  comes back by a key and a number each, of its keys; begins what it
+  says back further on by a number of its keys too (up to 2^50 blocks),
+  which no relay sees; and whoever opens a way begins what it sends to
+  a relay further on by chance as far. What a relay moves by is four
+  times wider again (up to 2^52 blocks). So what two relays of a way
+  hold of where stretches began narrows what another moves by to no
+  less than a quarter of all it may be; and two relays that would test
+  whether a stretch of each is of one way, by whether the one is moved
+  from the other by no more than a relay moves, find that so of half
+  the pairs that are not one. What goes out says nothing of what comes
+  back. What is left them is a bit or two for each pair that they test,
+  that it holds over time, and timing: relays that see one way pass
+  them, and when, can know it for one by that, as they could before.
+  **[built]**
 - **What a relay says back** was counted from a number of its own that
   every relay before it saw as it was: the first and the last relay
   of a way knew it for one by that. It is turned at every relay, as
@@ -432,7 +474,53 @@ would take a round trip more to the payee, and is not in this design.
   answer was lost, and whoever paid was never told. Now its route is
   kept; whoever gave it is told when the wallet says that it took it;
   and given again by them, it is passed on again. What was never
-  passed on is let go first. **[built]**
+  passed on, and was asked for a while since (two seconds) and has not
+  come, is let go first: what is coming yet goes by its age.
+  **[built]**
+- **And, since**: the routes of a way that was gone were forgotten
+  with it, and whoever had the message's bytes could give it first
+  down a way of their own, and have its answer. And where the routes
+  of all were full, room was made of the wallet that most were for:
+  whoever gave one message each down many ways to a wallet had that
+  wallet's true routes forgotten for anyone else's, and then had its
+  payers refused. Now routes are kept in a share for each wallet
+  (256, and since 1,024), and what is given for one wallet competes only with what is
+  given for it: of its share, those whose givers were not told go
+  first, then of the giver that has the most, the oldest. A relay
+  remembers no fewer routes in all than two for each session that it
+  holds, whatever its sessions are set to: where all are full, room is
+  made of the wallet that has more than one more than this one would,
+  those of wallets that hold no session being counted as of one, and
+  so a wallet that has none is never refused. A route whose way is
+  gone is kept, with nowhere to go back to, until its time is out.
+  Whoever gives a message down a way gives with it 32 bytes that claim
+  it, of a secret of the node's and the message's id: given again with
+  the same, down another way, the answer goes back down that one too
+  (to three at the most), and given by anyone else, it is refused.
+  **[built]**
+- **And, after**: many that gave one message each, down ways of their
+  own, to a wallet that took them, had the route of a true message let
+  go while it was on its way to the wallet, as it was the oldest of
+  those whose givers were not told yet: its answer came back to
+  nothing. Now, of a wallet's share, what was answered goes first;
+  then what waits on its answer longer than whoever gave it waits (four
+  minutes); then what was not told yet, but never what was passed on
+  in the last ten seconds and is on its way yet; then what waits on its
+  answer. Where all is on its way, one more is refused. And what a node
+  claims a message by is of the relay it gives it to as well, so that a
+  relay cannot claim it at another. **[built]**
+- **And, after that**: whether a message was on its way was taken of
+  whether it was kept, and whoever gave the wallet as many as are kept
+  for it, at once, had it let go for room, and then its route. Now it
+  is taken of the route alone: not told yet, given in the last ten
+  seconds, and the wallet where it was passed on to. And of what is
+  kept for a wallet, what is on its way goes last. A wallet's share of
+  routes is 1,024 now. What is left: what waits on an answer longer is
+  held to the share, and whoever gives a wallet as many as its share
+  holds, which it takes, in less time than an answer is waited on
+  (four minutes), some four a second, has it let go; as of a wallet
+  that answers only when its owner says. Refusing more, in its stead,
+  would let the same many keep the wallet from being paid. **[built]**
 - **And**: two nodes that run the same wallet, saying so of the same
   number, each had the relay hold it at the end of its own way in
   turn: a signature checked each time, and neither told. Now where it
@@ -441,6 +529,11 @@ would take a round trip more to the payee, and is not in this design.
   elsewhere (HELD with a byte more), and warns that the wallet runs
   twice. A wallet whose way was made anew is held at the end of the
   new one once the old is quiet, or gone. **[built]**
+- **And, since**: once the other node had been turned away, that was
+  kept for good: a wallet whose way was made anew long after was told
+  that it ran twice, and waited. Now it is kept of where it was turned
+  away, while that place is heard, and let go once it is quiet.
+  **[built]**
 - **And**: a way that waited for a relay to be a peer, rather than go
   first by one that knows the wallet, waited in silence. It is said in
   the log once, as it begins to wait. The listed relays are sought as

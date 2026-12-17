@@ -775,6 +775,12 @@ impl Consensus {
 		(self.before.iter().rev()).map(|(file, _)| file.as_ref().map(|(_, file)| file))
 	}
 
+	/// The hashes of those files, as [`Consensus::before_files`] gives
+	/// them: none for one where nothing was.
+	pub fn before_hashes(&self) -> impl Iterator<Item = Option<Digest>> + '_ {
+		(self.before.iter().rev()).map(|(file, _)| file.as_ref().map(|(hash, _)| *hash))
+	}
+
 	/// What was in force, `file`, gives way at the height `from` to what
 	/// is now, of the hash `now`: and stands beside it, while its grace
 	/// lasts, as do those that went before it and still stand.

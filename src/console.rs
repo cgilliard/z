@@ -198,6 +198,24 @@ pub enum Asking {
 	Cancel(u32),
 }
 
+impl Asking {
+	/// Whether what it asks for is hidden as it is typed: a password.
+	pub fn hides(&self) -> bool {
+		matches!(self, Asking::Phrase | Asking::Password)
+	}
+}
+
+/// Whether `line`, run ([`Console::run`]), may ask for what is hidden as
+/// it is typed ([`Asking::hides`]): as `seed` and `password` may, and
+/// nothing else. Known from the line before it is run, so that what is
+/// typed while it runs is hidden only where it may be a password typed
+/// ahead ([`crate::terminal::Hush`]), and is shown otherwise.
+pub fn may_hide(line: &str) -> bool {
+	let words = words_of(line).unwrap_or_default();
+	let words: Vec<&str> = words.iter().map(|(word, _)| word.as_str()).collect();
+	matches!(words[..], ["seed"] | ["password"])
+}
+
 /// How long `seconds` is, as it is told: in days, where it is whole
 /// days.
 fn lasting(seconds: u64) -> String {
@@ -3069,8 +3087,9 @@ pub fn prompt(
 	terminal: bool,
 ) -> Ended {
 	let mut line = String::new();
-	// (What is typed hidden from the end of a line until the next is
-	// asked for, while what the line leads to is not known.)
+	// (What is typed hidden from the end of a line that may ask for a
+	// password until the next is asked for, while what the line leads
+	// to is not known. What is typed during any other is shown.)
 	let mut hush = crate::terminal::Hush::default();
 	loop {
 		let shown = write!(output, "{}", PROMPT).and_then(|()| output.flush());
@@ -3079,7 +3098,7 @@ pub fn prompt(
 			Ok(0) | Err(_) => return Ended::Closed,
 			Ok(_) => {}
 		}
-		hush.hold(terminal);
+		hush.hold(terminal && may_hide(&line));
 		let reply = match console.run(&line) {
 			// What is asked for is read as any line is: not shown, where
 			// it is typed at a terminal that this knows how to set.
@@ -3100,10 +3119,10 @@ pub fn prompt(
 						.ok()?;
 					let mut typed = String::new();
 					let read = input.read_line(&mut typed);
-					// (Hidden until the next is asked for, which may be
-					// another password. The end of the line was not shown
-					// either.)
-					hush.hold(terminal);
+					// (A password hidden until the next is asked for, which
+					// may be another password. The end of the line was not
+					// shown either.)
+					hush.hold(terminal && hide);
 					if hidden {
 						let _ = writeln!(output);
 					}
@@ -3215,6 +3234,7 @@ mod test {
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,
 			resolved: std::collections::HashMap::new(),
+			onion: Default::default(),
 			publishing: std::collections::HashMap::new(),
 			max_names: crate::subname::DEFAULT_MAX_NAMES,
 			naming: std::collections::HashMap::new(),
@@ -3850,6 +3870,46 @@ mod test {
 			prompt(&console, Cursor::new(""), Vec::new(), false),
 			Ended::Closed
 		);
+	}
+
+	#[test]
+	fn console_hides_typed_ahead_only_where_a_password_may_be_asked() {
+		// What is typed while a line runs at the prompt is hidden only
+		// where the line may ask for a password, which whoever knows that
+		// it will may type ahead: not while any other runs, which asks
+		// for nothing hidden, or for what is seen as it is typed.
+		use crate::console::may_hide;
+		let key = Secret::new(&[7; 32], crate::signature::PLAIN);
+		let (console, _wallet) = walleted(&key);
+		let invoice = said(&console, "invoice 5");
+		let invoice = invoice.trim_end().lines().last().unwrap().to_string();
+		let lines = [
+			"status".to_string(),
+			"balance".to_string(),
+			"help".to_string(),
+			"mine off".to_string(),
+			"txs".to_string(),
+			format!("pay {invoice}"),
+			"cancel 1".to_string(),
+			"seed".to_string(),
+			" password \n".to_string(),
+			"seed now".to_string(),
+			"\"seed".to_string(),
+		];
+		for line in &lines {
+			let hidden = matches!(console.run(line), Reply::Ask(asking) if asking.hides());
+			assert!(
+				!hidden || may_hide(line),
+				"'{line}' asks for a password, and what is typed ahead of it is shown"
+			);
+		}
+		for line in ["status", "balance", "pay 5 x", "cancel 1", "mine off", ""] {
+			assert!(
+				!may_hide(line),
+				"what is typed while '{line}' runs, which asks for no password, is not shown"
+			);
+		}
+		assert!(may_hide("seed\n") && may_hide("password"));
 	}
 
 	/// The console of [`console`], with a wallet of its own that the
