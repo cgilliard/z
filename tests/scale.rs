@@ -45,6 +45,12 @@
 //! the work of every header is done again in full, from the seed's text,
 //! as on the main network, and what that costs is what is measured.
 //!
+//! And one is not of the size but of what holds a new node that takes the
+//! state from one peer, at a size of its own (6,000,000 outputs): it fails
+//! where that peer refused to read for it for what it had read for it
+//! already, where the state came slowly, or where the blocks after the
+//! state came long after it.
+//!
 //! The nodes listen on ports of 37379 to 37399 of this machine, and keep
 //! what they keep under the system's directory for what is passing
 //! (`TMPDIR`, or `TMP` on Windows): which needs room for the state, twice
@@ -661,6 +667,11 @@ fn report_left(test: &str) {
 /// to the height `blocks`: and how long it took until it was ready, which
 /// is how long the state took to make and write.
 fn filled(test: &'static str, n: u64, blocks: u64) -> (Node, Duration) {
+	filled_with(test, n, blocks, &[])
+}
+
+/// The same, the node told `more` besides.
+fn filled_with(test: &'static str, n: u64, blocks: u64, more: &[&str]) -> (Node, Duration) {
 	let began = Instant::now();
 	let (state, blocks) = (format!("{},{}", n, spacing()), blocks.to_string());
 	let args = [
@@ -673,7 +684,7 @@ fn filled(test: &'static str, n: u64, blocks: u64) -> (Node, Duration) {
 	];
 	// (Served as fast as it is asked: what is measured is the node, and
 	// not the pace that it keeps for a network of many.)
-	let args = [&args[..], &["--serve-chunks-per-second", "1048576"]].concat();
+	let args = [&args[..], &["--serve-chunks-per-second", "1048576"], more].concat();
 	let mut node = Node::start("dev", "server", test, &args);
 	node.wait("Server is ready!", 1, scaled(n));
 	(node, began.elapsed())
@@ -813,6 +824,139 @@ fn a_fresh_node_fast_syncs_a_large_state() {
 	server.report(T, "server");
 	new.report(T, "new");
 	report_left(T);
+}
+
+/// How many outputs the state is of that a new node takes, in the test of
+/// what holds it ([`a_fresh_node_takes_a_state_at_pace`]): enough pieces
+/// (some thirty thousand) that what may be read for a host at once (the
+/// node's `READ_BURST`, forty-eight megabytes) is a small part.
+const AT_PACE_OUTPUTS: u64 = 6_000_000;
+
+/// The fewest pieces a second that the state is to come at, in that test:
+/// a floor for what is far amiss, beside the count of what was not read
+/// for what had been, which is what tells of a node held by the reading.
+/// A node that took it from one peer, held by nothing but the way and the
+/// work, took it at some two and a half thousand pieces a second here, and
+/// the CI's machines took a larger state at some four thousand. Held by
+/// what was read for it, it came at some eleven hundred (every piece
+/// counted, at sixteen megabytes a second), and counted as the most bytes
+/// a piece has, at some two hundred and fifty. Four hundred leaves room
+/// for a machine six times slower than this one, and is still above that.
+const AT_PACE_PIECES_LEAST: f64 = 400.0;
+
+/// The longest that the blocks after the state may take to come, in that
+/// test, when the state is all there: beside what applying them takes.
+/// They are asked for as soon as it is, and come in a moment: held by
+/// what was read for the state, where it came fast, they came some fifty
+/// seconds after.
+const AT_PACE_BLOCKS_MOST: f64 = 10.0;
+
+/// A new node takes the state from the one node that has it, by the
+/// chain's proof, and the blocks after it, at the pace of what the way
+/// and the two nodes bear: and not held by what the node that has it
+/// reads for it, which it is all sent ([`a_fresh_node_fast_syncs_a_large_state`]
+/// measures how long it takes; this fails where it is held). Of a state
+/// of its own size ([`AT_PACE_OUTPUTS`]), so that it is run on every push
+/// as it is: some two minutes.
+///
+/// It fails where the node that has the state refused to read for it
+/// for what had been read for it ("not read: too much was read", which
+/// that node logs, being told `--debug`), where the state came at fewer
+/// pieces a second than [`AT_PACE_PIECES_LEAST`], or where the blocks
+/// after it came later than [`AT_PACE_BLOCKS_MOST`] after it.
+#[test]
+#[ignore = "slow: run by .github/workflows/ci.yml"]
+fn a_fresh_node_takes_a_state_at_pace() {
+	const T: &str = "at-pace";
+	let (n, blocks) = (AT_PACE_OUTPUTS, 12u64);
+	let (mut server, _) = filled_with(T, n, blocks, &["--debug"]);
+	server.wait(&format!("Chain is at height {}: ", blocks), 1, scaled(n));
+	let last = server.lines(&format!("Mined block {}: ", blocks));
+	let tip = last[0].rsplit(": ").next().unwrap().to_string();
+	let state = format!("{},{}", n, spacing());
+	let args = [
+		"--no-mine",
+		"--debug-genesis-outputs",
+		&state,
+		"--peer",
+		&server.listen,
+	];
+	let mut new = Node::start("dev", "new", T, &args);
+	new.wait("Server is ready!", 1, scaled(n));
+	let begun = new.wait("Chain begun from the proof of block ", 1, scaled(n));
+	new.wait(
+		&format!("Chain is at height {}: block {}", blocks, tip),
+		1,
+		scaled(n),
+	);
+	// How long the state took, and of how many pieces, as the node says.
+	let complete = new.lines("State sync complete: ");
+	let secs = complete
+		.first()
+		.and_then(|line| secs_after(line, ", in "))
+		.unwrap_or_else(|| new.fail("no state sync complete"));
+	let pieces = new.lines("Syncing state: ");
+	let pieces = pieces
+		.iter()
+		.filter_map(|line| before(line, " pieces"))
+		.max()
+		.unwrap_or_else(|| new.fail("no count of the pieces"));
+	let rate = pieces as f64 / secs.max(0.001);
+	// The blocks after it: from when the chain was begun to when it was at
+	// the last, less what applying them took.
+	let at = |line: &str| -> Option<f64> {
+		let stamp = line.get(1..24)?;
+		let (_, time) = stamp.split_once(' ')?;
+		let mut parts = time.split(':').map(|part| part.parse::<f64>().ok());
+		let (h, m, s, ms) = (
+			parts.next()??,
+			parts.next()??,
+			parts.next()??,
+			parts.next()??,
+		);
+		Some(h * 3600.0 + m * 60.0 + s + ms / 1000.0)
+	};
+	let at_last = new.lines(&format!("Chain is at height {}: ", blocks));
+	let (from, to) = (at(&begun[0]), at_last.first().and_then(|line| at(line)));
+	let (from, to) = from.zip(to).unwrap_or_else(|| new.fail("no times"));
+	let applied: f64 = (new.lines("debug apply: ").iter())
+		.filter_map(|line| secs_after(line, "applied in "))
+		.sum();
+	// (Over midnight, as a day later.)
+	let after = (to - from).rem_euclid(86_400.0) - applied;
+	// What the node that has it refused to read for it, for what had been
+	// read for it: and not for want of room, which is its pace.
+	let held: Vec<String> = (server.lines(" not read: too much wa"))
+		.into_iter()
+		.filter(|line| !line.contains("too much waits"))
+		.collect();
+	report(T, "outputs", n);
+	report(T, "state_pieces", pieces);
+	report(T, "state_secs", format!("{:.1}", secs));
+	report(T, "state_pieces_a_second", format!("{:.0}", rate));
+	report(T, "blocks_after_secs", format!("{:.1}", after));
+	report(T, "held_by_reads", held.len());
+	new.show();
+	report_left(T);
+	if !held.is_empty() {
+		server.fail(&format!(
+			"{} askings of the one peer not read for what had been read for it, as: {}",
+			held.len(),
+			held[0]
+		));
+	}
+	assert!(
+		rate >= AT_PACE_PIECES_LEAST,
+		"the state came at {:.0} pieces a second, fewer than {}",
+		rate,
+		AT_PACE_PIECES_LEAST
+	);
+	assert!(
+		after <= AT_PACE_BLOCKS_MOST,
+		"the blocks after the state came {:.1} s after it, more than {}",
+		after,
+		AT_PACE_BLOCKS_MOST
+	);
 }
 
 /// A new node takes the headers of a chain a year long (52,560 blocks, or

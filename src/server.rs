@@ -109,16 +109,37 @@ const SERVED: usize = 8;
 /// [`sync::STATES_SERVED`].)
 const SERVED_BYTES: usize = 16 * body::BLOCK_MOST;
 /// How many bytes of what is not a block are kept at the most, apart
-/// from the blocks ([`Kind`]): as many as four full blocks, which is
-/// many more pieces of the state than are kept.
+/// from the blocks ([`Kind`]): as many as four full blocks, some nine
+/// hundred pieces of the state as they are where a fifth of the outputs
+/// are unspent, and some two hundred of the most bytes.
 const OTHERS_BYTES: usize = 4 * body::BLOCK_MOST;
+/// How many things that are not blocks are kept at the most: as many as
+/// fit in [`OTHERS_BYTES`] of such pieces, and no more, so that what is
+/// small, as a transaction of the pool, is not looked through by the
+/// hundred thousand. Not as few as are asked of a peer at once
+/// ([`sync::STATES_SERVED`]): a node that takes the state of this one
+/// asks for what was lost on the way a while after the rest of a piece
+/// came, and asks for others meanwhile. Were no more kept than it asks
+/// for at once, at the pace of a fast way (some two thousand pieces a
+/// second) each would be kept for some twenty milliseconds, and what
+/// was lost of it read again, whole, for each part asked for again: of
+/// a large state taken from one peer, one piece in ten was read more
+/// than once, some as many as thirteen times, and each time counted
+/// against the host ([`READ_RATE`]). Kept so, each is kept for half a
+/// second at that pace, and hardly one in ten thousand is read again.
+const OTHERS_MOST: usize = 1024;
 
 /// How many bytes of what is not kept already a host may have read for
-/// it, to be given in parts, in a second: and in a while, at once. More
-/// than the node sends in a second ([`serve::DEFAULT_RATE`]), so that
-/// one that is given all that it asks for is not held to it: but a peer
-/// that asks for one part of each of many blocks, each a datagram, does
-/// not have the node read and hash megabytes for each, all the time.
+/// it, to be given in parts, in a second, more than it is sent of them:
+/// and in a while, at once. What it is sent, or has waiting to be sent,
+/// makes up for what was read ([`Served::sent`]): so a peer that takes
+/// all of what it has read, as one that takes the state of this node
+/// alone does, piece after piece, is held by the node's pace and not by
+/// this, however fast the node is let send ([`serve::DEFAULT_RATE`], or
+/// what it is told). But a peer that asks for one part of each of many
+/// blocks, or many pieces of the state, each a datagram, does not have
+/// the node read and hash megabytes for each, all the time: it may have
+/// no more read than it is sent, and this.
 const READ_RATE: u64 = 16 << 20;
 const READ_BURST: u64 = 3 * READ_RATE;
 /// How many bytes a piece of the state is counted as having read, at
@@ -126,11 +147,14 @@ const READ_BURST: u64 = 3 * READ_RATE;
 /// its positions, those whose outputs were spent too, and that is not
 /// nothing. But no more than a sixteenth of the most that a piece has
 /// ([`sync::PIECE_MOST`]): so that a host that takes the state from
-/// this node alone is let have as many pieces in a second (some four
-/// thousand) as the node sends parts of small ones ([`serve::DEFAULT_RATE`]),
-/// and is held by what goes on the wire and not by this. Counted as the
-/// most, a node that took a large state from one peer took it at some
-/// two hundred and fifty pieces a second, four times slower and more.
+/// this node alone, where it has few outputs, is let have as many pieces
+/// in a second (some four thousand) as the node sends parts of small
+/// ones ([`serve::DEFAULT_RATE`]), and is held by what goes on the wire
+/// and not by this. Counted as the most, a node that took a large state
+/// from one peer took it at some two hundred and fifty pieces a second,
+/// four times slower and more. (What is sent of a piece makes up for
+/// what it is counted as, as of anything: [`READ_RATE`]. So a piece of
+/// many outputs, which is sent whole, costs its peer nothing of this.)
 const PIECE_LEAST: usize = sync::PIECE_MOST as usize / 16;
 /// How many hosts are noted with what they had read before those that
 /// owe nothing any more are let go of.
@@ -251,13 +275,15 @@ impl Served {
 		if self.forgotten() != forgotten {
 			return whole;
 		}
-		let most = match kind {
-			Kind::Block => SERVED_BYTES,
-			Kind::Other => OTHERS_BYTES,
+		let (count, most) = match kind {
+			Kind::Block => (sync::STATES_SERVED.max(SERVED), SERVED_BYTES),
+			Kind::Other => (OTHERS_MOST, OTHERS_BYTES),
 		};
 		let served = &mut served[kind as usize];
+		// (Once: two threads may have read it at once.)
+		served.retain(|(of, _)| *of != id);
 		served.push_front((id, (whole.0, Arc::clone(&whole.1))));
-		served.truncate(sync::STATES_SERVED.max(SERVED));
+		served.truncate(count);
 		let mut bytes = 0;
 		let within = served.iter().position(|(_, (_, of))| {
 			bytes += of.len();
@@ -282,6 +308,24 @@ impl Served {
 	fn may_read(&self, from: &SocketAddr, now: u64) -> bool {
 		let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
 		Self::owed(&reads, &serve::host(from), now) < READ_BURST
+	}
+
+	/// Notes that `bytes` of what is given in parts were sent `to`, or
+	/// wait to be, at `now`: so much of what was read for its host is
+	/// made up for, as far as it owes any. (Nothing is owed it for them
+	/// where it owes nothing: what it is sent of what is kept already
+	/// earns it no reading after.)
+	fn sent(&self, to: &SocketAddr, bytes: usize, now: u64) {
+		if bytes == 0 {
+			return;
+		}
+		let host = serve::host(to);
+		let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
+		if !reads.contains_key(&host) {
+			return;
+		}
+		let owed = Self::owed(&reads, &host, now).saturating_sub(bytes as u64);
+		reads.insert(host, (owed, now));
 	}
 
 	/// Notes that `bytes` were read for `from`, at `now`.
@@ -4830,8 +4874,9 @@ impl Listener {
 	/// under the tag `tag`, at `now`: as it is kept, if it is. If not,
 	/// as `read` reads it, which is then kept as it says, and counted
 	/// against `from`'s host as read ([`Served::read`]): but only where
-	/// that host has not had too much read for it of late, and there is
-	/// room for what it asks to be sent. Else nothing is read, and it
+	/// that host has not had too much read for it of late, more than it
+	/// was sent ([`Served::sent`]), and there is room for what it asks to
+	/// be sent. Else nothing is read, and it
 	/// asks again. Everything that is given in parts and is not kept
 	/// comes by this, of whatever kind it is: so that none is read for a
 	/// peer without being held to that. `name` is what asked for it, for
@@ -4846,8 +4891,14 @@ impl Listener {
 		if let Some(whole) = self.served.get(id) {
 			return Some(whole);
 		}
-		if !self.takes(&from, tag) || !self.served.may_read(&from, now) {
-			self.log_debug(|| format!("{} of {} not read: too much was", name, from));
+		// (Which of them held it is said: the one is the node's pace, the
+		// other what was read for the host and not sent it.)
+		if !self.takes(&from, tag) {
+			self.log_debug(|| format!("{} of {} not read: too much waits", name, from));
+			return None;
+		}
+		if !self.served.may_read(&from, now) {
+			self.log_debug(|| format!("{} of {} not read: too much was read", name, from));
 			return None;
 		}
 		let Read { bytes, least, kept } = read(self)?;
@@ -4866,16 +4917,32 @@ impl Listener {
 	/// its turn ([`crate::serve`]), where the node has one: a peer may
 	/// ask in a datagram for what is thousands of times as long, and as
 	/// often as it likes. What is sent, or waits to be, is noted on
-	/// `request`.
+	/// `request`: and is made up for of what was read for `to`'s host
+	/// ([`Served::sent`]).
 	fn send_parts(
+		&mut self,
+		to: (SocketAddr, Cookie),
+		check: (u64, Check),
+		bytes: &[u8],
+		runs: &[Run],
+		request: &mut Request,
+	) {
+		let given = self.offer_parts(to, check, bytes, runs, request);
+		self.served.sent(&to.0, given, time::now());
+	}
+
+	/// The same: and how many bytes of the parts were sent, or wait to
+	/// be, of those that did not wait already.
+	fn offer_parts(
 		&mut self,
 		(to, echo): (SocketAddr, Cookie),
 		(tag, check): (u64, Check),
 		bytes: &[u8],
 		runs: &[Run],
 		request: &mut Request,
-	) {
+	) -> usize {
 		let length = bytes.len() as u32;
+		let mut given = 0;
 		let mut datagram = Vec::with_capacity(message::PART_LEN + 64);
 		// No more parts are gone through than the thing has, however the
 		// runs asked for go over each other: so one datagram makes no more
@@ -4889,7 +4956,7 @@ impl Listener {
 				}
 				tried += 1;
 				if tried > message::parts(length) {
-					return;
+					return given;
 				}
 				let at = usize::from(index) * message::PART_LEN;
 				let of = &bytes[at..at + part];
@@ -4909,9 +4976,10 @@ impl Listener {
 					if !taken {
 						self.log_debug(|| format!("PART to {} not sent: too much waits", to));
 						self.timer.waits();
-						return;
+						return given;
 					}
 					request.replied("PART", datagram.len());
+					given += part;
 					continue;
 				}
 				Message::part_into(&mut datagram, &echo, (tag, &check), (length, index), of);
@@ -4919,6 +4987,7 @@ impl Listener {
 					Ok(sent) => {
 						self.log_debug(|| format!("PART to {}", to));
 						request.replied("PART", sent);
+						given += part;
 					}
 					Err(err) => {
 						self.stats.send_error();
@@ -4930,6 +4999,7 @@ impl Listener {
 		if self.serving.is_some() {
 			self.timer.waits();
 		}
+		given
 	}
 
 	/// The parts that the peer at `from` asks for of the roots, or of
@@ -7467,9 +7537,9 @@ mod test {
 	use crate::pool::{Pool, Unwanted};
 	use crate::request::{self, Request};
 	use crate::server::{
-		Chained, Listener, MainLog, READ_BURST, SERVED, SERVED_BYTES, STORE_FILE, Served, Server,
-		Shared, Update, Waiting, came, chained, coloured, filled, painted, points_of, purse,
-		resolve_due, start, store_full_line, updates, worked, write,
+		Chained, Listener, MainLog, READ_BURST, SERVED_BYTES, STORE_FILE, Served, Server, Shared,
+		Update, Waiting, came, chained, coloured, filled, painted, points_of, purse, resolve_due,
+		start, store_full_line, updates, worked, write,
 	};
 	use crate::signature::{PLAIN, Secret};
 	use crate::stats::Stats;
@@ -11701,14 +11771,19 @@ mod test {
 		served.put(a, vec![1; 10], served.forgotten());
 		served.put(b, vec![2; 10], served.forgotten());
 		assert_eq!(served.get(&a).map(|(_, bytes)| bytes.len()), Some(10));
-		for n in 3..(2 + sync::STATES_SERVED.max(SERVED)) {
-			served.put([n as u8; 32], vec![0; 1], served.forgotten());
+		let id = |n: usize| {
+			let mut id = [9; 32];
+			id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+			id
+		};
+		for n in 3..(2 + super::OTHERS_MOST) {
+			served.put(id(n), vec![0; 1], served.forgotten());
 		}
 		assert!(served.get(&a).is_some() && served.get(&b).is_none());
 		served.put(b, vec![2; SERVED_BYTES - 5], served.forgotten());
 		served.put(a, vec![1; 10], served.forgotten());
 		assert!(served.get(&a).is_some() && served.get(&b).is_none());
-		assert!(served.get(&[3; 32]).is_none());
+		assert!(served.get(&id(3)).is_none());
 		// A block that did not hold is forgotten: and nothing else.
 		served.forget(&a);
 		assert!(served.get(&a).is_none());
@@ -12031,6 +12106,186 @@ mod test {
 		listener.serving = Some(Arc::new(super::Serving { serve }));
 		asked(&mut listener);
 		assert!(listener.served.get(&id).is_none(), "made with no room");
+		drop((store, kept));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_state_kept_while_asked() {
+		// A piece of the state is kept while a node that takes the state
+		// of this one alone, as fast as a fast way bears, asks for other
+		// pieces and then for what was lost of it: so that it is read once,
+		// and counted against that node once. Here the node asks for some
+		// hundreds of others, as many as come in a tenth of a second and
+		// more, of the bytes that a piece has where a fifth of the outputs
+		// are unspent.
+		let served = Served::default();
+		let piece = |n: u32| sync::piece_id(&[4; 32], n);
+		let bytes = 2 + 205 * (2 + crate::outputs::Record::BYTES);
+		served.put(piece(0), vec![1; bytes], served.forgotten());
+		for n in 1..=400 {
+			served.put(piece(n), vec![2; bytes], served.forgotten());
+		}
+		assert!(
+			served.get(&piece(0)).is_some(),
+			"read again for what was lost"
+		);
+		// But not without end: the bytes of them are bounded, and the
+		// count, so that many small things are not looked through.
+		for n in 401..=(401 + super::OTHERS_MOST as u32) {
+			served.put(piece(n), vec![2; bytes], served.forgotten());
+		}
+		assert!(served.get(&piece(1)).is_none());
+		let kept = served.wholes.lock().unwrap()[super::Kind::Other as usize].len();
+		assert!(kept <= super::OTHERS_MOST && kept * bytes <= super::OTHERS_BYTES + bytes);
+	}
+
+	#[test]
+	fn server_state_sent_made_up() {
+		// What a host is sent of what is given in parts makes up for what
+		// was read for it: so a peer that takes the state of this node
+		// alone, all of each piece, is held by the node's pace and not by
+		// how much was read for it. But only so far as it owes: what it is
+		// sent of what is kept already, owing nothing, earns it no
+		// reading after, and it is held as any other.
+		let (dir, mut listener, block) = listening("server_state_sent_made_up", false);
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = sender.local_addr().unwrap();
+		let reachable = [(from, [5; 16])];
+		let shared = listener.chain.clone().unwrap();
+		// A piece of twenty parts, kept as it was made.
+		let id = [7; 32];
+		let length = 20 * crate::message::PART_LEN;
+		listener
+			.served
+			.put(id, vec![3; length], listener.served.forgotten());
+		let taken = |listener: &mut Listener, runs: &[crate::message::Run]| {
+			let mut request = Request::new(0, from, 0);
+			listener.parts(&shared, &reachable, from, (&id, 1, runs), &mut request);
+			request.sent[0].count
+		};
+		// A host that had as much read for it as it may: and is then sent
+		// all of what was read, and may have more read.
+		let now = time::now();
+		listener.served.read(&from, READ_BURST as usize, now);
+		assert!(!listener.served.may_read(&from, now));
+		assert_eq!(taken(&mut listener, &[(0, 20)]), 20);
+		assert!(listener.served.may_read(&from, time::now()));
+		// So the blocks after a state that it took are read for it at once,
+		// and not held by what was read of the state.
+		let block_id = block.header.id();
+		let mut request = Request::new(0, from, 0);
+		let runs = [(0, 1)];
+		listener.parts(
+			&shared,
+			&reachable,
+			from,
+			(&block_id, 1, &runs),
+			&mut request,
+		);
+		assert!(listener.served.get(&block_id).is_some(), "the block held");
+		// One that owes nothing is sent all of it, over and over: and is
+		// then held, by what it has read, as though it had been sent none.
+		listener.served = Arc::default();
+		listener
+			.served
+			.put(id, vec![3; length], listener.served.forgotten());
+		for _ in 0..100 {
+			assert_eq!(taken(&mut listener, &[(0, 20)]), 20);
+		}
+		let now = time::now();
+		listener.served.read(&from, READ_BURST as usize, now);
+		assert!(!listener.served.may_read(&from, now));
+		// And a part sent makes up for so much and no more.
+		listener.served = Arc::default();
+		listener
+			.served
+			.put(id, vec![3; length], listener.served.forgotten());
+		let now = time::now();
+		let over = 3 * crate::message::PART_LEN;
+		listener.served.read(&from, READ_BURST as usize + over, now);
+		assert_eq!(taken(&mut listener, &[(0, 2)]), 2);
+		assert!(!listener.served.may_read(&from, now));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	fn server_state_flood_bounded() {
+		// The attack of the audit's thirteenth finding, on the state as it
+		// is counted now: a host asks for one part of piece after piece,
+		// each of which is not kept, so that each is made again. It has
+		// no more made for it than it is let have by the rate and what it
+		// was sent, however many it asks for; and a block that was read
+		// for another peer is kept all the while.
+		let (dir, mut listener, block) = listening("server_state_flood_bounded", false);
+		let shared = listener.chain.clone().unwrap();
+		let first = chained(&shared).chain.at(0).unwrap();
+		let store = Store::open(&dir.join("other")).unwrap();
+		fs::create_dir_all(dir.join("kept")).unwrap();
+		let kept = state_in(&dir.join("kept"), first);
+		let (updates, queue) = updates(100);
+		queue.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		listener.updates = updates;
+		let (honest, other) = (
+			UdpSocket::bind("127.0.0.1:0").unwrap(),
+			UdpSocket::bind("127.0.0.1:0").unwrap(),
+		);
+		let (honest, other) = (honest.local_addr().unwrap(), other.local_addr().unwrap());
+		let reachable = [(honest, [5; 16]), (other, [6; 16])];
+		let runs = [(0, 1)];
+		let block_id = block.header.id();
+		let mut request = Request::new(0, honest, 0);
+		listener.parts(
+			&shared,
+			&reachable,
+			honest,
+			(&block_id, 1, &runs),
+			&mut request,
+		);
+		assert!(listener.served.get(&block_id).is_some(), "not read at all");
+		// The other, which had nearly all it may have read for it: so
+		// that what it is let have is not lost in how long this takes.
+		let id = sync::state_id(&first);
+		let room = 8 * super::PIECE_LEAST as u64;
+		let began = (Instant::now(), time::now());
+		listener
+			.served
+			.read(&other, (READ_BURST - room) as usize, began.1);
+		let (mut made, mut length) = (0u64, 0);
+		let asks = 2000;
+		for _ in 0..asks {
+			// (Each as though it were another piece, not kept.)
+			let mut wholes = listener.served.wholes.lock().unwrap();
+			wholes[super::Kind::Other as usize].clear();
+			drop(wholes);
+			let mut request = Request::new(0, other, 0);
+			let asked = (&first, crate::message::ROOTS, 1, &runs[..]);
+			listener.state(&shared, &reachable, other, asked, &mut request);
+			if let Some((_, roots)) = listener.served.get(&id) {
+				(made, length) = (made + 1, roots.len());
+			}
+		}
+		// Each that was made, counted as a piece at the least, less the
+		// part that was sent of it: no more than the room it had, and
+		// what the rate made up while it asked.
+		let each = super::PIECE_LEAST.saturating_sub(length.min(crate::message::PART_LEN)) as u64;
+		let ms = began.0.elapsed().as_millis() as u64 + 1;
+		let let_have = room + super::READ_RATE * ms / 1000 + each;
+		assert!(each > 0 && made > 0);
+		assert!(
+			made * each <= let_have,
+			"{} made for a flood of {} in {} ms",
+			made,
+			asks,
+			ms
+		);
+		assert!(
+			listener.served.get(&block_id).is_some(),
+			"block pushed out by pieces"
+		);
 		drop((store, kept));
 		let _ = fs::remove_dir_all(&dir);
 	}

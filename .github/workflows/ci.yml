@@ -149,7 +149,10 @@ jobs:
   # that takes it from the one that has it, a node sent fifty signed
   # transactions a second (its pool filled, then blocks mined of them),
   # a node that serves each block it mines to 240 peers, and a year of
-  # headers taken, each header's work done in full. They are of the dev networks, and so
+  # headers taken, each header's work done in full. And one that fails where
+  # a new node that takes a state of 6,000,000 outputs from one peer is held
+  # by anything but its pace, or the blocks after the state come late
+  # (a_fresh_node_takes_a_state_at_pace). They are of the dev networks, and so
   # are built with the dev feature, which no other task builds: and for
   # speed. What each needed is printed as SCALE lines, which are shown
   # where the run is looked at. The same at 180,000,000 outputs, on each
