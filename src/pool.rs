@@ -35,19 +35,25 @@
 //!   unit of its own weight besides: which is how a wallet takes back a
 //!   payment, or has it in a block sooner. What it adds keeps a sender
 //!   from having the network pass on replacements for nothing.
-//! - What a transaction pays for its weight counts only if a block of a
-//!   miner as it is by default would have it beside others ([`Takes`]):
-//!   one that takes more than half of the inputs or bytes that such a
-//!   block has beside its reserve, or half of its reveals, is had only
-//!   first, and so is kept out of every block by what may be less than
-//!   it, which pays more; and a block has one commit of a name. So such
-//!   a one counts as paying nothing, unless it is the first that a block
-//!   would have (or, as it commits, the first that commits of those
-//!   that a block has beside others, or a small one among the few after
-//!   it, which the next blocks have): whatever it says that it
-//!   pays, it is never paid while it waits, and is not to hold the room
-//!   of what is ([`Pool::worth`]). (One of more inputs than that, which
-//!   a block has beside a small first, counts as nothing all the same.)
+//! - The pool is for every block that the chain takes, and not for
+//!   what this node's own miner makes: a block's body is
+//!   [`body::MOST`] bytes at the most, with one commit of a name and so
+//!   many reveals ([`name::COMMITS`], [`name::REVEALS`]), and there is
+//!   no limit on its inputs. A miner that proves more than this one, as
+//!   one that proves on other hardware, makes far larger blocks: so a
+//!   transaction of many inputs is had in a block by what it pays for
+//!   its weight, as any other is, and counts in the pool for that.
+//! - What a transaction pays for its weight counts only if a block that
+//!   the chain takes would have it beside others ([`Takes`]): one of
+//!   more than half of the bytes of a body, or of the reveals of a
+//!   block, is had only first, and so is kept out of every block by
+//!   what may be less than it, which pays more; and a block has one
+//!   commit of a name. So such a one counts as paying nothing, unless it
+//!   is the first that a block would have (or, as it commits, the first
+//!   that commits of those that a block has beside others, or a small
+//!   one among the few after it, which the next blocks have): whatever
+//!   it says that it pays, it is never paid while it waits, and is not
+//!   to hold the room of what is ([`Pool::worth`]).
 //! - A reveal of a name is signed by nobody, and an update is signed
 //!   by the owner but not with the transaction that has it: anyone who
 //!   hears of one may put it in a transaction of their own. So which of
@@ -67,10 +73,10 @@
 //!   ([`Pool::admission_fee`]). The oldest transactions that the
 //!   reserve has room for, so many bytes of them ([`PROTECT_BYTES`]),
 //!   are not put out, and are taken whatever that least is: they are
-//!   what the reserve is for. (One of more inputs or bytes than the
-//!   reserve's share of a block, or one that commits to a name, is
-//!   never kept so: the reserve never has it, and it would hold that
-//!   room for nothing.)
+//!   what the reserve is for. (One of more bytes than the reserve's
+//!   share of the largest body, or one that commits to a name, is never
+//!   kept so: the reserve never has it, and it would hold that room for
+//!   nothing.)
 //! - A miner fills a block first with the one that pays most for its
 //!   weight, however large; then with the transactions that have
 //!   waited longest, oldest first, for a share of it besides
@@ -139,23 +145,20 @@ const EXPIRED_MOST: usize = 100_000;
 /// transactions that have waited longest, whatever they pay.
 pub const RESERVE_PERCENT: usize = 10;
 
-/// How many inputs a block of a miner as it is by default has room for
-/// ([`crate::config::DEFAULT_MAX_BLOCK_LEAVES`], fifteen a leaf): what
-/// a block is taken to be, to say what a payment is to pay.
-pub const BLOCK_INPUTS: usize = 60;
+/// How many inputs a block of this node's own miner has room for, as it
+/// is by default ([`crate::config::DEFAULT_MAX_BLOCK_LEAVES`], fifteen a
+/// leaf): the least that a block is taken to have, to say what a payment
+/// is to pay and how long the reserve is waited for
+/// ([`Pool::block_inputs`]). It is no rule of the chain, which has no
+/// limit on a block's inputs, and nothing in the pool is held to it but
+/// those guesses: a miner that proves more makes larger blocks.
+pub const MINER_BLOCK_INPUTS: usize = 60;
 
-/// Of such a block's inputs and bytes, what is left beside the reserve
-/// ([`RESERVE_PERCENT`]): which the first of the block and the rest
-/// share ([`Pool::chosen`]).
-const BESIDE_RESERVE: usize = BLOCK_INPUTS - BLOCK_INPUTS * RESERVE_PERCENT / 100;
-const BYTES_BESIDE_RESERVE: usize = body::MOST - body::MOST * RESERVE_PERCENT / 100;
-
-/// The most inputs of a transaction that such a block has beside others,
-/// by the pool's count: half of what it has beside its reserve. One of
-/// more is had only first ([`Takes::wide`]), and counts as paying
-/// nothing in a full pool: so a wallet puts no more in one payment that
-/// it makes of all that it has ([`crate::wallet::ALL_INPUTS`]).
-pub const BESIDE_INPUTS: usize = BESIDE_RESERVE / 2;
+/// The bytes of the reserve's share of the largest body that the chain
+/// takes ([`RESERVE_PERCENT`] of [`body::MOST`]): of a transaction that
+/// adds no more to a body, the reserve of such a block has room for it
+/// ([`Takes::small`]).
+const RESERVE_BYTES: usize = body::MOST * RESERVE_PERCENT / 100;
 
 /// How many of those that commit to a name, the most first, count for
 /// what they pay in a full pool ([`Pool::worth`]): a block has one, so
@@ -435,36 +438,35 @@ fn inputs_of(transaction: &Transaction) -> usize {
 	transaction.inputs.len() + transaction.policies.iter().map(signs).sum::<usize>()
 }
 
-/// What a transaction takes of the room of a block of a miner as it is
-/// by default ([`BLOCK_INPUTS`], [`name::REVEALS`], [`body::MOST`]):
-/// which says whether such a block would have it beside others, and so
-/// whether what it says that it pays is ever paid.
+/// What a transaction takes of the room of a block, as the chain holds
+/// every block to it ([`body::MOST`], [`name::COMMITS`],
+/// [`name::REVEALS`]): which says whether a block would have it beside
+/// others, and so whether what it says that it pays is ever paid. (Not
+/// its inputs: the chain has no limit on those, and a miner that proves
+/// more has more of them in a block. That this node's own miner has
+/// room for few is its own limit, and none of the network's
+/// ([`MINER_BLOCK_INPUTS`]).)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct Takes {
-	/// More than half of the inputs or the bytes that such a block has
-	/// beside its reserve ([`BESIDE_RESERVE`]), or more than half of the
-	/// reveals. A block has the first, then the reserve's share of the
-	/// oldest, then the rest ([`Pool::chosen`]): so what keeps such a
-	/// one out of a block, block after block, may be less than it, and
-	/// is had only as the first ([`Filling::add`]). And what keeps out
-	/// one that is not such takes more of the block than it, and pays
-	/// more for each unit of it: so keeping it out costs more than it
-	/// says that it pays. (Not of what the most of the last blocks had,
-	/// [`Pool::block_inputs`]: one large block of a miner that proves
-	/// more would have that be more for a day, though the miners as they
-	/// are by default have no more room. And one of a little more than
-	/// this, which a block has beside a small first, counts all the same
-	/// as one that is not had: to count it by the first that the pool
-	/// has now would let a little that pays more keep it out for
-	/// nothing, as before.)
+	/// More than half of the bytes of the largest body (by what it adds
+	/// to a body, [`Body::cost`]), or more than half of the reveals that
+	/// a block may have: so that no block has it beside another such.
+	/// What keeps it out of a block, block after block, may be less than
+	/// it, and it is had only as the first. And what keeps out one that
+	/// is not such takes more of the block than it, and pays more for
+	/// each unit of it: so keeping it out costs more than it says that it
+	/// pays. (No transaction of the bytes that a node passes on,
+	/// [`crate::config::DEFAULT_MAX_TX_SIZE`], is so by its bytes.)
 	wide: bool,
 	/// It commits to a name: a block has one commit ([`name::COMMITS`]),
 	/// so of those that commit, a block has only the one that pays most.
 	commits: bool,
-	/// No more inputs or bytes than the reserve's share of a block: so
-	/// that of those that commit, what one little commit that pays more,
-	/// sent block after block, keeps out is a few small ones, and holds
-	/// nothing of the pool's room to speak of ([`Pool::firsts`]).
+	/// No more bytes than the reserve's share of the largest body
+	/// ([`RESERVE_BYTES`]): so that the reserve of such a block has room
+	/// for it; and of those that commit, what one little commit that
+	/// pays more, sent block after block, keeps out is a few small ones,
+	/// and holds nothing of the pool's room to speak of
+	/// ([`Pool::firsts`]).
 	small: bool,
 	/// It reveals or updates more than one name.
 	many: bool,
@@ -484,18 +486,14 @@ impl Takes {
 	}
 }
 
-/// What `transaction`, of `size` bytes, takes of a block's room.
-fn takes(transaction: &Transaction, size: usize) -> Takes {
+/// What `transaction` takes of a block's room.
+fn takes(transaction: &Transaction) -> Takes {
 	let (commits, reveals) = counted(transaction);
-	let inputs = inputs_of(transaction);
-	let wide =
-		inputs > BESIDE_INPUTS || 2 * reveals > name::REVEALS || 2 * size > BYTES_BESIDE_RESERVE;
-	let small =
-		inputs <= BLOCK_INPUTS - BESIDE_RESERVE && size <= body::MOST - BYTES_BESIDE_RESERVE;
+	let cost = Body::cost(transaction);
 	Takes {
-		wide,
+		wide: 2 * reveals > name::REVEALS || 2 * cost > body::MOST,
 		commits: commits > 0,
-		small,
+		small: cost <= RESERVE_BYTES,
 		many: names_of(transaction).nth(1).is_some(),
 	}
 }
@@ -504,9 +502,10 @@ fn takes(transaction: &Transaction, size: usize) -> Takes {
 /// for when it vies for a name with another: what it pays, if a block
 /// has it beside others whatever else is in the pool, and it has to do
 /// with no other name; and else nothing. So a copy of a reveal or an
-/// update, put where no miner has it soon (of more inputs than a block
-/// has room for beside others, or with a commit, which waits behind any
-/// commit that pays more), keeps out nobody's own; and neither does one
+/// update, put where no miner has it soon (with more reveals than a
+/// block has room for beside others, or with a commit, which waits
+/// behind any commit that pays more), keeps out nobody's own; and
+/// neither does one
 /// that has a reveal or an update beside another, which would have the
 /// one put out of the pool with the other when it is taken the place
 /// of. (Not whether it is the first that a block would have: what pays
@@ -1194,10 +1193,11 @@ impl Pool {
 	/// beside others, or if it is the first that a block would have; and
 	/// one that commits, if it is besides among the first few that
 	/// commit, which the next blocks have, one each. Else nothing, as
-	/// nothing of it is paid while what pays more is there: so one that a
-	/// block of a miner as it is by default would never have, while a
-	/// little pays more, is put out of a full pool first, and puts out
-	/// nothing.
+	/// nothing of it is paid while what pays more is there: so one that
+	/// no block would have beside others, while a little pays more, is
+	/// put out of a full pool first, and puts out nothing. (One of many
+	/// inputs is had beside others by a block that has room for them, as
+	/// a miner that proves more makes: it counts for what it pays.)
 	fn worth(id: &Digest, rate: u128, takes: Takes, firsts: &Firsts) -> u128 {
 		let first = *id == firsts.all;
 		let beside = !takes.wide && (!takes.commits || firsts.commits.contains(&Some(*id)));
@@ -1277,7 +1277,7 @@ impl Pool {
 			return Err(Unwanted::FeeTooLow { min: floor });
 		}
 		let size = size_of(transaction);
-		let takes = takes(transaction, size);
+		let takes = takes(transaction);
 		self.settle_rolling(now);
 		let asked = self.rolling_rate(now);
 		let protected = || self.would_protect((arrived, self.next), size, takes);
@@ -1312,8 +1312,9 @@ impl Pool {
 				// what that one spends and left it out. And counts for no
 				// less for those names ([`vying`]): else whoever has a copy
 				// held, by paying more for its weight, would have it take
-				// the place of the copy with what no block has, as of many
-				// more inputs, by paying more in all. (A fee bumped on the
+				// the place of the copy with what a block has last, as of
+				// many more inputs at less for their weight, by paying more
+				// in all. (A fee bumped on the
 				// same inputs pays more for its weight.)
 				if inputs_at(&held.transaction).any(|position| own.contains(&position)) {
 					let left = |operation: &Op| {
@@ -1498,18 +1499,20 @@ impl Pool {
 	/// be one commit or reveal of a name too many is passed over, for a
 	/// later block.
 	///
-	/// The first place is the one where a transaction that is more than
-	/// there is room for beside others is had, alone ([`Filling::add`]:
-	/// and so with the leaves of a block's proof, which whoever proves
-	/// counts the first of though it is more than they are to be). It
-	/// is for what pays most: so such a one is in a block once nothing
-	/// pays more, and pays for the block. Were it for the oldest, a
-	/// sender would have whole blocks for the floor, by waiting; and were
-	/// it for none, such a one would wait for ever, whatever it said
-	/// that it paid. While a little pays more, it waits all the same: so
-	/// the pool counts such a one as paying nothing, unless it is the
-	/// first, and it puts out of a full pool nothing that a block would
-	/// have ([`Pool::worth`]).
+	/// This is the block of this node's own miner, of the room that it
+	/// has (its leaves, so many inputs each): what it has no room for, it
+	/// passes over, and that is its own limit. A miner that proves more
+	/// has those in its blocks; and the pool counts them by what they
+	/// pay, as any other ([`Pool::worth`]).
+	///
+	/// The first place is the one where a transaction of more inputs than
+	/// this miner has room for beside others is had, alone
+	/// ([`Filling::add`]: and so with the leaves of a block's proof,
+	/// which whoever proves counts the first of though it is more than
+	/// they are to be). It is for what pays most: so such a one is in a
+	/// block of this miner's once nothing pays more, and pays for the
+	/// block. Were it for the oldest, a sender would have whole blocks for
+	/// the floor, by waiting.
 	pub fn chosen(&self, inputs: usize, bytes: usize) -> Vec<Transaction> {
 		let empty = Body::default().len();
 		let mut filling = Filling {
@@ -1886,11 +1889,13 @@ impl Pool {
 			.map(|(rate, waited, _)| (*rate, *waited <= target))
 			.collect();
 		// (Of those that wait, only those that a block has beside others,
-		// by what they pay: not one that a block has only first, nor one
-		// that commits to a name, which waits behind any commit that pays
-		// more. What those pay says nothing of what a rate buys: and a few
-		// of them, at a rate above all else, would else be the first
-		// samples, all late, and have it said that no rate is in time.)
+		// by what they pay: not one that commits to a name, which waits
+		// behind any commit that pays more, nor one of more reveals than a
+		// block has beside another such. What those pay says nothing of
+		// what a rate buys: and a few of them, at a rate above all else,
+		// would else be the first samples, all late, and have it said that
+		// no rate is in time. One of many inputs is counted: a block that
+		// has room for it has it by its rate, as any other.)
 		let waiting = self.held.values().filter(|entry| {
 			!entry.takes.wide && !entry.takes.commits && now.saturating_sub(entry.arrived) > target
 		});
@@ -1936,17 +1941,18 @@ impl Pool {
 	}
 
 	/// How many inputs a block is taken to have room for: as many as the
-	/// most of the last blocks had, and as many as a block of a miner as
-	/// it is by default has room for at the least ([`BLOCK_INPUTS`]).
-	/// Miners that prove more make larger blocks, and what waits clears
-	/// sooner for it.
+	/// most of the last blocks had, and as many as a block of this node's
+	/// miner as it is by default has room for at the least
+	/// ([`MINER_BLOCK_INPUTS`]). Miners that prove more make larger
+	/// blocks, and what waits clears sooner for it. It is a guess of the
+	/// network, to say what a payment is to pay, and a limit of nothing.
 	pub fn block_inputs(&self) -> usize {
 		self.blocks
 			.iter()
 			.copied()
 			.max()
 			.unwrap_or(0)
-			.max(BLOCK_INPUTS)
+			.max(MINER_BLOCK_INPUTS)
 	}
 
 	/// How many blocks a transaction that came now would wait at the
@@ -2310,18 +2316,19 @@ mod test {
 	}
 
 	#[test]
-	fn pool_protects_only_what_the_reserve_has_room_for() {
+	fn pool_protects_the_oldest_of_many_inputs() {
 		// The oldest are kept from being put out, as the reserve is for
-		// them. One of more inputs than the reserve's share of a block, at
-		// the floor, is never had by the reserve, nor by what pays: kept
-		// so, it would hold what is kept for as long as it may wait,
-		// without paying. It is put out of a full pool as any that pays
-		// as little, though it is the oldest.
-		let outputs = rich(9);
+		// them. One of more inputs than the reserve's share of a block of
+		// this node's miner, at the floor, is kept so all the same: the
+		// reserve of a larger block, as a miner that proves more makes,
+		// has room for it, as the chain has no limit on a block's inputs.
+		// (Only one of more bytes than the reserve's share of the largest
+		// body is not: no transaction that a node passes on is so.)
+		let outputs = rich(21);
 		let state = (&outputs, &Names::new());
 		let per = pool::MIN_FEE_PER_UNIT;
 		let old = paying(0..7, per);
-		let young = paying(7..8, 5 * per);
+		let young = paying(7..14, 5 * per);
 		let mut pool = Pool::with_policy(pool::Policy {
 			capacity: pool::size_of(&old) + pool::size_of(&young),
 			protect_bytes: pool::size_of(&old),
@@ -2329,25 +2336,27 @@ mod test {
 		});
 		pool.take(old.clone(), state, 2, 0).unwrap();
 		pool.take(young.clone(), state, 2, 1).unwrap();
-		let late = paying(8..9, 8 * per);
+		let late = paying(14..15, 8 * per);
 		assert_eq!(pool.take(late.clone(), state, 2, 2), Ok(late.id()));
 		assert_eq!(
 			pool.ids(8),
-			[young.id(), late.id()],
-			"one that the reserve never has was kept from being put out, as the oldest"
+			[old.id(), late.id()],
+			"the oldest, of more inputs than this node's miner has in its reserve, was put out"
 		);
 	}
 
 	#[test]
-	fn pool_estimates_past_what_no_block_has_beside_others() {
+	fn pool_estimates_past_commits_that_wait() {
 		// Twenty went into blocks in time at a rate. Twenty more wait in
-		// the pool at a far higher rate, which no block has beside others:
-		// of more inputs than a block has room for beside them, or each
-		// with a commit, of which a block has one. They wait for ever,
-		// whatever they say that they pay. What they say is not what a
-		// rate buys: the rate is what the twenty paid, and not, as all
-		// the highest samples are late, nothing.
-		let outputs = rich(320);
+		// the pool at a far higher rate, each with a commit, of which a
+		// block has one: they wait behind one another, whatever they say
+		// that they pay. What they say is not what a rate buys: the rate is
+		// what the twenty paid, and not, as all the highest samples are
+		// late, nothing. Those of many inputs that wait at such a rate are
+		// counted, as any others: a block of a miner that has room for them
+		// has them by what they pay, so that they are late says that the
+		// rate is not enough.
+		let outputs = rich(360);
 		let state = (&outputs, &Names::new());
 		let per = pool::MIN_FEE_PER_UNIT;
 		let mut seen = Pool::new();
@@ -2360,22 +2369,27 @@ mod test {
 			.collect();
 		let mut pool = Pool::new();
 		pool.confirmed(&gone, &made, 300);
-		for at in 0..10 {
-			let from = 20 + 28 * at;
-			let wide = paying(from..from + 28, 50 * per);
-			assert_eq!(pool.take_checked(wide.clone(), 0), Ok(wide.id()));
-		}
-		for at in 0..10 {
-			let from = 300 + at;
-			let commits = committing(paying(from..from + 1, 50 * per), at as u8);
+		for at in 0..20 {
+			let from = 300 + 3 * at;
+			let commits = committing(paying(from..from + 3, 50 * per), at as u8);
 			assert_eq!(pool.take_checked(commits.clone(), 0), Ok(commits.id()));
 		}
 		assert_eq!(
 			pool.estimate(pool::TARGET_BLOCK, 10_000),
 			Some(4 * per),
-			"what no block has beside others, waiting at a high rate, had it said that no rate is in time"
+			"commits waiting at a high rate had it said that no rate is in time"
 		);
 		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 10_000), 4 * per);
+		for at in 0..10 {
+			let from = 20 + 28 * at;
+			let many = paying(from..from + 28, 50 * per);
+			assert_eq!(pool.take_checked(many.clone(), 0), Ok(many.id()));
+		}
+		assert_eq!(
+			pool.estimate(pool::TARGET_BLOCK, 10_000),
+			None,
+			"those of many inputs that waited at a rate were not counted as late"
+		);
 	}
 
 	#[test]
@@ -2657,16 +2671,16 @@ mod test {
 		// out, and no more than it does by default: and takes a block to
 		// have room for as many inputs as the most of the last blocks had,
 		// and as many as a miner's by default at the least.
-		use crate::pool::{BLOCK_INPUTS, CAPACITY, PROTECT_BYTES, Policy};
+		use crate::pool::{CAPACITY, MINER_BLOCK_INPUTS, PROTECT_BYTES, Policy};
 		assert_eq!(Policy::sized(CAPACITY), Policy::MAIN);
 		let small = Policy::sized(8 << 20);
 		assert_eq!((small.capacity, small.protect_bytes), (8 << 20, 512 << 10));
 		let large = Policy::sized(1 << 30);
 		assert_eq!(large.protect_bytes, PROTECT_BYTES);
 		let mut pool = Pool::new();
-		assert_eq!(pool.block_inputs(), BLOCK_INPUTS);
+		assert_eq!(pool.block_inputs(), MINER_BLOCK_INPUTS);
 		pool.block_came(5);
-		assert_eq!(pool.block_inputs(), BLOCK_INPUTS);
+		assert_eq!(pool.block_inputs(), MINER_BLOCK_INPUTS);
 		pool.block_came(15_000);
 		pool.block_came(40);
 		assert_eq!(pool.block_inputs(), 15_000);
@@ -2674,7 +2688,7 @@ mod test {
 		for _ in 0..144 {
 			pool.block_came(60);
 		}
-		assert_eq!(pool.block_inputs(), BLOCK_INPUTS);
+		assert_eq!(pool.block_inputs(), MINER_BLOCK_INPUTS);
 	}
 
 	#[test]
@@ -2859,12 +2873,12 @@ mod test {
 
 	#[test]
 	fn pool_chosen_first() {
-		// What pays most is first in a block, before the oldest: one of
-		// more inputs than a block has room for beside them, alone; and
-		// one of more outputs than the leaves of a block's proof may hold
-		// beside them, where whoever proves counts it though it is more.
-		// So neither waits for ever, whatever it says that it pays, and
-		// puts out of the pool for nothing what pays less: it pays.
+		// What pays most is first in a block of this node's miner, before
+		// the oldest: one of more inputs than the block has room for
+		// beside them, alone; and one of more outputs than the leaves of a
+		// block's proof may hold beside them, where whoever proves counts
+		// it though it is more. So this miner has each too, once it pays
+		// most, and does not leave it to miners that prove more.
 		let outputs = rich(64);
 		let state = (&outputs, &Names::new());
 		let per = pool::MIN_FEE_PER_UNIT;
@@ -2886,37 +2900,39 @@ mod test {
 	}
 
 	#[test]
-	fn pool_puts_out_what_no_block_has_before_what_pays_less() {
-		// Those of more inputs than a block has room for are had only
-		// first and alone: so while one small one pays a little more,
-		// none of them is ever in a block, nor pays what it says. A full
-		// pool of them is no more than a pool of nothing, and should not
-		// put out, nor turn away, one that a block would have for them.
+	fn pool_ranks_many_inputs_by_their_rate() {
+		// Those of more inputs than a block of this node's miner has room
+		// for: a miner that proves more has them in its blocks, by what
+		// they pay, as the chain has no limit on a block's inputs. So a
+		// full pool of them, paying more than one of one input, keeps them,
+		// and turns that one away: it is not to count them as nothing for
+		// what this node's own miner cannot make. (Its own block passes
+		// over them, as its limit, and has the small one.)
 		let outputs = rich(185);
 		let state = (&outputs, &Names::new());
 		let per = pool::MIN_FEE_PER_UNIT;
-		let wide: Vec<Transaction> = (0..3)
+		let many: Vec<Transaction> = (0..3)
 			.map(|at| paying(61 * at..61 * at + 61, 50 * per))
 			.collect();
 		let small = paying(183..184, 60 * per);
-		let capacity = wide.iter().map(pool::size_of).sum::<usize>() + pool::size_of(&small);
+		let capacity = many.iter().map(pool::size_of).sum::<usize>() + pool::size_of(&small);
 		let mut pool = Pool::with_policy(pool::Policy {
 			capacity,
 			protect_bytes: 0,
 			..pool::Policy::MAIN
 		});
-		for transaction in wide.iter().chain([&small]) {
+		for transaction in many.iter().chain([&small]) {
 			pool.take(transaction.clone(), state, 2, 0).unwrap();
 		}
-		// A block has the small one alone: none of the wide ones.
 		assert_eq!(pool.chosen(60, body::MOST), std::slice::from_ref(&small));
-		// One that pays less than they say, of one input, which a block
-		// would have beside the small one.
-		let honest = paying(184..185, 5 * per);
-		assert_eq!(
-			pool.take(honest.clone(), state, 2, 0),
-			Ok(honest.id()),
-			"a pool full of what no block has turned away one that a block would have"
+		let larger = pool.chosen(1000, body::MOST);
+		assert_eq!(larger.len(), 4, "a larger miner's block has them all");
+		let less = paying(184..185, 5 * per);
+		assert_eq!(pool.would_take(&less, 0), Err(Unwanted::Full));
+		assert_eq!(pool.take(less, state, 2, 0), Err(Unwanted::Full));
+		assert!(
+			many.iter().all(|one| pool.get(&one.id()).is_some()),
+			"one of many inputs, paying more, was put out for one that pays less"
 		);
 	}
 
@@ -2940,61 +2956,44 @@ mod test {
 	}
 
 	#[test]
-	fn pool_puts_out_what_fits_no_block_beside_the_first() {
-		// Those of fewer inputs than a block has room for, but more than
-		// it has room for beside one small one that pays a little more,
-		// are no more had than those of more inputs than a block: the
-		// small one is first, and there is no room left for any of them.
-		// So to count as nothing only those of more inputs than a block
-		// is not enough: one input fewer, and a small one of two, and
-		// they keep out what a block would have as before.
+	fn pool_keeps_a_hundred_inputs_that_pay_more() {
+		// A full pool, of one of a hundred inputs that pays well and one
+		// of one input that pays little. One that comes of one input, and
+		// pays between the two, puts out the one that pays little, and
+		// not the one of a hundred inputs; so does one that pays more
+		// still; and one that pays less than all that the pool then holds
+		// is turned away. Its inputs are no reason to put the hundred out:
+		// a block that has room for them has it for its rate.
 		let per = pool::MIN_FEE_PER_UNIT;
-		let wide: Vec<Transaction> = (0..3)
-			.map(|at| paying(59 * at..59 * at + 59, 50 * per))
-			.collect();
-		let small = paying(177..179, 60 * per);
-		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
-		let block = pool.chosen(60, body::MOST);
-		assert_eq!(block, std::slice::from_ref(&small));
-		let honest = paying(179..180, 5 * per);
-		let had = block.iter().any(|transaction| wide.contains(transaction));
+		let hundred = paying(0..100, 50 * per);
+		assert!(pool::size_of(&hundred) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let low = paying(100..101, 2 * per);
+		let mut pool = filled_with(&[&hundred, &low]);
+		let between = paying(101..102, 10 * per);
+		assert_eq!(pool.take_checked(between.clone(), 0), Ok(between.id()));
+		assert!(pool.get(&low.id()).is_none());
+		let more = paying(102..103, 20 * per);
+		assert_eq!(pool.would_take(&more, 0), Ok(()));
+		assert_eq!(pool.take_checked(more.clone(), 0), Ok(more.id()));
+		assert!(pool.get(&between.id()).is_none());
+		let less = paying(103..104, 15 * per);
+		assert_eq!(pool.would_take(&less, 0), Err(Unwanted::Full));
+		assert_eq!(pool.take_checked(less, 0), Err(Unwanted::Full));
 		assert!(
-			had || pool.take_checked(honest.clone(), 0) == Ok(honest.id()),
-			"a pool full of what fits no block beside the first turned away one that a block would have"
-		);
-	}
-
-	#[test]
-	fn pool_would_take_past_what_no_block_has() {
-		// Whether a full pool would take one goes by what it would put
-		// out for it, as taking it does: so a pool full of what no block
-		// has, which should make room for one that a block would have,
-		// should say that it would, and not turn it away before it is
-		// checked. Else the node takes it, but never hears of it.
-		let per = pool::MIN_FEE_PER_UNIT;
-		let wide: Vec<Transaction> = (0..3)
-			.map(|at| paying(61 * at..61 * at + 61, 50 * per))
-			.collect();
-		let small = paying(183..184, 60 * per);
-		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
-		let block = pool.chosen(60, body::MOST);
-		assert_eq!(block, std::slice::from_ref(&small));
-		let honest = paying(184..185, 5 * per);
-		let had = block.iter().any(|transaction| wide.contains(transaction));
-		assert!(
-			had || pool.would_take(&honest, 0) == Ok(()),
-			"a pool full of what no block has would turn away one that a block would have"
+			pool.get(&hundred.id()).is_some(),
+			"one of a hundred inputs, paying more, was put out for one that pays less"
 		);
 	}
 
 	#[test]
 	fn pool_puts_out_what_no_block_has_for_its_commit() {
-		// A block has but one commit of a name. Those that each commit to
-		// one, and pay more than the most of the pool, are had only while
-		// no commit pays more: so while one small one that commits pays a
-		// little more, none of them is in a block, whatever its inputs,
-		// and they keep out what a block would have, as those of too many
-		// inputs do.
+		// A block has but one commit of a name: a rule of the chain. Of
+		// those that each commit to one, and pay more than the most of the
+		// pool, the next blocks have one each, the most first: and while
+		// one small one that commits pays a little more, block after block,
+		// those after the first few are in no block soon, whatever they say
+		// that they pay. They are not to keep out what a block would have;
+		// those of the next blocks are.
 		let per = pool::MIN_FEE_PER_UNIT;
 		let commit = |mut transaction: Transaction, at: u8| {
 			transaction.operations.push(Op::Commit {
@@ -3003,30 +3002,35 @@ mod test {
 			});
 			transaction
 		};
-		let wide: Vec<Transaction> = (0..3)
-			.map(|at| commit(paying(20 * at..20 * at + 20, 50 * per), at as u8))
+		let commits: Vec<Transaction> = (0..8)
+			.map(|at| commit(paying(2 * at..2 * at + 2, 50 * per), at as u8))
 			.collect();
 		// (The small one pays 60 a unit with its commit, which weighs 3
-		// beside its 4; the others a little over 44.)
-		let small = commit(paying(60..61, 105 * per), 9);
-		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
-		let block = pool.chosen(60, body::MOST);
-		assert_eq!(block, std::slice::from_ref(&small));
-		let honest = paying(61..62, 5 * per);
-		let had = block.iter().any(|transaction| wide.contains(transaction));
-		assert!(
-			had || pool.take_checked(honest.clone(), 0) == Ok(honest.id()),
-			"a pool full of commits that no block has turned away one that a block would have"
+		// beside its 4; the others a little over 31.)
+		let small = commit(paying(16..17, 105 * per), 9);
+		let mut all: Vec<&Transaction> = commits.iter().collect();
+		all.push(&small);
+		let mut pool = filled_with(&all);
+		assert_eq!(pool.chosen(60, body::MOST), std::slice::from_ref(&small));
+		let honest = paying(17..18, 5 * per);
+		assert_eq!(
+			pool.take_checked(honest.clone(), 0),
+			Ok(honest.id()),
+			"a pool full of commits that no block has soon turned away one that a block would have"
 		);
+		// The youngest of those after the first few is put out; those that
+		// the next blocks have are kept.
+		assert!(pool.get(&commits[7].id()).is_none());
+		assert!(commits[..5].iter().all(|one| pool.get(&one.id()).is_some()));
 	}
 
 	#[test]
-	fn pool_puts_out_what_no_block_has_for_its_signers() {
+	fn pool_ranks_many_signers_by_their_rate() {
 		// An input under a policy counts in a block for the keys that sign
-		// for it. One such input of more signers than a block has inputs
-		// is had only first and alone, as a transaction of so many inputs
-		// is: so what is put out first is not to go by the inputs of a
-		// key alone.
+		// for it. One such input of more signers than a block of this
+		// node's miner has inputs is had by a miner that proves more, as a
+		// transaction of so many inputs is: so it counts for what it pays,
+		// and is not put out for one that pays less.
 		let per = pool::MIN_FEE_PER_UNIT;
 		let owner = key().public().hash();
 		let signed = Policy(vec![vec![Condition::Signed {
@@ -3044,16 +3048,14 @@ mod test {
 				..Transaction::default()
 			}
 		};
-		let wide: Vec<Transaction> = (0..3).map(under).collect();
+		let many: Vec<Transaction> = (0..3).map(under).collect();
 		let small = paying(3..4, 60 * per);
-		let mut pool = filled_with(&[&wide[0], &wide[1], &wide[2], &small]);
-		let block = pool.chosen(60, body::MOST);
-		assert_eq!(block, std::slice::from_ref(&small));
-		let honest = paying(4..5, 5 * per);
-		let had = block.iter().any(|transaction| wide.contains(transaction));
+		let mut pool = filled_with(&[&many[0], &many[1], &many[2], &small]);
+		let less = paying(4..5, 5 * per);
+		assert_eq!(pool.take_checked(less, 0), Err(Unwanted::Full));
 		assert!(
-			had || pool.take_checked(honest.clone(), 0) == Ok(honest.id()),
-			"a pool full of what has more signers than a block turned away one that a block would have"
+			many.iter().all(|one| pool.get(&one.id()).is_some()),
+			"one of many signers, paying more, was put out for one that pays less"
 		);
 	}
 
@@ -3477,8 +3479,8 @@ mod test {
 		// block would have. The maker's, that pays four times as much for
 		// its weight, should take its place. Were the maker's let in only
 		// when it pays all that the copy says it pays, and more, the
-		// maker would pay for every input of the copy, which is never in
-		// a block and so never pays.
+		// maker would pay for every input of the copy, which waits behind
+		// all that pays more, and so may never pay.
 		let alice = named_record("alice", 1);
 		let (outputs, names) = rich_committed(40, &[(alice, 1)]);
 		let reveal = Op::Reveal {
@@ -3502,15 +3504,16 @@ mod test {
 	}
 
 	#[test]
-	fn pool_reveal_copied_too_wide_for_a_block_is_never_mined() {
+	fn pool_reveal_copied_in_many_inputs_goes_by_its_rate() {
 		// The copier puts the maker's reveal in one of their own of more
-		// inputs than a block has room for beside another, and has it
-		// pay more for its weight than the maker's: and keeps one small
-		// one in the pool that pays a little more still. A block has
-		// that one first, and then never the copy: so the reveal should
-		// be had in a block by the maker's own. Were the reveal kept in
-		// whichever pays most for its weight, the copy would keep it
-		// out of every block, at no cost to the copier.
+		// inputs than a block of this node's miner has room for beside
+		// another, and has it pay more for its weight than the maker's:
+		// and keeps one small one in the pool that pays a little more
+		// still. The chain has no limit on a block's inputs, and a miner
+		// that proves more has the copy beside the small one, by what it
+		// pays: so the copy holds the reveal, as one that pays more for its
+		// weight does, and pays for it. (It is the maker's record that it
+		// reveals: the name is the maker's all the same.)
 		let alice = named_record("alice", 1);
 		let (outputs, names) = rich_committed(70, &[(alice, 1)]);
 		let reveal = Op::Reveal {
@@ -3528,13 +3531,11 @@ mod test {
 		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
 		// One input, an output and a reveal: 8 units, at a fifth of that.
 		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
-		let _ = pool.take(makers, state, 14, 0);
-		let block = pool.chosen(60, body::MOST);
+		assert_eq!(pool.take(makers, state, 14, 0), Err(Unwanted::Named));
+		let block = pool.chosen(120, body::MOST);
 		assert!(
-			block
-				.iter()
-				.any(|transaction| transaction.operations.contains(&reveal)),
-			"no block has the reveal: the copy is too wide for one, and the maker's is kept out"
+			block.contains(&small) && block.contains(&copied),
+			"a block of a miner that has room for the copy did not have it beside the small one"
 		);
 	}
 
@@ -3805,10 +3806,10 @@ mod test {
 		// of the maker's, as a miner has it sooner. But then whoever made
 		// the copy may take its place in turn, by spending what it spends:
 		// and were that held only to what it pays in all, it could spend
-		// sixty more inputs of theirs besides, which no block has beside
-		// another, and keep the reveal out of every block at no cost. So
-		// it is held as well to count for no less for the name than the
-		// copy did. A fee bumped on the same inputs is had as before.
+		// sixty more inputs of theirs besides, at less for its weight, and
+		// have the reveal wait behind all that pays more. So it is held as
+		// well to count for no less for the name than the copy did. A fee
+		// bumped on the same inputs is had as before.
 		let alice = named_record("alice", 1);
 		let (outputs, names) = rich_committed(70, &[(alice, 1)]);
 		let reveal = Op::Reveal {
@@ -3830,7 +3831,7 @@ mod test {
 		assert_eq!(
 			pool.take(widened, state, 14, 0),
 			Err(Unwanted::Named),
-			"a copy of a reveal was had in place of another that no block has"
+			"a copy of a reveal was had in place of another, by one that counts for less for it"
 		);
 		assert!(pool.get(&copied.id()).is_some());
 		let bumped = revealing(1..2, 30 * per * 8, vec![reveal], 4);
@@ -3990,11 +3991,12 @@ mod test {
 
 	#[test]
 	fn pool_ousted_come_back_best_first() {
-		// A wide copy of a reveal, of more inputs than a block has beside
-		// others, is held while nothing else has the name, and is put out
-		// by the maker's, which a block has. Then a copy of the maker's
-		// puts that out, and a block spends what the copy spends. What
-		// comes back is the maker's: not the wide one, as the first kept.
+		// A copy of a reveal, of many inputs at little for its weight, is
+		// held while nothing else has the name, and is put out by the
+		// maker's, which pays more for its weight. Then a copy of the
+		// maker's puts that out, and a block spends what the copy spends.
+		// What comes back is the maker's, which counts for more for the
+		// name: not the wide one, as the first kept.
 		let alice = named_record("alice", 1);
 		let (outputs, names) = rich_committed(40, &[(alice, 1)]);
 		let reveal = Op::Reveal {
@@ -4005,8 +4007,8 @@ mod test {
 		let state = (&outputs, &names);
 		let per = pool::MIN_FEE_PER_UNIT;
 		let mut pool = Pool::new();
-		// Thirty inputs, an output and the reveal: 37 units.
-		let wide = revealing(0..30, 10 * per * 37, vec![reveal.clone()], 1);
+		// Thirty inputs, an output and the reveal: 37 units, at 5 a unit.
+		let wide = revealing(0..30, 5 * per * 37, vec![reveal.clone()], 1);
 		assert_eq!(pool.take(wide.clone(), state, 14, 0), Ok(wide.id()));
 		let makers = revealing(30..31, 10 * per * 8, vec![reveal.clone()], 2);
 		assert_eq!(pool.take(makers.clone(), state, 14, 1), Ok(makers.id()));
@@ -4055,14 +4057,21 @@ mod test {
 
 	#[test]
 	fn pool_wide_commit_keeps_no_commit_from_counting() {
-		// A commit of more inputs than a block has beside others, at a
-		// high rate, is had only as the first of a block: it is not the
-		// first commit that a block has, while a little pays more. So the
-		// commit that a block would have is not to count as nothing for
-		// it, and be put out of a full pool before it.
+		// A commit of more reveals than a block has beside another such
+		// ([`name::REVEALS`]), at a high rate, is had only as the first of
+		// a block: it is not the first commit that a block has, while a
+		// little pays more. So the commit that a block would have is not to
+		// count as nothing for it, and be put out of a full pool before it.
 		let per = pool::MIN_FEE_PER_UNIT;
 		let top = paying(0..1, 100 * per);
-		let wide = committing(paying(1..41, 80 * per), 1);
+		let reveal = |at: u8| Op::Reveal {
+			record: named_record(&format!("name{}", at), at),
+			salt: [at; 32],
+			position: 100 + u64::from(at),
+		};
+		let reveals = (1..4).map(reveal).collect();
+		// An input, an output, three reveals and a commit: 19 units.
+		let wide = committing(revealing(1..2, 80 * per * 19, reveals, 1), 1);
 		let best = committing(paying(41..42, 50 * per), 2);
 		let mut pool = filled_with(&[&top, &wide, &best]);
 		let honest = paying(42..43, 5 * per);
@@ -4075,26 +4084,27 @@ mod test {
 	}
 
 	#[test]
-	fn pool_puts_out_what_a_wide_first_and_the_reserve_keep_out() {
-		// A block has the first, then the reserve's share of the oldest,
-		// and then the rest. One of 29 inputs is less than half of a
-		// block: but a first of 26 inputs, and the reserve's 6, leave it
-		// no room, and so it is had in no block while such a one pays
-		// more. It is to count as nothing, and be put out of a full pool
-		// before the oldest, which is had.
+	fn pool_keeps_what_a_larger_block_has_beside_a_wide_first() {
+		// A block of this node's miner has the first, then the reserve's
+		// share of the oldest, and then the rest: and a first of 26 inputs,
+		// and the reserve's 6, leave one of 29 no room in it. A miner that
+		// proves more has room for it beside them: so it counts for what
+		// it pays, and the oldest, at the floor, is put out of a full pool
+		// before it, as what pays least.
 		let per = pool::MIN_FEE_PER_UNIT;
 		let old = paying(0..6, per);
 		let kept = paying(6..35, 50 * per);
 		let top = paying(35..61, 60 * per);
 		let mut pool = filled_with(&[&old, &kept, &top]);
 		assert_eq!(pool.chosen(60, body::MOST), [top.clone(), old.clone()]);
+		assert_eq!(pool.chosen(120, body::MOST).len(), 3);
 		let honest = paying(61..62, 5 * per);
 		assert_eq!(pool.take_checked(honest.clone(), 0), Ok(honest.id()));
 		assert!(
-			pool.get(&old.id()).is_some(),
-			"the oldest, which a block has, was put out before one that the first and the reserve keep out"
+			pool.get(&kept.id()).is_some(),
+			"one that a larger block has, paying well, was put out for one that pays less"
 		);
-		assert!(pool.get(&kept.id()).is_none());
+		assert!(pool.get(&old.id()).is_none());
 	}
 
 	#[test]

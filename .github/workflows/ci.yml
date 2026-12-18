@@ -119,6 +119,7 @@ jobs:
           - pagetrie::test::pagetrie_crash_anywhere_long
           - server::scenarios::scenario_peer_appears_later
           - server::scenarios::scenario_headers_once
+          - server::scenarios::scenario_block_past_the_default_miner
           - table::test::table_main
           - chain::test::chain_full
           - fill::test::fill_block_timed

@@ -741,10 +741,15 @@ pub enum Unable {
 	Expired,
 	Paying,
 	/// A payment of all that can be spent, where every key that holds
-	/// something holds more outputs than one payment that is mined beside
-	/// others spends ([`ALL_INPUTS`]): the fewest of a key are so many.
-	/// (A key's outputs are spent all at once.)
+	/// something holds more outputs than one transaction of the most bytes
+	/// that the nodes pass on has room for ([`MOST_BYTES`]): the fewest of
+	/// a key are so many. (A key's outputs are spent all at once.)
 	Wide(usize),
+	/// A payment that would spend more than one transaction of the most
+	/// bytes that the nodes pass on has room for ([`MOST_BYTES`]): of so
+	/// many inputs. It is not made: a smaller one is, or one after the
+	/// wallet's outputs are gathered by paying all to itself.
+	Large(usize),
 }
 
 /// An invoice that the wallet made ([`Wallet::invoice`]): the amount
@@ -849,8 +854,9 @@ pub enum Settled {
 /// A payment of all that can be spent, as it is to be made
 /// ([`Wallet::all`]): what it pays, what it leaves, and of how many
 /// inputs; and of what can be spent, how many outputs it leaves out, as
-/// there is no room for them beside the rest in one payment that is
-/// mined beside others ([`ALL_INPUTS`]), and what those come to.
+/// there is no room for them beside the rest in one transaction of the
+/// most bytes that the nodes pass on ([`MOST_BYTES`]), and what those
+/// come to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct All {
 	pub paid: u64,
@@ -1205,13 +1211,74 @@ fn row_bytes(bytes: &mut Vec<u8>, row: &Row) {
 	}
 }
 
-/// How many inputs a payment of all that can be spent has at the most
-/// ([`Wallet::all`]): as many as the pool counts one that a block of a
-/// miner as it is by default has beside others to have
-/// ([`crate::pool::BESIDE_INPUTS`]), so that it is mined beside others.
-/// A payment of a set amount that needs more is made all the same, and
-/// may wait while blocks are full.
-pub const ALL_INPUTS: usize = crate::pool::BESIDE_INPUTS;
+/// The most bytes of a transaction that the wallet makes, as it is sent
+/// ([`crate::body::encode`]): as many as a node takes and passes on, as
+/// it is by default ([`crate::config::DEFAULT_MAX_TX_SIZE`]). It is no
+/// rule of the chain, whose blocks hold far more; but one of more would
+/// not be passed on by the nodes, and so is not made: a payment of all
+/// that can be spent spends as much as fits ([`Wallet::all`]), and one
+/// of a set amount that needs more is refused ([`Unable::Large`]).
+pub const MOST_BYTES: usize = crate::config::DEFAULT_MAX_TX_SIZE;
+
+/// The bytes that an input adds to a transaction as it is sent, of a key
+/// of the height `height`: the key, the amount and the position, and the
+/// signature, of so many chains and so many hashes beside.
+fn input_bytes(height: usize) -> usize {
+	let input = Input {
+		key: Public {
+			root: [0; 32],
+			seed: [0; 16],
+			height,
+		},
+		amount: 0,
+		position: 0,
+		signature: Signature {
+			leaf: 0,
+			randomizer: [0; 32],
+			chains: vec![[0; 32]; crate::signature::CHAINS],
+			beside: vec![[0; 32]; height],
+		},
+	};
+	let with = Transaction {
+		inputs: vec![input],
+		..Transaction::default()
+	};
+	crate::pool::size_of(&with) - crate::pool::size_of(&Transaction::default())
+}
+
+/// The bytes of a transaction as it is sent, but for its inputs: of
+/// `outputs` outputs and change besides, and `operations`, an update
+/// among them that is not signed yet counted as it is once signed.
+fn bytes_beside(outputs: usize, operations: &[Op]) -> usize {
+	let output = Output {
+		key: [0; 32],
+		amount: 0,
+		memo: [0; MEMO],
+	};
+	let mut operations = operations.to_vec();
+	for operation in &mut operations {
+		if let Op::Update { key, signature, .. } = operation
+			&& signature.chains.is_empty()
+		{
+			signature.chains = vec![[0; 32]; crate::signature::CHAINS];
+			signature.beside = vec![[0; 32]; key.height];
+		}
+	}
+	let transaction = Transaction {
+		outputs: vec![output; outputs + 1],
+		operations,
+		..Transaction::default()
+	};
+	crate::body::encode(std::slice::from_ref(&transaction)).len()
+}
+
+/// How many inputs one transaction of one output, and change, has at the
+/// most, of keys of the wallet's ([`MOST_BYTES`]): as many as a payment
+/// of all that can be spent spends, where each key holds one output, as
+/// a miner's does ([`Wallet::all`]).
+pub fn most_inputs() -> usize {
+	MOST_BYTES.saturating_sub(bytes_beside(1, &[])) / input_bytes(PLAIN)
+}
 
 /// A transaction that the wallet sends, as its file has it: what it pays
 /// to others, pays back, and leaves (eight bytes each, the lowest first),
@@ -3124,7 +3191,7 @@ impl Wallet {
 		if note.len() > proofs::MAX_NOTE || name.len() > proofs::MAX_PAID_AS || !shown {
 			return Err(Unable::Note);
 		}
-		let fee = self.choose(amount, 1, 0, fee)?.fee;
+		let fee = self.choose(amount, 1, &[], fee)?.fee;
 		let id = match id {
 			Some(id) => id,
 			None => {
@@ -3824,19 +3891,6 @@ impl Wallet {
 		self.spend(vec![paid], Vec::new(), fee, Signing::of(Kind::Sent, amount))
 	}
 
-	/// How many inputs a payment of `amount` in one output, leaving `fee`,
-	/// would spend, as the wallet is now ([`Wallet::choose`]): more than
-	/// [`ALL_INPUTS`], and it is had in a block only first, and may wait
-	/// while blocks are full.
-	pub fn inputs_for(&self, amount: u64, fee: Fee) -> Result<usize, Unable> {
-		let chosen = self.choose(amount, 1, 0, fee)?;
-		Ok(chosen
-			.keys
-			.iter()
-			.map(|(_, positions)| positions.len())
-			.sum())
-	}
-
 	/// A transaction that pays `amount` to the wallet itself, leaving
 	/// `fee`: to a key of its own that is given to nothing else, under its
 	/// memo, so that a wallet made again from its seed finds it; with
@@ -3844,7 +3898,8 @@ impl Wallet {
 	/// and no other party: its row is of its own kind ([`Kind::Own`]). So
 	/// a wallet of many outputs, as a miner's, each of a key of its own,
 	/// gathers them into one: of all that can be spent, as many as one
-	/// payment that is mined beside others spends ([`Wallet::all`]).
+	/// transaction of the most bytes that the nodes pass on has room for
+	/// ([`Wallet::all`]), so that it is gathered in as few as may be.
 	pub fn pay_own(&mut self, amount: u64, fee: Fee) -> Result<Transaction, Unable> {
 		if amount == 0 {
 			return Err(Unable::Amount);
@@ -3863,16 +3918,28 @@ impl Wallet {
 		made
 	}
 
+	/// The bytes that `count` outputs of the key `key` add to a
+	/// transaction as its inputs, `plain` being what one of a key of the
+	/// height that the wallet's keys are adds ([`input_bytes`]).
+	fn inputs_bytes(&self, key: u32, count: usize, plain: usize) -> usize {
+		let each = match self.keys[key as usize].public.height {
+			PLAIN => plain,
+			height => input_bytes(height),
+		};
+		count.saturating_mul(each)
+	}
+
 	/// What a payment of all that can be spent pays, and leaves, at `fee`:
 	/// in one output, with no change ([`All`]). Of the keys that hold the
-	/// most first, each whose outputs there is room for, as many as
-	/// [`ALL_INPUTS`] inputs take at the most, so that the payment is
-	/// mined beside others: a key of more outputs than there is room for
-	/// is passed over, for those of fewer. (A key's outputs are spent all
-	/// at once, each key signing once.) What is passed over is said, to
-	/// be paid by another payment once this one is in a block. If every
-	/// key has more outputs than one payment may spend, that is the error
-	/// ([`Unable::Wide`]).
+	/// most first, each whose outputs there is room for in one transaction
+	/// of the most bytes that the nodes pass on ([`MOST_BYTES`], with room
+	/// for change, as [`Wallet::choose`] counts it): a key of more outputs
+	/// than there is room for is passed over, for those of fewer. (A key's
+	/// outputs are spent all at once, each key signing once.) So a wallet
+	/// of many outputs is gathered in as few payments as may be. What is
+	/// passed over is said, to be paid by another payment once this one
+	/// is in a block. If every key has more outputs than one transaction
+	/// has room for, that is the error ([`Unable::Wide`]).
 	pub fn all(&self, fee: Fee) -> Result<All, Unable> {
 		let mut held: BTreeMap<u32, (u64, usize)> = BTreeMap::new();
 		for owned in self.outputs.values() {
@@ -3887,16 +3954,21 @@ impl Wallet {
 			.collect();
 		by_sum.sort_by_key(|(key, sum, _)| (std::cmp::Reverse(*sum), *key));
 		let (mut sum, mut inputs, mut left, mut left_amount) = (0u64, 0usize, 0usize, 0u64);
-		for (_, of_key, count) in &by_sum {
+		let room = MOST_BYTES.saturating_sub(bytes_beside(1, &[]));
+		let (plain, mut bytes) = (input_bytes(PLAIN), 0usize);
+		for (key, of_key, count) in &by_sum {
 			// (Passed over, as what then chooses what it spends, which
-			// goes by the same order, passes it over: [`Wallet::choose`].)
-			if inputs + count > ALL_INPUTS {
+			// goes by the same order and room, passes it over:
+			// [`Wallet::choose`].)
+			let more = self.inputs_bytes(*key, *count, plain);
+			if bytes.saturating_add(more) > room {
 				left += count;
 				left_amount = left_amount.saturating_add(*of_key);
 				continue;
 			}
 			sum = sum.saturating_add(*of_key);
 			inputs += count;
+			bytes += more;
 		}
 		if inputs == 0
 			&& let Some(fewest) = by_sum.iter().map(|(_, _, count)| *count).min()
@@ -3917,20 +3989,27 @@ impl Wallet {
 	}
 
 	/// The keys whose outputs a transaction that makes `outputs`
-	/// outputs of `made` in all (and change, if any), with operations
-	/// that weigh `operations`, and leaving `fee`, is to spend all that
-	/// is unspent of: as many as it must, and one at the least, those
-	/// that hold the most first, of those that have a one-time key left
-	/// to sign with: of no more than [`ALL_INPUTS`] inputs if that is
-	/// enough, a key of more outputs than there is room for passed over.
-	/// Change of less than the least output is left with the fee.
+	/// outputs of `made` in all (and change, if any), with `operations`,
+	/// and leaving `fee`, is to spend all that is unspent of: as many as
+	/// it must, and one at the least, those that hold the most first, of
+	/// those that have a one-time key left to sign with: within the most
+	/// bytes of a transaction that the nodes pass on ([`MOST_BYTES`]), a
+	/// key of more outputs than there is room for passed over. If those
+	/// are not enough, and all would be, the payment is too large for one
+	/// transaction ([`Unable::Large`]). Change of less than the least
+	/// output is left with the fee.
 	fn choose(
 		&self,
 		made: u64,
 		outputs: usize,
-		operations: u64,
+		operations: &[Op],
 		fee: Fee,
 	) -> Result<Chosen, Unable> {
+		let room = MOST_BYTES.saturating_sub(bytes_beside(outputs, operations));
+		let operations: u64 = operations
+			.iter()
+			.map(|operation| self.weights.of_operation(operation))
+			.sum();
 		let mut held: BTreeMap<u32, (u64, Vec<u64>)> = BTreeMap::new();
 		for (position, owned) in &self.outputs {
 			let signs = self.leaf(owned.key).is_some();
@@ -3954,33 +4033,42 @@ impl Wallet {
 			fee.of(weights.of(inputs, outputs + usize::from(change)) + operations)
 		};
 		let needs = |inputs: usize, change: bool| made.checked_add(leaves(inputs, change));
-		// Of no more inputs than `most`: a key of more outputs than there
-		// is room for being passed over.
+		// Of inputs of no more than `most` bytes: a key of more outputs
+		// than there is room for being passed over.
+		let plain = input_bytes(PLAIN);
 		let pick = |most: usize| {
-			let (mut keys, mut sum, mut inputs) = (Vec::new(), 0u64, 0);
+			let (mut keys, mut sum, mut inputs, mut bytes) = (Vec::new(), 0u64, 0, 0usize);
 			for (key, of_key, positions) in &by_sum {
 				if !keys.is_empty() && needs(inputs, true).is_some_and(|needed| sum >= needed) {
 					break;
 				}
-				if inputs + positions.len() > most {
+				let more = self.inputs_bytes(*key, positions.len(), plain);
+				if bytes.saturating_add(more) > most {
 					continue;
 				}
 				sum = sum.saturating_add(*of_key);
 				inputs += positions.len();
+				bytes += more;
 				keys.push((*key, positions.clone()));
 			}
 			(keys, sum, inputs)
 		};
-		// So many as a block has beside others, if that is enough
-		// ([`ALL_INPUTS`]): as a payment of all that can be spent is made
-		// ([`Wallet::all`]), and so that it is mined soon. Else as many as
-		// it takes, which may wait while blocks are full.
-		let (mut keys, mut sum, mut inputs) = pick(ALL_INPUTS);
-		if keys.is_empty() || needs(inputs, false).is_none_or(|needed| sum < needed) {
-			(keys, sum, inputs) = pick(usize::MAX);
-		}
-		if keys.is_empty() {
-			return Err(self.short(all, made));
+		let enough = |keys: &[(u32, Vec<u64>)], sum: u64, inputs: usize| {
+			!keys.is_empty() && needs(inputs, false).is_some_and(|needed| sum >= needed)
+		};
+		// As many as one transaction that the nodes pass on has room for,
+		// as a payment of all that can be spent is made ([`Wallet::all`]).
+		// If they are not enough, it is said whether all would be: then
+		// the payment is to be made smaller, or the wallet's outputs
+		// gathered first; else there is not enough.
+		let (keys, sum, inputs) = pick(room);
+		if !enough(&keys, sum, inputs) {
+			let (wider, more, count) = pick(usize::MAX);
+			return Err(match enough(&wider, more, count) {
+				true => Unable::Large(count),
+				false if !wider.is_empty() && needs(count, false).is_none() => Unable::Amount,
+				false => self.short(all, made),
+			});
 		}
 		let with = needs(inputs, true).ok_or(Unable::Amount)?;
 		if sum >= with && sum - with >= self.dust {
@@ -4023,11 +4111,7 @@ impl Wallet {
 			.iter()
 			.try_fold(0u64, |sum, output| sum.checked_add(output.amount))
 			.ok_or(Unable::Amount)?;
-		let weighs: u64 = operations
-			.iter()
-			.map(|operation| self.weights.of_operation(operation))
-			.sum();
-		let chosen = self.choose(made, outputs.len(), weighs, fee)?;
+		let chosen = self.choose(made, outputs.len(), &operations, fee)?;
 		// What it makes besides: the rest, to a key given to nothing
 		// else: lest a slate that it answers before a block has this be
 		// answered with the same key, and the one taken for the other.
@@ -5574,8 +5658,8 @@ mod test {
 	use crate::target::{Schedule, Target};
 	use crate::testing::scratch;
 	use crate::wallet::{
-		ALL_INPUTS, ANSWERED_FOR, Ask, Balance, Fee, HALF, Held, Key, Kind, MEMO, NONCE, ONE, ROWS,
-		Settled, Signing, Stage, State, Unable, Wallet, memo_in,
+		ANSWERED_FOR, Ask, Balance, Fee, HALF, Held, Key, Kind, MEMO, MOST_BYTES, NONCE, ONE, ROWS,
+		Settled, Signing, Stage, State, Unable, Wallet, memo_in, most_inputs,
 	};
 	use crate::work::Params;
 	use std::fs;
@@ -7907,19 +7991,30 @@ mod test {
 		// No more inputs than so many: the rest are left.
 		let mut many = Wallet::new([3; 16]);
 		many.follow(&chain);
-		for _ in 0..ALL_INPUTS + 2 {
+		for _ in 0..most_inputs() + 2 {
 			grow_own(&mut chain, &mut many, Vec::new());
 			many.follow(&chain);
 		}
 		let each = subsidy(chain.height());
 		let (amount, fee) = all(&many, Fee::Total(0)).unwrap();
-		assert_eq!((amount, fee), (each * ALL_INPUTS as u64, 0));
+		assert_eq!((amount, fee), (each * most_inputs() as u64, 0));
 		// And what is left is said.
 		let left = many.all(Fee::Total(0)).unwrap();
 		assert_eq!(
 			(left.inputs, left.left, left.left_amount),
-			(ALL_INPUTS, 2, 2 * each)
+			(most_inputs(), 2, 2 * each)
 		);
+		// A payment of a set amount of more than that is refused, as of
+		// more bytes than the nodes pass on: it is said so.
+		let more = each * (most_inputs() as u64 + 1);
+		assert_eq!(
+			many.pay(&[9; 32], more, Fee::Total(0)).err(),
+			Some(Unable::Large(most_inputs() + 1))
+		);
+		// And one of all that fits is had, and is within those bytes.
+		let made = many.pay(&[9; 32], amount, Fee::Total(0)).unwrap();
+		assert_eq!(made.inputs.len(), most_inputs());
+		assert!(crate::body::encode(std::slice::from_ref(&made)).len() <= MOST_BYTES);
 	}
 
 	/// The key that `wallet` is paid to now, with its memo: paid by
@@ -7935,7 +8030,8 @@ mod test {
 
 	#[test]
 	fn wallet_all_passes_over_a_key_of_too_many() {
-		// A key whose outputs are more than one payment spends, which holds
+		// A key whose outputs are more than one transaction that the nodes
+		// pass on has room for ([`MOST_BYTES`]), which holds
 		// the most: a key's outputs are spent all at once, so it is passed
 		// over, and the keys of fewer are paid. What is left out is said;
 		// and what then finishes the payment spends those same keys. With
@@ -7945,10 +8041,10 @@ mod test {
 		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
 		payer.follow(&chain);
 		paid.follow(&chain);
-		grow_one_key(&mut chain, &mut payer, ALL_INPUTS + 1);
+		grow_one_key(&mut chain, &mut payer, most_inputs() + 1);
 		assert_eq!(
 			payer.all(Fee::Total(10)),
-			Err(Unable::Wide(ALL_INPUTS + 1)),
+			Err(Unable::Wide(most_inputs() + 1)),
 			"a key of more outputs than one payment spends had it said that there is nothing to spend"
 		);
 		for _ in 0..2 {
@@ -7962,8 +8058,8 @@ mod test {
 			(
 				2 * each - 10,
 				2,
-				ALL_INPUTS + 1,
-				(ALL_INPUTS as u64 + 1) * each
+				most_inputs() + 1,
+				(most_inputs() as u64 + 1) * each
 			)
 		);
 		let slate = payer
@@ -7976,15 +8072,19 @@ mod test {
 		// for spends those, and not the key of many.
 		let mut other = Wallet::new([3; 16]);
 		other.follow(&chain);
-		grow_one_key(&mut chain, &mut other, ALL_INPUTS + 1);
+		grow_one_key(&mut chain, &mut other, most_inputs() + 1);
 		grow_own(&mut chain, &mut other, Vec::new());
 		other.follow(&chain);
 		let made = other.pay(&[9; 32], each / 2, Fee::Total(10)).unwrap();
 		assert_eq!(made.inputs.len(), 1);
-		// And one that they are not enough for spends the key of many all
-		// the same: it is had, though it may wait.
-		let inputs = other.inputs_for(each * 3, Fee::Total(10)).unwrap();
-		assert!(inputs > ALL_INPUTS, "{}", inputs);
+		// And one that they are not enough for would spend the key of many,
+		// more than one transaction that the nodes pass on has room for:
+		// it is refused, and it is said why, and not that there is too
+		// little.
+		assert_eq!(
+			other.pay(&[9; 32], each * 3, Fee::Total(10)).err(),
+			Some(Unable::Large(most_inputs() + 1))
+		);
 	}
 
 	/// A pool that takes `transaction`, as the next block of `chain`
@@ -8000,26 +8100,27 @@ mod test {
 	fn wallet_pays_itself() {
 		// A miner's wallet, paid by block after block, each to a key of its
 		// own: it pays all to itself, at once and with no slate, into one
-		// output of a key of its own. As many inputs as one payment that is
-		// mined beside others spends, which the pool takes; its row is of a
-		// payment to itself. Once a block has it, paying all to itself
-		// again gathers the rest, with what the first made.
+		// output of a key of its own. As many inputs as one transaction
+		// that the nodes pass on has room for, which the pool takes; its row
+		// is of a payment to itself. Once a block has it, paying all to
+		// itself again gathers the rest, with what the first made.
 		let mut chain = Chain::new(network());
 		let mut miner = Wallet::new([1; 16]);
 		miner.follow(&chain);
-		for _ in 0..ALL_INPUTS + 3 {
+		for _ in 0..most_inputs() + 3 {
 			grow_own(&mut chain, &mut miner, Vec::new());
 			miner.follow(&chain);
 		}
 		let fee = Fee::PerUnit(2 * crate::pool::MIN_FEE_PER_UNIT);
 		let all = miner.all(fee).unwrap();
-		assert_eq!((all.inputs, all.left), (ALL_INPUTS, 3));
+		assert_eq!((all.inputs, all.left), (most_inputs(), 3));
 		let gathered = miner.pay_own(all.paid, Fee::Total(all.fee)).unwrap();
 		assert_eq!(
 			(gathered.inputs.len(), gathered.outputs.len()),
-			(ALL_INPUTS, 1)
+			(most_inputs(), 1)
 		);
 		assert!(miner.by_hash.contains_key(&gathered.outputs[0].key));
+		assert!(crate::body::encode(std::slice::from_ref(&gathered)).len() <= MOST_BYTES);
 		assert!(pooled(&chain, &gathered));
 		let row = miner.rows().last().copied().unwrap();
 		assert_eq!(
@@ -8056,7 +8157,7 @@ mod test {
 		let mut chain = Chain::new(network());
 		let mut miner = Wallet::new([1; 16]);
 		miner.follow(&chain);
-		for _ in 0..ALL_INPUTS + 2 {
+		for _ in 0..most_inputs() + 2 {
 			grow_own(&mut chain, &mut miner, Vec::new());
 			miner.follow(&chain);
 		}
@@ -8090,7 +8191,7 @@ mod test {
 		let payment = miner.finish(&answer, None).unwrap();
 		assert_eq!(
 			(payment.inputs.len(), payment.outputs.len()),
-			(ALL_INPUTS, 1)
+			(most_inputs(), 1)
 		);
 		assert!(miner.by_hash.contains_key(&payment.outputs[0].key));
 		assert!(pooled(&chain, &payment));

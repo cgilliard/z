@@ -1067,8 +1067,9 @@ impl Relay {
 	/// many as the share holds in that while. What waits on its answer
 	/// longer is held to the share: whoever gives the wallet as many as
 	/// its share holds, which it takes, in less time than an answer is
-	/// waited on ([`ANSWERED_BY`]), has it let go; as of a wallet that
-	/// answers only when its owner says, which may be minutes.)
+	/// waited on ([`ANSWERED_BY`]), has the oldest of those let go. A
+	/// wallet answers what it takes at once, or refuses it, and none waits
+	/// on its owner: so what is let go so has had its answer.)
 	fn let_go_of(&self, wallet: &Digest, giver: Option<&Where>, now: u64) -> Option<Digest> {
 		let share = self.shares.get(wallet)?;
 		if let Some(id) = share.most(0) {

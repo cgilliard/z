@@ -518,9 +518,12 @@ would take a round trip more to the payee, and is not in this design.
   routes is 1,024 now. What is left: what waits on an answer longer is
   held to the share, and whoever gives a wallet as many as its share
   holds, which it takes, in less time than an answer is waited on
-  (four minutes), some four a second, has it let go; as of a wallet
-  that answers only when its owner says. Refusing more, in its stead,
-  would let the same many keep the wallet from being paid. **[built]**
+  (four minutes), some four a second, has the oldest of those let go.
+  A wallet answers what it takes at once, and what it does not answer
+  it refuses (as all but invoices, with `--no-auto-receive`): none waits
+  on its owner, so what is let go so has had its answer. Refusing more,
+  in its stead, would let the same many keep the wallet from being
+  paid. **[built]**
 - **And**: two nodes that run the same wallet, saying so of the same
   number, each had the relay hold it at the end of its own way in
   turn: a signature checked each time, and neither told. Now where it

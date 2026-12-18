@@ -10,11 +10,17 @@
 
 use super::test::{LEFT, Running, Written, block_at, height, local, mining};
 use super::{chained, purse};
+use crate::body::{self, Body};
 use crate::chain::test::Stamped;
 use crate::chain::{COIN, Network};
+use crate::config::NodeConfig;
 use crate::console::{self, Reply};
+use crate::hash::Digest;
+use crate::payment::{Input, MEMO, Output, Transaction, commitment};
+use crate::pool::{self, DUST, MIN_FEE_PER_UNIT, Unwanted, Weights};
 use crate::server::Server;
-use crate::wallet::Fee;
+use crate::signature::Secret;
+use crate::wallet::{Fee, Stage};
 use std::fs;
 use std::io;
 use std::net::SocketAddr;
@@ -72,18 +78,33 @@ fn started_at(
 	(mine, relay): (bool, bool),
 	at: Option<SocketAddr>,
 ) -> (Server, Running, SocketAddr) {
+	let told = |config: &mut NodeConfig| config.listener = at.unwrap_or(config.listener);
+	let (server, running, addr, _) = configured(dir, seeds, network, (mine, relay), told);
+	(server, running, addr)
+}
+
+/// The same, with its configuration as `told` makes it after: and the
+/// stand-ins for its proofs, which count the proofs that it checks.
+fn configured(
+	dir: &Path,
+	seeds: &[SocketAddr],
+	network: Network,
+	(mine, relay): (bool, bool),
+	told: impl FnOnce(&mut NodeConfig),
+) -> (Server, Running, SocketAddr, Arc<Stamped>) {
 	fs::create_dir_all(dir).unwrap();
 	let mut config = local();
-	config.listener = at.unwrap_or(config.listener);
 	config.peers = seeds.to_vec();
 	(config.no_mine, config.no_wallet, config.relay) = (!mine, false, relay);
 	config.sync_point = crate::config::DEFAULT_SYNC_POINT;
 	config.sync_behind = crate::config::DEFAULT_SYNC_BEHIND;
 	// (With SCENARIO_DEBUG set, each node logs what it sends and takes.)
 	config.debug = std::env::var("SCENARIO_DEBUG").is_ok();
+	told(&mut config);
 	let mut server = Server::new(config, dir.to_path_buf(), dir.to_path_buf());
 	server.network = Some(network);
-	server.proofs = Some(Stamped::new(true));
+	let proofs = Stamped::new(true);
+	server.proofs = Some(Arc::clone(&proofs) as Arc<dyn crate::chain::Proofs>);
 	// (What a node that was stopped let go of may be let go of a moment
 	// after: its store is waited for.)
 	let begun = Instant::now();
@@ -99,7 +120,7 @@ fn started_at(
 	};
 	let addr = opened.listener.local_addr().unwrap();
 	let (stopped, peers) = server.run(opened).unwrap();
-	(server, Running { stopped, peers }, addr)
+	(server, Running { stopped, peers }, addr, proofs)
 }
 
 /// Has the node `server` stop, as its prompt is told to: and waits until
@@ -670,5 +691,416 @@ fn scenario_headers_once() {
 		let id = block_at(&alice, height).unwrap();
 		assert_eq!(checked.get(&id).copied(), Some(1), "header {}", height);
 	}
+	let _ = fs::remove_dir_all(&dir);
+}
+
+/// How many inputs a block of a miner as it is by default holds: fifteen
+/// to a leaf of its proof, of so many leaves as it proves with unless it
+/// is told otherwise. It is that miner's, and no rule of the chain's.
+const DEFAULT_INPUTS: usize = super::INPUTS_A_LEAF * crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+
+/// Waits until `done` is true, for no longer than a minute: for what a
+/// node does at once, or never does.
+fn soon(done: impl Fn() -> bool) -> bool {
+	let deadline = Instant::now() + Duration::from_secs(60);
+	while !done() && Instant::now() < deadline {
+		sleep(Duration::from_millis(10));
+	}
+	done()
+}
+
+/// Waits until the wallet of `server` has gone through every block of
+/// its chain.
+fn wallet_follows(server: &Server) {
+	let at = || purse(&wallet(server)).at().map(|(height, _)| height);
+	assert!(until(|| at() == Some(height(server))), "{:?}", at());
+}
+
+/// Gives `transaction` to the node of `server`: and what came of it.
+fn offered(server: &Server, transaction: Transaction) -> Result<Digest, Unwanted> {
+	let submit = server.console().unwrap().submit.unwrap();
+	submit(transaction)
+}
+
+/// The transaction that spends the output at `position`, of `amount`,
+/// that was paid to `key`, signed by its one-time key `leaf`: and makes
+/// `outputs`. What they come short of the amount, it leaves.
+fn signed(
+	key: &Secret,
+	leaf: u32,
+	(position, amount): (u64, u64),
+	outputs: Vec<Output>,
+) -> Transaction {
+	let public = key.public();
+	let spent = [(commitment(&public.hash(), amount), position)];
+	let id = Transaction::id_of(&spent, &outputs);
+	Transaction {
+		inputs: vec![Input {
+			key: public,
+			amount,
+			position,
+			signature: key.sign(leaf, &id),
+		}],
+		outputs,
+		..Transaction::default()
+	}
+}
+
+/// A transaction of one input, as [`signed`] makes it, that makes `count`
+/// outputs to keys that nobody has, told apart by `tag`, and leaves
+/// `rate` a unit of its weight: each output of the least amount that the
+/// pool takes, but the last, which has the rest. It is many bytes, and
+/// spends little.
+fn of_outputs(
+	key: &Secret,
+	leaf: u32,
+	spent: (u64, u64),
+	count: usize,
+	(rate, tag): (u64, u64),
+) -> Transaction {
+	let fee = rate * Weights::DEFAULT.of(1, count);
+	let rest = spent.1 - fee - (count as u64 - 1) * DUST;
+	assert!(rest >= DUST, "too little to make {} outputs", count);
+	let outputs = (0..count).map(|at| Output {
+		key: crate::blake3::hash(&[tag.to_le_bytes(), (at as u64).to_le_bytes()].concat()),
+		amount: if at + 1 == count { rest } else { DUST },
+		memo: [0; MEMO],
+	});
+	signed(key, leaf, spent, outputs.collect())
+}
+
+/// The outputs of the chain of `server` that are paid to the key whose
+/// hash is `key`, and not spent: each with its position and amount, in
+/// the order of their positions.
+fn paid_to(server: &Server, key: &Digest) -> Vec<(u64, u64)> {
+	let shared = server.chain().unwrap();
+	let records = chained(&shared).chain.outputs().records();
+	(records.into_iter())
+		.filter(|(_, record)| record.commitment == commitment(key, record.amount))
+		.map(|(position, record)| (position, record.amount))
+		.collect()
+}
+
+/// The body of the block at `height` of the chain of `server`.
+fn body_at(server: &Server, height: u32) -> Body {
+	let shared = server.chain().unwrap();
+	let guard = chained(&shared);
+	let id = guard.chain.at(height).unwrap();
+	let bytes = guard.chain.block(&id).unwrap();
+	body::unpack(&bytes).unwrap().0
+}
+
+/// Has `server` mine until a block of its chain has `transaction`, and
+/// stop: the height of that block, and its body. That it has it is held
+/// to: all that it spends.
+fn mined(server: &Server, transaction: &Transaction) -> (u32, Body) {
+	let from = height(server) + 1;
+	let first = transaction.inputs[0].position;
+	let spent = || {
+		let shared = server.chain().unwrap();
+		chained(&shared).chain.outputs().record(first).is_none()
+	};
+	mining(server, true);
+	assert!(until(spent), "A mined no block with the transaction");
+	mining(server, false);
+	let at = (from..=height(server))
+		.find(|at| body_at(server, *at).spent.contains(&first))
+		.expect("no block of A's has the transaction");
+	let body = body_at(server, at);
+	let all = transaction
+		.spends()
+		.all(|position| body.spent.contains(&position));
+	assert!(all, "the block at {} has only some of the transaction", at);
+	(at, body)
+}
+
+/// Whether the wallet of `server` has the transaction `id` in the block
+/// at `at`, as its rows say.
+fn confirmed(server: &Server, id: &Digest, at: u32) -> bool {
+	let rows = purse(&wallet(server)).rows();
+	(rows.iter()).any(|row| row.transaction == Some(*id) && row.stage == Stage::Confirmed(at))
+}
+
+/// Whether the pool of `server` holds the transaction `id`.
+fn pooled(server: &Server, id: &Digest) -> bool {
+	chained(&server.chain().unwrap()).pool.get(id).is_some()
+}
+
+/// The bytes that the pool of `server` holds, and that it may.
+fn pool_of(server: &Server) -> (usize, usize) {
+	let shared = server.chain().unwrap();
+	let guard = chained(&shared);
+	(guard.pool.bytes(), guard.pool.policy().capacity)
+}
+
+#[test]
+#[ignore]
+fn scenario_block_past_the_default_miner() {
+	// This guards the line between the rules of the network and the
+	// reference miner of this node. The chain takes a body of as many as
+	// two million bytes, and has no rule of how many inputs it may have:
+	// the miner of this node proves its blocks of so many leaves as it is
+	// told, four unless it is told otherwise, which is some sixty inputs.
+	// Others will mine larger blocks, on other machines. So a rule of the
+	// pool, the wallet, the relay, or the checking of blocks, that takes
+	// what the default miner holds for what the network holds, is wrong;
+	// and any such rule, now or to come, is to fail here. This test is
+	// not to be made weaker, nor taken out.
+	//
+	// Alice mines blocks of five leaves, a little past the default. Bob
+	// is as he is by default, but that his pool is as small as a pool
+	// may be, so that it is filled. Alice's wallet pays Bob, of more
+	// inputs than a block of the default miner has: and that payment is
+	// made, taken by both pools, and kept by Bob's when it is full of
+	// what spends less and pays less for its weight (and one small that
+	// pays more, so that the payment is not the first that a block would
+	// have). Alice mines it, in one block of more inputs than a default
+	// block has; Bob checks that block's proof and takes it, and both
+	// wallets have the payment in it. Then Alice's wallet pays all that it
+	// has to itself, of as many inputs, and that goes the same way.
+	let began = Instant::now();
+	let dir = fresh("scenario_block_past_the_default_miner");
+	let network = network(1000);
+	let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES + 1;
+	let to_alice = |config: &mut NodeConfig| config.max_block_leaves = leaves;
+	let (alice, _alices, at, _) =
+		configured(&dir.join("alice"), &[], network, (true, false), to_alice);
+	mining(&alice, false);
+	let to_bob = |config: &mut NodeConfig| config.pool_size = crate::config::LEAST_POOL_SIZE;
+	let (bob, _bobs, _, bobs_proofs) =
+		configured(&dir.join("bob"), &[at], network, (false, false), to_bob);
+	// Somewhat more than a default block holds: and as many outputs to
+	// Alice's wallet, and a few, one a block.
+	let wide = DEFAULT_INPUTS + 8;
+	mine_to(&alice, wide as u32 + 6);
+	wallet_follows(&alice);
+	let rate = MIN_FEE_PER_UNIT;
+	// A key that the test holds, paid by her wallet: and that pays as
+	// many outputs to itself, of which the transactions that fill Bob's
+	// pool are made, one input each. (Each of another amount: so that no
+	// two are alike.)
+	let key = Secret::new(&crate::blake3::hash(b"the filler"), 7);
+	let hash = key.public().hash();
+	let funding = purse(&wallet(&alice))
+		.pay(&hash, 121 * COIN, Fee::PerUnit(2 * rate))
+		.unwrap();
+	given(&alice, funding);
+	mine_to(&alice, height(&alice) + 1);
+	let funded = paid_to(&alice, &hash);
+	assert_eq!(funded.len(), 1, "{:?}", funded);
+	let spread = (0..120u64).map(|at| Output {
+		key: hash,
+		amount: COIN + at,
+		memo: [0; MEMO],
+	});
+	given(&alice, signed(&key, 0, funded[0], spread.collect()));
+	mine_to(&alice, height(&alice) + 1);
+	let spread = paid_to(&alice, &hash);
+	assert_eq!(spread.len(), 120);
+	let mut spends = spread.into_iter().zip(1u32..);
+	caught_up(&bob, &alice);
+	wallet_follows(&alice);
+	// The payment, of as many inputs as it takes: past the default block.
+	let fee = Fee::PerUnit(4 * rate);
+	let reward = crate::chain::subsidy(1);
+	let amount = (wide as u64 - 1) * reward - reward / 2;
+	let slate = purse(&wallet(&alice)).begin(amount, fee, b"", b"");
+	let slate =
+		slate.unwrap_or_else(|unable| panic!("the wallet refused the payment: {:?}", unable));
+	let answer = purse(&wallet(&bob)).answer(&slate, &|_| None, 0).unwrap();
+	let payment = purse(&wallet(&alice)).finish(&answer, None).unwrap();
+	let (spent, size) = (payment.inputs.len(), pool::size_of(&payment));
+	assert!(
+		spent > DEFAULT_INPUTS,
+		"the wallet made the payment of {} inputs: no more than a default block holds",
+		spent
+	);
+	assert!(
+		size <= crate::config::DEFAULT_MAX_TX_SIZE,
+		"a payment of {} inputs is {} bytes: more than is relayed",
+		spent,
+		size
+	);
+	println!("the payment spends {} inputs, in {} bytes", spent, size);
+	// Bob's pool filled, of transactions of one input each, and fewer
+	// bytes than the payment, which pay the least that the pool takes:
+	// until it takes no more of them.
+	let filler = |spends: &mut dyn Iterator<Item = ((u64, u64), u32)>, rate: u64| {
+		let (spent, leaf) = spends
+			.next()
+			.expect("no outputs left to fill the pool with");
+		// (Of as many outputs as come to some seven eighths of the bytes
+		// of the payment: each output is so many bytes, past the rest.)
+		let one = pool::size_of(&of_outputs(&key, leaf, spent, 1, (rate, 0)));
+		let two = pool::size_of(&of_outputs(&key, leaf, spent, 2, (rate, 0)));
+		let count = (size * 7 / 8 - one) / (two - one) + 1;
+		of_outputs(&key, leaf, spent, count, (rate, u64::from(leaf)))
+	};
+	let mut filled = 0;
+	loop {
+		let made = filler(&mut spends, rate);
+		assert!(pool::size_of(&made) < size);
+		match offered(&bob, made) {
+			Ok(_) => filled += 1,
+			Err(Unwanted::Full) => break,
+			Err(other) => panic!("B's pool did not take what fills it: {}", other),
+		}
+	}
+	let (bytes, capacity) = pool_of(&bob);
+	assert!(bytes + size > capacity, "{} of {}", bytes, capacity);
+	println!(
+		"B's pool is full: {} transactions, {} of {} bytes",
+		filled, bytes, capacity
+	);
+	// And one of an input and an output, which pays more for its weight
+	// than the payment: which a block has first.
+	let ((first, leaf), more) = (spends.next().unwrap(), 8 * rate);
+	let small = Output {
+		key: crate::blake3::hash(b"the first"),
+		amount: first.1 - more * Weights::DEFAULT.of(1, 1),
+		memo: [0; MEMO],
+	};
+	let taken = offered(&bob, signed(&key, leaf, first, vec![small]));
+	assert!(
+		taken.is_ok(),
+		"B's pool did not take one that pays more: {:?}",
+		taken
+	);
+	// The payment, given to Alice's node: taken by her pool, and told of
+	// to Bob's, which takes it, putting out what pays less.
+	let id = payment.id();
+	let taken = offered(&alice, payment.clone());
+	assert_eq!(
+		taken,
+		Ok(id),
+		"A's pool did not take the payment of {} inputs",
+		spent
+	);
+	if !soon(|| pooled(&bob, &id)) {
+		let now = crate::time::now() / 1000;
+		let why = chained(&bob.chain().unwrap())
+			.pool
+			.would_take(&payment, now);
+		panic!(
+			"B's pool did not take the {}-input transaction, which pays more for its weight than \
+			 what it is full of: {:?}",
+			spent, why
+		);
+	}
+	// More, that pay more than those but less than the payment: none of
+	// them puts it out.
+	for _ in 0..3 {
+		let _ = offered(&bob, filler(&mut spends, 3 * rate));
+		assert!(
+			pooled(&bob, &id),
+			"B's pool put out the {}-input transaction for one that pays less",
+			spent
+		);
+	}
+	let (bytes, _) = pool_of(&bob);
+	assert!(
+		bytes + size > capacity,
+		"B's pool is no longer full: {}",
+		bytes
+	);
+	// Alice mines it, in a block of more inputs than a default block
+	// holds: and Bob checks its proof, takes it, and is where she is.
+	let checks = || {
+		bobs_proofs
+			.checks
+			.load(std::sync::atomic::Ordering::Relaxed)
+	};
+	let checked = checks();
+	let (at, body) = mined(&alice, &payment);
+	assert!(
+		body.spent.len() > DEFAULT_INPUTS,
+		"A mined the payment in a block of {} inputs",
+		body.spent.len()
+	);
+	println!("A mined a block of {} inputs, at {}", body.spent.len(), at);
+	caught_up(&bob, &alice);
+	assert_eq!(
+		block_at(&bob, at),
+		block_at(&alice, at),
+		"B is not on A's chain"
+	);
+	assert!(
+		checks() > checked,
+		"B took A's blocks without checking a proof"
+	);
+	// Each wallet has it, in that block.
+	let rows = |server: &Server| txs(server);
+	assert!(
+		until(|| confirmed(&alice, &id, at)),
+		"A: {:?}",
+		rows(&alice)
+	);
+	// (Bob's row is of what he was paid, by its amount: not of the
+	// transaction, which he did not make.)
+	let received = || {
+		let rows = purse(&wallet(&bob)).rows();
+		(rows.iter()).any(|row| row.amount == amount && row.stage == Stage::Confirmed(at))
+	};
+	assert!(until(received), "B: {:?}", rows(&bob));
+	let balance = purse(&wallet(&bob)).balance();
+	assert_eq!(balance.spendable + balance.young, amount, "{:?}", balance);
+	// Then all that Alice's wallet has, paid to itself, once it has as
+	// many outputs again.
+	mining(&alice, true);
+	let many = || {
+		let balance = purse(&wallet(&alice)).balance();
+		balance.outputs >= wide && balance.pending == 0
+	};
+	assert!(until(many), "{:?}", purse(&wallet(&alice)).balance());
+	mining(&alice, false);
+	wallet_follows(&alice);
+	let own = said(&alice, "address");
+	let told = said(&alice, &format!("pay all {} {}/unit", own.trim(), 4 * rate));
+	assert!(
+		told.starts_with("Paid ") && !told.contains("left out"),
+		"the wallet would not pay all that it has in one: {}",
+		told
+	);
+	let all = {
+		let shared = alice.chain().unwrap();
+		let held = chained(&shared).pool.all();
+		let most = (held.into_iter()).max_by_key(|entry| entry.transaction.inputs.len());
+		Transaction::clone(&most.unwrap().transaction)
+	};
+	let gathered = all.inputs.len();
+	assert!(
+		gathered > DEFAULT_INPUTS,
+		"the wallet paid all in {} inputs: no more than a default block holds",
+		gathered
+	);
+	let id = all.id();
+	assert!(
+		soon(|| pooled(&bob, &id)),
+		"B's pool did not take the {}-input payment of all",
+		gathered
+	);
+	let (at, body) = mined(&alice, &all);
+	assert!(
+		body.spent.len() > DEFAULT_INPUTS,
+		"A mined the payment of all in a block of {} inputs",
+		body.spent.len()
+	);
+	caught_up(&bob, &alice);
+	assert_eq!(
+		block_at(&bob, at),
+		block_at(&alice, at),
+		"B is not on A's chain"
+	);
+	assert!(
+		until(|| confirmed(&alice, &id, at)),
+		"A: {:?}",
+		rows(&alice)
+	);
+	println!(
+		"a payment of {} inputs, and one of all of {}, in {:?}",
+		spent,
+		gathered,
+		began.elapsed()
+	);
 	let _ = fs::remove_dir_all(&dir);
 }

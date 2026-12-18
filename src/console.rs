@@ -34,7 +34,7 @@ use crate::server::{Purse, Shared, Submit, chained, purse};
 use crate::slate::Slate;
 use crate::subname;
 use crate::terminal::Prompt;
-use crate::wallet::{ALL_INPUTS, All, Fee, Given, Kind, Payee, Row, Stage, State, Unable, Wallet};
+use crate::wallet::{All, Fee, Given, Kind, MOST_BYTES, Payee, Row, Stage, State, Unable, Wallet};
 use std::io::{BufRead, Write};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -714,7 +714,8 @@ impl Console {
 	}
 
 	fn balance(&self) -> Result<String, String> {
-		let balance = purse(self.wallet()?).balance();
+		let held = purse(self.wallet()?);
+		let balance = held.balance();
 		// What there is to spend, first; and then, of what is in no
 		// block yet, what is coming back, what is told of as coming,
 		// and what is leaving: each where there is some.
@@ -723,7 +724,8 @@ impl Console {
 			coins(balance.spendable),
 			counted(balance.outputs, "output", "outputs")
 		);
-		told += &gather_said(balance.outputs);
+		told += &gather_said(&held, balance.outputs);
+		drop(held);
 		// What was paid under a memo that is not the wallet's.
 		if balance.unrecoverable > 0 {
 			told += &format!(
@@ -838,7 +840,7 @@ impl Console {
 		if !all {
 			told += "To see spent outputs as well, use 'outputs --all'\n";
 		}
-		told += &gather_said(wallet.balance().outputs);
+		told += &gather_said(&wallet, wallet.balance().outputs);
 		Ok(told)
 	}
 
@@ -860,17 +862,16 @@ impl Console {
 		Ok((all.paid, Fee::Total(all.fee), Some(all)))
 	}
 
-	/// What is said of a payment of `paid`, leaving `fee`: of all that
-	/// can be spent (`all`), what it left out, if anything, and how that
-	/// is paid (`again`, what is done again); and of a set amount, if it
-	/// spends more inputs than one that is mined beside others, that it
-	/// may wait. Nothing, if there is nothing to say.
-	fn left_said(wallet: &Purse, (paid, fee): (u64, Fee), all: Option<All>, again: &str) -> String {
+	/// What is said of a payment of all that can be spent (`all`): what
+	/// it left out, if anything, and how that is paid (`again`, what is
+	/// done again). Nothing, if there is nothing to say, or it is of a set
+	/// amount.
+	fn left_said(all: Option<All>, again: &str) -> String {
 		match all {
 			Some(all) if all.left > 0 => format!(
-				"  Of {} that can be spent, this pays {}: {} ({}) are left out, as one payment \
-				 spends {} inputs at the most, so that it is mined beside others. {} once this \
-				 one is in a block, to pay the rest.\n",
+				"  Of {} that can be spent, this pays {}: {} ({}) are left out, as one \
+				 transaction is {} at the most, as the nodes pass it on. {} once this one is in a \
+				 block, to pay the rest.\n",
 				coins(
 					all.paid
 						.saturating_add(all.fee)
@@ -879,14 +880,10 @@ impl Console {
 				coins(all.paid),
 				counted(all.left, "output", "outputs"),
 				coins(all.left_amount),
-				ALL_INPUTS,
+				display::size(MOST_BYTES as u64),
 				again
 			),
-			Some(_) => String::new(),
-			None => match purse(wallet).inputs_for(paid, fee) {
-				Ok(inputs) if inputs > ALL_INPUTS => many_inputs(inputs),
-				_ => String::new(),
-			},
+			_ => String::new(),
 		}
 	}
 
@@ -914,7 +911,7 @@ impl Console {
 		slate_named(file)?;
 		let wallet = self.wallet()?;
 		let (paid, fee, all) = self.paid_of(wallet, sum, fee)?;
-		let left = Self::left_said(wallet, (paid, fee), all, "Send again");
+		let left = Self::left_said(all, "Send again");
 		let slate = purse(wallet)
 			.begin(paid, fee, note.as_bytes(), b"")
 			.map_err(unable)?;
@@ -1002,11 +999,7 @@ impl Console {
 			return Err(format!("the pool did not take it: {}", unwanted));
 		}
 		let to = slate.to.unwrap_or_default();
-		let mut told = sent(slate.amount, slate.fee, &to, &id, (spends, makes));
-		if spends > ALL_INPUTS {
-			told += &many_inputs(spends);
-		}
-		Ok(told)
+		Ok(sent(slate.amount, slate.fee, &to, &id, (spends, makes)))
 	}
 
 	/// The nodes that the wallet is reached at, and whether each has
@@ -1055,7 +1048,7 @@ impl Console {
 			return self.pay_own(wallet, sum, fee);
 		}
 		let (paid, fee, all) = self.paid_of(wallet, sum, fee)?;
-		let left = Self::left_said(wallet, (paid, fee), all, "Pay again");
+		let left = Self::left_said(all, "Pay again");
 		// The name it is paid to, as it is written: for the receipt to
 		// say, if the wallet that is paid says it is its own.
 		let name = match (payee.label, payee.name) {
@@ -1102,12 +1095,7 @@ impl Console {
 	fn pay_own(&self, wallet: &Purse, sum: &str, fee: Option<&str>) -> Result<String, String> {
 		let submit = self.submit()?;
 		let (paid, fee, all) = self.paid_of(wallet, sum, fee)?;
-		let left = Self::left_said(
-			wallet,
-			(paid, fee),
-			all,
-			"Pay all to this wallet's address again",
-		);
+		let left = Self::left_said(all, "Pay all to this wallet's address again");
 		let mut held = purse(wallet);
 		let transaction = held.pay_own(paid, fee).map_err(unable)?;
 		let (spends, left_fee) = (transaction.inputs.len(), transaction.fee());
@@ -2604,9 +2592,19 @@ pub(crate) fn unable(unable: Unable) -> String {
 		Unable::Paying => String::from("that invoice is being paid, or was paid, by this wallet"),
 		Unable::Wide(fewest) => format!(
 			"each key of this wallet's that holds something holds {} outputs or more, and a key's \
-			 outputs are spent all at once: one payment spends {} at the most, so that it is mined \
-			 beside others. Pay an amount instead, which may wait while blocks are full",
-			fewest, ALL_INPUTS
+			 outputs are spent all at once: one transaction has room for {} at the most, as it is \
+			 {} at the most, as the nodes pass it on",
+			fewest,
+			crate::wallet::most_inputs(),
+			display::size(MOST_BYTES as u64)
+		),
+		Unable::Large(inputs) => format!(
+			"it would spend {} inputs, more than one transaction has room for ({} at the most, as \
+			 it is {} at the most, as the nodes pass it on): send less, or gather this wallet's \
+			 outputs first, with 'pay all' to its own address",
+			inputs,
+			crate::wallet::most_inputs(),
+			display::size(MOST_BYTES as u64)
 		),
 	}
 }
@@ -2767,31 +2765,23 @@ fn given(submit: &Submit, wallet: &mut Wallet, transaction: Transaction) -> Resu
 	Ok(line)
 }
 
-/// What is said of a wallet of `outputs` that can be spent: if they are
-/// more than one payment that is mined beside others spends, how they are
-/// gathered. Nothing, if they are not.
-fn gather_said(outputs: usize) -> String {
-	match outputs > ALL_INPUTS {
+/// What is said of `wallet`, of `outputs` that can be spent: if one
+/// transaction of the most bytes that the nodes pass on cannot spend
+/// them all ([`MOST_BYTES`]), how they are gathered. Nothing, if it can.
+fn gather_said(wallet: &Wallet, outputs: usize) -> String {
+	// (Not where every key holds more than there is room for: paying all
+	// is then refused, and says why.)
+	let apart = wallet.all(Fee::Total(0)).is_ok_and(|all| all.left > 0);
+	match apart {
 		true => format!(
-			"  {} are more than one payment spends ({} at the most, so that it is mined beside \
-			 others): 'pay all' to this wallet's own address gathers them into one, so many at a \
-			 time\n",
+			"  {} are more than one transaction spends ({} at the most, as the nodes pass it \
+			 on): 'pay all' to this wallet's own address gathers them into one, as many at a \
+			 time as there is room for\n",
 			counted(outputs, "output", "outputs"),
-			ALL_INPUTS
+			display::size(MOST_BYTES as u64)
 		),
 		false => String::new(),
 	}
-}
-
-/// What is said of a payment that spends `inputs` inputs, more than one
-/// that is mined beside others spends ([`ALL_INPUTS`]).
-fn many_inputs(inputs: usize) -> String {
-	format!(
-		"  It spends {} inputs, more than the {} of a payment that is mined beside others: it may \
-		 wait while blocks are full. Paying in smaller parts is had sooner; or gather this \
-		 wallet's outputs first, with 'pay all' to its own address.\n",
-		inputs, ALL_INPUTS
-	)
 }
 
 /// What is said of a payment that the node took: of `paid` to `to`,
@@ -4668,7 +4658,7 @@ mod test {
 		// or weakened. 'pay all <own address>' with more one-output keys
 		// than one payment spends: it spends as many as that, says what it
 		// left out, and run again once a block has it, gathers the rest.
-		let most = crate::wallet::ALL_INPUTS;
+		let most = crate::wallet::most_inputs();
 		let (console, wallet, own, _) = mined("console_pay_to_self_all", most + 2);
 		let gather = "'pay all' to this wallet's own address gathers them";
 		let told = said(&console, "balance");
@@ -4758,7 +4748,7 @@ mod test {
 		// Miners and exchanges need this to consolidate: not to be removed
 		// or weakened. The same, with 'send all': as many as one payment
 		// spends, gathered into one output.
-		let most = crate::wallet::ALL_INPUTS;
+		let most = crate::wallet::most_inputs();
 		let (console, wallet, _, dir) = mined("console_send_to_self_all", most + 2);
 		send_to_self(&console, &dir, "all");
 		let pooled = chained(&console.chain).pool.chosen(1000, crate::body::MOST);

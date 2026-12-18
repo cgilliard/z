@@ -2312,23 +2312,24 @@ minutes on this machine, and sixty inputs, or fifteen and some
 1,500 outputs; one is a block as it was before there were parts.
 A transaction that is more than that by itself is taken all the
 same, as the first of a block and with nothing after it but the
-miner's own, and is not left for ever. While a little pays more it
-waits all the same, so a full pool counts such a one (and one of more
-than half of what a block has beside its reserve, 27 inputs of the
-54, which a first that pays more and the reserve keep out as well) as
-paying nothing, unless it is the first, and puts it out before what a
-block would have. What keeps out one of no more than that is larger
-than it and pays more for its weight, so costs more than it says it
-pays. One of 28 to 53 inputs, which a block has beside a small first,
-counts as nothing all the same: to count it by the first that the
-pool has at that time would let a little that pays more keep it out
-for nothing again. Of the transactions that commit to a name, a block
+miner's own, and is not left for ever.
+
+This is the limit of this miner, and of no other. The pool is for
+every block that the chain takes: a body of 2,000,000 bytes at the
+most, one commit of a name and five reveals, and no limit on inputs.
+A miner that proves on other hardware makes far larger blocks, of many
+more inputs, so a transaction of 61 inputs, or 500, is had in a block
+by what it pays for its weight as any other is, and a full pool counts
+it so. Only what no block that the chain takes has beside others counts
+as paying nothing unless it is the first: one of more than half of a
+body's bytes (no transaction that a node passes on is so) or of more
+than two reveals. Of the transactions that commit to a name, a block
 has one: so of those that a block has beside others, the first by
 what they pay counts for that, and after it the next five (an hour of
-blocks) that are small, of no more inputs and bytes than the reserve's
-share; the rest count as nothing. (Only small ones, so that a little
-commit that pays more, sent each block, keeps out no more than a few
-small ones.) The prototype has the same
+blocks) that are small, of no more bytes in a body than the reserve's
+share of the largest; the rest count as nothing. (Only small ones, so
+that a little commit that pays more, sent each block, keeps out no
+more than a few small ones.) The prototype has the same
 setting by another count (`--max-block-signatures`, 256): here it
 is leaves, since a leaf is what the time goes by, whatever is in
 it.
@@ -3722,7 +3723,8 @@ passes it on, and what its miner puts in a block first.
   may copy one into a transaction of their own. Of two that have the
   same reveal or update, the pool holds the one that pays more for
   its weight, by 25,000 a unit, counting as nothing one that no block
-  has beside others (too wide, with a commit, or with another name):
+  has beside others (of more than two reveals, with a commit, or with
+  another name; not one of many inputs, which a large block has):
   not the one that came first. The one put out is kept aside (the
   first four of a name to come, so that later copies do not put out
   the maker's; 256 in all, the names that have the most kept giving
@@ -3736,9 +3738,10 @@ passes it on, and what its miner puts in a block first.
   put out paid and the increment, and falls by halves back to the
   floor, a half every twelve hours (sooner, while the pool is less
   than half full). The oldest 4 MiB of transactions that the reserve
-  has room for (of its share of a block's inputs and bytes) are not put
-  out, and are taken whatever is asked; one of more, or one that
-  commits to a name, is never kept so, as the reserve never has it.
+  has room for (of its share of the largest body, by bytes, and not of
+  this node's miner's inputs) are not put out, and are taken whatever
+  is asked; one of more, or one that commits to a name, is never kept
+  so, as the reserve never has it.
 - A miner puts first in each block what pays most for its weight,
   however large; then gives a tenth of the block besides (of its
   inputs, and of its bytes) to the transactions that have waited
@@ -3746,11 +3749,12 @@ passes it on, and what its miner puts in a block first.
   to a name: a block has one commit, which goes to the one that pays
   most, so that commits at the floor do not have every block's one
   after another. The rest goes to what pays most for its weight. So what pays only the floor is in a block in
-  time, however full the pool; and one that is more than a block has
-  room for beside others is in one alone once nothing pays more, and
-  pays for that. A transaction that has no room, of inputs, bytes or
-  the leaves of the proof, is passed over for one that has, however
-  many are.
+  time, however full the pool; and one that is more than this miner's
+  block has room for beside others is in one alone once nothing pays
+  more, and pays for that. A transaction that has no room, of inputs,
+  bytes or the leaves of the proof, is passed over for one that has,
+  however many are: that is this miner's own limit, and a miner that
+  proves more has it.
 - A transaction that has waited fourteen days is let go, and its id
   refused for as long again.
 - The pool remembers, of the transactions that went into blocks,
@@ -4474,11 +4478,13 @@ peer) are one job. No more than `--serve-queue` (256) jobs wait in all,
 `--serve-queue-per-peer` (32) of one host, and 4,096 parts of one host:
 what is asked for past that is not answered, and is asked for again as
 a lost part is. So one peer that asks for much gets no more than its
-turn, and the node sends no faster for it. No more than 65,536 parts
-wait in all, however many hosts ask (some eighty megabytes): where as
-many wait, a host with fewer than another still has its part, and the
-host with the most lets go of the last of its own, up to 256 at a
-time. Headers that are asked for are not read where the host's line
+turn, and the node sends no faster for it. No more than 262,144 parts
+wait in all, however many hosts ask (as many as sixty-four hosts' full
+lines, some 300 MB): where as many wait, what more is asked for is not
+answered, and is asked for again, as from a host whose line is full.
+Nothing that waits is let go of to make room: it was read and made,
+and the hosts served at once, which hold the most, would be the ones
+to let go, and be done no sooner than the rest. Headers that are asked for are not read where the host's line
 has no room for them, as the parts of a block are not.
 
 Not every host that waits has its turn at once: only the first
@@ -4565,23 +4571,26 @@ with how many blocks it waits, and a payment that needs it says so.
 
 **All of it.** `pay all …` and `send all …` pay all that can be spent,
 less the fee, in one output with no change: of the keys that hold the
-most first, each whose outputs there is room for, 27 inputs at the most
-([`Wallet::all`](../src/wallet.rs)), as many as the pool counts one that
-a block of a miner as it is by default has beside others to have
-([`BESIDE_INPUTS`](../src/pool.rs)), so that it is mined beside others.
-A key of more outputs is passed over (a key's outputs are spent all at
-once). What is left out is said, with what it comes to, and sending
-again once the first is in a block pays it; if every key has more, that
-is said. A payment of a set amount spends no more than 27 inputs if
-that is enough, and else as many as it takes, saying that it may wait
-while blocks are full.
+most first, each whose outputs there is room for in one transaction of
+256 KiB at the most ([`Wallet::all`](../src/wallet.rs),
+[`MOST_BYTES`](../src/wallet.rs)), as much as a node passes on by
+default (`--max-tx-size`): some 110 inputs, as each is some 2,400
+bytes with its signature. A key of more outputs is passed over (a
+key's outputs are spent all at once). What is left out is said, with
+what it comes to, and sending again once the first is in a block pays
+it; if every key has more, that is said. A payment of a set amount
+that would need a larger transaction is refused, with that said: send
+less, or gather the outputs first. The chain has no limit on a
+block's inputs, so a transaction of many inputs is mined by what it
+pays, as any other.
 
 **Paying itself.** `pay AMOUNT|all` to the wallet's own address (or a
 name that stands for it, or a name under a name that it holds) is made
 at once, with no slate, to a key of its own that is given to nothing
 else ([`Wallet::pay_own`](../src/wallet.rs)): so a miner's wallet, paid
-by block after block each to a key of its own, gathers its outputs, 27
-at a time. By files it is `send`, then `receive` of that slate at the
+by block after block each to a key of its own, gathers its outputs, as
+many at a time as one transaction that the nodes pass on has room for,
+so in as few rounds as may be. By files it is `send`, then `receive` of that slate at the
 same wallet, then `finalize`: only `receive` of a file answers a slate
 that the wallet itself began ([`Wallet::answer_own`](../src/wallet.rs)),
 on the row it was begun on, which is then of a payment to itself; one
