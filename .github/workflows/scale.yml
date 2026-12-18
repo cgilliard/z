@@ -30,6 +30,18 @@ on:
       outputs:
         description: "Unspent outputs in the state"
         default: "180000000"
+      # (So that what was measured of one commit may be measured again of
+      # another, on runners as they are now: a run of an older commit is
+      # what tells a slower runner from slower code.)
+      ref:
+        description: "Commit to measure, its whole id (none: the commit run on)"
+        default: ""
+      test:
+        description: "Test to run (all, or one name, as a_fresh_node_takes_a_years_headers)"
+        default: "all"
+      system:
+        description: "System to run on (all, linux x64, linux arm64, macos arm64, windows x64)"
+        default: "all"
 
 permissions:
   contents: read
@@ -44,7 +56,36 @@ defaults:
     shell: bash
 
 jobs:
+  # Which tests on which systems: all of them, unless the run was asked
+  # for some. Only those are given runners.
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      systems: ${{ steps.plan.outputs.systems }}
+      tests: ${{ steps.plan.outputs.tests }}
+    steps:
+      - id: plan
+        env:
+          SYSTEM: ${{ github.event.inputs.system || 'all' }}
+          TEST: ${{ github.event.inputs.test || 'all' }}
+        run: |
+          systems='[{"name":"linux x64","os":"ubuntu-24.04"},{"name":"linux arm64","os":"ubuntu-24.04-arm"},{"name":"macos arm64","os":"macos-latest"},{"name":"windows x64","os":"windows-2025"}]'
+          tests='["a_full_block_applies_on_a_large_state","a_fresh_node_fast_syncs_a_large_state","a_fresh_node_takes_a_years_headers","a_node_takes_a_full_load_of_transactions","a_seed_serves_its_blocks_to_many_peers"]'
+          if [ "$SYSTEM" != all ]; then
+            systems=$(jq -c --arg s "$SYSTEM" '[.[] | select(.name == $s)]' <<< "$systems")
+          fi
+          if [ "$TEST" != all ]; then
+            tests=$(jq -c --arg t "$TEST" '[.[] | select(. == $t)]' <<< "$tests")
+          fi
+          if [ "$systems" = "[]" ] || [ "$tests" = "[]" ]; then
+            echo "no such system or test: '$SYSTEM', '$TEST'" >&2
+            exit 1
+          fi
+          echo "systems=$systems" >> "$GITHUB_OUTPUT"
+          echo "tests=$tests" >> "$GITHUB_OUTPUT"
+
   scale:
+    needs: plan
     name: ${{ matrix.test }} (${{ matrix.system.name }})
     runs-on: ${{ matrix.system.os }}
     # (Under the six hours that a task may have, so that what it measured
@@ -55,17 +96,8 @@ jobs:
       # of them fail.
       fail-fast: false
       matrix:
-        system:
-          - { name: linux x64, os: ubuntu-24.04 }
-          - { name: linux arm64, os: ubuntu-24.04-arm }
-          - { name: macos arm64, os: macos-latest }
-          - { name: windows x64, os: windows-2025 }
-        test:
-          - a_full_block_applies_on_a_large_state
-          - a_fresh_node_fast_syncs_a_large_state
-          - a_fresh_node_takes_a_years_headers
-          - a_node_takes_a_full_load_of_transactions
-          - a_seed_serves_its_blocks_to_many_peers
+        system: ${{ fromJSON(needs.plan.outputs.systems) }}
+        test: ${{ fromJSON(needs.plan.outputs.tests) }}
     env:
       TABMINER_SCALE_OUTPUTS: ${{ github.event.inputs.outputs || '180000000' }}
       # What a node is said to need, in megabytes: no node of these tests
@@ -86,8 +118,9 @@ jobs:
           git init --quiet --object-format=sha256 .
           git config core.autocrlf false
           git remote add origin "${{ github.server_url }}/${{ github.repository }}.git"
-          git fetch --quiet --depth 1 origin "${{ github.sha }}"
+          git fetch --quiet --depth 1 origin "${{ github.event.inputs.ref || github.sha }}"
           git checkout --quiet FETCH_HEAD
+          git log --oneline -1
       - name: Toolchain
         run: |
           rustup update stable
@@ -143,7 +176,7 @@ jobs:
         if: always()
         run: |
           {
-            echo '### ${{ matrix.test }} (${{ matrix.system.name }})'
+            echo '### ${{ matrix.test }} (${{ matrix.system.name }}), of ${{ github.event.inputs.ref || github.sha }}'
             echo '```'
             grep '^SCALE ' scale.txt || true
             echo '```'
