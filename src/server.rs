@@ -142,6 +142,15 @@ const OTHERS_MOST: usize = 1024;
 /// no more read than it is sent, and this.
 const READ_RATE: u64 = 16 << 20;
 const READ_BURST: u64 = 3 * READ_RATE;
+/// The same, of all hosts together: so that what the node reads and does
+/// not send is not set by how many hosts ask of it, each of which may have
+/// as much read as one may. Above what an honest seed reads more than it
+/// sends at its busiest (where it serves blocks to two hundred and forty
+/// peers at once, and those it keeps are read again for each asking, some
+/// twenty-five megabytes a second more), and of as many hosts' bursts as
+/// it serves at once.
+const READ_ALL_RATE: u64 = 4 * READ_RATE;
+const READ_ALL_BURST: u64 = serve::DEFAULT_AT_ONCE as u64 * READ_BURST;
 /// How many bytes a piece of the state is counted as having read, at
 /// the least, however few it has: the trie is gone through for all of
 /// its positions, those whose outputs were spent too, and that is not
@@ -177,6 +186,8 @@ pub(crate) struct Served {
 	/// it had read that are not yet made up for, by the rate, as of
 	/// when (in milliseconds).
 	reads: Mutex<HashMap<SocketAddr, (u64, u64)>>,
+	/// The same, of all hosts together ([`READ_ALL_RATE`]).
+	read_all: Mutex<Option<(u64, u64)>>,
 }
 
 /// The state as it was after a block, for a node that begins from a
@@ -303,9 +314,21 @@ impl Served {
 		owed.saturating_sub(made_up)
 	}
 
+	/// What all hosts had read for them, and is not made up for, at `now`.
+	fn owed_all(all: &Option<(u64, u64)>, now: u64) -> u64 {
+		let (owed, at) = all.unwrap_or((0, now));
+		let made_up = READ_ALL_RATE.saturating_mul(now.saturating_sub(at)) / 1000;
+		owed.saturating_sub(made_up)
+	}
+
 	/// Whether something that is not kept may be read for `from`, at
-	/// `now` (in milliseconds).
+	/// `now` (in milliseconds): as far as its host goes, and all hosts.
 	fn may_read(&self, from: &SocketAddr, now: u64) -> bool {
+		let all = self.read_all.lock().unwrap_or_else(PoisonError::into_inner);
+		if Self::owed_all(&all, now) >= READ_ALL_BURST {
+			return false;
+		}
+		drop(all);
 		let reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
 		Self::owed(&reads, &serve::host(from), now) < READ_BURST
 	}
@@ -320,6 +343,11 @@ impl Served {
 			return;
 		}
 		let host = serve::host(to);
+		let mut all = self.read_all.lock().unwrap_or_else(PoisonError::into_inner);
+		if all.is_some() {
+			*all = Some((Self::owed_all(&all, now).saturating_sub(bytes as u64), now));
+		}
+		drop(all);
 		let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
 		if !reads.contains_key(&host) {
 			return;
@@ -331,6 +359,9 @@ impl Served {
 	/// Notes that `bytes` were read for `from`, at `now`.
 	fn read(&self, from: &SocketAddr, bytes: usize, now: u64) {
 		let host = serve::host(from);
+		let mut all = self.read_all.lock().unwrap_or_else(PoisonError::into_inner);
+		*all = Some((Self::owed_all(&all, now).saturating_add(bytes as u64), now));
+		drop(all);
 		let mut reads = self.reads.lock().unwrap_or_else(PoisonError::into_inner);
 		let owed = Self::owed(&reads, &host, now).saturating_add(bytes as u64);
 		reads.insert(host, (owed, now));
@@ -2173,6 +2204,11 @@ fn network_of(addr: &SocketAddr) -> SocketAddr {
 /// make up.
 const HEADERS_TAG: u64 = u64::MAX;
 
+/// The tag that the leaves of blocks that a peer is sent wait their turn
+/// under: so that those of a few blocks, asked for at once, are one job of
+/// its host's ([`crate::serve`]).
+const LEAVES_TAG: u64 = u64::MAX - 1;
+
 /// How many of the parts that peers asked for are sent at once, their
 /// turn having come, before the thread that sends them looks to what
 /// else it does.
@@ -3683,7 +3719,7 @@ impl Server {
 		let serving = Arc::new(Serving {
 			serve: Mutex::new(Serve::new(
 				self.config.serve_chunks_per_second,
-				(self.config.serve_queue, self.config.serve_queue_per_peer),
+				self.config.serve_queue_per_peer,
 				self.config.serve_peers_at_once,
 			)),
 		});
@@ -3902,7 +3938,6 @@ impl Server {
 				"serve_chunks_per_second",
 				display::commas(c.serve_chunks_per_second as u64),
 			),
-			("serve_queue", display::commas(c.serve_queue as u64)),
 			(
 				"serve_queue_per_peer",
 				display::commas(c.serve_queue_per_peer as u64),
@@ -4613,6 +4648,23 @@ impl Listener {
 				request.whole = taken.whole.take();
 				self.follow(None, taken, &reachable, now);
 			}
+			// The roots of a state that are long to make: made with the
+			// chain let go, and taken then, as a block is.
+			if let Some(rooting) = outcome.rooting.take() {
+				let rooted = rooting.made();
+				let (taken, begun) = {
+					let mut guard = chained(&shared);
+					let Chained { chain, sync, .. } = &mut *guard;
+					self.rebase(chain);
+					self.staged(sync);
+					let mut taken = sync.rooted(chain, rooted, now);
+					let begun = self.keep(&mut taken);
+					unverified.extend(chain.unverified());
+					(taken, begun)
+				};
+				self.tell_begun(begun);
+				self.follow(None, taken, &reachable, now);
+			}
 			self.follow(Some(request), outcome, &reachable, now);
 			for (transaction, peer) in loose {
 				let Some(tip) = &tip else {
@@ -5024,8 +5076,15 @@ impl Listener {
 			self.log_debug(|| format!("{} of {} not read: too much was read", name, from));
 			return None;
 		}
+		// A piece's worth is counted before anything is looked for, whether
+		// it is found or not, and sent or not: what is not had, and is
+		// looked for in the store, is not free to look for; nor a small
+		// block, found and read with the chain held, to read for nothing.
+		// The rest of what is read, after.
+		self.served.read(&from, PIECE_LEAST, now);
 		let Read { bytes, least, kept } = read(self)?;
-		self.served.read(&from, bytes.len().max(least), now);
+		let counted = bytes.len().max(least).saturating_sub(PIECE_LEAST);
+		self.served.read(&from, counted, now);
 		Some(match kept {
 			Some((kind, forgotten)) => self.served.put_as(kind, *id, bytes, forgotten),
 			None => (sync::check_of(&bytes), bytes),
@@ -5190,6 +5249,23 @@ impl Listener {
 		request: &mut Request,
 	) -> Option<()> {
 		let echo = sync::echo(reachable, &from)?;
+		// They wait their turn, as parts do, and once for a host while
+		// they wait ([`Serve::offer_part`]): so a peer that asks again and
+		// again, or for those of many blocks, is not sent them at once
+		// for each asking, and not had to be sent more than it sends. They
+		// are not read where they would not be taken.
+		let key = (
+			from,
+			id[..8].try_into().expect("eight bytes"),
+			0,
+			LEAVES_TAG >> 16,
+		);
+		if let Some(serving) = &self.serving {
+			let serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
+			if serve.waits(&key) || !serve.takes(&from, LEAVES_TAG) {
+				return None;
+			}
+		}
 		let leaves = {
 			let mut guard = chained(shared);
 			self.rebase(&mut guard.chain);
@@ -5200,6 +5276,15 @@ impl Listener {
 			id: *id,
 			leaves: Box::new(leaves),
 		};
+		if let Some(serving) = &self.serving {
+			let bytes = leaves.encode();
+			let len = bytes.len();
+			let mut serve = serving.serve.lock().unwrap_or_else(PoisonError::into_inner);
+			if serve.offer_part(from, LEAVES_TAG, key, bytes) {
+				request.replied(leaves.name(), len);
+			}
+			return Some(());
+		}
 		let sent = self.send(from, &leaves)?;
 		request.replied(leaves.name(), sent);
 		Some(())
@@ -11095,13 +11180,15 @@ mod test {
 				// (Not answered: it may be that the cookie that the peer
 				// was last given was lost on its way, among the many
 				// answers to what is tried, as where the system keeps few
-				// datagrams for a socket, as Windows does. The peer makes
-				// itself known again, and asks again: only if the node does
-				// not answer then has it let the peer go.)
+				// datagrams for a socket, as Windows does; or that the node
+				// is still going through what it was sent, on a slow
+				// machine. The peer makes itself known again, and asks
+				// again, for some seconds: only if the node does not answer
+				// then has it let the peer go.)
 				let answers = answers || {
-					let _ = (0..40).any(|_| {
+					let _ = (0..200).any(|_| {
 						let _ = peer.send_to(&hello.encode(), addr);
-						sleep(Duration::from_millis(5));
+						sleep(Duration::from_millis(10));
 						heard(Some("HELLO_ACK"))
 					});
 					let get = Message::GetPeers {
@@ -11109,9 +11196,9 @@ mod test {
 						echo: cookie.get(),
 						cookie: [8; 16],
 					};
-					(0..40).any(|_| {
+					(0..200).any(|_| {
 						let _ = peer.send_to(&get.encode(), addr);
-						sleep(Duration::from_millis(5));
+						sleep(Duration::from_millis(10));
 						heard(Some("PEERS"))
 					})
 				};
@@ -13935,7 +14022,7 @@ mod test {
 		// Where what waits to be sent leaves no room for what it asks:
 		// nothing is read either.
 		listener.served = Arc::default();
-		let mut serve = Serve::new(serve::DEFAULT_RATE, (1, 1), 1);
+		let mut serve = Serve::new(serve::DEFAULT_RATE, 1, 1);
 		assert!(serve.offer(from, 9, vec![0; 10]));
 		assert!(!serve.takes(&from, 1));
 		let serve = Mutex::new(serve);
@@ -13977,7 +14064,7 @@ mod test {
 			}
 		}
 		let ours = ours.expect("a GET_PEERS");
-		let mut serve = Serve::new(serve::DEFAULT_RATE, (1, 1), 1);
+		let mut serve = Serve::new(serve::DEFAULT_RATE, 1, 1);
 		assert!(serve.offer(from, 9, vec![0; 10]));
 		assert!(!serve.takes(&from, super::HEADERS_TAG));
 		let serve = Mutex::new(serve);
@@ -14083,7 +14170,7 @@ mod test {
 			}
 		}
 		let ours = ours.expect("a GET_PEERS");
-		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let queue = serve::DEFAULT_QUEUE_EACH;
 		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
 		let serve = Mutex::new(serve);
 		listener.serving = Some(Arc::new(super::Serving { serve }));
@@ -14675,7 +14762,7 @@ mod test {
 		// Where what waits to be sent leaves no room for what it asks:
 		// nothing is made either.
 		listener.served = Arc::default();
-		let mut serve = Serve::new(serve::DEFAULT_RATE, (1, 1), 1);
+		let mut serve = Serve::new(serve::DEFAULT_RATE, 1, 1);
 		assert!(serve.offer(from, 9, vec![0; 10]));
 		assert!(!serve.takes(&from, 1));
 		let serve = Mutex::new(serve);
@@ -14886,7 +14973,7 @@ mod test {
 		let id = block.header.id();
 		// The node has its pace, as a node that runs has: nothing is sent
 		// here but waits, and none of it goes.
-		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let queue = serve::DEFAULT_QUEUE_EACH;
 		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
 		let serve = Mutex::new(serve);
 		listener.serving = Some(Arc::new(super::Serving { serve }));
@@ -14987,7 +15074,7 @@ mod test {
 			assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
 			id
 		};
-		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let queue = serve::DEFAULT_QUEUE_EACH;
 		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
 		let serve = Mutex::new(serve);
 		listener.serving = Some(Arc::new(super::Serving { serve }));
@@ -15064,7 +15151,7 @@ mod test {
 			kept.coming(),
 		);
 		listener.updates = updates;
-		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let queue = serve::DEFAULT_QUEUE_EACH;
 		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
 		let serve = Mutex::new(serve);
 		listener.serving = Some(Arc::new(super::Serving { serve }));
@@ -15302,7 +15389,7 @@ mod test {
 			.put(id, vec![3; length], listener.served.forgotten());
 		// The node's pace, with room for three jobs in all: two hosts are
 		// served at once, a part of each in turn.
-		let serve = Mutex::new(Serve::new(serve::DEFAULT_RATE, (3, 3), 2));
+		let serve = Mutex::new(Serve::new(serve::DEFAULT_RATE, 3, 2));
 		listener.serving = Some(Arc::new(super::Serving { serve }));
 		let over = 64 << 20;
 		listener

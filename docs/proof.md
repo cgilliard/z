@@ -4477,17 +4477,19 @@ them, a host's part in turn, at no more than
 `--serve-chunks-per-second` (8,192) in all, and after a while that none
 went, no more than 32 at once. What waits is counted in askings, as the
 reference counts it: the parts that answer one asking (one tag, to one
-peer) are one job. No more than `--serve-queue` (256) jobs wait in all,
-`--serve-queue-per-peer` (32) of one host, and 4,096 parts of one host:
-what is asked for past that is not answered, and is asked for again as
-a lost part is. So one peer that asks for much gets no more than its
-turn, and the node sends no faster for it. No more than 262,144 parts
-wait in all, however many hosts ask (as many as sixty-four hosts' full
-lines, some 300 MB): where as many wait, what more is asked for is not
-answered, and is asked for again, as from a host whose line is full.
-Nothing that waits is let go of to make room: it was read and made,
-and the hosts served at once, which hold the most, would be the ones
-to let go, and be done no sooner than the rest. Headers that are asked for are not read where the host's line
+peer) are one job. No more than `--serve-queue-per-peer` (32) jobs
+wait of one host, and 4,096 parts of one host: what is asked for past
+that is not answered, and is asked for again as a lost part is. So one
+peer that asks for much gets no more than its turn, and the node sends
+no faster for it. No more than 262,144 parts wait in all, however many
+hosts ask (as many as sixty-four hosts' full lines, some 300 MB). But
+no place is kept by coming first: where as many wait, a part for a
+host that has fewer waiting than another, by more than one, takes the
+place of the newest of the host that has the most (of those not being
+served now, which are about to be done); and where a host's line is
+full, a part for one node behind its address takes the place of the
+newest of the node of it that has the most. So hosts that keep much
+waiting, however many, do not keep out one that asks for little. Headers that are asked for are not read where the host's line
 has no room for them, as the parts of a block are not.
 
 Not every host that waits has its turn at once: only the first

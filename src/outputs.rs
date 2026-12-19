@@ -187,6 +187,10 @@ pub struct Outputs {
 	/// Whether an output that is spent is kept in mind as spent.
 	marks: bool,
 	stamp: u64,
+	/// What a trial put, where the outputs are only tried
+	/// ([`Outputs::tried`]): read before all else, and put to in the stead
+	/// of what is in mind, which is then not copied for each that is tried.
+	scratch: Option<BTreeMap<u64, Option<Record>>>,
 }
 
 /// Outputs that are not in mind: as a store has them.
@@ -297,6 +301,7 @@ impl Outputs {
 			under: None,
 			marks: false,
 			stamp: 0,
+			scratch: None,
 		}
 	}
 
@@ -311,6 +316,7 @@ impl Outputs {
 			under: Some(under),
 			marks: true,
 			stamp: 0,
+			scratch: None,
 		}
 	}
 
@@ -363,6 +369,10 @@ impl Outputs {
 
 	/// Puts `record` at `position`, or has nothing be there.
 	fn set(&mut self, position: u64, record: Option<Record>) {
+		if let Some(put) = self.scratch.as_mut() {
+			put.insert(position, record);
+			return;
+		}
 		match record.is_none() && !self.marks {
 			true => {
 				Arc::make_mut(&mut self.records).remove(&position);
@@ -443,6 +453,9 @@ impl Outputs {
 	/// `ahead` is what was read ahead from under: what is in mind is
 	/// what is other than that.
 	fn record_in(&self, ahead: &Ahead<Record>, position: u64) -> Option<Record> {
+		if let Some(put) = self.scratch.as_ref().and_then(|put| put.get(&position)) {
+			return *put;
+		}
 		let read = || ahead.get(u128::from(position));
 		match (self.records.get(&position), read()) {
 			(Some((record, _)), _) => *record,
@@ -793,7 +806,12 @@ impl Outputs {
 			signed,
 			trees: false,
 		};
+		// (On copies that share all that is in mind, and put to a scratch
+		// of their own: what is in mind is not copied, however much it is,
+		// for one that is tried.)
 		let (mut outputs, mut names) = (self.clone(), names.clone());
+		outputs.scratch = Some(BTreeMap::new());
+		names.try_only();
 		let applied = outputs.apply_as(&mut names, height, given, [0; 32], transactions, how);
 		applied.map(|_| ())
 	}
@@ -968,9 +986,13 @@ impl Outputs {
 						let (next, leaf) =
 							logic.reveal(record, salt, &found.memo, found.made, *position)?;
 						kept = taken(&mut after, kept, *position, &leaf)?;
-						let place = record.name.place();
-						let beside = registry.beside_in(&named_ahead, place);
-						named = named.step(place, &EMPTY, &record.hash(), &beside)?;
+						// (The tree of the names, not where they are only
+						// tried: [`Names::try_only`].)
+						if !registry.tried_only() {
+							let place = record.name.place();
+							let beside = registry.beside_in(&named_ahead, place);
+							named = named.step(place, &EMPTY, &record.hash(), &beside)?;
+						}
 						registry.put_in(&named_ahead, *record);
 						logic = next;
 					}
@@ -985,9 +1007,11 @@ impl Outputs {
 							return Err(Refused::NotOwner);
 						}
 						logic = logic.update(record, &old)?;
-						let place = record.name.place();
-						let beside = registry.beside_in(&named_ahead, place);
-						named = named.step(place, &old.hash(), &record.hash(), &beside)?;
+						if !registry.tried_only() {
+							let place = record.name.place();
+							let beside = registry.beside_in(&named_ahead, place);
+							named = named.step(place, &old.hash(), &record.hash(), &beside)?;
+						}
 						registry.put_in(&named_ahead, *record);
 					}
 					Op::Sweep { position } => {
@@ -1018,7 +1042,8 @@ impl Outputs {
 			return Err(Refused::Amounts);
 		}
 		debug_assert!(!how.trees || (kept.root == after.root() && kept.tree == logic.tree));
-		debug_assert!(named.root == registry.root() && named.done == logic.names);
+		debug_assert!(registry.tried_only() || named.root == registry.root());
+		debug_assert!(registry.tried_only() || named.done == logic.names);
 		*self = after;
 		*names = registry;
 		Ok(Applied { logic, kept, named })

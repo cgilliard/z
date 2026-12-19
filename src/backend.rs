@@ -181,10 +181,32 @@ impl DirLock {
 			.create(true)
 			.truncate(false)
 			.open(dir.join("LOCK"))?;
+		lock(&file)?;
+		Ok(Self { _file: file })
+	}
+}
+
+/// How long a lock that another has is waited for, before it is said to
+/// be in use: a moment, in milliseconds.
+const LOCK_WAIT: u64 = 500;
+
+/// Has `file` be this process's alone, as long as it is open: if another
+/// process has it, or another handle in this one, the error is
+/// [`Code::StoreLocked`]. But not before a moment: a lock that is being let
+/// go of may be held a little after, by a process that a thread of this one
+/// is starting, which has the files of this one until it begins.
+pub fn lock(file: &File) -> Result<(), Error> {
+	let began = std::time::Instant::now();
+	loop {
 		match file.try_lock() {
-			Ok(()) => Ok(Self { _file: file }),
-			Err(fs::TryLockError::WouldBlock) => Err(Code::StoreLocked.into()),
-			Err(fs::TryLockError::Error(err)) => Err(err.into()),
+			Ok(()) => return Ok(()),
+			Err(fs::TryLockError::WouldBlock)
+				if began.elapsed().as_millis() < u128::from(LOCK_WAIT) =>
+			{
+				std::thread::sleep(std::time::Duration::from_millis(10));
+			}
+			Err(fs::TryLockError::WouldBlock) => return Err(Code::StoreLocked.into()),
+			Err(fs::TryLockError::Error(err)) => return Err(err.into()),
 		}
 	}
 }

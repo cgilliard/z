@@ -408,6 +408,11 @@ impl Entry {
 		(self.arrived, self.order)
 	}
 
+	/// What it is ranked by ([`Ranked`]).
+	fn ranked(&self) -> Ranked {
+		((self.rate(), Reverse(self.age())), self.id)
+	}
+
 	/// The inputs that it counts for, in a block.
 	fn inputs(&self) -> usize {
 		inputs_of(&self.transaction)
@@ -575,6 +580,22 @@ pub struct Pool {
 	held: HashMap<Digest, Entry>,
 	/// Their ids, the oldest first.
 	by_age: BTreeMap<(u64, u64), Digest>,
+	/// The same, by what each pays for its weight, the least first
+	/// ([`Ranked`]): and of those that commit and are had beside others
+	/// ([`Takes::commits`], not [`Takes::wide`]) apart; and of those that
+	/// may count for nothing in a full pool (wide, or committing), the
+	/// youngest first ([`Pool::worth`]). So that what a full pool asks
+	/// of one that comes, the first that a block would have and what
+	/// counts for least, is found in a few steps, and not by going
+	/// through all that it holds, with the chain held.
+	by_rate: BTreeSet<Ranked>,
+	placed: BTreeSet<Ranked>,
+	placed_small: BTreeSet<Ranked>,
+	naught: BTreeSet<(Reverse<(u64, u64)>, Digest)>,
+	/// The ids of those that the reserve has ([`Takes::reserved`]), the
+	/// oldest first: of which the oldest are kept from being put out
+	/// ([`Pool::protected_until`]).
+	reserved: BTreeMap<(u64, u64), Digest>,
 	/// The positions that they spend, by an input or by an operation
 	/// on names, with the id of the one that spends each.
 	spent: HashMap<u64, Digest>,
@@ -877,6 +898,11 @@ impl Pool {
 			policy,
 			held: HashMap::new(),
 			by_age: BTreeMap::new(),
+			by_rate: BTreeSet::new(),
+			placed: BTreeSet::new(),
+			placed_small: BTreeSet::new(),
+			naught: BTreeSet::new(),
+			reserved: BTreeMap::new(),
 			spent: HashMap::new(),
 			named: HashMap::new(),
 			bytes: 0,
@@ -1020,8 +1046,9 @@ impl Pool {
 	fn protected_until(&self, without: &[Digest]) -> Option<(u64, u64)> {
 		let budget = self.protect_budget();
 		let (mut used, mut last) = (0, None);
-		let kept = |entry: &&Entry| entry.takes.reserved() && !without.contains(&entry.id);
-		for entry in self.oldest().filter(kept) {
+		let kept = |entry: &&Entry| !without.contains(&entry.id);
+		let reserved = self.reserved.values().map(|id| &self.held[id]);
+		for entry in reserved.filter(kept) {
 			used += entry.size;
 			if used > budget {
 				break;
@@ -1223,8 +1250,7 @@ impl Pool {
 	/// is.)
 	fn firsts(&self, coming: &Coming, without: &[Digest]) -> Firsts {
 		let newest = Reverse((u64::MAX, u64::MAX));
-		let mut all = ((coming.rate, newest), coming.id);
-		let mut all_takes = coming.takes;
+		let coming_at = ((coming.rate, newest), coming.id);
 		let placed = |takes: &Takes| takes.commits && !takes.wide;
 		let mut first: Option<(Ranked, bool)> = None;
 		let mut ranked = [None; COMMITS_AHEAD];
@@ -1239,17 +1265,24 @@ impl Pool {
 				rank(&mut ranked, at);
 			}
 		};
-		vie(all, &coming.takes);
-		for entry in self.held.values() {
-			if without.contains(&entry.id) {
-				continue;
-			}
-			let at = ((entry.rate(), Reverse(entry.age())), entry.id);
-			if at.0 > all.0 {
-				(all, all_takes) = (at, entry.takes);
-			}
-			vie(at, &entry.takes);
+		vie(coming_at, &coming.takes);
+		// (The most first, of those that are not let go: the first of
+		// all of them, and the first few small ones, which are all that
+		// is ranked.)
+		let left = |at: &&Ranked| !without.contains(&at.1);
+		let top = self.placed.iter().rev().find(left);
+		if let Some(at) = top {
+			vie(*at, &self.held[&at.1].takes);
 		}
+		let smalls = self.placed_small.iter().rev().filter(left);
+		for at in smalls.filter(|at| Some(*at) != top).take(COMMITS_AHEAD) {
+			vie(*at, &self.held[&at.1].takes);
+		}
+		let top = (self.by_rate.iter().rev()).find(|at| !without.contains(&at.1));
+		let (all, all_takes) = match top {
+			Some(top) if top.0 > coming_at.0 => (*top, self.held[&top.1].takes),
+			_ => (coming_at, coming.takes),
+		};
 		let mut most = COMMITS_AHEAD;
 		if all_takes.commits && all_takes.wide {
 			most -= 1;
@@ -1287,6 +1320,38 @@ impl Pool {
 		}
 	}
 
+	/// What a full pool would put out, in the order that it would: what
+	/// counts for least first ([`Pool::worth`]), and of what counts for as
+	/// much, the youngest first. None of the ids `without`, nor any that
+	/// is kept from being put out, to the age `until`. Found from what is
+	/// kept in order ([`Pool::by_rate`], [`Pool::naught`]), as far as it
+	/// is gone through: so that one more in a full pool is a few steps,
+	/// however many it holds.
+	fn least_first<'a>(
+		&'a self,
+		firsts: &'a Firsts,
+		until: Option<(u64, u64)>,
+		without: &'a [Digest],
+	) -> impl Iterator<Item = (u128, &'a Entry)> + 'a {
+		let kept =
+			move |entry: &&Entry| !without.contains(&entry.id) && !Self::protects(entry, until);
+		let worth = move |entry: &'a Entry| {
+			let worth = Self::worth(&entry.id, entry.rate(), entry.takes, firsts);
+			(worth, entry)
+		};
+		let nothing = (self.naught.iter())
+			.map(move |(_, id)| &self.held[id])
+			.filter(kept)
+			.map(worth)
+			.filter(|(worth, _)| *worth == 0);
+		let paying = (self.by_rate.iter())
+			.map(move |(_, id)| &self.held[id])
+			.filter(kept)
+			.map(worth)
+			.filter(|(worth, entry)| *worth > 0 || !(entry.takes.commits || entry.takes.wide));
+		nothing.chain(paying)
+	}
+
 	/// Whether room would be made for `size` bytes, for `coming`, with
 	/// those of the ids `odds` let go first, as what it takes the place
 	/// of: as [`Pool::make_room`] would make it, short of putting
@@ -1304,11 +1369,9 @@ impl Pool {
 		let firsts = self.firsts(&coming, odds);
 		let paying = Self::worth(&coming.id, coming.rate, coming.takes, &firsts);
 		let until = self.protected_until(odds);
-		let out = self.held.values().filter(|entry| {
-			!odds.contains(&entry.id)
-				&& !Self::protects(entry, until)
-				&& Self::worth(&entry.id, entry.rate(), entry.takes, &firsts) < paying
-		});
+		let out = (self.least_first(&firsts, until, odds))
+			.take_while(|(worth, _)| *worth < paying)
+			.map(|(_, entry)| entry);
 		for entry in out {
 			room += entry.size;
 			if room >= size {
@@ -1460,19 +1523,9 @@ impl Pool {
 		let firsts = self.firsts(&coming, &[]);
 		let paying = Self::worth(&coming.id, coming.rate, coming.takes, &firsts);
 		let until = self.protected_until(&[]);
-		let mut least: Vec<(u128, &Entry)> = self
-			.held
-			.values()
-			.filter(|entry| !Self::protects(entry, until))
-			.map(|entry| {
-				let worth = Self::worth(&entry.id, entry.rate(), entry.takes, &firsts);
-				(worth, entry)
-			})
-			.collect();
-		least.sort_by_key(|(worth, entry)| (*worth, Reverse(entry.age())));
 		let mut room = self.policy.capacity.saturating_sub(self.bytes);
 		let mut out = Vec::new();
-		for (worth, entry) in least {
+		for (worth, entry) in self.least_first(&firsts, until, &[]) {
 			if room >= size {
 				break;
 			}
@@ -1506,6 +1559,19 @@ impl Pool {
 		}
 		self.bytes += entry.size;
 		self.by_age.insert(entry.age(), entry.id);
+		self.by_rate.insert(entry.ranked());
+		if entry.takes.commits && !entry.takes.wide {
+			self.placed.insert(entry.ranked());
+			if entry.takes.small {
+				self.placed_small.insert(entry.ranked());
+			}
+		}
+		if entry.takes.commits || entry.takes.wide {
+			self.naught.insert((Reverse(entry.age()), entry.id));
+		}
+		if entry.takes.reserved() {
+			self.reserved.insert(entry.age(), entry.id);
+		}
 		self.held.insert(entry.id, entry);
 	}
 
@@ -1521,6 +1587,11 @@ impl Pool {
 		}
 		self.bytes -= entry.size;
 		self.by_age.remove(&entry.age());
+		self.by_rate.remove(&entry.ranked());
+		self.placed.remove(&entry.ranked());
+		self.placed_small.remove(&entry.ranked());
+		self.naught.remove(&(Reverse(entry.age()), entry.id));
+		self.reserved.remove(&entry.age());
 		Some(entry)
 	}
 
@@ -1678,6 +1749,11 @@ impl Pool {
 		let held: HashSet<Digest> = self.held.keys().copied().collect();
 		self.held.clear();
 		self.by_age.clear();
+		self.by_rate.clear();
+		self.placed.clear();
+		self.placed_small.clear();
+		self.naught.clear();
+		self.reserved.clear();
 		self.spent.clear();
 		self.named.clear();
 		self.bytes = 0;

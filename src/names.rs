@@ -163,6 +163,11 @@ pub struct Names {
 	/// none.
 	marks: bool,
 	stamp: u64,
+	/// What a trial put, where the names are only tried
+	/// ([`crate::outputs::Outputs::tried`]): read before all else, and put
+	/// to in the stead of what is in mind, and of the tree, neither of
+	/// which is then copied.
+	scratch: Option<BTreeMap<u128, Option<Record>>>,
 }
 
 impl Default for Names {
@@ -180,6 +185,7 @@ impl Names {
 			under: None,
 			marks: false,
 			stamp: 0,
+			scratch: None,
 		}
 	}
 
@@ -192,6 +198,7 @@ impl Names {
 			under: Some(under),
 			marks: true,
 			stamp: 0,
+			scratch: None,
 		}
 	}
 
@@ -271,6 +278,9 @@ impl Names {
 	/// The same, where `ahead` is what was read ahead from under: what
 	/// is in mind is what is other than that.
 	pub fn at_in(&self, ahead: &Ahead<Record>, place: u128) -> Option<Record> {
+		if let Some(put) = self.scratch.as_ref().and_then(|put| put.get(&place)) {
+			return *put;
+		}
 		let read = || ahead.get(place);
 		match (self.records.get(&place), read()) {
 			(Some((record, _)), _) => *record,
@@ -406,6 +416,10 @@ impl Names {
 
 	/// The same, where `ahead` is what was read ahead from under.
 	fn set_in(&mut self, ahead: &Ahead<Record>, place: u128, record: Option<Record>) {
+		if let Some(put) = self.scratch.as_mut() {
+			put.insert(place, record);
+			return;
+		}
 		let leaf = record.map_or(EMPTY, |record| record.hash());
 		self.tree.put_with(place, leaf, ahead.way(place));
 		match record.is_none() && !self.marks {
@@ -414,6 +428,18 @@ impl Names {
 			}
 			false => drop(Arc::make_mut(&mut self.records).insert(place, (record, self.stamp))),
 		}
+	}
+
+	/// Has these names be only tried from now: what is put goes to a
+	/// scratch of their own, and their tree is not gone through
+	/// ([`Names::scratch`]).
+	pub fn try_only(&mut self) {
+		self.scratch = Some(BTreeMap::new());
+	}
+
+	/// Whether these names are only tried ([`Names::try_only`]).
+	pub fn tried_only(&self) -> bool {
+		self.scratch.is_some()
 	}
 
 	/// Puts `record` at its name's place, whatever was there.

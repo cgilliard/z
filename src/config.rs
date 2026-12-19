@@ -255,7 +255,6 @@ fn expected(flag: &str) -> Option<&'static str> {
 		| "--max-slates-per-minute"
 		| "--ban-strikes"
 		| "--serve-chunks-per-second"
-		| "--serve-queue"
 		| "--serve-queue-per-peer"
 		| "--serve-peers-at-once" => "a whole number from 1 to 1,048,576",
 		"--min-confirmations" => "a whole number from 1 to 1,008",
@@ -402,10 +401,9 @@ pub struct NodeConfig {
 	pub ban_strikes: u32,
 	pub ban_seconds: u64,
 	/// How many parts of what peers ask for are sent a second, and how
-	/// many wait to be sent at the most, in all and for one host; and to
-	/// how many hosts at once ([`crate::serve`]).
+	/// many askings of one host wait to be sent at the most; and to how
+	/// many hosts at once ([`crate::serve`]).
 	pub serve_chunks_per_second: usize,
-	pub serve_queue: usize,
 	pub serve_queue_per_peer: usize,
 	pub serve_peers_at_once: usize,
 	/// The directory that what the node keeps goes in; `None` when the
@@ -588,7 +586,6 @@ impl Default for NodeConfig {
 			ban_strikes: crate::peers::BAN_STRIKES,
 			ban_seconds: crate::peers::BAN_FOR / 1000,
 			serve_chunks_per_second: crate::serve::DEFAULT_RATE,
-			serve_queue: crate::serve::DEFAULT_QUEUE,
 			serve_queue_per_peer: crate::serve::DEFAULT_QUEUE_EACH,
 			serve_peers_at_once: crate::serve::DEFAULT_AT_ONCE,
 			data_path: None,
@@ -1030,9 +1027,6 @@ impl NodeConfig {
 				Some("--serve-chunks-per-second") => {
 					config.serve_chunks_per_second =
 						count(a, "--serve-chunks-per-second", 1, MAX_COUNT)?
-				}
-				Some("--serve-queue") => {
-					config.serve_queue = count(a, "--serve-queue", 1, MAX_COUNT)?
 				}
 				Some("--serve-queue-per-peer") => {
 					config.serve_queue_per_peer = count(a, "--serve-queue-per-peer", 1, MAX_COUNT)?
@@ -1521,7 +1515,6 @@ pub fn help() -> String {
 	let strikes = crate::peers::BAN_STRIKES;
 	let ban = display::age(crate::peers::BAN_FOR);
 	let serve_rate = display::commas(crate::serve::DEFAULT_RATE as u64);
-	let serve_queue = display::commas(crate::serve::DEFAULT_QUEUE as u64);
 	let serve_each = display::commas(crate::serve::DEFAULT_QUEUE_EACH as u64);
 	let serve_once = display::commas(crate::serve::DEFAULT_AT_ONCE as u64);
 	let confirms = DEFAULT_MIN_CONFIRMATIONS;
@@ -1578,8 +1571,7 @@ Networking options:
   --ping-after <time>             Ping a peer that has been quiet this long [default: {ping}]
   --peer-drop <time>              Drop a peer that has been quiet this long [default: {drop}]
   --serve-chunks-per-second <n>   Parts of what peers ask for sent a second [default: {serve_rate}]
-  --serve-queue <n>               Most askings waiting to be served [default: {serve_queue}]
-  --serve-queue-per-peer <n>      Most of those of one host [default: {serve_each}]
+  --serve-queue-per-peer <n>      Most askings of one host waiting to be served [default: {serve_each}]
   --serve-peers-at-once <n>       Peers served at once; the others wait [default: {serve_once}]
 
 Pool and fee options:
@@ -2538,15 +2530,10 @@ mod test {
 		);
 		assert!(
 			has(
-				"  --serve-queue <n>               Most askings waiting to be served [default: 256]"
+				"  --serve-queue-per-peer <n>      Most askings of one host waiting to be served [default: 32]"
 			),
 			"{}",
-			"  --serve-queue <n>               Most askings waiting to be served [default: 256]"
-		);
-		assert!(
-			has("  --serve-queue-per-peer <n>      Most of those of one host [default: 32]"),
-			"{}",
-			"  --serve-queue-per-peer <n>      Most of those of one host [default: 32]"
+			"  --serve-queue-per-peer <n>      Most askings of one host waiting to be served [default: 32]"
 		);
 		assert!(
 			has(

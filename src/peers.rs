@@ -115,10 +115,31 @@ pub const ASK_EVERY: u64 = 300_000;
 pub const SAVE_EVERY: u64 = 60_000;
 /// How many anchors there are at the most.
 pub const ANCHORS: usize = 2;
+/// How long a node that this one sought has to answer a PING, once it
+/// answered the HELLO, in milliseconds: a node holds as a peer only one
+/// that has answered it as a peer ([`Peers::handle`]). One that refused
+/// it, for want of room, answers no PING, and is a peer no more after
+/// this: and is tried again no sooner than it would have been.
+pub const JOIN_WITHIN: u64 = 5_000;
+/// How long one that came to this node holds its place, at the least,
+/// in milliseconds, where those of a network or a host cannot be told
+/// apart: after that, one that has no place there takes the place of
+/// the one there that has held it longest ([`State::giving_way`]). So
+/// the places of a network are shared by time, and not kept by coming
+/// first.
+pub const HELD_AT_LEAST: u64 = 300_000;
 /// How long the peers that a node is told of when it asks are the same
 /// ones: so that one that asks again and again, from one address or
 /// many, is told of no more of them in that while than a message holds.
 pub const TOLD_EVERY: u64 = ASK_EVERY;
+/// How many times a node at one address is told of the peers in a while
+/// ([`TOLD_EVERY`]), at the most: it asks once, and is asked once, in
+/// each, and either may come twice where the while begins or ends. A
+/// host is told as many times for each node that may be a peer at it.
+pub const TOLD_EACH: u32 = 4;
+/// How many hosts are counted in a while, at the most: past that, one
+/// more is told of none.
+const ANSWERED_MOST: usize = 65_536;
 
 /// The table of the store that the peers are kept in, by their addresses.
 const PEERS_TABLE: &str = "peers";
@@ -376,6 +397,11 @@ struct State {
 	/// as this says ([`TOLD_EVERY`]): one more than a message holds, so
 	/// that a message holds as many but the one that asks.
 	told: (u64, Vec<SocketAddr>),
+	/// How many times each host was told of the peers in that while, by
+	/// its address as it is banned ([`ban_key`]): so that one that asks
+	/// again and again, at one address or many, is not had to be sent
+	/// many times what it sends ([`Peers::telling`]).
+	answered: (u64, HashMap<SocketAddr, u32>),
 }
 
 /// What a host is banned by: its address, of no port; or, of the machine
@@ -424,10 +450,14 @@ impl State {
 			(false, true) => Why::Known,
 			(false, false) => Why::Heard,
 		};
+		let wait = match live.joining {
+			true => live.wait.max(RETRY_FIRST),
+			false => RETRY_FIRST,
+		};
 		let tried = Tried {
 			why,
-			next: now + RETRY_FIRST,
-			wait: RETRY_FIRST,
+			next: now + wait,
+			wait,
 			seen: live.stored.then_some(live.peer.last_seen),
 			told: None,
 			sought: live.peer.sought,
@@ -451,6 +481,42 @@ impl State {
 		let own = crowd.get(&group(addr)).copied().unwrap_or(0);
 		let (at, _) = came().max_by_key(|(at, live)| (crowd[&group(at)], live.since, **at))?;
 		(crowd[&group(at)] > own + 1).then_some(*at)
+	}
+
+	/// The one that came that gives way to `addr`, which also comes, at
+	/// `now`, where those that came fill the places of `of`: a network
+	/// or a host, of which `party` says whose each is. No place is kept
+	/// by coming first: the last to come of the party that has the most,
+	/// if that is more than one more than the party of `addr` has; or,
+	/// where none has more, and the party of `addr` has none, the one
+	/// that has held its place longest, if that is long enough
+	/// ([`HELD_AT_LEAST`]). None, and `addr` is not taken, else.
+	fn giving_way<K: Eq + std::hash::Hash>(
+		&self,
+		addr: &SocketAddr,
+		of: impl Fn(&SocketAddr) -> bool,
+		party: impl Fn(&SocketAddr) -> K,
+		now: u64,
+	) -> Option<SocketAddr> {
+		let came = || {
+			let came = self
+				.live
+				.iter()
+				.filter(|(_, live)| !live.outbound && !live.seed);
+			came.filter(|(at, _)| of(at))
+		};
+		let mut parties: HashMap<K, usize> = HashMap::new();
+		for (at, _) in came() {
+			*parties.entry(party(at)).or_default() += 1;
+		}
+		let own = parties.get(&party(addr)).copied().unwrap_or(0);
+		let most = came().max_by_key(|(at, live)| (parties[&party(at)], live.since, **at));
+		if let Some((at, _)) = most.filter(|(at, _)| parties[&party(at)] > own + 1) {
+			return Some(*at);
+		}
+		let (at, live) = came().min_by_key(|(at, live)| (live.since, **at))?;
+		let held = now.saturating_sub(live.since) >= HELD_AT_LEAST;
+		(own == 0 && held).then_some(*at)
 	}
 }
 
@@ -499,6 +565,13 @@ struct Live {
 	seed: bool,
 	/// Since when it has been a peer.
 	since: u64,
+	/// Whether this node sought it, and it has not yet answered a PING:
+	/// until it does, it may have refused this node ([`JOIN_WITHIN`]).
+	joining: bool,
+	/// How long it was waited for, the last time that it was tried: so
+	/// that one that answered a HELLO and was no peer is tried again no
+	/// sooner than it would have been.
+	wait: u64,
 }
 
 /// An address that may be of a peer.
@@ -797,13 +870,22 @@ impl Peers {
 							(live.peer.last_seen, live.pings) = (seen, pings);
 						}
 					}
-					if outcome.confirmed.is_some() {
+					if let Some(confirmed) = &outcome.confirmed {
 						let get = Message::GetPeers {
 							id: self.id,
 							echo: cookie,
 							cookie: self.cookie(&from, now / COOKIE_WINDOW),
 						};
 						outcome.send.push((from, get));
+						// And one that is new is asked whether it has this
+						// node for a peer: it answers a PING only if it does,
+						// and is a peer no more if it does not
+						// ([`JOIN_WITHIN`]).
+						if confirmed.new {
+							outcome
+								.send
+								.push((from, self.ping(&from, Some(cookie), now)));
+						}
 					}
 				}
 			}
@@ -814,8 +896,13 @@ impl Peers {
 					let asked = Some(Asked::Answering);
 					self.confirm(&mut outcome, from, Some(id), Some(cookie), now, asked);
 					// With the cookie that came with the asking, by which
-					// the one that asked knows whom the answer is from.
-					let peers = self.sample(&from, now);
+					// the one that asked knows whom the answer is from. (Of
+					// none, where its host was told of them as often as it
+					// may be in a while: which is less than it sent.)
+					let peers = match self.telling(&from, now) {
+						true => self.sample(&from, now),
+						false => Vec::new(),
+					};
 					let echo = cookie;
 					outcome.send.push((from, Message::Peers { echo, peers }));
 				}
@@ -845,11 +932,20 @@ impl Peers {
 					// more: one of the host's that told of the most makes
 					// room, when there is none.)
 					let mut tellers: HashMap<IpAddr, Vec<SocketAddr>> = HashMap::new();
+					// (And of each host, which each told of there: so that
+					// what one told of a host does not keep what another
+					// tells of it from being tried.)
+					let mut at_hosts: HashMap<IpAddr, Vec<(Option<IpAddr>, SocketAddr)>> =
+						HashMap::new();
 					for (addr, tried) in state.tried.iter() {
 						if tried.why == Why::Heard {
 							heard += 1;
 							told += usize::from(tried.told == Some(teller));
 							*hosts.entry(addr.ip()).or_default() += 1;
+							at_hosts
+								.entry(addr.ip())
+								.or_default()
+								.push((tried.told, *addr));
 							if let Some(by) = tried.told.filter(|by| *by != teller) {
 								tellers.entry(by).or_default().push(*addr);
 							}
@@ -888,11 +984,38 @@ impl Peers {
 							}
 							heard -= 1;
 						}
+						// With as many tried at its host as may be, one that
+						// another host told of there gives way to it, if that
+						// host told of more there than this one did, by more
+						// than one.
 						let at_host = hosts.entry(addr.ip()).or_default();
 						if *at_host >= self.limits.per_host {
-							continue;
+							let there = at_hosts.entry(addr.ip()).or_default();
+							let by = |of: Option<IpAddr>| {
+								there.iter().filter(|(by, _)| *by == of).count()
+							};
+							let own = by(Some(teller));
+							let most = (there.iter().map(|(by, _)| (by(*by), *by)).max())
+								.filter(|(count, by)| *by != Some(teller) && *count > own + 1);
+							let Some((_, most)) = most else {
+								continue;
+							};
+							let at = (there.iter())
+								.rposition(|(by, _)| *by == most)
+								.expect("one of it");
+							let (_, gone) = there.remove(at);
+							state.tried.remove(&gone);
+							if let Some(of) = tellers.get_mut(&most.unwrap_or(teller)) {
+								of.retain(|at| *at != gone);
+							}
+							heard -= 1;
+							*at_host -= 1;
 						}
 						*at_host += 1;
+						at_hosts
+							.entry(addr.ip())
+							.or_default()
+							.push((Some(teller), addr));
 						// It is tried at once if the node seeks peers, and
 						// if not, waits until it does.
 						let mut tried = Tried {
@@ -919,11 +1042,15 @@ impl Peers {
 				if asked == Some(Asked::Asking) {
 					// With the last cookie that the peer gave this node,
 					// which is that of its HELLO_ACK if there is no later.
+					// (Not where its host was told of them as often as it
+					// may be in a while.)
 					let theirs = state.live.get(&from).and_then(|live| live.theirs);
 					let echo = theirs.unwrap_or_default();
 					drop(guard);
-					let peers = self.sample(&from, now);
-					outcome.send.push((from, Message::Peers { echo, peers }));
+					if self.telling(&from, now) {
+						let peers = self.sample(&from, now);
+						outcome.send.push((from, Message::Peers { echo, peers }));
+					}
 				}
 			}
 			// With no such cookie, it is not known whom it is from.
@@ -1126,29 +1253,67 @@ impl Peers {
 			if state.is_banned(&addr, now, self.limits.ban_for) {
 				return;
 			}
-			// Nor are there more than a few at the one address.
-			let host = state.live.keys().filter(|live| live.ip() == addr.ip());
-			if host.count() >= self.limits.per_host {
-				return;
-			}
 			// One that this node sought is among those it seeks, of which
 			// there are only so many, unless it is one the node was told
-			// of. One that came to it is among the rest: and with room
-			// for no more of those, one of them makes room for it, if
-			// they are crowded in one network and it is not of it.
+			// of. One that came to it is among the rest. Each is counted
+			// apart from the other, at every level: so those that came do
+			// not keep the node from those it seeks.
 			let outbound = asked == Some(Asked::Asking);
 			let seed = state
 				.tried
 				.get(&addr)
 				.is_some_and(|tried| tried.why == Why::Seed);
-			let alike = state.live.values().filter(|live| live.outbound == outbound);
+			let alike = |live: &Live| live.outbound == outbound;
+			// Nor are there more than a few at the one address: of those
+			// that came, where there are as many, one there gives way to
+			// it, as its ports cannot be told apart, if it has held its
+			// place long enough ([`State::giving_way`]).
+			let host = addr.ip();
+			let at_host = |at: &SocketAddr| at.ip() == host;
+			let here = state
+				.live
+				.iter()
+				.filter(|(at, live)| at_host(at) && alike(live));
+			let mut parting = None;
+			if here.count() >= self.limits.per_host {
+				parting = (!outbound)
+					.then(|| state.giving_way(&addr, at_host, |at| *at, now))
+					.flatten();
+				if parting.is_none() {
+					return;
+				}
+			}
+			// Nor more than a few in the one network, and of those that
+			// the node sought, one: but for those it was told of. Of those
+			// that came, where there are as many, one gives way to it, of
+			// the host that has the most there, or by time where none has
+			// more than its host would ([`State::giving_way`]).
+			if let (Some(net), false, None) = (network(&addr), seed, parting) {
+				let in_net = |at: &SocketAddr| network(at) == Some(net);
+				let there = state
+					.live
+					.iter()
+					.filter(|(at, live)| in_net(at) && alike(live));
+				let count = there.count();
+				if outbound && count > 0 {
+					return;
+				}
+				if !outbound && count >= self.limits.per_network {
+					parting = state.giving_way(&addr, in_net, |at| at.ip(), now);
+					if parting.is_none() {
+						return;
+					}
+				}
+			}
+			// And with room for no more that came, one of them makes room
+			// for it, if they are crowded in one network and it is not of it.
 			let room = match outbound {
 				true if seed => usize::MAX,
 				true => self.limits.outbound,
 				false => self.limits.inbound(),
 			};
-			let mut parting = None;
-			if alike.count() >= room {
+			let count = state.live.values().filter(|live| alike(live)).count();
+			if parting.is_none() && count >= room {
 				parting = (!outbound).then(|| state.crowded(&addr)).flatten();
 				if parting.is_none() {
 					return;
@@ -1156,20 +1321,6 @@ impl Peers {
 			}
 			if parting.is_none() && state.live.len() >= self.limits.live {
 				return;
-			}
-			// Nor more than a few in the one network, and of those that
-			// the node sought, one: but for those it was told of.
-			if let (Some(net), false) = (network(&addr), seed) {
-				let there = state.live.iter();
-				let there = there.filter(|(live, _)| network(live) == Some(net));
-				let (mut all, mut sought) = (0, 0);
-				for (_, live) in there {
-					all += 1;
-					sought += usize::from(live.outbound);
-				}
-				if all >= self.limits.per_network || outbound && sought > 0 {
-					return;
-				}
 			}
 			if let Some(parting) = parting {
 				let peer = state.part(&parting, now);
@@ -1180,6 +1331,7 @@ impl Peers {
 			// It is one that this node has found by seeking if it is now,
 			// or was before.
 			let sought = outbound || tried.as_ref().is_some_and(|tried| tried.sought);
+			let wait = tried.as_ref().map_or(0, |tried| tried.wait);
 			let live = Live {
 				peer: Peer {
 					id,
@@ -1196,6 +1348,8 @@ impl Peers {
 				outbound,
 				seed,
 				since: now,
+				joining: outbound,
+				wait,
 			};
 			state.live.insert(addr, live);
 		}
@@ -1255,6 +1409,11 @@ impl Peers {
 		};
 		live.peer.last_seen = now;
 		live.pings = 0;
+		// It has this node for a peer, if what came is a PING, a PONG or
+		// GET_PEERS of it: and not if only a HELLO_ACK, which any sends.
+		if asked != Some(Asked::Asking) {
+			live.joining = false;
+		}
 		if theirs.is_some() {
 			live.theirs = theirs;
 		}
@@ -1373,6 +1532,11 @@ impl Peers {
 		// have left too many unanswered are peers no more.
 		let mut quiet = Vec::new();
 		for (addr, live) in state.live.iter_mut() {
+			// One that was sought, and did not answer as a peer, is none.
+			if live.joining && now.saturating_sub(live.since) >= JOIN_WITHIN {
+				quiet.push(*addr);
+				continue;
+			}
 			let silence = now.saturating_sub(live.peer.last_seen);
 			let (after, again) = (self.limits.ping_after, self.limits.ping_again);
 			if silence >= after + again * live.pings as u64 {
@@ -1453,6 +1617,25 @@ impl Peers {
 			.iter()
 			.filter(|addr| *addr != to && heard_usable(addr, to));
 		others.take(MAX_PEERS).copied().collect()
+	}
+
+	/// Whether the host of `to` may be told of the peers at `now`, and is
+	/// counted as told: as many times in a while as a node at one address
+	/// is, for each that may be a peer there ([`TOLD_EACH`]).
+	fn telling(&self, to: &SocketAddr, now: u64) -> bool {
+		let mut state = self.state.lock().unwrap();
+		let (window, answered) = &mut state.answered;
+		if *window != now / TOLD_EVERY {
+			*window = now / TOLD_EVERY;
+			answered.clear();
+		}
+		let most = TOLD_EACH.saturating_mul(self.limits.per_host as u32);
+		if answered.len() >= ANSWERED_MOST && !answered.contains_key(&ban_key(to)) {
+			return false;
+		}
+		let count = answered.entry(ban_key(to)).or_default();
+		*count += 1;
+		*count <= most
 	}
 
 	/// As many of `peers` as `most`, which is no more than one more than a

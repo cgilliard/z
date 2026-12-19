@@ -509,11 +509,7 @@ impl Store {
 		// The file is this one's alone before anything is done with it:
 		// of two that open it at once, one makes the store, if it is to
 		// be made, and the other is told that it is in use.
-		match file.try_lock() {
-			Ok(()) => {}
-			Err(fs::TryLockError::WouldBlock) => return Err(Code::StoreLocked.into()),
-			Err(fs::TryLockError::Error(err)) => return Err(err.into()),
-		}
+		backend::lock(&file)?;
 		if Self::blank(&file)? {
 			Self::create(&file, path)?;
 		}
