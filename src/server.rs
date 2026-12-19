@@ -18,7 +18,7 @@ use crate::mlkem;
 use crate::name::{Name, Op};
 use crate::names::Names;
 use crate::onion::{self, Handshakes};
-use crate::online::{Event, Online, Out};
+use crate::online::{Asked, Event, Online, Out};
 use crate::outputs::Outputs;
 use crate::pagestate::{Past, Snapshot};
 use crate::pagewindow;
@@ -404,6 +404,12 @@ pub(crate) struct Chained {
 	/// is a sixth of a second and more of work.
 	pub(crate) asked: VecDeque<u64>,
 	pub(crate) asked_most: usize,
+	/// The same, of each invoice that is asked of again, by its number:
+	/// as many a minute of each, so that one payer that asks again and
+	/// again keeps no other payer of another invoice from being
+	/// answered again. (None is kept of one asked of no more in a
+	/// minute.)
+	pub(crate) asked_again: HashMap<[u8; 16], VecDeque<u64>>,
 	/// Of those that were not, how many were told of ([`Untold`]).
 	pub(crate) untold: Untold,
 	/// How long an invoice that the wallet makes is open, in seconds
@@ -1140,6 +1146,7 @@ impl Signer {
 			}
 			handshakes
 		});
+		online.defer();
 		let mut guard = chained(shared);
 		guard.online = Some(online);
 		guard.relay_key = self.relays.then(|| identity.clone());
@@ -2016,6 +2023,9 @@ pub(crate) const ASKED_A_MINUTE: usize = 30;
 enum Turned {
 	Uninvoiced,
 	Many(usize),
+	/// Of an invoice, which the wallet would refuse: of another payer,
+	/// of another amount, or of one that is paid, given up or run out.
+	Refused,
 }
 
 /// Whether a payment asked of the wallet at `now` (in milliseconds) is
@@ -2039,6 +2049,7 @@ fn answers(
 ) -> Result<(), Turned> {
 	match invoiced {
 		Some(wallet::Invoicing::Open) => return Ok(()),
+		Some(wallet::Invoicing::Refused) => return Err(Turned::Refused),
 		None if !auto => return Err(Turned::Uninvoiced),
 		_ => {}
 	}
@@ -3471,6 +3482,7 @@ impl Server {
 			aside: Vec::new(),
 			asked: VecDeque::new(),
 			asked_most: self.config.max_slates_per_minute,
+			asked_again: HashMap::new(),
 			untold: Untold::default(),
 			invoice_for: self.config.invoice_expiry / 1000,
 			auto_receive: !self.config.no_auto_receive,
@@ -5561,9 +5573,11 @@ impl Listener {
 			match event {
 				Event::Asked(asked) => {
 					// A slate that the wallet has answered, of no invoice, is
-					// not answered again, of whoever sends it again.
+					// not answered again, of whoever sends it again: nor
+					// taken, so that whoever sent it is told so at once.
 					if purse(&wallet).answered_slate(&asked.slate.id) {
 						self.log_debug(|| String::from("A slate that was answered came again"));
+						self.decided(shared, reachable, &asked, false, now);
 						continue;
 					}
 					// One of an invoice that the wallet made is answered as
@@ -5582,11 +5596,25 @@ impl Listener {
 						let mut guard = chained(shared);
 						let Chained {
 							asked: of_late,
+							asked_again,
 							asked_most,
 							auto_receive,
 							untold,
 							..
 						} = &mut *guard;
+						// (One answered again, by its invoice: and those of
+						// no invoice asked of in the last minute let go.)
+						asked_again.retain(|_, times| {
+							times
+								.back()
+								.is_some_and(|at| now.saturating_sub(*at) < 60_000)
+						});
+						let of_late = match invoiced {
+							Some(wallet::Invoicing::Again) => {
+								asked_again.entry(asked.slate.id).or_default()
+							}
+							_ => of_late,
+						};
 						let answers = answers(of_late, (*asked_most, *auto_receive), invoiced, now);
 						let untold = answers.is_err().then(|| untold.tell(now)).flatten();
 						(answers, untold)
@@ -5599,7 +5627,15 @@ impl Listener {
 						Err(Turned::Many(most)) => {
 							Some(format!("more than {} came in a minute", most))
 						}
+						Err(Turned::Refused) => Some(String::from(
+							"it is of an invoice of this wallet's that does not take it",
+						)),
 					};
+					// Not answered: and not taken, so that whoever sent it is
+					// told so at once, and may send it again.
+					if why.is_some() {
+						self.decided(shared, reachable, &asked, false, now);
+					}
 					if let Some(why) = why {
 						let Some(untold) = untold else {
 							continue;
@@ -5633,9 +5669,12 @@ impl Listener {
 								console::unable(why)
 							);
 							self.tell(&told);
+							self.decided(shared, reachable, &asked, false, now);
 							continue;
 						}
 					};
+					// Taken: it is answered.
+					self.decided(shared, reachable, &asked, true, now);
 					// Sealed and signed, before the chain is taken.
 					let sealed = chance().and_then(|chance| {
 						let identity = signing_key(&wallet);
@@ -5765,7 +5804,12 @@ impl Listener {
 					);
 					self.tell(&told);
 				}
-				Event::Named(cert) => self.named(shared, &cert, now),
+				Event::Named(cert) => {
+					// Held, or not: and whoever gave it is told so.
+					let held = self.named(shared, &cert, now);
+					let out = |online: &mut Online| online.decided_named(&cert, held);
+					self.said_of_wallet(shared, reachable, out, now);
+				}
 				Event::Given(to) => {
 					let mut wallet = purse(&wallet);
 					let given: Vec<(Digest, Given)> = (wallet.given_names().iter())
@@ -5802,17 +5846,77 @@ impl Listener {
 		}
 	}
 
+	/// The wallet takes the slate that came as `asked`, or not (`taken`):
+	/// the node that it came by is told so, as all else is that the
+	/// wallet says ([`said`]), along a way or not. One that is not taken
+	/// is not kept as taken, and whoever sent it is told at once.
+	fn decided(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		asked: &Asked,
+		taken: bool,
+		now: u64,
+	) {
+		let out = |online: &mut Online| online.decided(asked, taken);
+		self.said_of_wallet(shared, reachable, out, now);
+	}
+
+	/// What the wallet online says, as `out` gives it: said as all else
+	/// is that it says ([`said`]), along a way or not.
+	fn said_of_wallet(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		out: impl FnOnce(&mut Online) -> Option<Out>,
+		now: u64,
+	) {
+		let (send, more) = {
+			let mut guard = chained(shared);
+			let relays = guard.onion_relays();
+			let Chained {
+				chain,
+				online,
+				sync,
+				relay,
+				routed,
+				handshakes,
+				aside,
+				..
+			} = &mut *guard;
+			let Some(out) = online.as_mut().and_then(out) else {
+				return;
+			};
+			let values = |name: &Name| chain.names().record(name).map(|record| record.value);
+			let through = Through {
+				sync,
+				relay,
+				online,
+				routed,
+				handshakes,
+				aside,
+				relays: &relays,
+				values: &values,
+			};
+			said(through, reachable, (vec![out], Vec::new()), Vec::new(), now)
+		};
+		for (to, message) in &send {
+			self.send(*to, message);
+		}
+		self.wallet_events(shared, reachable, more);
+	}
+
 	/// A certificate of a name under a name, `cert`, came to this
 	/// wallet: held, and the wallet reached by the name, if it names this
 	/// wallet, holds, and is signed by the key that the name stands for on
 	/// the chain; and if it is later than one held of it, or there is room
 	/// for another.
-	fn named(&mut self, shared: &Shared, cert: &[u8], now: u64) {
+	fn named(&mut self, shared: &Shared, cert: &[u8], now: u64) -> bool {
 		let Some(wallet) = self.wallet.clone() else {
-			return;
+			return false;
 		};
 		let Some(read) = subname::read(cert, now / 1000) else {
-			return;
+			return false;
 		};
 		// (The chain and the wallet are taken one after the other, and
 		// never both: the wallet writes what it holds to its file, which
@@ -5824,7 +5928,7 @@ impl Listener {
 			(record.map(|record| record.value), own, guard.max_names)
 		};
 		if value != Some(read.by) || own != Some(read.holder) {
-			return;
+			return false;
 		}
 		let held = wallet::Held {
 			seq: read.seq,
@@ -5845,7 +5949,7 @@ impl Listener {
 				);
 				self.main_log.log(&told);
 			}
-			return;
+			return false;
 		}
 		if let Some(online) = chained(shared).online.as_mut() {
 			online.hold(point, cert.to_vec());
@@ -5859,6 +5963,7 @@ impl Listener {
 			);
 			self.tell(&told);
 		}
+		true
 	}
 
 	/// Writes the pool to its file ([`POOL_FILE`]), every so often
@@ -7786,18 +7891,18 @@ mod test {
 		);
 		assert_eq!(answers(&mut none, (3, false), Some(Open), 0), Ok(()));
 		assert!(none.is_empty());
-		// Those of an invoice's number that is not open, or that are not
-		// as it asks, are counted as those of none are, even where only
-		// invoices are answered: one to be answered again, and one to be
-		// refused.
-		for (at, of) in [Again, Refused, Refused].into_iter().enumerate() {
-			let answered = answers(&mut none, (3, false), Some(of), at as u64);
+		// One of an invoice's number that is to be answered again, as it
+		// was, is counted, so many a minute (by its invoice, which the
+		// caller gives the count of), even where only invoices are
+		// answered; one that is to be refused is refused, and not counted.
+		for at in 0..3 {
+			let answered = answers(&mut none, (3, false), Some(Again), at);
 			assert_eq!(answered, Ok(()));
 		}
-		for of in [Again, Refused] {
-			let answered = answers(&mut none, (3, false), Some(of), 10);
-			assert_eq!(answered, Err(Turned::Many(3)));
-		}
+		let answered = answers(&mut none, (3, false), Some(Again), 10);
+		assert_eq!(answered, Err(Turned::Many(3)));
+		let answered = answers(&mut none, (3, false), Some(Refused), 10);
+		assert_eq!(answered, Err(Turned::Refused));
 		assert_eq!(none.len(), 3);
 	}
 
@@ -7909,7 +8014,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_slates_of_one_sender_keep_wallet_from_being_paid() {
 		// Whoever knows a wallet's address seals slates to it, each of a
 		// new id and of no invoice, as many as are answered in a minute:
@@ -7930,6 +8034,8 @@ mod test {
 		let mut random = super::chance;
 		let online = Online::new(super::signing_key(&wallet), time::now(), &mut random);
 		let mut online = online.unwrap();
+		// (As a node's wallet: [`Online::defer`].)
+		online.defer();
 		let announced = online.bound(0).unwrap();
 		{
 			let mut guard = chained(&shared);
@@ -7991,6 +8097,8 @@ mod test {
 		let mut random = super::chance;
 		let online = Online::new(super::signing_key(&wallet), time::now(), &mut random);
 		let mut online = online.unwrap();
+		// (As a node's wallet: [`Online::defer`].)
+		online.defer();
 		let announced = online.bound(0).unwrap();
 		{
 			let mut guard = chained(listener.chain.as_ref().unwrap());
@@ -8010,7 +8118,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_payment_of_no_invoice_refused_is_not_taken() {
 		// A wallet answers only its invoices (--no-auto-receive), and one
 		// who knows no better pays its address: the slate is of no invoice,
@@ -8040,7 +8147,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_payment_of_an_invoice_run_out_is_not_taken() {
 		// One who was given an invoice pays it a moment too late: by the
 		// wallet's clock its time is past, and the wallet does not answer
@@ -8070,7 +8176,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_slate_answered_before_is_not_taken_again_for_nothing() {
 		// A payer's slate comes and is answered: and the answer is lost on
 		// its way back, as when the node that it goes by lets go of it for
@@ -8111,7 +8216,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_slates_taken_no_more_than_are_answered_while_payers_wait() {
 		// More payments come to a wallet in a minute than it answers in
 		// one: of many who pay a shop at once, or of one sender who would
@@ -8165,7 +8269,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_invoice_asked_again_answered_despite_slates_of_no_invoice() {
 		// A wallet gave an invoice, and its payer's slate came and was
 		// answered: of an open invoice, whatever else came. The answer is
@@ -8210,7 +8313,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_invoice_asked_again_answered_despite_another_asked_again() {
 		// A wallet that answers only its invoices gave one to each of two
 		// payers, and answered each. The first asks again, and again, as
@@ -8256,7 +8358,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_certificate_not_held_is_not_taken() {
 		// A certificate of a name under a name comes to the wallet that it
 		// names, sealed to it as a slate is: of a name that the wallet's
@@ -14059,6 +14160,7 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			asked_again: std::collections::HashMap::new(),
 			untold: crate::server::Untold::default(),
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,
@@ -18667,6 +18769,7 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			asked_again: std::collections::HashMap::new(),
 			untold: crate::server::Untold::default(),
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,

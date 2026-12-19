@@ -3212,6 +3212,7 @@ mod test {
 			aside: Vec::new(),
 			asked: std::collections::VecDeque::new(),
 			asked_most: crate::server::ASKED_A_MINUTE,
+			asked_again: std::collections::HashMap::new(),
 			untold: crate::server::Untold::default(),
 			invoice_for: crate::wallet::DEFAULT_INVOICE_FOR,
 			auto_receive: true,

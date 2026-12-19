@@ -307,6 +307,12 @@ pub struct Online {
 	took: VecDeque<(u64, Digest)>,
 	/// Whether another node was told of, as announcing this wallet.
 	twin: bool,
+	/// The slates that came and that the wallet has not yet said whether
+	/// it takes ([`Online::decided`]): by the node they came by, the
+	/// slate's id, and the message's.
+	deciding: VecDeque<(SocketAddr, Digest, Digest)>,
+	/// Whether the wallet says whether it takes a slate ([`Online::defer`]).
+	defers: bool,
 }
 
 /// 64 random bytes, for a key to seal to; or none, if the system
@@ -350,6 +356,8 @@ impl Online {
 			taken: HashMap::new(),
 			took: VecDeque::new(),
 			twin: false,
+			deciding: VecDeque::new(),
+			defers: false,
 		};
 		online.renew(now, chance)?;
 		Some(online)
@@ -1114,7 +1122,17 @@ impl Online {
 					return (refused, Vec::new());
 				}
 				self.took(*id, now);
-				return (taken, vec![Event::Named(opened.body)]);
+				// (Whether it is held is the wallet's to say, as of a
+				// slate: [`Online::decided_named`].)
+				if !self.defers {
+					return (taken, vec![Event::Named(opened.body)]);
+				}
+				let key = Self::deciding_of(&opened.body);
+				self.deciding.push_back((from, key, *id));
+				while self.deciding.len() > TAKEN_MOST {
+					self.deciding.pop_front();
+				}
+				return (Vec::new(), vec![Event::Named(opened.body)]);
 			}
 			if opened.kind != KIND_SLATE {
 				return (refused, Vec::new());
@@ -1130,7 +1148,19 @@ impl Online {
 				id: opened.id,
 				by: from,
 			};
-			return (taken, vec![Event::Asked(asked)]);
+			// Whether it is taken is the wallet's to say, where it says
+			// it, once it knows whether it answers it
+			// ([`Online::decided`]): not before, as whoever sent it is
+			// told then that it was passed on, and waits for an answer.
+			if !self.defers {
+				return (taken, vec![Event::Asked(asked)]);
+			}
+			self.deciding
+				.push_back((from, Self::deciding_of(&asked.slate.id), *id));
+			while self.deciding.len() > TAKEN_MOST {
+				self.deciding.pop_front();
+			}
+			return (Vec::new(), vec![Event::Asked(asked)]);
 		}
 		// The answer to a slate that this wallet sent: of the wallet it
 		// was sent to, and to that slate, answered.
@@ -1178,6 +1208,54 @@ impl Online {
 		self.took(*id, now);
 		self.paying.remove(i);
 		(taken, vec![Event::Answered(answer, whom)])
+	}
+
+	/// Has the wallet say of each slate that comes whether it takes it
+	/// ([`Online::decided`]), as a node's wallet does: and the node that it
+	/// came by not told that it was taken before then.
+	pub fn defer(&mut self) {
+		self.defers = true;
+	}
+
+	/// The slate that came as `asked` is taken, or not (`taken`), by
+	/// the wallet: and the node that it came by is told so. One that is
+	/// not is not kept as taken: whoever sent it is told at once, and may
+	/// send it again, or to another. None, if nothing came so.
+	pub fn decided(&mut self, asked: &Asked, taken: bool) -> Option<Out> {
+		let key = Self::deciding_of(&asked.slate.id);
+		let of = |(by, of, _): &(SocketAddr, Digest, Digest)| *by == asked.by && *of == key;
+		self.decide(of, taken)
+	}
+
+	/// The same, of the certificate `cert` of a name under a name, which
+	/// the wallet holds or not.
+	pub fn decided_named(&mut self, cert: &[u8], taken: bool) -> Option<Out> {
+		let key = Self::deciding_of(cert);
+		self.decide(|(_, of, _)| *of == key, taken)
+	}
+
+	/// What a slate's id, or a certificate, is waited on by
+	/// ([`Online::deciding`]).
+	fn deciding_of(bytes: &[u8]) -> Digest {
+		crate::blake3::hash(bytes)
+	}
+
+	/// Of the first that waits on the wallet and is `of`: taken or not.
+	fn decide(
+		&mut self,
+		of: impl Fn(&(SocketAddr, Digest, Digest)) -> bool,
+		taken: bool,
+	) -> Option<Out> {
+		let at = self.deciding.iter().position(of)?;
+		let (by, _, id) = self.deciding.remove(at)?;
+		if !taken {
+			self.taken.remove(&id);
+		}
+		let notice = match taken {
+			true => Notice::Taken,
+			false => Notice::Refused,
+		};
+		Some(Out::Notice(by, id, notice))
 	}
 
 	/// Gives back `answer`, the answer to the slate that came as

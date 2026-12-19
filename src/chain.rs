@@ -167,6 +167,13 @@ fn apply_body(
 	if body_of(&spends, &makes) != header.body {
 		return Err(Invalid::Body);
 	}
+	// As they were, to be had again if it does not hold: what was in
+	// mind, and when each was put, and nothing that it touched. (Taking
+	// it back by what it did would leave in mind, under a change that is
+	// never kept, what it read to do it: and whoever makes blocks would
+	// wait for that to be kept, for ever. A copy shares all with them,
+	// and the block is applied to a copy of its own as it is.)
+	let before = (outputs.clone(), names.clone());
 	// What takes it back: each output that it spends, and what the
 	// names have where it puts a record.
 	let next = outputs.next();
@@ -188,8 +195,7 @@ fn apply_body(
 	];
 	for (is, to_be, invalid) in said {
 		if is != to_be {
-			outputs.undo(&taken, next);
-			names.undo(&named);
+			(*outputs, *names) = before;
 			return Err(invalid);
 		}
 	}
@@ -2754,9 +2760,22 @@ impl Chain {
 	/// chain came to.
 	fn advance(&mut self, id: &Digest) -> Result<bool, Invalid> {
 		let was = self.best();
-		let mut failed = None;
-		while let Err(invalid) = self.advance_once(id) {
+		let (mut failed, mut to) = (None, *id);
+		while let Err(invalid) = self.advance_once(&to) {
 			failed.get_or_insert(invalid);
+			// What did not hold is forgotten, and the way to it with it:
+			// what is had of the most work now, that the chain can go on
+			// to, is gone on to instead, as the blocks before the one that
+			// was refused, or one beside it. (Each time, one more block is
+			// forgotten: so this comes to an end.)
+			let next = self
+				.heavier()
+				.map(|(id, _)| *id)
+				.find(|id| self.way(id).is_some());
+			match next {
+				Some(next) => to = next,
+				None => break,
+			}
 		}
 		match failed {
 			Some(invalid) => Err(invalid),
@@ -5952,7 +5971,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_goes_on_after_refused_block() {
 		// A block whose work is done, and whose proof holds for what its
 		// header states, but whose body does not come to the state that
@@ -6025,7 +6043,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_read_with_refused_block_waits_for_nothing() {
 		// A block whose proof held, and that was had and not yet applied
 		// when the node stopped, is in the store when the node starts
@@ -6102,7 +6119,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_refused_block_keeps_nothing_of_block_before_in_mind() {
 		// A block that is refused for its state, and that touched what
 		// the block before it put, which was in mind and not yet kept:
@@ -6184,7 +6200,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_goes_on_to_blocks_before_refused_block() {
 		// Blocks that waited together, the last of which does not come
 		// to the state that its header says: the chain stopped after the
@@ -6265,7 +6280,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_goes_on_to_block_beside_refused_block() {
 		// A chain that has more in mind than it may applies no block
 		// until that is kept, though one came by itself. The block that
