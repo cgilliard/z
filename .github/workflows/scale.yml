@@ -81,6 +81,13 @@ jobs:
             echo "no such system or test: '$SYSTEM', '$TEST'" >&2
             exit 1
           fi
+          # (The seed's test is not run on Windows: see the matrix.)
+          only_windows=$(jq -c 'map(.name) == ["windows x64"]' <<< "$systems")
+          only_serve=$(jq -c '. == ["a_seed_serves_its_blocks_to_many_peers"]' <<< "$tests")
+          if [ "$only_windows" = true ] && [ "$only_serve" = true ]; then
+            echo "a_seed_serves_its_blocks_to_many_peers is not run on windows x64" >&2
+            exit 1
+          fi
           echo "systems=$systems" >> "$GITHUB_OUTPUT"
           echo "tests=$tests" >> "$GITHUB_OUTPUT"
 
@@ -98,6 +105,14 @@ jobs:
       matrix:
         system: ${{ fromJSON(needs.plan.outputs.systems) }}
         test: ${{ fromJSON(needs.plan.outputs.tests) }}
+        # Not the seed's on Windows: what it measures there is the swarm of
+        # its peers, two hundred and forty in one process on a runner of few
+        # processors, more than the node; it is slow there by turns, and
+        # fails by them. And a node that serves many peers is seldom run on
+        # Windows. (Every other test is.)
+        exclude:
+          - system: { "name": "windows x64", "os": "windows-2025" }
+            test: a_seed_serves_its_blocks_to_many_peers
     env:
       TABMINER_SCALE_OUTPUTS: ${{ github.event.inputs.outputs || '180000000' }}
       # What a node is said to need, in megabytes: no node of these tests

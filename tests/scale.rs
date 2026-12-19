@@ -1694,15 +1694,12 @@ fn a_seed_serves_its_blocks_to_many_peers() {
 	node.report(T, "node");
 	report_left(T);
 	// Every peer had every block: within a block's time of it being told.
-	// (On Windows, within some blocks' time: the swarm's many threads, on
-	// few processors, take what comes more slowly there, and a peer asks
-	// again for what it did not take, so that the last peer's time goes
-	// from some ninety seconds to more than two minutes from one run to
-	// the next. A node that serves many peers is seldom run there. A peer
-	// that never had a block fails the test, whatever this is. How long
-	// each took is reported, all the same.)
+	// (On Windows, within a third more: the swarm's many threads, on few
+	// processors, take what comes more slowly there, and a peer asks again
+	// for what it did not take. How long each took is reported, all the
+	// same.)
 	let within = match cfg!(windows) {
-		true => 240,
+		true => 120,
 		false => EVERY,
 	};
 	assert!(
