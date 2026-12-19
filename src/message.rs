@@ -156,8 +156,11 @@
 //! the nodes that stand between them ([`crate::relay`],
 //! [`crate::online`]) are between peers too, with an echo. What they
 //! carry that is more than a datagram (an announcement, a sealed
-//! message) is asked for with GET_PARTS, by its hash or its id, and comes
-//! in PARTs.
+//! message) is asked for with GET_OBJECT, by its hash or its id and of
+//! which kind it is, and comes in PARTs. A node gives it only if what
+//! it has by that hash is of that kind: a hash that a miner votes for as
+//! a consensus file's may be any, as the id of a block, which a peer
+//! that has the block is not to give for it, nor be held to.
 //!
 //! SESSION says that the wallet `id` is reached at the node that sends
 //! it, and the number, hash and length of what the wallet last announced;
@@ -332,6 +335,7 @@ const OFFER: u8 = 20;
 const NOTICE: u8 = 21;
 const STEP: u8 = 22;
 const CARRY: u8 = 23;
+const GET_OBJECT: u8 = 24;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Message {
@@ -377,6 +381,16 @@ pub enum Message {
 	},
 	GetParts {
 		echo: Cookie,
+		id: Digest,
+		tag: u64,
+		runs: Vec<Run>,
+	},
+	/// As GET_PARTS, of a thing that is known by its hash as one of the
+	/// kind `kind` ([`crate::sync::Object`]): which is given only if
+	/// what the node has by that hash is of that kind.
+	GetObject {
+		echo: Cookie,
+		kind: u8,
 		id: Digest,
 		tag: u64,
 		runs: Vec<Run>,
@@ -527,6 +541,7 @@ impl Message {
 			Message::GetHeaders { .. } => "GET_HEADERS",
 			Message::Headers { .. } => "HEADERS",
 			Message::GetParts { .. } => "GET_PARTS",
+			Message::GetObject { .. } => "GET_OBJECT",
 			Message::Part { .. } => "PART",
 			Message::Have { .. } => "HAVE",
 			Message::GetState { .. } => "GET_STATE",
@@ -550,6 +565,7 @@ impl Message {
 			| Message::GetHeaders { echo, .. }
 			| Message::Headers { echo, .. }
 			| Message::GetParts { echo, .. }
+			| Message::GetObject { echo, .. }
 			| Message::Part { echo, .. }
 			| Message::Have { echo, .. }
 			| Message::GetState { echo, .. }
@@ -666,6 +682,20 @@ impl Message {
 			} => {
 				bytes.push(GET_PARTS);
 				bytes.extend_from_slice(echo);
+				bytes.extend_from_slice(id);
+				bytes.extend_from_slice(&tag.to_be_bytes());
+				put_runs(&mut bytes, runs);
+			}
+			Message::GetObject {
+				echo,
+				kind,
+				id,
+				tag,
+				runs,
+			} => {
+				bytes.push(GET_OBJECT);
+				bytes.extend_from_slice(echo);
+				bytes.push(*kind);
 				bytes.extend_from_slice(id);
 				bytes.extend_from_slice(&tag.to_be_bytes());
 				put_runs(&mut bytes, runs);
@@ -925,6 +955,18 @@ impl Message {
 				Ok(Message::GetParts {
 					echo: cookie(0),
 					id: id(COOKIE_LEN),
+					tag: u64::from_be_bytes(tag),
+					runs: runs(body, at + 8)?,
+				})
+			}
+			GET_OBJECT => {
+				let kind = *body.get(COOKIE_LEN).ok_or(Invalid::Length)?;
+				let at = COOKIE_LEN + 1 + ID_LEN;
+				let tag = eight(body, at).ok_or(Invalid::Length)?;
+				Ok(Message::GetObject {
+					echo: cookie(0),
+					kind,
+					id: id(COOKIE_LEN + 1),
 					tag: u64::from_be_bytes(tag),
 					runs: runs(body, at + 8)?,
 				})
@@ -1243,6 +1285,13 @@ pub(crate) mod test {
 				hash: [78; 32],
 				length: 6_333,
 			},
+			Message::GetObject {
+				echo: [79; 16],
+				kind: 2,
+				id: [80; 32],
+				tag: 0x0102_0304_0506_0708,
+				runs: vec![(0x0102, 16), (0x0304, 496)],
+			},
 		]
 	}
 
@@ -1481,6 +1530,7 @@ pub(crate) mod test {
 			"NOTICE",
 			"STEP",
 			"CARRY",
+			"GET_OBJECT",
 		];
 		assert_eq!(names, kinds);
 		for (at, message) in messages.iter().enumerate() {
@@ -1701,7 +1751,7 @@ pub(crate) mod test {
 		assert_eq!(Message::decode(b"hello there"), Err(Invalid::Magic));
 		assert_eq!(Message::decode(b"TABM\x02\x01"), Err(Invalid::Version(2)));
 		assert_eq!(Message::decode(b"TABM\x01\x00"), Err(Invalid::Kind(0)));
-		assert_eq!(Message::decode(b"TABM\x01\x18"), Err(Invalid::Kind(24)));
+		assert_eq!(Message::decode(b"TABM\x01\x19"), Err(Invalid::Kind(25)));
 
 		// Each kind, a byte short and a byte long.
 		for message in all() {

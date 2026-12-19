@@ -4900,8 +4900,11 @@ A node holds the files voted for in the deciding window and in the
 window that runs, the one in force, the one before it while a change
 lasts, and the one it votes for itself: in its store, not in mind,
 so that many votes for many files cost disk and not memory. It gives
-them to peers that ask with GET_PARTS, by the file's hash, as it
-gives a block, and lets go of the rest. Each second it asks for the
+them to peers that ask with GET_OBJECT, by the file's hash and as a
+file, and lets go of the rest. (A node gives by GET_OBJECT only what
+hashes to what is asked for as one of the kind asked for: a miner may
+vote for any hash, as the id of a block, which a peer that has the
+block is not to give for a file, nor be struck for.) Each second it asks for the
 files voted for that it does not have, four at the most at once (`FILES_MOST`),
 each of one peer, and of the next peer the next time that file is
 asked for, by the file's own count (from a place that its hash gives),
@@ -5089,8 +5092,8 @@ for a name in the place of the wallet's own, as the reference has, is
 not here yet.)
 
 Announcements and sealed messages are more than a datagram, and are
-fetched as a consensus file is: with GET_PARTS, by their hash or id,
-and held to it when they have come whole. The messages that carry the
+fetched as a consensus file is: with GET_OBJECT, by their hash or
+id and their kind, and held to it when they have come whole. The messages that carry the
 rest are those of [`message`](../src/message.rs), kinds 16 to 21.
 
 ### Proofs of payment
@@ -5293,8 +5296,8 @@ of, and another spare is opened in its stead.
 more than 1,152 bytes in its own datagram. A longer one, of no more
 than sixteen datagrams, goes at once in as many, each marked as a part
 of it; and is told of once (CARRY, 23), 400 ms later, by its hash, to
-be asked for with GET_PARTS as anything is that is more than a
-datagram, should a part have been lost. A longer one yet is told of
+be asked for with GET_OBJECT as anything is that is known by its hash
+and is more than a datagram, should a part have been lost. A longer one yet is told of
 and asked for: told of again every 400 ms until it is, and kept for 30
 seconds.
 

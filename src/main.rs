@@ -65,7 +65,10 @@ fn main() -> ExitCode {
 		None => data_path.clone(),
 	};
 	let mut server = Server::new(config, logs_path, data_path);
-	match server.start() {
+	let started = server.start();
+	// (What waits to be written to the terminal is, before the end.)
+	tabminer::terminal::drain();
+	match started {
 		Ok(()) => ExitCode::SUCCESS,
 		// The server has told of it, where it knew what could not be
 		// done and with what. What is left to tell is where in the

@@ -32,7 +32,7 @@
 use crate::platform::terminal::{self as sys, Raw};
 use std::io::{self, IsTerminal, Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock, mpsc};
 
 /// A key, as the line takes it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -610,12 +610,87 @@ pub fn say(line: &str) -> bool {
 /// next prompt, and not over a prompt that the system shows.
 static EDITED: AtomicBool = AtomicBool::new(false);
 
+/// How many lines may wait to be written to the terminal and to the
+/// standard error ([`tell`], [`to_error`]): past that, what comes is let
+/// go, the terminal not taking what it is given.
+const WAITING_MOST: usize = 1024;
+
+/// What waits to be written by the thread that writes to the terminal.
+enum Out {
+	/// A line to tell, and the prompt ([`tell`]).
+	Told(String, String),
+	/// Bytes for the standard error.
+	Error(String),
+	/// Said back once all that came before is written ([`drain`]).
+	Drained(mpsc::Sender<()>),
+}
+
+/// Where what is to be written to the terminal goes: to a thread of its
+/// own, which alone waits for the terminal. A terminal that takes
+/// nothing, as one that is stopped (Ctrl-S, a selection in a console
+/// window) or a pipe that nobody reads, then holds that thread only, and
+/// none that hears datagrams or holds the main log: so a line that comes
+/// while it is full is let go, and not waited for.
+fn out() -> &'static mpsc::SyncSender<Out> {
+	static OUT: OnceLock<mpsc::SyncSender<Out>> = OnceLock::new();
+	OUT.get_or_init(|| {
+		let (send, take) = mpsc::sync_channel(WAITING_MOST);
+		std::thread::Builder::new()
+			.name(String::from("terminal"))
+			.spawn(move || {
+				for out in take {
+					match out {
+						Out::Told(line, prompt) => tell_now(&line, &prompt),
+						Out::Error(text) => error_now(&text),
+						Out::Drained(said) => drop(said.send(())),
+					}
+				}
+			})
+			.expect("a thread for the terminal");
+		send
+	})
+}
+
+/// Waits, for a second at the most, until what waits to be written to
+/// the terminal is written: as a node that stops does, so that the last
+/// that it said is not lost.
+pub fn drain() {
+	let (said, heard) = mpsc::channel();
+	if out().try_send(Out::Drained(said)).is_ok() {
+		let _ = heard.recv_timeout(std::time::Duration::from_secs(1));
+	}
+}
+
+/// Writes `text` to the standard error, by the thread that writes to the
+/// terminal ([`out`]): the caller does not wait for it.
+pub fn to_error(text: &str) {
+	let _ = out().try_send(Out::Error(String::from(text)));
+}
+
+/// Writes `text` to the standard error, as it is. A standard error that
+/// cannot be written to is not told of: there is nowhere to tell it.
+/// (In the tests, by the way that lets what a test writes be kept back
+/// unless the test fails.)
+fn error_now(text: &str) {
+	#[cfg(not(test))]
+	let _ = io::stderr().write_all(text.as_bytes());
+	#[cfg(test)]
+	eprint!("{}", text);
+}
+
 /// Tells `line` to whoever is at the terminal: above the line being
 /// typed, if one is, which is then drawn again under it ([`say`]).
 /// Where none is being read here, it is written as it is: and where the
 /// system edits the line, after the prompt that it shows, which is then
-/// shown again, `prompt`.
+/// shown again, `prompt`. By the thread that writes to the terminal
+/// ([`out`]): the caller does not wait for it, nor for the line being
+/// typed, which the prompt holds while it draws it.
 pub fn tell(line: &str, prompt: &str) {
+	let _ = out().try_send(Out::Told(String::from(line), String::from(prompt)));
+}
+
+/// [`tell`], by the thread that writes to the terminal.
+fn tell_now(line: &str, prompt: &str) {
 	if say(line) {
 		return;
 	}

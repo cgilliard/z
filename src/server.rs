@@ -4366,6 +4366,25 @@ impl Listener {
 			// which only what takes the later blocks back is copied
 			// out with the chain held.
 			let message = match message {
+				Message::GetObject {
+					kind,
+					id,
+					tag,
+					runs,
+					..
+				} => {
+					if let Some(kind) = sync::Object::of_code(kind) {
+						self.object_parts(
+							&shared,
+							&reachable,
+							from,
+							kind,
+							(&id, tag, &runs),
+							request,
+						);
+					}
+					return;
+				}
 				Message::GetParts { id, tag, runs, .. } => {
 					self.parts(&shared, &reachable, from, (&id, tag, &runs), request);
 					return;
@@ -4807,6 +4826,62 @@ impl Listener {
 		}
 	}
 
+	/// The parts that the peer at `from` asks for of what is known by its
+	/// hash `id` as one of the kind `kind` ([`sync::Object`]): a consensus
+	/// file, an announcement or a sealed message, or a step told of to
+	/// that peer. Nothing, if what the node has by that hash is not of
+	/// that kind: a miner may vote for any hash as a file's, as a block's
+	/// id, and a peer that asks for it as a file is not to be given the
+	/// block, and hold that against the node.
+	fn object_parts(
+		&mut self,
+		shared: &Shared,
+		reachable: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		kind: sync::Object,
+		(id, tag, runs): (&Digest, u64, &[Run]),
+		request: &mut Request,
+	) -> Option<()> {
+		let echo = sync::echo(reachable, &from)?;
+		let now = time::now();
+		let read = |this: &Self| {
+			let forgotten;
+			let bytes = {
+				let mut guard = chained(shared);
+				forgotten = this.served.forgotten();
+				match kind {
+					// Not kept to be given again, being of that node alone.
+					sync::Object::Step => {
+						let step = guard.routed.object(&from, id)?;
+						return (kind.hash(&step) == *id).then_some(Read {
+							bytes: step,
+							least: 0,
+							kept: None,
+						});
+					}
+					sync::Object::File => guard.consensus.file(&guard.chain, id)?,
+					sync::Object::Announce | sync::Object::Sealed => {
+						let relayed = guard.relay.as_ref().and_then(|relay| relay.object(id));
+						let by_ways = guard.by_ways();
+						let own = || guard.online.as_ref()?.object_for(id, &from, by_ways);
+						relayed.or_else(own)?.to_vec()
+					}
+				}
+			};
+			(kind.hash(&bytes) == *id).then_some(Read {
+				bytes: Arc::new(bytes),
+				least: 0,
+				kept: Some((Kind::Other, forgotten)),
+			})
+		};
+		// (Kept by the kind and the hash together: what is kept by the
+		// hash alone, as a block, is not given for one of another kind.)
+		let key = crate::blake3::hash(&[&[kind.code()][..], &id[..]].concat());
+		let (check, bytes) = self.whole((from, tag, now), &key, "GETOBJECT", read)?;
+		self.send_parts((from, echo), (tag, check), &bytes, runs, request);
+		Some(())
+	}
+
 	/// The parts that the peer at `from` asks for of what is known by
 	/// `id`, a block or a transaction of the pool: as messages to
 	/// send it. The bytes are those that were made for whoever asked
@@ -4828,40 +4903,23 @@ impl Listener {
 			// from: [`Served::put`].)
 			let forgotten;
 			let held = {
-				let mut guard = chained(shared);
+				let guard = chained(shared);
 				forgotten = this.served.forgotten();
-				// A step told of to the node that asks: not kept to be
-				// given again, being of that node alone.
-				if let Some(step) = guard.routed.object(&from, id) {
-					return Some(Read {
-						bytes: step,
-						least: 0,
-						kept: None,
-					});
-				}
-				let guard = guard;
 				// A block, as the chain has it, is kept apart from the rest.
+				// (What is known by a hash of another kind is asked for by
+				// GET_OBJECT: [`Server::object_parts`].)
 				let block = guard.chain.held(id).map(|held| (held, Kind::Block));
-				let as_other = |held: Held| (held, Kind::Other);
+				// (Not one that is withheld, which the pool may have all
+				// the same: [`sync::Sync::withheld`].)
 				let loose = || {
-					let transaction = guard.pool.get(id)?;
+					let transaction = guard
+						.pool
+						.get(id)
+						.filter(|_| !guard.sync.withheld.contains(id))?;
 					let bytes = body::encode(std::slice::from_ref(transaction));
-					Some(Held::Bytes(bytes))
+					Some((Held::Bytes(bytes), Kind::Other))
 				};
-				// Or a consensus file, by its hash.
-				let file = || guard.consensus.file(&guard.chain, id).map(Held::Bytes);
-				// Or what wallets say through the node: an
-				// announcement, by its hash, or a sealed message, by
-				// its id, of the relay or of the wallet.
-				let relayed = || guard.relay.as_ref()?.object(id);
-				let own = || guard.online.as_ref()?.object(id);
-				let said = || {
-					relayed()
-						.or_else(own)
-						.map(|bytes| Held::Bytes(bytes.to_vec()))
-				};
-				let other = || loose().or_else(file).or_else(said).map(as_other);
-				block.or_else(other)
+				block.or_else(loose)
 			};
 			let (held, kind) = held?;
 			let bytes = match held {
@@ -5151,6 +5209,7 @@ impl Listener {
 		let (back, send, events) = {
 			let mut guard = chained(shared);
 			let relays = guard.onion_relays();
+			let by_ways = guard.by_ways();
 			let Chained {
 				chain,
 				relay,
@@ -5178,9 +5237,11 @@ impl Listener {
 						acts.extend(act);
 					}
 				}
+				// (Of the wallet's: only of a node that it is reached at
+				// from its own address, and none along ways: [`Online::hears`].)
 				Message::SessionState { id, seq, .. } => {
-					let state = online
-						.as_mut()
+					let state = (online.as_mut())
+						.filter(|online| online.hears(&from, by_ways))
 						.and_then(|online| online.state(from, &id, seq, false));
 					events.extend(state);
 				}
@@ -5217,7 +5278,7 @@ impl Listener {
 				Message::Offer { to, id, length, .. } => {
 					let mine = online
 						.as_mut()
-						.and_then(|online| online.offered(from, &to, &id, length));
+						.and_then(|online| online.offered_at(from, &to, &id, (length, by_ways)));
 					match (mine, relay.as_mut()) {
 						(Some(out), _) => outs.push(out),
 						(None, Some(relay)) => {
@@ -5234,7 +5295,7 @@ impl Listener {
 				}
 				Message::Notice { id, what, .. } => {
 					if let Some(notice) = Notice::of(what) {
-						if let Some(online) = online {
+						if let Some(online) = online.as_mut().filter(|_| !by_ways) {
 							let (out, more) = online.noticed(from, &id, notice, now);
 							outs.extend(out);
 							events.extend(more);
@@ -5934,8 +5995,8 @@ impl Listener {
 	/// Of the transactions of the wallet's given to relays to tell of
 	/// ([`Publishing`]), at `now`: one that a relay has not said it took
 	/// in a while is given to another, as many as [`PUBLISH_TRIES`]; then
-	/// it is given up, and told of. One that the pool has no longer is
-	/// forgotten. What is said along ways, and what is told of, are
+	/// it is given up, and told of by nobody. One that the pool has had of
+	/// a peer since is forgotten: it was told of. What is said along ways, and what is told of, are
 	/// given.
 	fn republish(guard: &mut Chained, now: u64) -> (Vec<Moved>, Vec<String>) {
 		let (mut moved, mut told) = (Vec::new(), Vec::new());
@@ -5950,7 +6011,8 @@ impl Listener {
 			let Some(publishing) = guard.publishing.get(&id).cloned() else {
 				continue;
 			};
-			if guard.pool.get(&id).is_none() {
+			// Had of a peer: told of, as by the relay.
+			if guard.pool.get(&id).is_some() {
 				guard.publishing.remove(&id);
 				continue;
 			}
@@ -6373,6 +6435,17 @@ impl Listener {
 					// the next tick: a peer that comes meanwhile is told what
 					// the pool has ([`Sync::greet`]).
 					sync.withheld.insert(whole);
+					// And not in the pool: which is as every other node's
+					// that has not had it of a peer yet. So it is given to
+					// nobody that asks for it by its id, nor told of when
+					// what the pool let go comes back, nor in a block of
+					// this node's; it is asked for of a peer that tells of
+					// it, as any node asks; and what the pool takes, as a
+					// copy of a reveal in it, is what any node's takes. It
+					// comes to the pool as it comes to any, once a peer
+					// tells of it: whatever the relay said, and if no relay
+					// took it at all.
+					pool.remove(&whole);
 					(Vec::new(), moved)
 				}
 				(Ok(id), None) => (sync.have(&[*id], &reachable, None), Vec::new()),
@@ -8514,7 +8587,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_tell_not_held_by_terminal_that_takes_nothing() {
 		// A thread that listens tells whoever is at the prompt of what
 		// came, and goes on to the next datagram: whether or not the
@@ -8677,7 +8749,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_tell_not_held_while_a_line_is_typed() {
 		// At a terminal whose lines are edited here, which is every
 		// terminal of Linux and macOS, a line is being typed for as
@@ -8742,7 +8813,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_tell_not_held_behind_prompt_that_draws() {
 		// The prompt draws the line again for each key that is struck,
 		// on its own thread, and holds the line for as long as it
@@ -8807,7 +8877,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_debug_not_held_by_standard_error_that_takes_nothing() {
 		// With --debug a line is written for each datagram, to the
 		// main log and to the standard error: by the thread that took
@@ -15923,7 +15992,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_withheld_not_given_by_id() {
 		// In onion mode the wallet's own transaction is told of to none of
 		// the node's peers: it is given along a way to a relay, which tells
@@ -16225,7 +16293,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_withheld_not_had_of_this_node_when_relay_took_it_and_told_none() {
 		// The relay that was given the wallet's transaction says that it
 		// took it, and tells nobody of it: which costs it nothing. This
@@ -16257,7 +16324,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_withheld_not_had_of_this_node_when_no_relay_took_it() {
 		// No relay says that it took the wallet's transaction: each that
 		// is given it is waited for, and then it is given up, and the
@@ -16290,7 +16356,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_withheld_asked_for_of_a_peer_that_tells_of_it() {
 		// A node that is told of a transaction that it has not asks
 		// whoever told it for it. The node whose wallet gave one to a
@@ -16314,7 +16379,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_withheld_that_came_of_a_peer_is_told_of_as_any_other() {
 		// A peer tells the node of the transaction that it withholds, and
 		// gives it what it asks for. A node that had it not has it now,
@@ -16343,7 +16407,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_withheld_not_told_of_when_it_comes_back_to_the_pool() {
 		// What the pool let go of, as the block that made what it spends
 		// was taken back, comes back to it when that is there again: and
@@ -16385,7 +16448,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_withheld_reveal_not_found_by_a_copy_of_it() {
 		// The wallet's transaction reveals a name, and is given to a
 		// relay to tell of. Whoever has it, as that relay has, may put
@@ -16434,7 +16496,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_sealed_by_ways_not_given_to_a_peer_that_asks() {
 		// Onion mode: a wallet answers a slate that came down its way,
 		// and its answer goes back along a way to the relay that the
@@ -16646,7 +16707,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_file_voted_by_the_id_of_a_block_not_had_of_a_peer_every_second() {
 		// A miner votes for a consensus file by the id of a block of the
 		// chain. A node that counts the vote asks a peer for the file of
@@ -16687,7 +16747,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_file_voted_by_the_id_of_a_long_block_not_begun_of_a_peer_every_second() {
 		// The same, the block being longer than a consensus file may be,
 		// as a block of many outputs is. The node lets go of it at the
@@ -16743,7 +16802,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_file_voted_by_the_id_of_a_block_given_of_late_strikes_no_peer_that_gives_it() {
 		// A miner votes for a consensus file by the id of a block, and a
 		// node that counts the vote asks a peer for the file of that hash.
@@ -16787,7 +16845,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_file_voted_by_the_hash_of_an_announcement_strikes_no_relay_that_holds_it() {
 		// A miner votes for a consensus file by the hash of a wallet's
 		// announcement, which costs whoever made it nothing, and which the
@@ -16936,11 +16993,18 @@ mod test {
 		from: SocketAddr,
 		id: &Digest,
 	) -> Option<&'static str> {
+		// (As a sealed message, and as an announcement: as a peer asks
+		// that knows which it is, with GET_OBJECT.)
 		let reachable = [(from, [5; 16])];
-		let mut request = Request::new(0, from, 0);
 		let runs = [(0, 1)];
-		listener.parts(shared, &reachable, from, (id, 1, &runs), &mut request);
-		request.sent[0].kind
+		[sync::Object::Sealed, sync::Object::Announce]
+			.into_iter()
+			.find_map(|kind| {
+				let mut request = Request::new(0, from, 0);
+				let asked = (id, 1, &runs[..]);
+				listener.object_parts(shared, &reachable, from, kind, asked, &mut request);
+				request.sent[0].kind
+			})
 	}
 
 	/// What the node sends the peer at the socket `peer`, which says
@@ -16968,7 +17032,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_sealed_slate_by_ways_not_given_to_a_peer_that_asks() {
 		// Onion mode, and the other way about: a wallet pays, and its
 		// slate, sealed, goes along a way to the relay that the wallet
@@ -17009,7 +17072,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_announcement_by_ways_not_given_to_a_peer_that_asks() {
 		// Onion mode. What a wallet announces along a way carries the
 		// way's number, and is another thing than what it would say from
@@ -17053,7 +17115,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_sealed_given_to_the_node_it_was_offered_to_and_no_other() {
 		// Init mode: a wallet answers a slate that came by a seed, and
 		// offers its answer to that seed, which asks for it and is given
@@ -17116,7 +17177,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_offer_of_a_peer_for_the_wallet_not_asked_for() {
 		// Onion mode: what is for the wallet comes down its way, and
 		// nothing for it is offered to its node by a peer. A peer that is
@@ -17156,7 +17216,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_offer_of_what_the_wallet_took_not_answered_to_a_peer() {
 		// Onion mode: a wallet took a slate that came down its way.
 		// Whoever sealed it has its id, and offers a thing of that id to
@@ -17201,7 +17260,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_offer_in_answer_to_the_wallet_not_asked_for_of_a_peer() {
 		// Onion mode: a wallet pays, and its slate went along a way: the
 		// answer comes back by that way, and by no other. Whoever is paid
@@ -17244,7 +17302,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_wallet_of_init_mode_found_by_no_peer_that_it_is_not_reached_at() {
 		// Init mode: a wallet is reached at a seed, which asks its node
 		// for what it announces, and offers it what is for it. No other
@@ -17311,7 +17368,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_state_from_the_address_of_a_relay_not_taken_for_what_its_way_says() {
 		// Onion mode: a wallet is reached at a relay by a way, and the
 		// relay says along that way what it holds of the wallet. It knows
@@ -17365,7 +17421,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_notice_from_the_address_of_a_relay_not_taken_for_what_its_way_says() {
 		// Onion mode: a wallet pays, and gave its slate along a way to
 		// the relay that the wallet paid is reached at: which is to say
@@ -17416,7 +17471,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_answer_by_a_way_not_offered_from_the_node_when_its_relay_is_listed_no_longer() {
 		// Onion mode: a wallet answers a slate that came down its way,
 		// and its answer goes back along a way to the relay that the

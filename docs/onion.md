@@ -72,7 +72,7 @@ section 3.
   once for each before it. It is filled out to one of seven lengths,
   from one datagram to 264 KiB.
 - A step of more than one datagram (1,152 bytes) is told of by its
-  hash (CARRY), asked for (GET_PARTS), and sent in parts. Every
+  hash (CARRY), asked for (GET_OBJECT), and sent in parts. Every
   opening and its answer go so, whatever their length.
 - The key that a wallet announces to be sealed to is made anew every
   30 minutes and kept for 2 hours. The answer to a slate is sealed to

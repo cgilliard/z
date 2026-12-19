@@ -959,6 +959,7 @@ impl Peers {
 			| Message::GetHeaders { .. }
 			| Message::Headers { .. }
 			| Message::GetParts { .. }
+			| Message::GetObject { .. }
 			| Message::GetState { .. }
 			| Message::Part { .. }
 			| Message::Have { .. }

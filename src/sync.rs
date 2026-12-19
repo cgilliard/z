@@ -1077,6 +1077,23 @@ impl Object {
 		}
 	}
 
+	/// The kind's number, as GET_OBJECT says it ([`Message::GetObject`]).
+	pub fn code(self) -> u8 {
+		match self {
+			Self::File => 0,
+			Self::Announce => 1,
+			Self::Sealed => 2,
+			Self::Step => 3,
+		}
+	}
+
+	/// The kind of the number `code`: none, of a number of no kind.
+	pub fn of_code(code: u8) -> Option<Self> {
+		[Self::File, Self::Announce, Self::Sealed, Self::Step]
+			.into_iter()
+			.find(|kind| kind.code() == code)
+	}
+
 	/// The hash that `bytes` are of, as one of this kind.
 	pub fn hash(self, bytes: &[u8]) -> Digest {
 		match self {
@@ -3437,8 +3454,14 @@ impl Sync {
 		};
 		let runs = fetch.round(window, now);
 		fetch.queue = queue;
-		let message = Message::GetParts {
+		// (Of the kind that it is wanted as: a peer gives nothing else
+		// that it has by that hash, as a block of that id.)
+		let Some(kind) = self.kinds.get(hash) else {
+			return;
+		};
+		let message = Message::GetObject {
 			echo,
+			kind: kind.code(),
 			id: *hash,
 			tag: fetch.tagged(),
 			runs,
@@ -5180,8 +5203,10 @@ impl Sync {
 					// A block, though its proof is not checked yet
 					// ([`Chain::held`]): or a transaction of the pool, as
 					// the body of a block that has it alone.
+					// (Not what is withheld: [`Sync::withheld`].)
 					let loose = || {
-						pool.get(&id)
+						let withheld = self.withheld.contains(&id);
+						(pool.get(&id).filter(|_| !withheld))
 							.map(|transaction| body::encode(std::slice::from_ref(transaction)))
 					};
 					let Some(bytes) = chain.block(&id).or_else(loose) else {
@@ -8594,7 +8619,7 @@ mod test {
 			let asked = node.sync.fetch_object(&peers, kind, Some(addr(0)), NOW);
 			let mut asks: VecDeque<Message> = asked.send.into_iter().map(|(_, ask)| ask).collect();
 			let mut whole = Vec::new();
-			while let Some(Message::GetParts { tag, runs, .. }) = asks.pop_front() {
+			while let Some(Message::GetObject { tag, runs, .. }) = asks.pop_front() {
 				let mut given = Outcome::default();
 				let of = (tag, check_of(&bytes));
 				parts_of(&mut given, (addr(1), [0; 16]), of, &bytes, &runs);
@@ -8689,7 +8714,7 @@ mod test {
 			let hash = Object::Step.hash(&bytes);
 			let kind = (Object::Step, &hash);
 			let asked = node.sync.fetch_object(&peers, kind, Some(addr(0)), NOW);
-			let Some((_, Message::GetParts { tag, runs, .. })) = asked.send.first() else {
+			let Some((_, Message::GetObject { tag, runs, .. })) = asked.send.first() else {
 				panic!("not asked for");
 			};
 			let mut given = Outcome::default();
@@ -8776,7 +8801,7 @@ mod test {
 		let node = &mut net.nodes[1];
 		let asked = node.sync.fetch_file(&peers, &hash, 0, NOW);
 		let of = |asked: &Outcome| match &asked.send[..] {
-			[(peer, Message::GetParts { .. })] => *peer,
+			[(peer, Message::GetObject { .. })] => *peer,
 			other => panic!("{other:?}"),
 		};
 		let first = of(&asked);
@@ -8809,7 +8834,7 @@ mod test {
 		let node = &mut net.nodes[1];
 		let asked = node.sync.fetch_file(&peers, &hash, 0, NOW);
 		let (first, mut ask) = match asked.send.into_iter().next() {
-			Some((peer, Message::GetParts { tag, runs, .. })) => (peer, (tag, runs)),
+			Some((peer, Message::GetObject { tag, runs, .. })) => (peer, (tag, runs)),
 			other => panic!("{other:?}"),
 		};
 		// The parts of what was last asked for, one at a time.
@@ -8837,7 +8862,7 @@ mod test {
 			sent.extend(node.sync.pace(&mut node.chain, &peers, now).send);
 			for (peer, message) in sent {
 				assert_eq!(peer, first);
-				if let Message::GetParts { tag, runs, .. } = message {
+				if let Message::GetObject { tag, runs, .. } = message {
 					ask = (tag, runs);
 					coming = parts(&ask);
 				}
@@ -8869,7 +8894,7 @@ mod test {
 		for round in 0..peers.len() {
 			for hash in &hashes {
 				let asked = node.sync.fetch_file(&peers, hash, round as u32, NOW);
-				let [(peer, Message::GetParts { .. })] = &asked.send[..] else {
+				let [(peer, Message::GetObject { .. })] = &asked.send[..] else {
 					panic!("not asked: {:?}", asked.send);
 				};
 				if hash == &hashes[0] {
@@ -8888,7 +8913,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_file_voted_by_the_id_of_what_a_peer_has_strikes_no_honest_peer() {
 		// A miner votes for a consensus file by whatever hash it will:
 		// as the id of a block of the chain, or of a transaction of the
@@ -8909,11 +8933,11 @@ mod test {
 			assert!(peer.chain.block(&hash).is_some() || peer.pool.get(&hash).is_some());
 			let peers = net.peers(1);
 			let asked = net.nodes[1].sync.fetch_file(&peers, &hash, 0, NOW);
-			assert!(matches!(&asked.send[..], [(_, Message::GetParts { .. })]));
+			assert!(matches!(&asked.send[..], [(_, Message::GetObject { .. })]));
 			let mut asks: VecDeque<Message> = asked.send.into_iter().map(|(_, ask)| ask).collect();
 			let (mut strikes, mut files) = (Vec::new(), Vec::new());
 			while let Some(ask) = asks.pop_front() {
-				if !matches!(ask, Message::GetParts { .. }) {
+				if !matches!(ask, Message::GetObject { .. }) {
 					continue;
 				}
 				// What the peer answers, the node takes.
@@ -10002,7 +10026,7 @@ mod test {
 		for round in 0..40 {
 			let peers = net.peers(1);
 			for message in std::mem::take(&mut asked) {
-				let Message::GetParts { tag, runs, .. } = message else {
+				let Message::GetObject { tag, runs, .. } = message else {
 					continue;
 				};
 				// (The last that was asked for.)
@@ -10033,7 +10057,7 @@ mod test {
 			net.now += ASK_AGAIN;
 			let node = &mut net.nodes[1];
 			let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
-			let parts = |(_, message): &(SocketAddr, Message)| message.name() == "GET_PARTS";
+			let parts = |(_, message): &(SocketAddr, Message)| message.name() == "GET_OBJECT";
 			asked = outcome
 				.send
 				.into_iter()
@@ -10110,7 +10134,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_withheld_not_given_by_id() {
 		// What is withheld is the wallet's own, given to a relay to tell
 		// of: the peers are not told of it, and neither is one of them

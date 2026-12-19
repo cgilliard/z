@@ -732,6 +732,42 @@ fn place_of(operation: &Op) -> Option<u128> {
 	}
 }
 
+/// Whether `one` and `other` are the same operation on a name, as a
+/// block that has either does the same by it: the same in all, or a
+/// reveal of the same record by the same salt, from whichever
+/// commitment to it. (A commitment is a hash that every block shows,
+/// and anyone may commit to the same after; the reveal of the maker's
+/// record is then as good from the copy as from the maker's.)
+fn same_op(one: &Op, other: &Op) -> bool {
+	match (one, other) {
+		(
+			Op::Reveal { record, salt, .. },
+			Op::Reveal {
+				record: r, salt: s, ..
+			},
+		) => record == r && salt == s,
+		_ => one == other,
+	}
+}
+
+/// Whether `transaction` has an operation that is `operation` ([`same_op`]).
+fn has_op(transaction: &Transaction, operation: &Op) -> bool {
+	(transaction.operations.iter()).any(|other| same_op(operation, other))
+}
+
+/// Whether `held` has a reveal or an update that `new` has not: which
+/// `new` is not to put out of the pool. Those are signed by nobody, or
+/// not with the transaction that has them, so anyone who hears of one
+/// can put it in a transaction of their own, beside an input or a
+/// sweep that the other has; and would else have the reveal or the
+/// update put out of the pool, and kept from every miner, by one that
+/// shares the input or the sweep and leaves the name out.
+fn leaves_out(held: &Transaction, new: &Transaction) -> bool {
+	(held.operations.iter()).any(|operation| {
+		matches!(operation, Op::Reveal { .. } | Op::Update { .. }) && !has_op(new, operation)
+	})
+}
+
 /// Whether `transaction` reveals or updates a name.
 fn names_any(transaction: &Transaction) -> bool {
 	names_of(transaction).next().is_some()
@@ -753,7 +789,7 @@ fn alike(held: &Transaction, new: &Transaction) -> bool {
 	let kept = |one: &Transaction, other: &Transaction| {
 		one.operations
 			.iter()
-			.all(|operation| !touches(operation, other) || other.operations.contains(operation))
+			.all(|operation| !touches(operation, other) || has_op(other, operation))
 	};
 	let by_input = |one: &Transaction, other: &Transaction| {
 		let mut taken = other.operations.iter().filter_map(Op::takes);
@@ -1101,14 +1137,61 @@ impl Pool {
 			return Err(unwanted);
 		}
 		self.add(entry);
+		// The names that what it took the place of revealed or updated,
+		// and that nothing of the pool has now: as of a copy of a reveal
+		// beside a sweep, put out by one that shares the sweep and has no
+		// name, or another name.
+		let lost: Vec<u128> = (replaced.iter())
+			.flat_map(|gone| names_of(&gone.transaction).collect::<Vec<_>>())
+			.filter(|place| !self.named.contains_key(place))
+			.collect();
 		// What it took the place of by a name alone is kept aside, to be
 		// had again if this is let go and that holds.
 		for gone in replaced {
-			if vied.contains(&gone.id) {
+			if vied.contains(&gone.id) || names_any(&gone.transaction) {
 				self.oust(gone);
 			}
 		}
+		// And what was kept aside of those names is had again at once,
+		// the best for each first, where it holds and there is room: the
+		// maker's own, which the copy put out. Else a reveal or an update,
+		// which anyone may copy beside what another may then take the
+		// place of, would be kept from every miner for a small fee.
+		if !lost.is_empty()
+			&& let Some((state, height)) = held_to
+		{
+			self.bring_back(&lost, state, height);
+		}
 		Ok(id)
+	}
+
+	/// Has again, of what a name's contest put out ([`Pool::ousted`]),
+	/// the best for each of the names at `places` that the pool has
+	/// nothing of: each that fits beside what is held, and holds, and
+	/// for which there is room.
+	fn bring_back(&mut self, places: &[u128], state: (&Outputs, &Names), height: u32) {
+		let mut ousted: Vec<Entry> = Vec::from(std::mem::take(&mut self.ousted));
+		ousted.sort_by_key(|entry| (Reverse(entry.vies()), entry.age()));
+		let mut kept = VecDeque::new();
+		for entry in ousted {
+			let of = names_of(&entry.transaction).any(|place| places.contains(&place));
+			let free = names_of(&entry.transaction).all(|place| !self.named.contains_key(&place));
+			let back = of
+				&& free
+				&& !self.held.contains_key(&entry.id)
+				&& self.fits(&entry)
+				&& self.bytes + entry.size <= self.policy.capacity
+				&& holds_as(&entry.transaction, state, height, true).is_ok();
+			match back {
+				true => {
+					self.ousted_bytes -= entry.size;
+					self.returned.push(entry.id);
+					self.add(entry);
+				}
+				false => kept.push_back(entry),
+			}
+		}
+		self.ousted = kept;
 	}
 
 	/// Whether the pool would take `transaction` at `now` by all that it
@@ -1317,11 +1400,7 @@ impl Pool {
 				// in all. (A fee bumped on the
 				// same inputs pays more for its weight.)
 				if inputs_at(&held.transaction).any(|position| own.contains(&position)) {
-					let left = |operation: &Op| {
-						matches!(operation, Op::Reveal { .. } | Op::Update { .. })
-							&& !transaction.operations.contains(operation)
-					};
-					if held.transaction.operations.iter().any(left) {
+					if leaves_out(&held.transaction, transaction) {
 						return Err(Unwanted::Named);
 					}
 					if names_any(&held.transaction) && vies < held.vies() {
@@ -4714,7 +4793,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_reveal_not_put_out_by_one_that_shares_only_a_sweep() {
 		// A sweep is signed by nobody, as a reveal is, and anyone may sweep
 		// a commitment that is past its time. So a copier puts the maker's
@@ -4778,7 +4856,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_reveal_not_put_out_by_anothers_reveal_beside_a_shared_sweep() {
 		// As above, but the one that comes last is no bare sweep: it has
 		// the sweep that the copy has, and beside it a reveal of a name of
@@ -4826,7 +4903,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_update_not_put_out_by_one_that_shares_only_a_sweep() {
 		// An update is signed by the owner of the name, and not with the
 		// transaction that has it: so it is copied as a reveal is, and put
@@ -4945,7 +5021,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_reveal_from_a_copy_of_its_commitment_keeps_out_its_maker() {
 		// A commitment is a hash that every block shows: whoever sees one
 		// may commit to the same in a block after, not knowing what it is

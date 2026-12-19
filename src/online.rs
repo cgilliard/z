@@ -292,7 +292,7 @@ pub struct Online {
 	paying: Vec<Paying>,
 	/// What this wallet gives, to be asked for: by id, with when it
 	/// was made.
-	giving: HashMap<Digest, (Arc<Vec<u8>>, u64)>,
+	giving: HashMap<Digest, (Arc<Vec<u8>>, u64, SocketAddr)>,
 	/// The answers among them, by id, that no node has said what became
 	/// of yet.
 	answering: HashMap<Digest, Answering>,
@@ -609,6 +609,39 @@ impl Online {
 		self.giving.get(id).map(|giving| Arc::clone(&giving.0))
 	}
 
+	/// The same, for the peer at `to` that asks for it by its id from its
+	/// own address, and by no way: only of one that it was given to. Its
+	/// announcement to a node that the wallet is reached at from its own
+	/// address, a seed of init mode; a message that it sealed to the node
+	/// that it offered it to, and no other. Nothing, `by_ways`, as of a
+	/// wallet that says what it says along ways, by which all of it goes.
+	/// Else whoever has the hash of an announcement, or the id of a
+	/// message, which whoever it is for has, asks every node there is for
+	/// it: and the one that gives it, and is no relay, is the wallet's.
+	pub fn object_for(&self, id: &Digest, to: &SocketAddr, by_ways: bool) -> Option<Arc<Vec<u8>>> {
+		if by_ways {
+			return None;
+		}
+		let point = self.points.keys().any(|(at, _)| at == to);
+		let own = *id == self.hash || self.names.values().any(|alias| alias.hash == *id);
+		if own {
+			return point.then(|| self.object(id)).flatten();
+		}
+		let giving = self.giving.get(id).filter(|giving| giving.2 == *to)?;
+		Some(Arc::clone(&giving.0))
+	}
+
+	/// Whether what the peer at `from` says of this wallet from its own
+	/// address, and by no way, is anything to it: only of a node that it
+	/// is reached at so, a seed of init mode, and of none `by_ways`, as of
+	/// a wallet that is reached along ways, by which all that is for it
+	/// comes. Else a peer that has the wallet's address, and no more,
+	/// offers it a message, or says that it holds nothing of it, and has
+	/// of the one node that answers whose wallet it is.
+	pub fn hears(&self, from: &SocketAddr, by_ways: bool) -> bool {
+		!by_ways && self.points.keys().any(|(at, _)| at == from)
+	}
+
 	/// What is to be done at the time `now`, when the nodes the wallet
 	/// is reached at are `nodes`, each for what it is reached by there
 	/// (its id, or the point of a name): a new key made, if one is due;
@@ -628,7 +661,7 @@ impl Online {
 		self.keys
 			.retain(|(_, made)| now.saturating_sub(*made) < LASTS + RENEW);
 		self.giving
-			.retain(|_, (_, made)| now.saturating_sub(*made) < KEPT);
+			.retain(|_, (_, made, _)| now.saturating_sub(*made) < KEPT);
 		// (For as long as a key holds that a message may be sealed to: one
 		// that came is not taken again of whoever kept it and sends it
 		// later, while it can still be opened.)
@@ -677,7 +710,7 @@ impl Online {
 				Stage::Fetching(hash) => Some(Out::Fetch(node, Object::Announce, hash)),
 				Stage::Offered(id) => giving
 					.get(&id)
-					.map(|(sealed, _)| Out::Offer(node, paying.to, id, sealed.len() as u32)),
+					.map(|(sealed, ..)| Out::Offer(node, paying.to, id, sealed.len() as u32)),
 				Stage::Begun | Stage::Passed(_) => None,
 			};
 			if let Some(again) = again {
@@ -912,7 +945,7 @@ impl Online {
 		};
 		let id = sealed::sealed_id(&sealed);
 		let len = sealed.len() as u32;
-		self.giving.insert(id, (Arc::new(sealed), now));
+		self.giving.insert(id, (Arc::new(sealed), now, from));
 		let paying = &mut self.paying[i];
 		paying.reply = Some(reply);
 		paying.holder = Some(holder);
@@ -987,10 +1020,40 @@ impl Online {
 	}
 
 	/// The node at `from` offers the sealed message `id`, of `len`
-	/// bytes, for `whom`: asked for, if it is for this wallet, or is an
-	/// answer to a message that this wallet sent, and has not come. One
-	/// that came already is offered again where the node was not told
-	/// that it was taken: it is told again.
+	/// bytes, for `whom`, from its own address and by no way: asked for,
+	/// if it is for this wallet, or is an answer to a message that this
+	/// wallet sent by that node, and has not come. One that came already
+	/// is offered again where the node was not told that it was taken: it
+	/// is told again. Nothing of a node that the wallet is not reached at
+	/// ([`Online::hears`]), nor of one that its message did not go by, nor
+	/// anything `by_ways`: such a node is answered as by any node whose
+	/// wallet this is not.
+	pub fn offered_at(
+		&mut self,
+		from: SocketAddr,
+		whom: &Digest,
+		id: &Digest,
+		(len, by_ways): (u32, bool),
+	) -> Option<Out> {
+		let answers = |paying: &Paying| {
+			let at = paying.nodes.get(paying.tried) == Some(&from);
+			at && match paying.stage {
+				Stage::Offered(sent) | Stage::Passed(sent) => sent == *whom,
+				_ => false,
+			}
+		};
+		let named = self.names.contains_key(whom);
+		let own = (*whom == self.id || named) && self.hears(&from, by_ways);
+		let answer = !by_ways && self.paying.iter().any(answers);
+		if !own && !answer {
+			return None;
+		}
+		self.offered(from, whom, id, len)
+	}
+
+	/// The same, of what came down the wallet's own way, or of a node
+	/// that is known to be one to hear: asked for if it is for this
+	/// wallet, or is an answer to a message that it sent.
 	pub fn offered(
 		&mut self,
 		from: SocketAddr,
@@ -1152,7 +1215,7 @@ impl Online {
 	pub fn answered(&mut self, asked: &Asked, sealed: Vec<u8>, now: u64) -> Out {
 		let id = sealed::sealed_id(&sealed);
 		let len = sealed.len() as u32;
-		self.giving.insert(id, (Arc::new(sealed), now));
+		self.giving.insert(id, (Arc::new(sealed), now, asked.by));
 		let answering = Answering {
 			by: asked.by,
 			whom: asked.id,

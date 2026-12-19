@@ -68,18 +68,11 @@ pub struct Config {
 	pub sync: bool,
 }
 
-/// Writes `msg` to the standard error, as it is. A standard error that
-/// cannot be written to is not told of: there is nowhere to tell it.
-#[cfg(not(test))]
+/// Writes `msg` to the standard error, as it is: by the thread that
+/// writes to the terminal, so that a standard error that takes nothing
+/// holds no thread that logs ([`crate::terminal::to_error`]).
 pub fn to_stderr(msg: &str) {
-	let _ = std::io::stderr().write_all(msg.as_bytes());
-}
-
-/// Writes `msg` to the standard error, as it is: in the tests, by the way
-/// that lets what a test writes be kept back unless the test fails.
-#[cfg(test)]
-pub fn to_stderr(msg: &str) {
-	eprint!("{}", msg);
+	crate::terminal::to_error(msg);
 }
 
 /// A log: a file that lines are written to, and that is rotated by its age
