@@ -52,7 +52,7 @@ use crate::signature::{Public, Signature};
 pub const MEMO: usize = 20;
 
 /// An output, as the transaction that makes it has it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Output {
 	/// What it is paid to: the hash of a key, or the root of a policy.
 	pub key: Digest,

@@ -176,7 +176,7 @@ pub const TARGET_DAY: u64 = 86_400;
 
 /// How many of the transactions that went into blocks are remembered,
 /// and for how long, to say what a payment is to pay.
-const CONFIRMED_KEPT: usize = 5000;
+const CONFIRMED_KEPT: usize = 50_000;
 const CONFIRMED_FOR: u64 = 7 * 86_400;
 
 /// How many transactions at or above a rate are needed to say anything
@@ -596,8 +596,15 @@ pub struct Pool {
 	/// each is refused.
 	expired: HashMap<Digest, u64>,
 	/// Of the transactions that went into blocks, what each paid a
-	/// unit, how long it waited, and when it went in: the first first.
+	/// unit, how many blocks it waited for (the one that had it among
+	/// them), and when it went in: the first first.
 	confirmed: VecDeque<(u64, u64, u64)>,
+	/// When each of the blocks that transactions went into came, of late
+	/// ([`Pool::confirmed`]): the first first. What a transaction waited
+	/// for is counted in them, and not in seconds: one that went into the
+	/// first block after it came was in time, however long that block
+	/// was in coming.
+	came: VecDeque<u64>,
 	/// How many inputs each of the last blocks had, the last last
 	/// ([`Pool::block_came`]): what a block is taken to have room for.
 	blocks: VecDeque<usize>,
@@ -888,6 +895,7 @@ impl Pool {
 			rolling_at: 0,
 			expired: HashMap::new(),
 			confirmed: VecDeque::new(),
+			came: VecDeque::new(),
 			blocks: VecDeque::new(),
 			shelf: VecDeque::new(),
 			shelved: 0,
@@ -1941,12 +1949,22 @@ impl Pool {
 	/// What each paid and how long it waited is remembered, to say what
 	/// a payment is to pay ([`Pool::estimate`]).
 	pub fn confirmed(&mut self, gone: &[Entry], made: &[Output], at: u64) {
+		if self.came.back().is_none_or(|last| at > *last) {
+			self.came.push_back(at);
+		}
+		while self.came.len() > CONFIRMED_KEPT {
+			self.came.pop_front();
+		}
+		// (Looked up, and not looked for one by one: a block of the most
+		// bytes makes tens of thousands, and this is done with the chain
+		// held.)
+		let made: HashSet<&Output> = made.iter().collect();
 		for entry in gone {
 			let outputs = &entry.transaction.outputs;
 			if outputs.is_empty() || !outputs.iter().all(|output| made.contains(output)) {
 				continue;
 			}
-			let waited = at.saturating_sub(entry.arrived);
+			let waited = self.blocks_since(entry.arrived, at);
 			self.confirmed.push_back((entry.per_unit(), waited, at));
 			if self.confirmed.len() > CONFIRMED_KEPT {
 				self.confirmed.pop_front();
@@ -1954,18 +1972,29 @@ impl Pool {
 		}
 	}
 
+	/// How many blocks came after `arrived` and no later than `at`
+	/// ([`Pool::came`]).
+	fn blocks_since(&self, arrived: u64, at: u64) -> u64 {
+		let after = self.came.partition_point(|came| *came <= arrived);
+		let until = self.came.partition_point(|came| *came <= at);
+		until.saturating_sub(after) as u64
+	}
+
 	/// The least rate, base units a unit of weight, at which the pool
-	/// has seen transactions go into a block within `target` seconds:
-	/// of those it saw at or above that rate (that went into blocks of
-	/// late, or wait still and have waited longer than that), so many
-	/// of them in time ([`SUCCESS`]). None, until it has seen enough.
+	/// has seen transactions go into a block within `target` seconds,
+	/// counted in blocks ([`TARGET_BLOCK`] a block, and one at the least:
+	/// [`Pool::came`]): of those it saw at or above that rate (that went
+	/// into blocks of late, or wait still and have waited for more blocks
+	/// than that), so many of them in time ([`SUCCESS`]). None, until it
+	/// has seen enough.
 	pub fn estimate(&self, target: u64, now: u64) -> Option<u64> {
+		let blocks = (target / TARGET_BLOCK).max(1);
 		let lately = |(_, _, at): &&(u64, u64, u64)| now.saturating_sub(*at) < CONFIRMED_FOR;
 		let mut samples: Vec<(u64, bool)> = self
 			.confirmed
 			.iter()
 			.filter(lately)
-			.map(|(rate, waited, _)| (*rate, *waited <= target))
+			.map(|(rate, waited, _)| (*rate, *waited <= blocks))
 			.collect();
 		// (Of those that wait, only those that a block has beside others,
 		// by what they pay: not one that commits to a name, which waits
@@ -1975,8 +2004,11 @@ impl Pool {
 		// would else be the first samples, all late, and have it said that
 		// no rate is in time. One of many inputs is counted: a block that
 		// has room for it has it by its rate, as any other.)
+		// (One that so many blocks passed over is late: the first that
+		// can have it now is the one after them.)
 		let waiting = self.held.values().filter(|entry| {
-			!entry.takes.wide && !entry.takes.commits && now.saturating_sub(entry.arrived) > target
+			let passed = self.blocks_since(entry.arrived, u64::MAX);
+			!entry.takes.wide && !entry.takes.commits && passed >= blocks
 		});
 		samples.extend(waiting.map(|entry| (entry.per_unit(), false)));
 		samples.sort_unstable_by_key(|(rate, _)| Reverse(*rate));
@@ -1998,12 +2030,18 @@ impl Pool {
 
 	/// The rate, base units a unit of weight, for a payment to be in a
 	/// block within `target` seconds: the least that the pool takes,
-	/// while what it holds would fit a block (there is nothing to wait
-	/// behind); or else what it has seen, and that at the least.
+	/// while what it holds would fit a block of the most that the chain
+	/// allows ([`body::MOST`], as [`Body::cost`] counts it), there being
+	/// nothing to wait behind; or else what it has seen, and that at the
+	/// least. (A block of the most is what miners make where there is so
+	/// much to put in one: a network with more waiting than that is one
+	/// whose miners prove such blocks, whatever this node's miner does.)
 	pub fn suggest(&self, target: u64, now: u64) -> u64 {
 		let least = self.admission_fee(now);
-		let inputs: usize = self.held.values().map(Entry::inputs).sum();
-		if inputs < self.block_inputs() {
+		let bytes: usize = (self.held.values())
+			.map(|entry| Body::cost(&entry.transaction))
+			.sum();
+		if bytes <= body::MOST {
 			return least;
 		}
 		self.estimate(target, now)
@@ -2458,7 +2496,9 @@ mod test {
 			Some(4 * per),
 			"commits waiting at a high rate had it said that no rate is in time"
 		);
-		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 10_000), 4 * per);
+		// (What waits is far from a block of the most bytes: the least
+		// that the pool takes is said, there being nothing to wait behind.)
+		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 10_000), per);
 		for at in 0..10 {
 			let from = 20 + 28 * at;
 			let many = paying(from..from + 28, 50 * per);
@@ -2577,8 +2617,9 @@ mod test {
 		}
 		assert_eq!(pool.confirmed.len(), 20);
 		assert_eq!(pool.estimate(pool::TARGET_BLOCK, 300), Some(2 * per));
-		// Not within a minute: they all waited longer.
-		assert_eq!(pool.estimate(60, 300), None);
+		// Within a minute is within the next block: what is waited for is
+		// counted in blocks, and a block is not had sooner.
+		assert_eq!(pool.estimate(60, 300), Some(2 * per));
 		// What the pool holds fits a block: the least that it takes.
 		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 300), per);
 		// Those that wait still and have waited longer than the time
@@ -2587,7 +2628,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_suggests_no_rate_that_twenty_of_one_sender_set() {
 		// Forty payments went into blocks at the floor, each into the
 		// first block that came after it: twenty-five within ten minutes,
@@ -2639,7 +2679,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_suggests_no_rate_that_no_block_had() {
 		// A block's body says what it spent and what it made, and not of
 		// which transactions: the pool takes one that it held, and let go
@@ -2710,7 +2749,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_suggests_no_rate_that_one_sender_set_where_all_others_were_in_time() {
 		// Forty payments went into blocks at the floor, every one of them
 		// within ten minutes, and more than a block has room for waits. One
@@ -2759,7 +2797,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_confirmed_of_a_full_block_is_quick() {
 		// A block of near as many bytes as a body may be, of eight
 		// transactions that the pool held, each of four thousand outputs:
