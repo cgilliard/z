@@ -1210,8 +1210,18 @@ impl Peers {
 	/// and the echo is a cookie that this node sent to that address not
 	/// long before.
 	pub fn hears(&self, from: &SocketAddr, echo: &Cookie, now: u64) -> bool {
-		let peer = self.state.lock().unwrap().live.contains_key(from);
-		peer && self.cookie_ok(from, echo, now)
+		if !self.cookie_ok(from, echo, now) {
+			return false;
+		}
+		// (And one that this node sought, and that has not yet answered a
+		// PING, has it for a peer: it sends what it sends only to its
+		// peers. [`JOIN_WITHIN`].)
+		let mut state = self.state.lock().unwrap();
+		let Some(live) = state.live.get_mut(from) else {
+			return false;
+		};
+		live.joining = false;
+		true
 	}
 
 	/// The peers that a message of the chain can be sent to, each with
@@ -1532,9 +1542,16 @@ impl Peers {
 		// have left too many unanswered are peers no more.
 		let mut quiet = Vec::new();
 		for (addr, live) in state.live.iter_mut() {
-			// One that was sought, and did not answer as a peer, is none.
-			if live.joining && now.saturating_sub(live.since) >= JOIN_WITHIN {
-				quiet.push(*addr);
+			// One that was sought, and did not answer as a peer, is none:
+			// until then it is asked again each time. (The first PING may be
+			// taken by the peer before the GET_PEERS that came with it, by
+			// another of its threads, and before it has this node for a
+			// peer; or either may be lost.)
+			if live.joining {
+				match now.saturating_sub(live.since) >= JOIN_WITHIN {
+					true => quiet.push(*addr),
+					false => tick.send.push((*addr, self.ping(addr, live.theirs, now))),
+				}
 				continue;
 			}
 			let silence = now.saturating_sub(live.peer.last_seen);

@@ -3348,6 +3348,10 @@ impl Sync {
 			self.climb = None;
 			return;
 		}
+		let asks = climb.ranges.values().flat_map(|range| range.asks.iter());
+		let mut live = asks.filter(|ask| !ask.late).peekable();
+		let slow =
+			live.peek().is_some() && live.all(|ask| now.saturating_sub(ask.asked) >= ASK_AGAIN);
 		loop {
 			let mut given = false;
 			for peer in climb.crew.peers() {
@@ -3358,8 +3362,12 @@ impl Sync {
 				// are asked for: each of the crew has a run at a time at
 				// the least, so that one that is quick is found to be, and
 				// is not kept from the climb by those that are slow.)
+				// (Once those asked are slow: every run asked for in time
+				// has been out for longer than an asking is first given.
+				// Until then, as many as what all are asked for is enough
+				// for.)
 				let busy = climb.busy(&peer);
-				let full = busy >= climb.room(&peer) || (!fits && busy > 0);
+				let full = busy >= climb.room(&peer) || (!fits && (busy > 0 || !slow));
 				// (The run that is next to be taken is asked for whatever
 				// room the peer has, where nobody is asked for it in
 				// time: all else waits on it.)
@@ -4560,11 +4568,12 @@ impl Sync {
 			if self.rooting == Some(id) {
 				return None;
 			}
-			// (Of one peer at a time: they may be as long as the most that
-			// the node holds of the state, and are asked of another when
-			// that one has run out of time, which lets go of what it held:
+			// (What they may hold, together, is bounded as they come:
+			// [`Sync::state_part`]; and one that ran out of time lets go of
+			// what it held when they are asked of another:
 			// [`Sync::pursue_quick`].)
-			let again = states.live(&id) == 0 && !states.held(&id, peer);
+			let twin = quick.crew.len() > 1 && states.copies(&id).count() < 2;
+			let again = (states.live(&id) == 0 || twin) && !states.held(&id, peer);
 			return (!states.has(&id) || again).then_some((id, ROOTS));
 		};
 		// (Of each of the crew once at the most, and one at a time, as
@@ -4730,25 +4739,27 @@ impl Sync {
 		// was asked for or not: those that ran out of time let go of what
 		// they hold first, and where there is room for no more, the part
 		// is not taken.
-		// (The roots, which are asked of one peer at a time and before any
-		// piece, may be as long as roots may be.)
+		// (The roots, which come before any piece, may be as long as roots
+		// may be: of the one asking that holds anything, and no other.)
 		let len = bytes.len();
-		let bound = match piece {
-			ROOTS => MOST_LENGTH as usize,
-			_ => PIECES_HELD,
+		let fits = |states: &Pulls| {
+			let own = states.out.get(&key).map_or(0, |pull| pull.held);
+			let others = states.bytes - own;
+			let alone = piece == ROOTS && others == 0 && own + len <= MOST_LENGTH as usize;
+			states.bytes + len <= PIECES_HELD || alone
 		};
-		if self.states.bytes + len > bound {
+		if !fits(&self.states) {
 			let late = |(other, pull): (&u64, &Pull)| {
 				(*other != key && pull.late && pull.held > 0).then_some(*other)
 			};
 			let late: Vec<u64> = self.states.out.iter().filter_map(late).collect();
 			for other in late {
-				if self.states.bytes + len <= bound {
+				if fits(&self.states) {
 					break;
 				}
 				self.release_state(other);
 			}
-			if self.states.bytes + len > bound {
+			if !fits(&self.states) {
 				return;
 			}
 		}
