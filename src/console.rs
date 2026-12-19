@@ -2414,14 +2414,7 @@ impl Console {
 				file, until, now
 			);
 		}
-		let (running, _, lacking) = consensus.votes();
-		if let Some((files, missing)) = lacking {
-			told += &format!(
-				"Not known: {} and the votes of {} are wanted\n",
-				counted(files.len(), "file", "files"),
-				counted(*missing as usize, "block", "blocks")
-			);
-		}
+		let (running, _) = consensus.votes();
 		told += &format!(
 			"Votes:     {} of the last {} voted",
 			display::commas(u64::from(running.cast())),

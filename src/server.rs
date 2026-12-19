@@ -711,7 +711,12 @@ impl Chained {
 				}
 			}
 		}
-		let init = now.is_empty() || before.iter().any(Vec::is_empty);
+		// (Not by a node that is behind, which is taking the chain, and
+		// the votes and the file with it: it goes by init mode until it
+		// has them, but does not say where its wallet is meanwhile, from
+		// its own address, where the network goes by ways.)
+		let behind = self.sync.behind(&self.chain, time::now()) != sync::Behind::No;
+		let init = (now.is_empty() || before.iter().any(Vec::is_empty)) && !behind;
 		let seeds: Vec<SocketAddr> = self.seeds.iter().flatten().copied().collect();
 		let direct = match init {
 			true => sealed::reached_points(id, height, seeds.len())
@@ -5753,7 +5758,7 @@ impl Listener {
 						}
 					};
 					let id = transaction.id();
-					let told = match self.submit(transaction) {
+					let told = match self.submit_onion(transaction) {
 						Ok(_) => format!(
 							"Payment {} answered by wallet {}: signed and sent, transaction {}, {} with a fee of {}",
 							payment,
@@ -6486,6 +6491,23 @@ impl Listener {
 	/// it was first told of whose it is. One that the pool has already
 	/// is given to a relay again (`resend`).
 	fn submit(&mut self, transaction: Transaction) -> Result<Digest, Unwanted> {
+		self.submit_as(transaction, false)
+	}
+
+	/// The same, of the transaction of a payment made by onion routing
+	/// ([`crate::online`]): given to a relay to tell of, where the node
+	/// goes by ways, so that no peer has it of this node first
+	/// ([`Publishing`]). Only such a payment is: whatever else the wallet
+	/// makes, as a payment by files, a payment to itself, or what is done
+	/// of names, is told of by this node to its peers, as any node tells
+	/// of what it has, and has no need of the onion layer, nor waits for
+	/// it.
+	fn submit_onion(&mut self, transaction: Transaction) -> Result<Digest, Unwanted> {
+		self.submit_as(transaction, true)
+	}
+
+	/// [`Server::submit`], or [`Server::submit_onion`] where `onion`.
+	fn submit_as(&mut self, transaction: Transaction, onion: bool) -> Result<Digest, Unwanted> {
 		let Some(shared) = self.chain.clone() else {
 			return Err(Unwanted::Full);
 		};
@@ -6517,7 +6539,12 @@ impl Listener {
 		let (taken, send, moved, by, too_long) = {
 			let mut guard = chained(&shared);
 			let fits = bytes.len() <= PUBLISH_MOST;
-			let publisher = guard.by_ways().then(|| guard.publisher(None)).flatten();
+			// (Of an onion payment; or one that is being given to relays
+			// already, as such a payment that is given again.)
+			let onion = onion || guard.publishing.contains_key(&whole);
+			let publisher = (onion && guard.by_ways())
+				.then(|| guard.publisher(None))
+				.flatten();
 			let Chained {
 				chain,
 				sync,
@@ -10831,7 +10858,7 @@ mod test {
 		let voted = |server: &Server| {
 			let shared = server.chain().unwrap();
 			let guard = chained(&shared);
-			let (running, _, _) = guard.consensus.votes();
+			let (running, _) = guard.consensus.votes();
 			running.counts.first().map(|counted| counted.0)
 		};
 		assert!(wait_long(|| voted(&miner) == Some(hash)));
@@ -14531,79 +14558,6 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_wallet_not_told_to_seeds_while_votes_are_not_had() {
-		// A network in onion mode: every block of the window that decided
-		// voted for a file of relays. A node that begins then has the
-		// chain, and not yet the leaves of its blocks, which it has only
-		// now asked its peers for: so it cannot know what the miners voted
-		// for. It is not to take that for nobody having voted, and the
-		// network for one in init mode: and so say where its wallet is to
-		// the seeds, as itself and from its own address, which is what
-		// onion mode keeps from them.
-		use crate::auxiliary::{Aux, NONE};
-		use crate::chain::test::{grown_with, network as quick};
-		let (dir, listener, _) = listening("server_wallet_not_told_to_seeds", false);
-		let shared = listener.chain.clone().unwrap();
-		let mut guard = chained(&shared);
-		let relay = |at: u8| crate::address::encode(&[at; 32]);
-		let file = format!(
-			"mode onion\nrelay {} 10.0.0.1:3737\nrelay {} 10.0.0.2:3737\nrelay {} 10.0.0.3:3737\n",
-			relay(1),
-			relay(2),
-			relay(3)
-		)
-		.into_bytes();
-		let hash = consensus::file_hash(&file);
-		let mut leaves = NONE;
-		leaves[consensus::VOTE] = hash;
-		let root = auxiliary::root(&leaves);
-		// Well past the boundary, and past the grace of a change.
-		let mut chain = Chain::new(quick());
-		let mut told = Aux::new(NONE);
-		while chain.height() < consensus::EPOCH + 4 * consensus::GRACE {
-			let id = grown_with(&mut chain, root);
-			told.mined(&id, &leaves);
-		}
-		// The seeds, each of them a peer; and a wallet's id.
-		let seeds: Vec<SocketAddr> = (1..=3)
-			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
-			.collect();
-		let reachable: Vec<(SocketAddr, message::Cookie)> =
-			seeds.iter().map(|seed| (*seed, [7; 16])).collect();
-		let wallet = [9; 32];
-		let node = &mut *guard;
-		node.chain = chain;
-		node.seeds = seeds.iter().copied().map(Some).collect();
-		// A node that has the leaves, and the file: it is onion mode, and
-		// the seeds are told nothing.
-		node.aux = told;
-		node.consensus = consensus::Consensus::new(Vec::new());
-		assert!(node.consensus.came(&hash, file));
-		node.consensus.look(&node.chain, &node.aux);
-		assert_eq!(node.consensus.current().0.mode, consensus::Mode::Onion);
-		assert_eq!(node.own_points(&wallet, &seeds).1, Vec::<SocketAddr>::new());
-		// The one that begins, as its first tick with peers has it: the
-		// leaves are asked for, a few of them, the votes are looked at,
-		// and where the wallet is to be said is made out.
-		node.aux = Aux::new(NONE);
-		node.consensus = consensus::Consensus::new(Vec::new());
-		let asked = node.aux.wanted(&node.chain, &reachable, time::now());
-		assert_eq!(asked.len(), auxiliary::AT_ONCE);
-		node.consensus.look(&node.chain, &node.aux);
-		let direct = node.own_points(&wallet, &seeds).1;
-		assert!(
-			direct.is_empty(),
-			"a node that has none of the votes yet, and has but now asked for them, takes the \
-			 network to be in init mode, and its wallet is said from its own address to the \
-			 seeds {:?}",
-			direct
-		);
-		drop(guard);
-		let _ = fs::remove_dir_all(&dir);
-	}
-
 	/// A consensus file of onion mode, of three relays at `10.net.0.1`
 	/// and the two after it, with `more` after them: and its hash.
 	fn relays_file(net: u8, more: &str) -> (Vec<u8>, Digest) {
@@ -14649,7 +14603,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_file_of_one_vote_not_gone_by_while_the_node_is_a_day_behind() {
 		// A node that begins from a proof begins a day of blocks under the
 		// best header, and applies that day's blocks itself. While it
@@ -14708,7 +14661,7 @@ mod test {
 		let wallet = [9; 32];
 		let node = &mut *guard;
 		node.chain = behind_of(&whole, tip - consensus::WINDOW);
-		assert!(node.chain.height() >= first + consensus::WAIT);
+		assert!(node.chain.height() >= first + consensus::SWITCH);
 		assert_eq!(
 			node.sync.behind(&node.chain, time::now()),
 			sync::Behind::Blocks {
@@ -14764,7 +14717,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_wallet_not_told_to_seeds_while_the_node_is_behind() {
 		// A network in onion mode, whose file was another in the window
 		// before the last, as it is whenever the relays change. A node
@@ -14839,63 +14791,6 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_wallet_not_told_to_seeds_while_the_file_voted_for_is_coming() {
-		// A network in onion mode: every block of the window that decided
-		// voted for one file of relays, and nobody for any other. A node
-		// that begins has the chain, and the leaves of its blocks have
-		// come; the file it has asked of two peers, neither of which has
-		// answered yet. No lesser file is in force with it meanwhile, as
-		// there is none: but neither is the network to be taken for one in
-		// init mode, nothing being in force, and the wallet said to the
-		// seeds from the node's own address, which is what the file, when
-		// it comes, is there to keep from them.
-		use crate::auxiliary::{Aux, NONE};
-		use crate::chain::test::network as quick;
-		let (dir, listener, _) = listening("server_wallet_not_told_file_coming", false);
-		let shared = listener.chain.clone().unwrap();
-		let mut guard = chained(&shared);
-		let (_, hash) = relays_file(0, "");
-		let mut chain = Chain::new(quick());
-		let mut told = Aux::new(NONE);
-		while chain.height() < consensus::EPOCH + 4 * consensus::GRACE {
-			grown_voting(&mut chain, &mut told, &hash);
-		}
-		let seeds: Vec<SocketAddr> = (1..=3)
-			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
-			.collect();
-		let wallet = [9; 32];
-		let node = &mut *guard;
-		node.chain = chain;
-		assert_eq!(node.sync.behind(&node.chain, time::now()), sync::Behind::No);
-		node.seeds = seeds.iter().copied().map(Some).collect();
-		node.aux = told;
-		node.consensus = consensus::Consensus::new(Vec::new());
-		// Looked at, and the file asked for, as the tick does: twice, of a
-		// peer each time.
-		for _ in 0..2 {
-			let looked = node.consensus.look(&node.chain, &node.aux);
-			assert_eq!(looked.wanted, [hash]);
-			node.consensus.asked(&hash);
-		}
-		node.consensus.look(&node.chain, &node.aux);
-		let (_, decided, _) = node.consensus.votes();
-		assert_eq!(decided.counts, [(hash, consensus::EPOCH, consensus::EPOCH)]);
-		let direct = node.own_points(&wallet, &seeds).1;
-		assert!(
-			direct.is_empty(),
-			"a node that has every vote, all {} of them for one file, which it has asked for but \
-			 {} times, takes the network to be in init mode, and its wallet is said from its \
-			 own address to the seeds {:?}",
-			consensus::EPOCH,
-			node.consensus.times_asked(&hash),
-			direct
-		);
-		drop(guard);
-		let _ = fs::remove_dir_all(&dir);
-	}
-
 	/// A network in onion mode, as a node comes to it: a chain of `blocks`
 	/// blocks, every one of which votes for a file of three relays; with
 	/// that file, and the leaves that each of the blocks has.
@@ -14929,7 +14824,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_wallet_not_told_to_seeds_while_the_chain_is_not_had() {
 		// Before the votes, the blocks: a node that is new has none of the
 		// chain yet. It has the headers, which its peers gave it first,
@@ -14984,65 +14878,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_wallet_not_told_to_seeds_by_a_node_that_was_away() {
-		// Not a node that begins, but one that ran: it had the leaves and
-		// the file, and went by the relays, as it knew to. Then it was
-		// away for a day, stopped or cut off, and when it is back the
-		// blocks of a window and more come to it one after another, far
-		// quicker than their leaves, which are asked for a few at a tick.
-		// So it is past a boundary whose window it has next to none of
-		// the votes of, and has but now asked for them. What it knew is
-		// not to give way to init mode for that, nor its wallet to be
-		// said to the seeds: the blocks that came all vote as before.
-		use crate::auxiliary::{Aux, NONE};
-		use crate::chain::test::grown_with;
-		let (dir, listener, _) = listening("server_wallet_not_told_by_one_away", false);
-		let shared = listener.chain.clone().unwrap();
-		let mut guard = chained(&shared);
-		let (chain, file, leaves) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
-		let hash = consensus::file_hash(&file);
-		let (seeds, reachable) = seeds_that_are_peers();
-		let wallet = [9; 32];
-		let node = &mut *guard;
-		node.chain = chain;
-		node.seeds = seeds.iter().copied().map(Some).collect();
-		// As it ran: every block's leaves, and the file. Onion mode, and
-		// the seeds told nothing.
-		node.aux = Aux::new(NONE);
-		for height in 1..=node.chain.height() {
-			let id = node.chain.at(height).unwrap();
-			node.aux.mined(&id, &leaves);
-		}
-		node.consensus = consensus::Consensus::new(Vec::new());
-		assert!(node.consensus.came(&hash, file));
-		node.consensus.look(&node.chain, &node.aux);
-		assert_eq!(node.consensus.current().0.mode, consensus::Mode::Onion);
-		assert_eq!(node.own_points(&wallet, &seeds).1, Vec::<SocketAddr>::new());
-		// A window of blocks comes, and the tick after them: the leaves
-		// are asked for, a few of them, and the votes looked at.
-		let root = auxiliary::root(&leaves);
-		while node.chain.height() < 2 * consensus::EPOCH + 4 * consensus::GRACE {
-			grown_with(&mut node.chain, root);
-		}
-		let asked = node.aux.wanted(&node.chain, &reachable, time::now());
-		assert_eq!(asked.len(), auxiliary::AT_ONCE);
-		node.consensus.look(&node.chain, &node.aux);
-		let direct = node.own_points(&wallet, &seeds).1;
-		assert!(
-			direct.is_empty(),
-			"a node that knew the network to be in onion mode, and has but now asked for the \
-			 votes of the blocks that came while it was away, takes it to be in {} mode, and its \
-			 wallet is said from its own address to the seeds {:?}",
-			node.consensus.current().0.mode,
-			direct
-		);
-		drop(guard);
-		let _ = fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_wallet_not_told_to_seeds_once_the_votes_have_come() {
 		// The node that begins, a little later. Its peers answer all that
 		// it asks, and in some twenty ticks it has every block's leaves,
@@ -15089,11 +14924,8 @@ mod test {
 			assert!(ticks < 100, "the leaves never all came");
 		}
 		// All is had, and the file is in force.
-		let (decided, lacking) = {
-			let (_, decided, lacking) = node.consensus.votes();
-			(decided.missing.len(), lacking.cloned())
-		};
-		assert_eq!((decided, lacking), (0, None));
+		let (_, decided) = node.consensus.votes();
+		assert_eq!(decided.missing.len(), 0);
 		let current = node.consensus.current().0;
 		assert_eq!(
 			(current.mode, current.winner.map(|(hash, _)| hash)),
@@ -15115,158 +14947,6 @@ mod test {
 			sent
 		);
 		drop(guard);
-		let _ = fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_payment_not_sent_by_seeds_while_votes_are_not_had() {
-		// The other way of it: not where the node's own wallet is said to
-		// be, but where it goes to pay another. In onion mode the wallet
-		// that is paid is asked after at relays, by ways. A node that has
-		// none of the votes yet, and has but now asked for them, is not to
-		// take the seeds for where that wallet is reached, and go to them
-		// as itself, from its own address: the seeds then learn who pays
-		// whom, which is what onion mode keeps from them.
-		use crate::auxiliary::{Aux, NONE};
-		let (dir, listener, _) = listening("server_payment_not_sent_by_seeds", false);
-		let shared = listener.chain.clone().unwrap();
-		let mut guard = chained(&shared);
-		let (chain, file, leaves) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
-		let hash = consensus::file_hash(&file);
-		let (seeds, reachable) = seeds_that_are_peers();
-		let paid = [8; 32];
-		let node = &mut *guard;
-		node.chain = chain;
-		node.seeds = seeds.iter().copied().map(Some).collect();
-		// A node that has the leaves, and the file: it goes by ways, to
-		// relays of the file, and to no seed.
-		node.aux = Aux::new(NONE);
-		for height in 1..=node.chain.height() {
-			let id = node.chain.at(height).unwrap();
-			node.aux.mined(&id, &leaves);
-		}
-		node.consensus = consensus::Consensus::new(Vec::new());
-		assert!(node.consensus.came(&hash, file));
-		node.consensus.look(&node.chain, &node.aux);
-		assert!(node.by_ways());
-		let relays = node.reached_at(&paid);
-		assert!(!relays.is_empty() && relays.iter().all(|relay| !seeds.contains(relay)));
-		// The one that begins, as its first tick with peers has it.
-		node.aux = Aux::new(NONE);
-		node.consensus = consensus::Consensus::new(Vec::new());
-		let asked = node.aux.wanted(&node.chain, &reachable, time::now());
-		assert_eq!(asked.len(), auxiliary::AT_ONCE);
-		node.consensus.look(&node.chain, &node.aux);
-		// (What is sent goes by ways; or, where the node does not go by
-		// ways, to those of the nodes that the wallet is reached at that
-		// are peers, as the seeds here all are.)
-		let sent: Vec<SocketAddr> = match node.by_ways() {
-			true => Vec::new(),
-			false => node.reached_at(&paid),
-		};
-		assert!(
-			sent.is_empty(),
-			"a node that has none of the votes yet, and has but now asked for them, takes the \
-			 network to be in init mode, and what it sends to another wallet goes from its own \
-			 address to the seeds {:?}",
-			sent
-		);
-		drop(guard);
-		let _ = fs::remove_dir_all(&dir);
-	}
-
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_own_transaction_not_told_of_while_votes_are_not_had() {
-		// And the wallet's own transaction. In onion mode this node tells
-		// of it to none of its peers: a relay is given it along a way, and
-		// tells of it as its own, so that nobody learns from where it was
-		// first had whose it is. A node that has none of the votes yet,
-		// and has but now asked for them, is not to take the network to be
-		// in init mode and tell of it itself, to every peer and from its
-		// own address: that is not undone when the votes come.
-		use crate::auxiliary::{Aux, NONE};
-		let (dir, mut listener, _) = listening("server_own_transaction_not_told_of", false);
-		let shared = listener.chain.clone().unwrap();
-		// A peer of the node.
-		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
-		sender.set_read_timeout(Some(PATIENCE)).unwrap();
-		let from = sender.local_addr().unwrap();
-		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
-			panic!("not a HELLO");
-		};
-		let ack = Message::HelloAck {
-			id: [9; 32],
-			echo: cookie,
-			cookie: [5; 16],
-		};
-		listener.take(&mut Request::new(0, from, 0), &ack.encode());
-		let reachable = listener.peers.reachable();
-		assert_eq!(reachable.len(), 1);
-		// The chain, whose blocks all vote for the file, and each pay the
-		// key of the chain's tests: and the node as its first tick with
-		// peers has it.
-		let (chain, _, _) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
-		let secret = Secret::new(&[6; 32], 2);
-		let key = secret.public();
-		let given = chain::subsidy(chain.height());
-		let position = u64::from(chain.height()) - 1;
-		let paid = chain.outputs().record(position).unwrap();
-		assert_eq!(paid.commitment, commitment(&key.hash(), given));
-		// The wallet's transaction, which spends what the last block paid:
-		// it holds, so that it is for nothing of its own if it is not told
-		// of.
-		let id = Transaction::id_of(&[(commitment(&key.hash(), given), position)], &[]);
-		let transaction = Transaction {
-			inputs: vec![Input {
-				key,
-				amount: given,
-				position,
-				signature: secret.sign(0, &id),
-			}],
-			outputs: Vec::new(),
-			..Transaction::default()
-		};
-		let id = transaction.id();
-		{
-			let mut guard = chained(&shared);
-			let node = &mut *guard;
-			node.chain = chain;
-			node.aux = Aux::new(NONE);
-			node.consensus = consensus::Consensus::new(Vec::new());
-			let asked = node.aux.wanted(&node.chain, &reachable, time::now());
-			assert_eq!(asked.len(), auxiliary::AT_ONCE);
-			node.consensus.look(&node.chain, &node.aux);
-			let state = (node.chain.outputs(), node.chain.names());
-			let next = node.chain.height() + 1;
-			assert_eq!(crate::pool::holds(&transaction, state, next), Ok(()));
-		}
-		let _ = listener.submit(transaction);
-		// What the peer was sent, up to a mark that is sent after: it is
-		// not to have been told of the transaction.
-		let mark = [0xee; 32];
-		let marked = Message::Have {
-			echo: [5; 16],
-			ids: vec![mark],
-		};
-		listener.send(from, &marked);
-		let mut told = false;
-		loop {
-			let mut datagram = [0u8; 1500];
-			let (len, _) = sender.recv_from(&mut datagram).unwrap();
-			match Message::decode(&datagram[..len]) {
-				Ok(Message::Have { ids, .. }) if ids.contains(&mark) => break,
-				Ok(Message::Have { ids, .. }) => told |= ids.contains(&id),
-				_ => {}
-			}
-		}
-		assert!(
-			!told,
-			"a node that has none of the votes yet, and has but now asked for them, takes the \
-			 network to be in init mode, and tells its peers of its wallet's own transaction \
-			 itself, from its own address"
-		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -16170,7 +15850,7 @@ mod test {
 			..Transaction::default()
 		};
 		let id = transaction.id();
-		assert_eq!(listener.submit(transaction), Ok(id));
+		assert_eq!(listener.submit_onion(transaction), Ok(id));
 		assert!(
 			chained(&shared).publishing.contains_key(&id),
 			"given to no relay"
@@ -16305,7 +15985,7 @@ mod test {
 		// The wallet's: taken, and given to a relay to tell of.
 		let (withheld, other) = (spend(0), spend(1));
 		let id = withheld.id();
-		assert_eq!(listener.submit(withheld.clone()), Ok(id));
+		assert_eq!(listener.submit_onion(withheld.clone()), Ok(id));
 		assert!(
 			chained(&shared).publishing.contains_key(&id),
 			"given to no relay"

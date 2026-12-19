@@ -5336,16 +5336,21 @@ mode, with the end of a way where an address was, and the two meet:
 a wallet reached at an address is given a slate that came by a way,
 and the other way about.
 
-**Its transactions, by a relay.** A transaction that the wallet makes
-in onion mode (a payment, a cancellation, a bump, an operation on a
-name) is told of by none of its node's peers: whoever it pays knows
-it when it sees it, and would learn from the node that first told of
-it whose node made it. The node pools it, and gives it along a way to
-a relay drawn by chance (PUBLISH), which pools it and tells of it to
-its peers as if it had made it, and says whether it took it
-(PUBLISHED). Nor does the node mine it until a relay says it took it:
-a block of its own would be the first to have it, and say whose it
-is. A relay that does not take it, or does not say in 45
+**Its transactions, by a relay.** The transaction of a payment that
+the wallet makes by onion routing, in onion mode, is told of by none
+of its node's peers: whoever it pays knows it when it sees it, and
+would learn from the node that first told of it whose node made it.
+The node keeps it out of its pool, as any node that has not had it of
+a peer does, and gives it along a way to a relay drawn by chance
+(PUBLISH), which pools it and tells of it to its peers as if it had
+made it, and says whether it took it (PUBLISHED). It comes to the
+node's pool as it comes to any, once a peer tells of it. Nor does the
+node mine it meanwhile: a block of its own would be the first to have
+it, and say whose it is. All else that the wallet makes (a payment by
+files, a payment to itself, an operation on a name, a sweep, a burn,
+a cancellation or a bump) is told of by the node to its peers, as any
+node tells of what it has: so that nothing but a payment by onion
+routing has need of the onion layer, or waits for it. **[decided]** A relay that does not take it, or does not say in 45
 seconds, has another given it, three relays at the most; then it is
 told of by nobody, and the main log says so (`resend` gives it again).
 One too long for a way, longer than a node takes of a peer unless it
