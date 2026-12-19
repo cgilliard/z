@@ -934,9 +934,11 @@ impl Gathered {
 /// part far from the next, would have a hundred levels and more made
 /// over each.
 pub const ROOTS_HASHES: usize = 1 << 17;
-/// How many bytes of roots are read with the chain held, at the most:
-/// more are read with it let go ([`Rooting`]).
+/// How many bytes of roots are read with the chain held, at the most,
+/// and of how many parts of the names' tree: more are read with it let
+/// go ([`Rooting`]).
 pub const ROOTS_BYTES: usize = 4 << 20;
+pub const ROOTS_PARTS: usize = NAME_PARTS_MOST / 2;
 
 /// The roots of a state that came whole, and are long to make: to be put
 /// together, held to their hash and made, with the chain let go
@@ -949,7 +951,17 @@ pub struct Rooting {
 	target: Digest,
 	height: u32,
 	check: Check,
-	bytes: Vec<u8>,
+	parts: Vec<Option<Vec<u8>>>,
+}
+
+/// The bytes of `parts`, one after another.
+fn joined(parts: Vec<Option<Vec<u8>>>) -> Vec<u8> {
+	let length = parts.iter().flatten().map(Vec::len).sum();
+	let mut bytes = Vec::with_capacity(length);
+	for part in parts.iter().flatten() {
+		bytes.extend_from_slice(part);
+	}
+	bytes
 }
 
 /// The same, made: the state that they state, if they are roots, of the
@@ -966,8 +978,9 @@ impl Rooting {
 	/// Puts the roots together, holds them to their hash, and makes them:
 	/// all of which may be long, and is done with nothing held.
 	pub fn made(self) -> Rooted {
-		let held = check_of(&self.bytes) == self.check;
-		let state = held.then(|| roots_from(&self.bytes)).flatten();
+		let bytes = joined(self.parts);
+		let held = check_of(&bytes) == self.check;
+		let state = held.then(|| roots_from(&bytes)).flatten();
 		let state = state.map(|state| made_roots(self.target, self.height, state));
 		Rooted {
 			from: self.from,
@@ -1429,6 +1442,29 @@ impl Climb {
 		}
 	}
 
+	/// The run that all else waits on, by the height after it, if `peer`
+	/// is to be asked for it as well: where it has brought more whole than
+	/// every peer that it is asked of, is not asked of it, and is asked of
+	/// fewer than may be ([`Climb::pick`]).
+	fn quicker_for_head(
+		&self,
+		peer: &SocketAddr,
+		tips: &HashMap<SocketAddr, u32>,
+	) -> Option<(u32, bool)> {
+		let (until, range) = self.ranges.iter().next()?;
+		let from = range.from.max(self.next);
+		let reaches = tips.get(peer).is_some_and(|tip| *tip >= from);
+		let held = range.asks.iter().any(|ask| ask.peer == *peer);
+		let whole = range.asks.iter().any(|ask| ask.whole(from, *until));
+		let brought = |peer: &SocketAddr| self.crew.brought_all(peer);
+		let quicker = range
+			.asks
+			.iter()
+			.all(|ask| brought(peer) > brought(&ask.peer));
+		let more = range.asks.len() < 3;
+		(reaches && !held && !whole && quicker && more).then_some((*until, false))
+	}
+
 	/// Which run `peer` is to ask for next, if any, the height that each
 	/// peer's chain is told to go up to being `tips`. A run that nobody
 	/// is asked for in time, the lowest first; or else a new one, after
@@ -1651,6 +1687,11 @@ impl Crew {
 		let brought = |peer: &SocketAddr| self.brought.get(peer).map_or(0, |brought| brought.1);
 		peers.sort_by_key(|peer| std::cmp::Reverse(brought(peer)));
 		peers
+	}
+
+	/// How many things `peer` brought whole since it was taken on.
+	fn brought_all(&self, peer: &SocketAddr) -> u64 {
+		self.brought.get(peer).map_or(0, |brought| brought.1)
 	}
 
 	/// How many askings of `peer` in a row have run out of time.
@@ -3313,12 +3354,22 @@ impl Sync {
 				// (What is asked of it again takes no more room.)
 				let live: usize = climb.crew.peers().iter().map(|peer| climb.busy(peer)).sum();
 				let fits = live == 0 || (live + 1) * HEADERS_EACH <= budget;
-				let full = climb.busy(&peer) >= climb.room(&peer) || !fits;
+				// (One that is asked for nothing is not held by what all
+				// are asked for: each of the crew has a run at a time at
+				// the least, so that one that is quick is found to be, and
+				// is not kept from the climb by those that are slow.)
+				let busy = climb.busy(&peer);
+				let full = busy >= climb.room(&peer) || (!fits && busy > 0);
 				// (The run that is next to be taken is asked for whatever
 				// room the peer has, where nobody is asked for it in
 				// time: all else waits on it.)
 				let head = |until: &u32| climb.ranges.keys().next() == Some(until);
-				let picked = climb.pick(&peer, tips);
+				// (One that has no room, but has brought more than every
+				// peer that the run all else waits on is asked of, is asked
+				// for that run as well: so that those that are slow, and
+				// hold the room of all, do not set the pace of the climb.)
+				let quicker = full.then(|| climb.quicker_for_head(&peer, tips)).flatten();
+				let picked = quicker.or_else(|| climb.pick(&peer, tips));
 				let Some((until, again)) =
 					picked.filter(|(until, again)| *again || !full || head(until))
 				else {
@@ -3612,9 +3663,17 @@ impl Sync {
 		now: u64,
 		outcome: &mut Outcome,
 	) {
-		let Some(peer) = self.fetches.out.get(&key).map(|pull| pull.fetch.peer) else {
+		let Some(pull) = self.fetches.out.get(&key) else {
 			return;
 		};
+		// (One that ran out of time asks for no more of it while another
+		// asking for it is in time: what it was asked for may still come,
+		// and is taken, but it is not to have the way, which is shared,
+		// bear the thing twice. [`Sync::pull_blocks`].)
+		if pull.late && self.fetches.live(&pull.id) > 0 {
+			return;
+		}
+		let peer = pull.fetch.peer;
 		let (window, queue) = (self.share(&peer), self.queue_of(&peer));
 		let asked = echo(peers, &peer).zip(self.fetches.out.get_mut(&key));
 		let Some((echo, pull)) = asked else {
@@ -4437,6 +4496,16 @@ impl Sync {
 					return;
 				};
 				let due = now + quick.crew.wait(peer, self.links.get(peer)) + self.queue_of(peer);
+				// The roots, asked of another, are let go of where they ran
+				// out of time: they are held of one peer at a time.
+				if piece == ROOTS {
+					let late =
+						|(key, pull): (&u64, &Pull)| (pull.id == id && pull.late).then_some(*key);
+					let late: Vec<u64> = self.states.out.iter().filter_map(late).collect();
+					for key in late {
+						self.states.remove(key);
+					}
+				}
 				let tag = self.tag();
 				let key = self.states.add(id, Fetch::new(*peer, tag, now), due);
 				self.pieces.insert(id, piece);
@@ -4491,8 +4560,11 @@ impl Sync {
 			if self.rooting == Some(id) {
 				return None;
 			}
-			let twin = quick.crew.len() > 1 && states.copies(&id).count() < 2;
-			let again = (states.live(&id) == 0 || twin) && !states.held(&id, peer);
+			// (Of one peer at a time: they may be as long as the most that
+			// the node holds of the state, and are asked of another when
+			// that one has run out of time, which lets go of what it held:
+			// [`Sync::pursue_quick`].)
+			let again = states.live(&id) == 0 && !states.held(&id, peer);
 			return (!states.has(&id) || again).then_some((id, ROOTS));
 		};
 		// (Of each of the crew once at the most, and one at a time, as
@@ -4548,6 +4620,10 @@ impl Sync {
 		let Some(pull) = self.states.out.get(&key) else {
 			return;
 		};
+		// (Likewise: [`Sync::ask_parts`].)
+		if pull.late && self.states.live(&pull.id) > 0 {
+			return;
+		}
 		let (peer, id) = (pull.fetch.peer, pull.id);
 		let Some(piece) = self.pieces.get(&id).copied() else {
 			return;
@@ -4654,19 +4730,25 @@ impl Sync {
 		// was asked for or not: those that ran out of time let go of what
 		// they hold first, and where there is room for no more, the part
 		// is not taken.
+		// (The roots, which are asked of one peer at a time and before any
+		// piece, may be as long as roots may be.)
 		let len = bytes.len();
-		if self.states.bytes + len > PIECES_HELD {
+		let bound = match piece {
+			ROOTS => MOST_LENGTH as usize,
+			_ => PIECES_HELD,
+		};
+		if self.states.bytes + len > bound {
 			let late = |(other, pull): (&u64, &Pull)| {
 				(*other != key && pull.late && pull.held > 0).then_some(*other)
 			};
 			let late: Vec<u64> = self.states.out.iter().filter_map(late).collect();
 			for other in late {
-				if self.states.bytes + len <= PIECES_HELD {
+				if self.states.bytes + len <= bound {
 					break;
 				}
 				self.release_state(other);
 			}
-			if self.states.bytes + len > PIECES_HELD {
+			if self.states.bytes + len > bound {
 				return;
 			}
 		}
@@ -4709,8 +4791,12 @@ impl Sync {
 		}
 		let pull = self.states.remove(key).expect("a fetch that was found");
 		let count = pull.fetch.parts.len();
-		let bytes: Vec<u8> = pull.fetch.parts.into_iter().flatten().flatten().collect();
-		outcome.whole = Some(whole_of("STATE", &bytes, count));
+		let length: usize = pull.fetch.parts.iter().flatten().map(Vec::len).sum();
+		outcome.whole = Some(Whole {
+			kind: "STATE",
+			bytes: length,
+			parts: count,
+		});
 		let Some(quick) = self.quick_to.as_mut() else {
 			return;
 		};
@@ -4718,7 +4804,8 @@ impl Sync {
 			// Held to what the block's header states, and to all that
 			// whoever keeps them holds them to: here, where they are soon
 			// read and made; else with the chain let go, and given back
-			// ([`Sync::rooted`]), being asked of no other meanwhile.
+			// ([`Sync::rooted`]), being asked of no other meanwhile. (Not
+			// even put together here, where they are long.)
 			let target = quick.target;
 			let height = chain.header(&target).map_or(0, |header| header.height);
 			let rooting = Rooting {
@@ -4727,22 +4814,36 @@ impl Sync {
 				target,
 				height,
 				check,
-				bytes,
+				parts: pull.fetch.parts,
 			};
-			let state = (rooting.bytes.len() <= ROOTS_BYTES)
-				.then(|| check_of(&rooting.bytes) == check)
-				.map(|held| held.then(|| roots_from(&rooting.bytes)).flatten());
-			let state = match state {
-				Some(state) if state.as_ref().is_none_or(roots_cheap) => state,
-				_ => {
-					self.rooting = Some(id);
-					outcome.rooting = Some(rooting);
-					return;
-				}
-			};
+			// (How many parts of the names they have is known of their
+			// length and of the first of them, which says how many pieces
+			// of the outputs they have the roots of: no more is read.)
+			let first = rooting.parts.first().and_then(Option::as_ref);
+			let next = first
+				.and_then(|first| first.get(..8))
+				.map(|next| u64::from_le_bytes(next.try_into().expect("eight bytes")));
+			let pieces = next.map_or(0, |next| next.div_ceil(1 << PIECE)) as usize;
+			let named = length.saturating_sub(8 + 32 * pieces) / PART;
+			if length > ROOTS_BYTES || named > ROOTS_PARTS {
+				self.rooting = Some(id);
+				outcome.rooting = Some(rooting);
+				return;
+			}
+			let bytes = joined(rooting.parts);
+			let state = (check_of(&bytes) == check)
+				.then(|| roots_from(&bytes))
+				.flatten();
+			if state.as_ref().is_some_and(|state| !roots_cheap(state)) {
+				self.rooting = Some(id);
+				let parts = vec![Some(bytes)];
+				outcome.rooting = Some(Rooting { parts, ..rooting });
+				return;
+			}
 			let state = state.and_then(|state| made_roots(target, height, state));
 			return self.roots_came(chain, (from, id, target), state, now, outcome);
 		}
+		let bytes = joined(pull.fetch.parts);
 		let held = check_of(&bytes) == check;
 		let Some((next, roots, parts)) = &quick.state else {
 			return;
@@ -5424,7 +5525,10 @@ impl Sync {
 	) -> Outcome {
 		let mut outcome = Outcome::default();
 		self.heard_at = self.heard_at.max(now);
-		if matches!(message, Message::Part { .. } | Message::Headers { .. }) {
+		// (The rate that parts come at is learnt of what answers an asking
+		// of all the peers' budget: not of a part that answers nothing, as
+		// any peer may send, while nothing is asked for.)
+		if matches!(message, Message::Headers { .. }) {
 			self.flow.came(now);
 		}
 		// Headers held back while another thread did their work, which
@@ -5600,12 +5704,14 @@ impl Sync {
 					let whole = (hash, check, length, tag as u16);
 					self.object_part(peers, from, whole, index, bytes, now, &mut outcome);
 				} else if let Some(key) = state {
+					self.flow.came(now);
 					let whole = (key, check, length, tag as u16);
 					self.state_part(chain, peers, from, whole, index, bytes, now, &mut outcome);
 				} else if let Some(id) = loose {
 					let whole = (id, check, length, tag as u16);
 					self.loose_part(peers, from, whole, index, bytes, now, &mut outcome);
 				} else if let Some(key) = block {
+					self.flow.came(now);
 					let whole = (key, check, length, tag as u16);
 					self.part(chain, peers, from, whole, index, bytes, now, &mut outcome);
 				}
@@ -11920,7 +12026,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_parts_of_nothing_while_idle_slow_not_the_next_block() {
 		// A node that has taken the chain of its five peers, a round trip
 		// of a hundred milliseconds away: more than a thousand parts, in
@@ -13534,7 +13639,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_roots_of_many_pieces_hold_not_the_chain() {
 		use std::time::Duration;
 		// Nor is it the names alone that the roots are made of before
@@ -15655,7 +15759,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_climb_not_held_by_slow_crew_while_quick_peer_waits() {
 		// Nine peers have a chain of some thousands of blocks, and tell
 		// of it. The eight whose addresses come first fill the crew of
@@ -15763,7 +15866,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_climb_not_held_by_slow_crew_whose_quick_member_is_last() {
 		// Eight peers have a chain of some thousands of blocks, and tell
 		// of it: no more than fill the crew of the climb, so that every
@@ -15801,7 +15903,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_climb_not_held_by_slow_crew_of_first_tellers() {
 		// Eight peers tell a node of a chain of some thousands of blocks
 		// before any other does, and fill the crew of the climb: each
@@ -15842,7 +15943,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_blocks_not_held_by_slow_crew_while_quick_peer_waits() {
 		// Nine peers have a chain of some hundreds of blocks, and tell of
 		// it. The eight whose addresses come first fill the crew of the
