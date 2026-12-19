@@ -861,6 +861,11 @@ pub struct All {
 	pub left_amount: u64,
 }
 
+/// A key that the wallet can spend from: its number, what it holds in
+/// all, and its outputs that it can spend, by position and amount, the
+/// largest first ([`Wallet::spendable`]).
+type OfKey = (u32, u64, Vec<(u64, u64)>);
+
 /// How many outputs that a scan found, and how many that it let go, are
 /// told of one by one: a wallet made again from its phrase finds all
 /// that it has, which is not to be a line each.
@@ -3377,6 +3382,13 @@ impl Wallet {
 	/// amount, that would be a payment to the key that is not what was
 	/// waited for, and the invoice not shown as paid. Once it is paid, or
 	/// given up, no slate of it is answered.
+	///
+	/// And what its receipt is of is the invoice's, and nothing that a
+	/// slate says: an invoice is paid with no note but its own, and to
+	/// no name ([`Wallet::pay_invoice`]). A slate of another note, or of
+	/// a name, is not answered, the first or again: so every answer of
+	/// an invoice signs the same receipt, and the one output is the
+	/// proof of one payment, for what the invoice is for.
 	fn invoice_answer(
 		&self,
 		invoiced: &Invoiced,
@@ -3386,6 +3398,10 @@ impl Wallet {
 		let row = self.rows.get(&invoiced.row).ok_or(Unable::Invoiced)?;
 		if row.stage != Stage::Begun {
 			return Err(Unable::Invoiced);
+		}
+		let own = self.notes.get(&invoiced.row).map_or(&[][..], Vec::as_slice);
+		if !slate.name.is_empty() || !(slate.note.is_empty() || slate.note == own) {
+			return Err(Unable::Note);
 		}
 		if let Some(key) = row.key {
 			let owed = self.answered.get(&key).map(|(owed, _)| *owed);
@@ -3917,7 +3933,7 @@ impl Wallet {
 	/// most first: each key that can sign ([`Wallet::signs_to_spend`]),
 	/// with what it holds in all and its outputs that are unspent and
 	/// ripe, by position and amount, the largest first.
-	fn spendable(&self) -> Vec<(u32, u64, Vec<(u64, u64)>)> {
+	fn spendable(&self) -> Vec<OfKey> {
 		let mut held: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
 		for (position, owned) in &self.outputs {
 			if owned.state == State::Unspent && self.ripe(owned.made) {
@@ -3925,7 +3941,7 @@ impl Wallet {
 				of_key.push((*position, owned.amount));
 			}
 		}
-		let mut by_sum: Vec<(u32, u64, Vec<(u64, u64)>)> = (held.into_iter())
+		let mut by_sum: Vec<OfKey> = (held.into_iter())
 			.filter(|(key, _)| self.signs_to_spend(*key))
 			.map(|(key, mut outputs)| {
 				outputs.sort_by_key(|(position, amount)| (std::cmp::Reverse(*amount), *position));
@@ -7361,7 +7377,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_invoice_answered_again_proves_one_payment_for_one_note() {
 		// A payer whose wallet is changed, given an invoice: it is
 		// answered, and asks again by a slate of the same number, amount
@@ -7509,7 +7524,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_invoice_answered_again_proves_one_payment_to_one_name() {
 		// As of the note, so of the name. The payer of an invoice, whose
 		// wallet is changed, is answered; and asks again by a slate of the
@@ -7561,7 +7575,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_invoice_answered_again_proves_one_payment_as_its_name_changes() {
 		// What a receipt is of is not the slate's alone: the name that it
 		// says is as the chain has it when the slate is answered. So the
@@ -7618,7 +7631,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_invoice_answered_again_for_another_note_after_restart() {
 		// What an invoice was first answered for is to be kept with the
 		// invoice, in the wallet's store, as whom it was answered for is:
@@ -7662,7 +7674,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_invoice_first_answered_signs_no_note_that_it_does_not_keep() {
 		// No second asking is needed for the wallet to sign what it never
 		// saw. An invoice is made for a note of the wallet's own, which
@@ -8801,9 +8812,10 @@ mod test {
 		other.follow(&chain);
 		let made = other.pay(&[9; 32], each / 2, Fee::Total(10)).unwrap();
 		assert_eq!(made.inputs.len(), 1);
-		// And one of more than a transaction has room for is refused, and
-		// it is said why, and not that there is too little.
-		let refused = other.pay(&[9; 32], each * (most + 1), Fee::Total(10));
+		// And one of more inputs than a transaction has room for (all of
+		// that key's, with the fee) is refused, and it is said why, and
+		// not that there is too little.
+		let refused = other.pay(&[9; 32], each * most, Fee::Total(10));
 		assert!(
 			matches!(refused, Err(Unable::Large(_))),
 			"{:?}",
