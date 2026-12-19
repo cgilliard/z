@@ -471,12 +471,16 @@ impl Reading<'_> {
 		(0..count).map(|_| self.take()).collect()
 	}
 
-	/// A key: none, if it is of more levels than a key has.
+	/// A key: none, if it is of no levels or of more than a key has.
+	/// (A key of no levels would be one one-time key, with no way up
+	/// from it: no wallet makes one, and no proof can show one.)
 	fn key(&mut self) -> Option<Public> {
 		let (root, seed) = (self.take()?, self.take()?);
 		let [height] = self.take()?;
 		let height = usize::from(height);
-		(height <= HEIGHT_MOST).then_some(Public { root, seed, height })
+		(1..=HEIGHT_MOST)
+			.contains(&height)
+			.then_some(Public { root, seed, height })
 	}
 
 	/// A signature by a key of `height` levels.
@@ -699,11 +703,16 @@ mod test {
 		let bodies = [
 			vec![],
 			vec![Transaction::default()],
-			vec![shaped(0, 0), shaped(2, 4), shaped(1, 20), shaped(1, 0)],
+			vec![shaped(0, 0), shaped(2, 4), shaped(1, 20), shaped(1, 1)],
 		];
 		for body in bodies {
 			let bytes = encode(&body);
 			assert_eq!(decode(&bytes), Some(body));
+		}
+		// But a key of no levels is none, and nor is one of more than a
+		// key has.
+		for height in [0, crate::signature::HEIGHT_MOST + 1] {
+			assert_eq!(decode(&encode(&[shaped(1, height)])), None);
 		}
 		// Each thing at its place, numbers the lowest byte first.
 		let bytes = encode(&[shaped(1, 2)]);

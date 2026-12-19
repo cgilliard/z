@@ -2590,14 +2590,6 @@ pub(crate) fn unable(unable: Unable) -> String {
 		Unable::Invoiced => String::from("that invoice is answered already, or given up"),
 		Unable::Expired => String::from("that invoice's time is past"),
 		Unable::Paying => String::from("that invoice is being paid, or was paid, by this wallet"),
-		Unable::Wide(fewest) => format!(
-			"each key of this wallet's that holds something holds {} outputs or more, and a key's \
-			 outputs are spent all at once: one transaction has room for {} at the most, as it is \
-			 {} at the most, as the nodes pass it on",
-			fewest,
-			crate::wallet::most_inputs(),
-			display::size(MOST_BYTES as u64)
-		),
 		Unable::Large(inputs) => format!(
 			"it would spend {} inputs, more than one transaction has room for ({} at the most, as \
 			 it is {} at the most, as the nodes pass it on): send less, or gather this wallet's \

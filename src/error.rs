@@ -42,6 +42,9 @@ pub enum Code {
 	StoreVersion,
 	/// A store that is open elsewhere: in another node, most likely.
 	StoreLocked,
+	/// A store, or a state, of another network's chain than the node's:
+	/// another data path is to be given.
+	StoreNetwork,
 	/// A key that is too long for the store.
 	StoreKeyLen,
 	/// A value that is too long for the store.
@@ -80,6 +83,10 @@ impl fmt::Display for Code {
 			Code::StoreFailed => write!(
 				f,
 				"a commit failed part way, and the store must be opened again"
+			),
+			Code::StoreNetwork => write!(
+				f,
+				"that store is of another network: its chain does not begin with this one's first header"
 			),
 			Code::WalletCorrupt => write!(f, "not a wallet, or not whole"),
 			Code::WalletPassword => write!(f, "that is not the wallet's password"),

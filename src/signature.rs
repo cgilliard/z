@@ -207,9 +207,11 @@ impl Signature {
 		tree::climb(Domain::Key, &leaf, u128::from(self.leaf), &self.beside)
 	}
 
-	/// Whether this is a signature of `message` by the key `key`.
+	/// Whether this is a signature of `message` by the key `key`: a key
+	/// of as many levels as a key may have, and no fewer than one.
 	pub fn verify(&self, key: &Public, message: &Digest) -> bool {
-		let shaped = self.chains.len() == CHAINS && self.beside.len() == key.height;
+		let levels = (1..=HEIGHT_MOST).contains(&key.height);
+		let shaped = levels && self.chains.len() == CHAINS && self.beside.len() == key.height;
 		let within = u64::from(self.leaf) >> key.height == 0;
 		shaped && within && self.root(&key.seed, message) == key.root
 	}

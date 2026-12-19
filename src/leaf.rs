@@ -2028,7 +2028,7 @@ mod test {
 		let (mut outputs, names) = (Outputs::new(), Names::new());
 		let lock = Policy(vec![vec![Condition::Lock(policy::lock(&[9; 32]))]]);
 		let signer = key().public().hash();
-		let signing = [4, 4, 4, 3];
+		let signing = [3, 3, 3, 3];
 		assert_eq!(signing.iter().sum::<u32>(), SIGNERS);
 		let conditions = signing.map(|by| Condition::Signed {
 			by,
@@ -2062,7 +2062,7 @@ mod test {
 		let spend = Spend::of(&lock, 0, 1000, 0).unwrap();
 		let small = under(vec![spend], vec![paid(1000, 2)], 0, &opened);
 		assert_eq!(of(small), Ok(vec![0, 2]));
-		// Fifteen keys signing, of 128: the part that has room for
+		// Twelve keys signing, of 128: the part that has room for
 		// signatures, and no other.
 		let signed = |_: usize, id: &[u8; 32], _: &[u8; 32]| {
 			let signs = Some((key().public(), key().sign(0, id)));
@@ -2088,7 +2088,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn leaf_policy_tall_keys_proven() {
 		// What the pool takes is to be such as a block is proven
 		// with: or a miner that has it mines blocks that have no
@@ -2196,7 +2195,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn leaf_policy_tallest_keys_most_signers_proven() {
 		// The most that the rules let one input under a policy be, in
 		// every way at once: as many conditions as a leaf may have,

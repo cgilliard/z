@@ -3137,10 +3137,13 @@ ways that it could have been spent, are not seen.
 
 They are the prototype's seven. A threshold of keys is one
 condition; a payment that is claimed with a secret or taken back
-after a time is two leaves. **No more than fifteen keys sign for a
+after a time is two leaves. **No more than twelve keys sign for a
 leaf**, over all its conditions: an input is proven in one part of a
-block's proof, with every signature that it shows, and fifteen
-signatures are what a part has room for. A condition may still have
+block's proof, with every signature that it shows, and twelve
+signatures of keys of the most levels are what a part has room for
+(each takes a row of the climbs table for each level of its key, and
+21 for the way up the set of what is signed: 12 × 41 + 4 = 496 of
+512). A condition may still have
 thirty-two keys, of which few sign.
 
 **A transaction** has its inputs under policies after its other
@@ -3228,7 +3231,7 @@ they were.
   receives it, takes its own hash into the leaf, counts itself and
   the keys that sign for it, and sends it on. The input's row
   receives the last: the leaf, one condition to four, and no more
-  than fifteen keys. So the conditions that are held are those of
+  than twelve keys. So the conditions that are held are those of
   the leaf, each once, and nothing else is.
 - **A condition is one row, of any kind.** The prover marks which of
   the seven it is, and the row hashes it as that kind, with its two
@@ -3303,7 +3306,7 @@ Where this departs from the prototype **[proposed]**:
   condition's order, signing or not: so there is no order of signers
   to hold anyone to.
 
-- fifteen keys sign for a leaf at the most, where the prototype has
+- twelve keys sign for a leaf at the most, where the prototype has
   thirty-two for each condition: so that an input is in one part.
   Keys that sign could lie across two parts, if how far a block has
   come had their thread: sixteen words more to hash at every part's

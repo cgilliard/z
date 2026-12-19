@@ -843,7 +843,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn payments_key_of_no_levels_stops_no_gatherer() {
 		// A key of no levels: one one-time key, whose hash is the
 		// key's own root, there being no way up from it. Anyone can
@@ -966,7 +965,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn payments_policy_signer_of_no_levels_stops_no_gatherer() {
 		// As the key that an output is paid to, so a key that signs for
 		// an output under a policy: a policy names its keys by their
@@ -997,7 +995,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn payments_channel_signer_of_no_levels_stops_no_gatherer() {
 		// A channel's keys sign no transaction, but the channel, its
 		// state and the covered outputs: each with the one-time key of
@@ -1028,7 +1025,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn payments_name_owner_of_no_levels_stops_no_gatherer() {
 		// A name is owned by the hash of a key, which whoever reveals
 		// the name says: so anyone can have a name that a key of no

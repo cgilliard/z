@@ -27,7 +27,7 @@
 //!
 //! A threshold of keys is one condition. A payment that is claimed
 //! with a secret, or taken back after a time, is two leaves: a lock
-//! with a key, and a height with another key. No more than fifteen
+//! with a key, and a height with another key. No more than twelve
 //! keys sign for a leaf, over all its conditions ([`SIGNERS`]): an
 //! input is proven in one part of a block's proof, and that is the
 //! signatures that a part has room for.
@@ -82,8 +82,12 @@ pub const CONDITIONS: usize = 4;
 pub const KEYS: usize = 32;
 /// How many keys sign for a leaf at the most, over all its conditions:
 /// as many signatures as one part of a block's proof has room for,
-/// since an input is proven in one.
-pub const SIGNERS: u32 = 15;
+/// since an input is proven in one. A key that signs takes a row of
+/// the climbs table for each of its levels and 21 for the way up the
+/// set of what is signed, and the policy's way 4 more: twelve keys of
+/// the most levels are 12 × (20 + 21) + 4 = 496 of the largest part's
+/// 512. (Policies are for channels, which ask for two of two.)
+pub const SIGNERS: u32 = 12;
 /// What a number of a condition is less than: a height, an age, a
 /// state. As a height is.
 pub const NUMBER: u32 = 1 << 31;

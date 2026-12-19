@@ -3493,10 +3493,21 @@ fn load_with<B: Backend + 'static>(
 	live: u32,
 ) -> Result<Loaded, Error> {
 	let stored = Stored::of(store);
+	// A store and a state of this network's chain, and of no other's:
+	// what is settled begins with its first header, and a state that is
+	// after no block is after that one. (A node of a network of tests,
+	// on the data path of another, would otherwise take that chain for
+	// its own, and go on from its tip and write to it.)
+	let first = network.beginning().id();
+	let tip = state.snapshot().tip();
+	let settled = stored.settled(0).map(|(id, _)| id);
+	if settled.is_some_and(|id| id != first) || (tip.0 == 0 && tip.1 != first) {
+		return Err(Code::StoreNetwork.into());
+	}
 	// As far under the state's block as a chain that takes back what
 	// the state can undo has settled: and no further than there are
 	// headers settled, one after another from the beginning.
-	let height = state.snapshot().tip().0;
+	let height = tip.0;
 	let under = (state.keep() as u32)
 		.max(live)
 		.saturating_add(SETTLED_UNDER);
@@ -4570,10 +4581,12 @@ pub(crate) mod test {
 			named: [1; 32],
 			..network()
 		};
-		let loaded = load(&store, kept.state(), elsewhere, None).unwrap();
+		// A node of another network is refused the store: it is not
+		// to go on from this chain, or to write its own beside it.
+		let refused = load(&store, kept.state(), elsewhere, None).map(|_| ());
 		assert_eq!(
-			(loaded.headers, loaded.strays, loaded.chain.height()),
-			(0, 8, 0)
+			refused.map_err(|err| err.code()),
+			Err(crate::error::Code::StoreNetwork)
 		);
 		// What is bad is taken out, and is then bad no longer.
 		let mut txn = store.begin();
@@ -7128,7 +7141,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_settled_read_of_another_network_refused() {
 		// A store and a state that are of one network's chain, long
 		// enough that some of it is settled, are not read as the chain
@@ -7166,7 +7178,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_first_state_of_another_network_not_begun_with() {
 		// A state that is after no block is the state that its network
 		// begins with: which may be outputs of that network's own, as
@@ -7596,7 +7607,6 @@ pub(crate) mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn chain_sunk_read_of_another_network_refused() {
 		// A node that has applied nothing, and stopped while it took
 		// the headers of its network's chain to begin from a block of

@@ -4197,9 +4197,30 @@ fn came(received: io::Result<(usize, SocketAddr)>) -> Result<Option<(usize, Sock
 	match received {
 		Ok(received) => Ok(Some(received)),
 		// Some systems tell here of a datagram that was sent and found
-		// nobody there to take it. It is no fault of the socket, which
-		// goes on as before.
-		Err(err) if err.kind() == ErrorKind::ConnectionReset => Ok(None),
+		// nobody there to take it, or no way to its host or network, or
+		// that died on its way, its time to live spent (Windows gives
+		// that as WSAENETRESET, 10052, of no kind that the standard
+		// library names; no other system has an error of that number).
+		// Whoever the node sends to can have it told, as often as he
+		// will. It is no fault of the socket, which goes on as before.
+		Err(err)
+			if matches!(
+				err.kind(),
+				ErrorKind::ConnectionReset
+					| ErrorKind::HostUnreachable
+					| ErrorKind::NetworkUnreachable
+			) || err.raw_os_error() == Some(10052) =>
+		{
+			Ok(None)
+		}
+		// Or of what the system lacks for a moment, the network or the
+		// memory to hand a datagram over with: the socket is as it was,
+		// and is waited on again when a little time is past (and not at
+		// once, which would be to spin while the moment lasts).
+		Err(err) if matches!(err.kind(), ErrorKind::NetworkDown | ErrorKind::OutOfMemory) => {
+			thread::sleep(Duration::from_millis(10));
+			Ok(None)
+		}
 		// And a wait that the system broke off, for something else that
 		// it had to tell the process of, is begun again.
 		Err(err) if err.kind() == ErrorKind::Interrupted => Ok(None),
@@ -9991,7 +10012,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_came_goes_on_when_a_sent_datagram_died_on_its_way() {
 		// A datagram that the node sent may die on its way, its time to
 		// live spent, and the host that let it die tells the node so.
@@ -10012,7 +10032,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_came_goes_on_when_a_sent_datagram_found_no_way_to_its_host() {
 		// A datagram that the node sent may find no way to the host that
 		// it is for, or to the network that the host is of: a peer is
@@ -10050,7 +10069,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_came_goes_on_when_the_system_is_short_for_a_moment() {
 		// The system may fail a wait on the socket for what is its own
 		// state at that moment, and nothing of the socket's: the network
@@ -10073,7 +10091,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_came_goes_on_however_many_sent_datagrams_died_running() {
 		// Whoever can have the node told once that a datagram of its own
 		// died on its way, or found nobody there, can have it told as
@@ -12724,7 +12741,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_filled_of_a_pool_that_holds_a_key_of_no_levels_is_laid_out() {
 		// A key of no levels: one one-time key, whose hash is the key's
 		// own root. Anyone can make one, have an output paid to it, and
@@ -12993,7 +13009,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_miner_makes_a_block_though_a_commitment_is_spent_under_a_policy() {
 		// A commitment to a name is any bytes: here those of a payment
 		// of a great amount under a policy that anyone spends by. A block
@@ -18542,15 +18557,14 @@ mod test {
 		// What did not hold is in the store no longer.
 		let loaded = chain::load(&opened.store, opened.kept.state(), network, None).unwrap();
 		assert!(loaded.bad.is_empty());
-		// A node of another network has none of it.
+		// A node of another network has none of it: it is refused the
+		// store, and says so, rather than go on from that chain or
+		// write its own beside it.
 		drop(loaded);
 		drop(opened);
 		let mut elsewhere = Server::new(local(), dir.clone(), dir.clone());
-		let opened = elsewhere.open().unwrap();
-		assert_eq!(opened.chain.height(), 0);
-		let told = fs::read_to_string(dir.join("main.log")).unwrap();
-		let line = "] Chain state read at height 0.";
-		assert!(told.lines().last().unwrap().ends_with(line), "{}", told);
+		let refused = elsewhere.open().map(|_| ()).map_err(|err| err.code());
+		assert_eq!(refused, Err(Code::StoreNetwork));
 		let _ = fs::remove_dir_all(&dir);
 	}
 

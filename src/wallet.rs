@@ -740,11 +740,6 @@ pub enum Unable {
 	Invoiced,
 	Expired,
 	Paying,
-	/// A payment of all that can be spent, where every key that holds
-	/// something holds more outputs than one transaction of the most bytes
-	/// that the nodes pass on has room for ([`MOST_BYTES`]): the fewest of
-	/// a key are so many. (A key's outputs are spent all at once.)
-	Wide(usize),
 	/// A payment that would spend more than one transaction of the most
 	/// bytes that the nodes pass on has room for ([`MOST_BYTES`]): of so
 	/// many inputs. It is not made: a smaller one is, or one after the
@@ -3918,6 +3913,72 @@ impl Wallet {
 		made
 	}
 
+	/// What the wallet can spend now, by key, the keys that hold the
+	/// most first: each key that can sign ([`Wallet::signs_to_spend`]),
+	/// with what it holds in all and its outputs that are unspent and
+	/// ripe, by position and amount, the largest first.
+	fn spendable(&self) -> Vec<(u32, u64, Vec<(u64, u64)>)> {
+		let mut held: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+		for (position, owned) in &self.outputs {
+			if owned.state == State::Unspent && self.ripe(owned.made) {
+				let of_key = held.entry(owned.key).or_default();
+				of_key.push((*position, owned.amount));
+			}
+		}
+		let mut by_sum: Vec<(u32, u64, Vec<(u64, u64)>)> = (held.into_iter())
+			.filter(|(key, _)| self.signs_to_spend(*key))
+			.map(|(key, mut outputs)| {
+				outputs.sort_by_key(|(position, amount)| (std::cmp::Reverse(*amount), *position));
+				let sum =
+					(outputs.iter()).fold(0u64, |sum, (_, amount)| sum.saturating_add(*amount));
+				(key, sum, outputs)
+			})
+			.collect();
+		by_sum.sort_by_key(|(key, sum, _)| (std::cmp::Reverse(*sum), *key));
+		by_sum
+	}
+
+	/// Whether the key `key` is to sign for what it holds: it has a
+	/// one-time key left to sign with, and one more besides if it owns a
+	/// name, or is to. That one is kept back for the name's update: the
+	/// owner of a name is in its record for all to read, with its memo,
+	/// and whoever will can pay it as often as he likes, and so have the
+	/// wallet sign for what it holds as often.
+	fn signs_to_spend(&self, key: u32) -> bool {
+		let of = &self.keys[key as usize];
+		let half = match of.found {
+			None => 0..HALF,
+			Some(_) => HALF..2 * HALF,
+		};
+		let free = half.filter(|leaf| of.used >> leaf & 1 == 0).count();
+		let owns = self.names.values().any(|named| named.key == key);
+		free > usize::from(owns)
+	}
+
+	/// Of `outputs` of the key `key`, the largest first, as many as there
+	/// is room for in `room` bytes, with what they hold and their bytes,
+	/// `plain` being what one input of a key of the height that the
+	/// wallet's keys are adds ([`input_bytes`]). All of them where there
+	/// is room, as a key signs once for all that it spends: and where
+	/// there is not, as for a key paid more outputs than one transaction
+	/// has room for, the largest, and what is small is left. (It is not
+	/// for whoever pays a key many small outputs to keep the wallet from
+	/// what it holds.)
+	fn fitting(
+		&self,
+		key: u32,
+		outputs: &[(u64, u64)],
+		room: usize,
+		plain: usize,
+	) -> (Vec<u64>, u64, usize) {
+		let each = self.inputs_bytes(key, 1, plain).max(1);
+		let count = outputs.len().min(room / each);
+		let taken = &outputs[..count];
+		let sum = (taken.iter()).fold(0u64, |sum, (_, amount)| sum.saturating_add(*amount));
+		let positions = taken.iter().map(|(position, _)| *position).collect();
+		(positions, sum, count * each)
+	}
+
 	/// The bytes that `count` outputs of the key `key` add to a
 	/// transaction as its inputs, `plain` being what one of a key of the
 	/// height that the wallet's keys are adds ([`input_bytes`]).
@@ -3931,49 +3992,28 @@ impl Wallet {
 
 	/// What a payment of all that can be spent pays, and leaves, at `fee`:
 	/// in one output, with no change ([`All`]). Of the keys that hold the
-	/// most first, each whose outputs there is room for in one transaction
-	/// of the most bytes that the nodes pass on ([`MOST_BYTES`], with room
-	/// for change, as [`Wallet::choose`] counts it): a key of more outputs
-	/// than there is room for is passed over, for those of fewer. (A key's
-	/// outputs are spent all at once, each key signing once.) So a wallet
-	/// of many outputs is gathered in as few payments as may be. What is
-	/// passed over is said, to be paid by another payment once this one
-	/// is in a block. If every key has more outputs than one transaction
-	/// has room for, that is the error ([`Unable::Wide`]).
+	/// most first, as many of their outputs as there is room for in one
+	/// transaction of the most bytes that the nodes pass on
+	/// ([`MOST_BYTES`], with room for change, as [`Wallet::choose`] counts
+	/// it): of a key of more outputs than there is room for, the largest
+	/// ([`Wallet::fitting`]). So a wallet of many outputs is gathered in
+	/// as few payments as may be. What is left out is said, to be paid by
+	/// another payment once this one is in a block.
 	pub fn all(&self, fee: Fee) -> Result<All, Unable> {
-		let mut held: BTreeMap<u32, (u64, usize)> = BTreeMap::new();
-		for owned in self.outputs.values() {
-			let signs = self.leaf(owned.key).is_some();
-			if owned.state == State::Unspent && signs && self.ripe(owned.made) {
-				let of_key = held.entry(owned.key).or_default();
-				(of_key.0, of_key.1) = (of_key.0.saturating_add(owned.amount), of_key.1 + 1);
-			}
-		}
-		let mut by_sum: Vec<(u32, u64, usize)> = (held.into_iter())
-			.map(|(key, (sum, inputs))| (key, sum, inputs))
-			.collect();
-		by_sum.sort_by_key(|(key, sum, _)| (std::cmp::Reverse(*sum), *key));
 		let (mut sum, mut inputs, mut left, mut left_amount) = (0u64, 0usize, 0usize, 0u64);
 		let room = MOST_BYTES.saturating_sub(bytes_beside(1, &[]));
 		let (plain, mut bytes) = (input_bytes(PLAIN), 0usize);
-		for (key, of_key, count) in &by_sum {
-			// (Passed over, as what then chooses what it spends, which
-			// goes by the same order and room, passes it over:
+		for (key, of_key, outputs) in &self.spendable() {
+			// (Of a key of more outputs than there is room for, those
+			// that there is room for, as what then chooses what it
+			// spends, which goes by the same order and room, takes them:
 			// [`Wallet::choose`].)
-			let more = self.inputs_bytes(*key, *count, plain);
-			if bytes.saturating_add(more) > room {
-				left += count;
-				left_amount = left_amount.saturating_add(*of_key);
-				continue;
-			}
-			sum = sum.saturating_add(*of_key);
-			inputs += count;
+			let (taken, taken_sum, more) = self.fitting(*key, outputs, room - bytes, plain);
+			left += outputs.len() - taken.len();
+			left_amount = left_amount.saturating_add(of_key - taken_sum);
+			sum = sum.saturating_add(taken_sum);
+			inputs += taken.len();
 			bytes += more;
-		}
-		if inputs == 0
-			&& let Some(fewest) = by_sum.iter().map(|(_, _, count)| *count).min()
-		{
-			return Err(Unable::Wide(fewest));
 		}
 		let leaves = fee.of(self.weights.of(inputs, 1));
 		match sum.checked_sub(leaves).filter(|paid| *paid >= self.dust) {
@@ -4010,46 +4050,49 @@ impl Wallet {
 			.iter()
 			.map(|operation| self.weights.of_operation(operation))
 			.sum();
-		let mut held: BTreeMap<u32, (u64, Vec<u64>)> = BTreeMap::new();
-		for (position, owned) in &self.outputs {
-			let signs = self.leaf(owned.key).is_some();
-			if owned.state == State::Unspent && signs && self.ripe(owned.made) {
-				let of_key = held.entry(owned.key).or_default();
-				of_key.0 = of_key.0.saturating_add(owned.amount);
-				of_key.1.push(*position);
-			}
-		}
-		let all: u64 = held
-			.values()
-			.fold(0, |all, (sum, _)| all.saturating_add(*sum));
-		let mut by_sum: Vec<(u32, u64, Vec<u64>)> = held
-			.into_iter()
-			.map(|(key, (sum, positions))| (key, sum, positions))
-			.collect();
-		by_sum.sort_by_key(|(key, sum, _)| (std::cmp::Reverse(*sum), *key));
+		let by_sum = self.spendable();
+		let all: u64 = by_sum
+			.iter()
+			.fold(0, |all, (_, sum, _)| all.saturating_add(*sum));
 		// What it leaves, of so many inputs, with change or without.
 		let weights = self.weights;
 		let leaves = |inputs: usize, change: bool| {
 			fee.of(weights.of(inputs, outputs + usize::from(change)) + operations)
 		};
 		let needs = |inputs: usize, change: bool| made.checked_add(leaves(inputs, change));
-		// Of inputs of no more than `most` bytes: a key of more outputs
-		// than there is room for being passed over.
+		// Of inputs of no more than `most` bytes: all of a key's outputs
+		// where there is room for them, and of a key of more than there
+		// is room for, the largest first, as many as the payment needs
+		// ([`Wallet::fitting`]).
 		let plain = input_bytes(PLAIN);
 		let pick = |most: usize| {
 			let (mut keys, mut sum, mut inputs, mut bytes) = (Vec::new(), 0u64, 0, 0usize);
-			for (key, of_key, positions) in &by_sum {
+			for (key, _, outputs) in &by_sum {
 				if !keys.is_empty() && needs(inputs, true).is_some_and(|needed| sum >= needed) {
 					break;
 				}
-				let more = self.inputs_bytes(*key, positions.len(), plain);
-				if bytes.saturating_add(more) > most {
+				let (mut taken, mut of_key, mut more) =
+					self.fitting(*key, outputs, most - bytes, plain);
+				if taken.is_empty() {
 					continue;
 				}
-				sum = sum.saturating_add(*of_key);
-				inputs += positions.len();
+				if taken.len() < outputs.len() {
+					let each = more / taken.len();
+					let (mut count, mut had) = (0, 0u64);
+					for (_, amount) in &outputs[..taken.len()] {
+						count += 1;
+						had = had.saturating_add(*amount);
+						if needs(inputs + count, true).is_some_and(|needed| sum + had >= needed) {
+							break;
+						}
+					}
+					taken.truncate(count);
+					(of_key, more) = (had, count * each);
+				}
+				sum = sum.saturating_add(of_key);
+				inputs += taken.len();
 				bytes += more;
-				keys.push((*key, positions.clone()));
+				keys.push((*key, taken));
 			}
 			(keys, sum, inputs)
 		};
@@ -4985,9 +5028,11 @@ impl Wallet {
 	/// Sweeps the output at `position`, which was paid to a key of the
 	/// wallet's under a memo that is not its own: pays it back to the
 	/// wallet, to a key of its own under that key's memo, leaving `fee`.
-	/// With it goes all else that is unspent of that key, which signs
-	/// once for all of it. What a wallet made again from its seed would
-	/// not find, it then finds.
+	/// With it goes what else of that key is unspent and ripe, which the
+	/// key signs once for all of: the largest first, as much as there is
+	/// room for in a transaction that the nodes pass on ([`MOST_BYTES`]).
+	/// What a wallet made again from its seed would not find, it then
+	/// finds.
 	pub fn sweep_output(&mut self, position: u64, fee: Fee) -> Result<Transaction, Unable> {
 		let owned = *self
 			.outputs
@@ -4997,17 +5042,27 @@ impl Wallet {
 		if self.recoverable(owned.key, &owned.memo) {
 			return Err(Unable::Recoverable);
 		}
-		let of_key: Vec<(u64, Owned)> = (self.outputs.iter())
-			.filter(|(_, other)| other.key == owned.key && other.state == State::Unspent)
-			.map(|(position, other)| (*position, *other))
-			.collect();
-		if let Some((_, young)) = of_key.iter().find(|(_, other)| !self.ripe(other.made)) {
-			return Err(Unable::Young(self.waits(young.made)));
+		if !self.ripe(owned.made) {
+			return Err(Unable::Young(self.waits(owned.made)));
 		}
-		if self.leaf(owned.key).is_none() {
+		if !self.signs_to_spend(owned.key) {
 			return Err(Unable::Worn);
 		}
-		let total: u64 = of_key.iter().map(|(_, other)| other.amount).sum();
+		let others: Vec<(u64, u64)> = (self.spendable().into_iter())
+			.find(|(key, ..)| *key == owned.key)
+			.map(|(_, _, outputs)| outputs)
+			.unwrap_or_default()
+			.into_iter()
+			.filter(|(other, _)| *other != position)
+			.collect();
+		let plain = input_bytes(PLAIN);
+		let room = MOST_BYTES.saturating_sub(bytes_beside(1, &[]));
+		let room = room.saturating_sub(self.inputs_bytes(owned.key, 1, plain));
+		let (mut of_key, ..) = self.fitting(owned.key, &others, room, plain);
+		of_key.insert(0, position);
+		let total: u64 = (of_key.iter())
+			.map(|position| self.outputs[position].amount)
+			.sum();
 		let fee = fee.of(self.weights.of(of_key.len(), 1));
 		let back = total.checked_sub(fee).filter(|back| *back >= self.dust);
 		let back = back.ok_or(Unable::Short(total))?;
@@ -5024,7 +5079,7 @@ impl Wallet {
 		};
 		let spends = of_key
 			.iter()
-			.map(|(position, _)| (*position, owned.key))
+			.map(|position| (*position, owned.key))
 			.collect();
 		let made = self.signed(spends, vec![output], Vec::new(), signing);
 		if made.is_err() {
@@ -8706,47 +8761,39 @@ mod test {
 	}
 
 	#[test]
-	fn wallet_all_passes_over_a_key_of_too_many() {
+	fn wallet_all_takes_what_there_is_room_for_of_a_key_of_too_many() {
 		// A key whose outputs are more than one transaction that the nodes
-		// pass on has room for ([`MOST_BYTES`]), which holds
-		// the most: a key's outputs are spent all at once, so it is passed
-		// over, and the keys of fewer are paid. What is left out is said;
-		// and what then finishes the payment spends those same keys. With
-		// that key alone, it is said why nothing can be paid, and not that
-		// there is nothing to spend.
+		// pass on has room for ([`MOST_BYTES`]), which holds the most: as
+		// many of them as there is room for are paid, and the rest, and
+		// the keys that there is no room for after them, are left out,
+		// and said. What then finishes the payment spends those same.
 		let mut chain = Chain::new(network());
 		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
 		payer.follow(&chain);
 		paid.follow(&chain);
 		grow_one_key(&mut chain, &mut payer, most_inputs() + 1);
-		assert_eq!(
-			payer.all(Fee::Total(10)),
-			Err(Unable::Wide(most_inputs() + 1)),
-			"a key of more outputs than one payment spends had it said that there is nothing to spend"
-		);
 		for _ in 0..2 {
 			grow_own(&mut chain, &mut payer, Vec::new());
 			payer.follow(&chain);
 		}
 		let each = subsidy(chain.height());
 		let all = payer.all(Fee::Total(10)).unwrap();
+		let most = most_inputs() as u64;
 		assert_eq!(
 			(all.paid, all.inputs, all.left, all.left_amount),
-			(
-				2 * each - 10,
-				2,
-				most_inputs() + 1,
-				(most_inputs() as u64 + 1) * each
-			)
+			(most * each - 10, most_inputs(), 3, 3 * each)
 		);
 		let slate = payer
 			.begin(all.paid, Fee::Total(all.fee), b"", b"")
 			.unwrap();
 		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
 		let payment = payer.finish(&answer, None).unwrap();
-		assert_eq!((payment.inputs.len(), payment.outputs.len()), (2, 1));
-		// A payment of a set amount that the keys of few outputs are enough
-		// for spends those, and not the key of many.
+		assert_eq!(
+			(payment.inputs.len(), payment.outputs.len()),
+			(most_inputs(), 1)
+		);
+		// A payment of a set amount spends of the key of many no more of
+		// its outputs than it needs: one, where one is enough.
 		let mut other = Wallet::new([3; 16]);
 		other.follow(&chain);
 		grow_one_key(&mut chain, &mut other, most_inputs() + 1);
@@ -8754,18 +8801,17 @@ mod test {
 		other.follow(&chain);
 		let made = other.pay(&[9; 32], each / 2, Fee::Total(10)).unwrap();
 		assert_eq!(made.inputs.len(), 1);
-		// And one that they are not enough for would spend the key of many,
-		// more than one transaction that the nodes pass on has room for:
-		// it is refused, and it is said why, and not that there is too
-		// little.
-		assert_eq!(
-			other.pay(&[9; 32], each * 3, Fee::Total(10)).err(),
-			Some(Unable::Large(most_inputs() + 1))
+		// And one of more than a transaction has room for is refused, and
+		// it is said why, and not that there is too little.
+		let refused = other.pay(&[9; 32], each * (most + 1), Fee::Total(10));
+		assert!(
+			matches!(refused, Err(Unable::Large(_))),
+			"{:?}",
+			refused.err()
 		);
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_spends_a_key_that_another_paid_many_small_outputs() {
 		// A wallet that was paid, by a slate that it answered: whoever
 		// reads the block knows the key and its memo. Another then pays
@@ -8836,7 +8882,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_pays_all_of_a_key_that_another_paid_many_small_outputs() {
 		// The same wallet, paid by a slate, and its key then paid as many
 		// small outputs as one transaction has room for inputs: it is to
@@ -8905,7 +8950,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_sweeps_a_key_that_another_paid_many_small_outputs() {
 		// A wallet paid to its key by one that knew the key and no memo of
 		// it, as a payment to a key's hash is made: a wallet made again
@@ -8983,7 +9027,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_spends_what_it_was_paid_after_many_outputs_of_one_unit_in_one_transaction() {
 		// The payer is the one that would keep the wallet from what it is
 		// paid, and mines: it knows the key and its memo by the slate's
@@ -10639,7 +10682,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_updates_a_name_whose_key_another_paid_as_often_as_it_signs() {
 		// The key that owns a name is for all to read, in the name's
 		// record, with its memo: and it is a key of the wallet's as any

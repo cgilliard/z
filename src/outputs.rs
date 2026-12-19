@@ -872,9 +872,14 @@ impl Outputs {
 			logic = logic.head(counts, transaction.id(), &transaction.cover())?;
 			for input in &transaction.inputs {
 				// The output that it names: one that is there, and is
-				// of that key and that amount.
+				// of that key and that amount. (Of that amount by its
+				// record too: a commitment to a name is whatever bytes
+				// its maker will, and its output has no amount.)
 				let found = after.record_in(ahead.1, input.position);
-				let record = found.filter(|record| record.commitment == input.commitment());
+				let of = |record: &Record| {
+					record.commitment == input.commitment() && record.amount == input.amount
+				};
+				let record = found.filter(of);
 				let record = record.ok_or(Refused::NotThere)?;
 				let key = input.key.hash();
 				let (next, leaf) = logic.input(
@@ -893,7 +898,10 @@ impl Outputs {
 				// paid to the policy whose leaf it shows.
 				let position = spend.position;
 				let found = after.record_in(ahead.1, position);
-				let record = found.filter(|record| record.commitment == spend.commitment());
+				let of = |record: &Record| {
+					record.commitment == spend.commitment() && record.amount == spend.amount
+				};
+				let record = found.filter(of);
 				let record = record.ok_or(Refused::NotThere)?;
 				let (next, leaf) = logic.spend(spend, &record.memo, record.made)?;
 				kept = after.stepped(kept, (TAKEN, position), &leaf, ahead)?;
@@ -2205,7 +2213,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn outputs_tried_refuses_commitment_as_amount() {
 		// A commitment to a name is any bytes that its maker will: and
 		// so those of a payment to a key, of an amount. Its output is
@@ -2236,7 +2243,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn outputs_tried_refuses_commitment_as_amount_under_a_policy() {
 		// What is so of an input of a key is so of one under a policy:
 		// a commitment to a name may as well be the bytes of a payment
