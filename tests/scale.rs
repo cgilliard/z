@@ -797,7 +797,10 @@ fn a_fresh_node_fast_syncs_a_large_state() {
 	// for each.)
 	let applied = new.lines("debug apply: ");
 	let each =
-		|line: &String| Some(secs_after(line, "applied in ")? / before(line, " blocks")? as f64);
+		// (By how many were applied together, as the line says after how
+		// many are in mind: "… and 2 blocks in mind, 4 blocks applied in
+		// 14.434 s".)
+		|line: &String| Some(secs_after(line, "applied in ")? / before(line, " blocks applied")? as f64);
 	let (median, max) = spread(applied.iter().filter_map(each).collect());
 
 	// The first is what only a node of these tests does: making the root

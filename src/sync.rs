@@ -954,12 +954,14 @@ pub struct Rooting {
 	parts: Vec<Option<Vec<u8>>>,
 }
 
-/// The bytes of `parts`, one after another.
+/// The bytes of `parts`, one after another: each part let go of as soon
+/// as it is copied, so that no more than the bytes and a part are held at
+/// once, of what may be tens of megabytes.
 fn joined(parts: Vec<Option<Vec<u8>>>) -> Vec<u8> {
 	let length = parts.iter().flatten().map(Vec::len).sum();
 	let mut bytes = Vec::with_capacity(length);
-	for part in parts.iter().flatten() {
-		bytes.extend_from_slice(part);
+	for part in parts.into_iter().flatten() {
+		bytes.extend_from_slice(&part);
 	}
 	bytes
 }
@@ -978,9 +980,13 @@ impl Rooting {
 	/// Puts the roots together, holds them to their hash, and makes them:
 	/// all of which may be long, and is done with nothing held.
 	pub fn made(self) -> Rooted {
-		let bytes = joined(self.parts);
-		let held = check_of(&bytes) == self.check;
-		let state = held.then(|| roots_from(&bytes)).flatten();
+		// (The bytes are let go of once they are read: the roots are made
+		// of what was read of them.)
+		let state = {
+			let bytes = joined(self.parts);
+			let held = check_of(&bytes) == self.check;
+			held.then(|| roots_from(&bytes)).flatten()
+		};
 		let state = state.map(|state| made_roots(self.target, self.height, state));
 		Rooted {
 			from: self.from,
@@ -4851,6 +4857,7 @@ impl Sync {
 				outcome.rooting = Some(Rooting { parts, ..rooting });
 				return;
 			}
+			drop(bytes);
 			let state = state.and_then(|state| made_roots(target, height, state));
 			return self.roots_came(chain, (from, id, target), state, now, outcome);
 		}
@@ -4931,7 +4938,7 @@ impl Sync {
 			outcome.strikes.push(from);
 			return self.state_failed(&id, from, now);
 		};
-		let (made, roots, parts) = (state.0, &state.1, &state.2);
+		let (made, roots, parts) = state;
 		let next = made.next;
 		// That is what is wanted from now: what was kept of any that
 		// came before is let go, or kept where it is of this.
@@ -4958,10 +4965,11 @@ impl Sync {
 		}
 		quick.left = quick.done.iter().filter(|done| !**done).count();
 		(quick.fresh, quick.again) = (0, BTreeSet::new());
-		let want = Keep::Want(made, roots.clone(), parts.clone());
+		// (One copy for what is kept, and these for what is asked for: the
+		// roots of a large state are tens of megabytes.)
 		quick.state = Some((next, roots.clone(), parts.clone()));
 		quick.crew.served(&from);
-		outcome.keep.push(want);
+		outcome.keep.push(Keep::Want(made, roots, parts));
 		self.emitted += 1;
 		self.states.remove_all(&id);
 		self.pieces.remove(&id);
