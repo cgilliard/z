@@ -1364,7 +1364,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn outputs_tried_no_longer_for_what_is_in_mind() {
 		// Whether a transaction holds is asked of every one that a pool
 		// has, each time a block comes: and by the miner, whose block
@@ -1412,7 +1411,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn outputs_tried_no_longer_for_the_names_in_mind() {
 		// A reveal or an update of a name is tried as a payment is, for
 		// every one that a pool has, each time a block comes: and the

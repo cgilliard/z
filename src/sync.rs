@@ -9807,7 +9807,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_relay_full_waiting_makes_each_have_dear() {
 		// Sixteen peers that tell of as many transactions as they may,
 		// and send none, fill all the room there is to wait in. Each
@@ -9925,7 +9924,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_relay_full_waiting_makes_have_of_what_the_node_told_dear() {
 		// A peer that has nothing waiting, and tells the node of nothing
 		// that it has not: of the transactions that the node itself told
@@ -9970,7 +9968,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_relay_full_waiting_makes_each_part_dear() {
 		// Not a HAVE alone: a peer that is asked for a transaction that
 		// it told of sends the last part of it, and then the same part
@@ -10020,7 +10017,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_step_told_again_goes_through_all_that_is_asked_for() {
 		// The same of the things that are asked for by their hashes,
 		// whose room is kept as that of the transactions that wait. A
@@ -11372,7 +11368,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_block_dripped_by_first_tellers_comes_of_another() {
 		// At the chain's tip, eight peers tell of each new block before
 		// any other does, as those can that do not check it first: and
@@ -11537,7 +11532,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_block_dripped_by_three_comes_of_another_of_the_crew() {
 		// At the chain's tip, three peers tell of a new block before
 		// any other does, and five more a moment after: all eight are
@@ -11569,7 +11563,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_block_sent_steadily_by_first_tellers_comes_of_another() {
 		// The eight that tell of each new block first send it steadily,
 		// and slowly: a part each four tenths of a second, of a thing
@@ -11601,7 +11594,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_block_unsent_by_first_tellers_comes_of_another() {
 		// The eight that tell of each new block first send nothing of
 		// it at all. Each has answered the node before, in six tenths
@@ -11692,7 +11684,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_state_roots_dripped_by_the_crew_come_of_one_that_came_after() {
 		// A node with nothing is to begin from a proof. The eight peers
 		// that it has fill the crew of the state: and each sends, as
@@ -11723,7 +11714,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_state_piece_dripped_by_three_comes_of_another_of_the_crew() {
 		// A node with nothing is to begin from a proof, and has three
 		// peers: each sends what it is asked for of the state as it
@@ -11758,7 +11748,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_one_part_of_each_asking() {
 		// A peer that sends, of each asking for the parts of a block, the
 		// last part that was asked for and no other: so that the asking
@@ -11829,7 +11818,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_peers_that_lose_a_part_in_three_slow_not_the_others() {
 		// Three peers of seven lose one part in three of what they send,
 		// as those do that are reached by a poor way, or that have more
@@ -11885,7 +11873,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_one_part_of_each_asking_for_the_state() {
 		// The same of the state that a node begins from, which is asked
 		// for by its pieces as a block is by its parts, of the peers that
@@ -13422,7 +13409,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_roots_of_fine_names_hold_not_the_chain() {
 		use std::time::{Duration, Instant};
 		// A peer that is asked for the roots gives as many parts of the
@@ -13515,7 +13501,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_roots_of_spread_names_above_the_leaves_hold_not_the_chain() {
 		use std::time::Duration;
 		// No part of the names' tree that an honest peer gives is lower
@@ -13580,7 +13565,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_roots_as_they_come_are_within_what_may_be_held() {
 		// What has come of the roots is kept until all of them have, as
 		// what has come of a piece is: and the roots are asked of two
@@ -13645,7 +13629,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_roots_asked_of_one_after_another_are_within_what_may_be_held() {
 		// Nor is it only of two peers at once that the roots are asked.
 		// An asking that has run out of time is kept, with all that came
@@ -13823,7 +13806,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_roots_as_fine_as_a_tall_chain_has_names_hold_not_the_chain() {
 		use std::time::Duration;
 		// To take no more parts of the names' tree than the chain can
@@ -13854,7 +13836,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_roots_after_a_state_was_left_hold_not_the_chain() {
 		use std::time::Duration;
 		// Nor is the making of the two roots all that is done with the
@@ -15903,7 +15884,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_crew_of_one_lets_go_of_peer_that_sends_nothing() {
 		// A node that is told to take of one peer at a time
 		// (--sync-peers 1) has two peers that tell of a chain. The one

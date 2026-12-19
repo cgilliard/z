@@ -40,7 +40,9 @@ use crate::free::{self, BLOCK_CELLS, Changes, Lists};
 use crate::platform::{self, FileExt};
 use crate::trie::{self, MAX_KEY_LEN, Root, Verified};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+#[cfg(test)]
+use std::fs;
+use std::fs::File;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
 

@@ -106,7 +106,7 @@ use crate::outputs::Outputs;
 use crate::payment::{MEMO, Output, Transaction};
 use crate::policy::Spend;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::sync::Arc;
 
@@ -1526,12 +1526,8 @@ impl Pool {
 		let mut room = self.policy.capacity.saturating_sub(self.bytes);
 		let mut out = Vec::new();
 		for (worth, entry) in self.least_first(&firsts, until, &[]) {
-			if room >= size {
+			if room >= size || worth >= paying {
 				break;
-			}
-			if worth >= paying {
-				self.full += 1;
-				return Err(Unwanted::Full);
 			}
 			room += entry.size;
 			out.push((entry.id, worth));
@@ -4991,7 +4987,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn pool_full_takes_one_more_no_longer_for_how_many_it_holds() {
 		// A pool is had with the chain: whoever asks whether it would take
 		// a transaction, or has it take one, holds the chain meanwhile, as

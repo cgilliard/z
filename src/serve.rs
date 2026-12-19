@@ -656,7 +656,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn serve_full_lines_keep_no_host_out() {
 		// Sixty-four hosts, as many as eight networks may have as peers,
 		// that keep their lines full: each asks again as often as a part
@@ -733,7 +732,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn serve_full_lines_keep_no_host_from_headers() {
 		// The same sixty-four hosts, that keep their lines full: and one
 		// other host, which has nothing waiting, and asks for headers ten
@@ -802,7 +800,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn serve_many_lines_none_full_keep_no_host_out() {
 		// Twice as many hosts, as sixteen networks may have as peers, each
 		// of which keeps half a line waiting and no more, asking again as
@@ -882,7 +879,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn serve_one_node_of_a_host_keeps_not_the_other_out() {
 		// Two nodes behind one address, as two may be peers of the node:
 		// they are one host, and have one line and one turn. The one keeps
@@ -953,7 +949,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn serve_a_job_each_of_many_hosts_keeps_no_host_out() {
 		// As many hosts as jobs may wait in all, each with one job of two
 		// parts, under one tag: and each adds a part to its job as often

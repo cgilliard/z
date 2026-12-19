@@ -8602,7 +8602,7 @@ mod test {
 
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
-		assert_eq!(lines.len(), 91);
+		assert_eq!(lines.len(), 90);
 		// The chain that the store has is not told of, there being none
 		// yet; nor the wallet, which is made, there being none.
 		assert!(!s.contains("Chain is at height"), "{}", s);
@@ -8627,9 +8627,9 @@ mod test {
 
 		// The spacers have no header, and are a hundred dashes.
 		assert_eq!(lines[1], "-".repeat(100));
-		assert_eq!(lines[90], "-".repeat(100));
+		assert_eq!(lines[89], "-".repeat(100));
 		assert!(
-			lines[70].ends_with("] no_password:             false"),
+			lines[69].ends_with("] no_password:             false"),
 			"{}",
 			s
 		);
@@ -9760,10 +9760,10 @@ mod test {
 		let s = fs::read_to_string(dir.join("main.log")).unwrap();
 		let lines: Vec<&str> = s.lines().collect();
 		// After the last of the settings, and before the line of dashes.
-		assert!(lines[43].contains("] no_mine: "), "{}", s);
+		assert!(lines[42].contains("] no_mine: "), "{}", s);
 		let table = dir.join("pow.table");
 		let table = format!("] pow_table:               '{}'", table.display());
-		assert!(lines[44].ends_with(&table), "{}", s);
+		assert!(lines[43].ends_with(&table), "{}", s);
 		// (The network is no setting: what it began from is the
 		// network's, and is not told of here.)
 		assert!(
@@ -9772,43 +9772,43 @@ mod test {
 			s
 		);
 		assert!(
-			lines[45].ends_with("] sync_point:              144"),
+			lines[44].ends_with("] sync_point:              144"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[46].ends_with("] sync_behind:             288"),
+			lines[45].ends_with("] sync_behind:             288"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[47].ends_with("] max_undo_blocks:         1,008"),
+			lines[46].ends_with("] max_undo_blocks:         1,008"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[48].ends_with("] keep_blocks:             1,040"),
+			lines[47].ends_with("] keep_blocks:             1,040"),
 			"{}",
 			s
 		);
-		assert!(lines[49].ends_with("] max_block_leaves:        4"), "{}", s);
+		assert!(lines[48].ends_with("] max_block_leaves:        4"), "{}", s);
 		assert!(
-			lines[50].ends_with("] max_tx_size:             256 KiB"),
-			"{}",
-			s
-		);
-		assert!(
-			lines[66].ends_with("] no_prompt:               false"),
+			lines[49].ends_with("] max_tx_size:             256 KiB"),
 			"{}",
 			s
 		);
 		assert!(
-			lines[67].ends_with("] no_wallet:               true"),
+			lines[65].ends_with("] no_prompt:               false"),
+			"{}",
+			s
+		);
+		assert!(
+			lines[66].ends_with("] no_wallet:               true"),
 			"{}",
 			s
 		);
 		// As they are, with no time before them, and with no colour.
-		assert_eq!(lines[90..93], all);
+		assert_eq!(lines[89..92], all);
 		assert!(!s.contains('\x1b'));
 
 		// On the standard error the first word is red, unless colour
@@ -9828,7 +9828,7 @@ mod test {
 		assert!(!coloured(Some("1".into()), true));
 		assert!(!coloured(None, false));
 		assert!(!coloured(Some("1".into()), false));
-		assert_eq!(lines[93], "-".repeat(100));
+		assert_eq!(lines[92], "-".repeat(100));
 		assert!(!s.contains("] debug:") && !s.contains("] no_proofs:"));
 		let _ = fs::remove_dir_all(&dir);
 	}
@@ -10210,6 +10210,18 @@ mod test {
 		let mut taken = [0u8; 100];
 		listener.receive_one(&mut taken).unwrap();
 		assert_eq!(received(&peer).name(), "GET_PEERS");
+		// And it is asked whether it has this node for a peer: it has,
+		// and answers ([`crate::peers::JOIN_WITHIN`]).
+		let Message::Ping { cookie, .. } = received(&peer) else {
+			panic!("not a PING");
+		};
+		let pong = Message::Pong {
+			echo: cookie,
+			cookie: [0; 16],
+		};
+		peer.send_to(&pong.encode(), listener.socket.local_addr().unwrap())
+			.unwrap();
+		listener.receive_one(&mut taken).unwrap();
 		assert_eq!(listener.peers.len(), 1);
 		// A new peer is handed to the thread that writes.
 		assert!(matches!(&queue.now()[..], [Update::Peer(addr, _)] if *addr == peer_addr));
@@ -14207,7 +14219,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_leaves_asked_again_and_again_not_sent_many_times_the_bytes() {
 		// A peer asks for the leaves of the one block two thousand times,
 		// as fast as the node takes it: an honest peer asks once, and
@@ -14237,7 +14248,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_leaves_of_many_blocks_asked_not_sent_many_times_the_bytes() {
 		// The same, of a peer that asks for the leaves of two hundred
 		// blocks, one after another, five times round: so that it asks
@@ -14954,7 +14964,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_reads_for_nothing_not_set_by_hosts() {
 		// As many hosts as may come to a node, each of which had nearly
 		// all read for it of late that one host may, and was sent none of
@@ -15031,7 +15040,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_reads_for_one_part_of_each_not_set_by_hosts() {
 		// As many hosts again, and no asking past the end of anything:
 		// each asks for one part, the first, of a block of many parts that
@@ -15127,7 +15135,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_state_made_for_nothing_not_set_by_hosts() {
 		// Nor is it of blocks alone. As many hosts ask for a part past the
 		// end of the roots of the state as it was after a block, which are
@@ -15211,7 +15218,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_store_not_looked_in_for_every_asking_of_what_is_not_had() {
 		// A peer asks for parts of what the node has not, an id that is of
 		// nothing, and of another each time. The node cannot know that it
@@ -15302,7 +15308,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_small_block_read_for_nothing_counted_as_no_less_than_a_piece() {
 		// A block is found with the chain held, read, and hashed, however
 		// few bytes it has: as a piece of the state is made, which is
@@ -15358,7 +15363,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_parts_let_go_of_unsent_make_up_for_no_reading() {
 		// What waits to be sent to a host makes up for what was read for
 		// it, as what is sent does: it will be sent. But where as many
@@ -18283,11 +18287,12 @@ mod test {
 		assert_eq!(listener.peers.len(), 1);
 		// It asks the peer for its peers, with a cookie for it: and tells
 		// it what its chain is at, at once ([`Sync::greet`]).
+		// (And whether it has this node for a peer, by a PING.)
 		let mut asked = None;
-		for _ in 0..2 {
+		for _ in 0..3 {
 			match received() {
 				Message::GetPeers { cookie, echo, .. } => asked = Some((cookie, echo)),
-				Message::Tip { .. } => {}
+				Message::Tip { .. } | Message::Ping { .. } => {}
 				other => panic!("{:?}", other),
 			}
 		}

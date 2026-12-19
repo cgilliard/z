@@ -991,11 +991,11 @@ impl Peers {
 						let at_host = hosts.entry(addr.ip()).or_default();
 						if *at_host >= self.limits.per_host {
 							let there = at_hosts.entry(addr.ip()).or_default();
-							let by = |of: Option<IpAddr>| {
+							let told_by = |of: Option<IpAddr>| {
 								there.iter().filter(|(by, _)| *by == of).count()
 							};
-							let own = by(Some(teller));
-							let most = (there.iter().map(|(by, _)| (by(*by), *by)).max())
+							let own = told_by(Some(teller));
+							let most = (there.iter().map(|(by, _)| (told_by(*by), *by)).max())
 								.filter(|(count, by)| *by != Some(teller) && *count > own + 1);
 							let Some((_, most)) = most else {
 								continue;
@@ -1774,7 +1774,10 @@ mod test {
 		[(from.port() as u8).wrapping_add(100); 32]
 	}
 
-	/// The node at `from` answers a HELLO of `node`, at the time `now`.
+	/// The node at `from` answers a HELLO of `node`, at the time `now`:
+	/// and, having it for a peer, the PING that comes with the answer, if
+	/// one does ([`super::JOIN_WITHIN`]). What came of the answer, but for
+	/// that PING.
 	fn answer_at(node: &Peers, from: SocketAddr, now: u64) -> Outcome {
 		let Message::Hello { cookie, .. } = node.hello(&from, now) else {
 			panic!("not a HELLO");
@@ -1784,7 +1787,21 @@ mod test {
 			echo: cookie,
 			cookie: [0; 16],
 		};
-		node.handle(from, ack, now)
+		let mut outcome = node.handle(from, ack, now);
+		let ping = |(to, message): &(SocketAddr, Message)| {
+			*to == from && matches!(message, Message::Ping { .. })
+		};
+		if let Some(at) = outcome.send.iter().position(ping) {
+			let (_, Message::Ping { cookie, .. }) = outcome.send.remove(at) else {
+				unreachable!("a PING");
+			};
+			let pong = Message::Pong {
+				echo: cookie,
+				cookie: [0; 16],
+			};
+			node.handle(from, pong, now);
+		}
+		outcome
 	}
 
 	/// The node at `from` comes to `node` at the time `now`: it asks for
@@ -2049,10 +2066,12 @@ mod test {
 		// A new peer is put in the store.
 		assert!(outcome.save);
 		assert_eq!(a.peers(), [(addr(2), seen)]);
+		// And it is asked whether it has a for a peer, as a PING asks.
 		let send = outcome.send;
-		assert_eq!(send.len(), 1);
+		assert_eq!(send.len(), 2);
 		assert_eq!(send[0].0, addr(2));
 		assert_eq!(send[0].1.name(), "GET_PEERS");
+		assert_eq!((send[1].0, send[1].1.name()), (addr(2), "PING"));
 
 		let outcome = b.handle(addr(1), send[0].1.clone(), NOW);
 		let confirmed = outcome.confirmed.unwrap();
@@ -2128,12 +2147,16 @@ mod test {
 				"HELLO to 2",
 				"HELLO_ACK to 3",
 				"GET_PEERS to 2",
+				"PING to 2",
 				"PEERS to 3",
+				"PONG to 3",
 				"HELLO to 1",
 				"PEERS to 2",
 				"HELLO_ACK to 3",
 				"GET_PEERS to 1",
+				"PING to 1",
 				"PEERS to 3",
+				"PONG to 3",
 				"PEERS to 1"
 			]
 		);
@@ -2617,7 +2640,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_asked_again_and_again_not_sent_many_times_the_bytes() {
 		// A node with more peers than a message holds: so that what it
 		// tells of them is as long as a PEERS can be.
@@ -2660,7 +2682,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_hello_answered_again_and_again_not_sent_many_times_the_bytes() {
 		// A node with more peers than a message holds, and one more that
 		// came to it, as any node may.
@@ -2724,7 +2745,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_asked_from_many_ports_of_a_host_not_sent_many_times_the_bytes() {
 		// A node with more peers than a message holds.
 		let a = node(0);
@@ -3594,12 +3614,16 @@ mod test {
 		// One that is a peer already is one still.
 		assert!(answer("10.7.7.7:4", NOW + 1).confirmed.is_some());
 
-		// One that asks for the peers is told of them, and is not made
-		// one.
+		// One that asks for the peers is told of them: and is made one,
+		// as those that come are counted apart from those that the node
+		// sought. (And let go again, so that what follows is of those
+		// that it sought.)
 		let from: SocketAddr = "10.7.7.7:9".parse().unwrap();
 		let outcome = comes(&a, from, NOW);
-		assert_eq!(outcome.confirmed, None);
+		assert!(outcome.confirmed.is_some());
 		assert_eq!(outcome.send[0].1.name(), "PEERS");
+		assert_eq!(a.len(), 6);
+		a.state.lock().unwrap().part(&from, NOW);
 		assert_eq!(a.len(), 5);
 
 		// When one of the four has gone quiet, there is room for another
@@ -3819,13 +3843,15 @@ mod test {
 		assert!(answer_at(&a, public(1, 1), NOW).confirmed.is_some());
 		assert_eq!(answer_at(&a, public(1, 2), NOW), Outcome::default());
 		assert!(answer_at(&a, public(2, 1), NOW).confirmed.is_some());
-		// Those that come: two more in the first network, and not a
-		// third.
+		// Those that come, which are counted apart from those it sought:
+		// three in the first network, and not a fourth (none of them
+		// having held its place for long enough to give it way).
 		assert!(comes(&a, public(1, 3), NOW).confirmed.is_some());
 		assert!(comes(&a, public(1, 4), NOW).confirmed.is_some());
-		assert_eq!(comes(&a, public(1, 5), NOW).confirmed, None);
+		assert!(comes(&a, public(1, 5), NOW).confirmed.is_some());
+		assert_eq!(comes(&a, public(1, 6), NOW).confirmed, None);
 		assert!(comes(&a, public(3, 5), NOW).confirmed.is_some());
-		assert_eq!(a.len(), 5);
+		assert_eq!(a.len(), 6);
 		// One that the node was told of when it started is a peer
 		// whatever network it is in.
 		a.seed(&[public(1, 9)]);
@@ -4014,7 +4040,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_network_filled_by_one_party_keeps_no_node_out() {
 		// One party has four hosts in the network of an honest node, and
 		// comes to another node from two ports of each: as many as that
@@ -4123,7 +4148,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_host_filled_by_one_party_keeps_no_node_out() {
 		// An honest node is at an address that it shares with others, as
 		// those behind one translation of addresses do. One of them comes
@@ -4157,7 +4181,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_network_filled_by_those_that_came_keeps_out_none_that_the_node_seeks() {
 		// One party comes to a node from eight addresses of one network:
 		// as many as the node takes of it. In that network is an honest
@@ -4189,7 +4212,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_network_filled_by_one_party_that_comes_back_keeps_no_node_out() {
 		// As in the test before the last: four hosts of one party in the
 		// network of an honest node, two ports of each. But each of the
@@ -4222,7 +4244,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_network_filled_from_eight_hosts_keeps_no_node_out() {
 		// One party has eight hosts in the network of an honest node, and
 		// comes to another node from one port of each: so no host of it
@@ -4249,7 +4270,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_refused_for_want_of_room_holds_not_the_refuser_for_a_peer() {
 		// A node that has room for no more peers, with no party filling
 		// it: four came, each from a network of its own, and four is what
@@ -4284,7 +4304,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn peers_heard_ports_of_one_teller_keep_no_host_from_being_tried() {
 		// A node has two peers. One tells it of two ports at the host of
 		// an honest node, at neither of which there is a node: as many
