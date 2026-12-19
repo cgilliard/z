@@ -65,7 +65,7 @@ const MIN_PENDING: usize = 1024;
 const SPACER: &str = "----------------------------------------------------------------------------------------------------";
 
 /// The name of the file of the store, in the directory of the data.
-const STORE_FILE: &str = "store";
+pub(crate) const STORE_FILE: &str = "store";
 /// The file in the directory of the data that the pool is kept in
 /// between one run of the node and the next ([`Pool::kept`]), and how
 /// often it is written, in milliseconds, when the pool is other than it

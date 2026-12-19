@@ -133,6 +133,9 @@ pub enum Usage {
 	NotTwice(&'static str, usize, &'static str, usize),
 	/// Two flags that cannot both be given.
 	Clash(&'static str, &'static str),
+	/// Two files of the node's that are given one name, by what gives
+	/// each its name: each would write over, or put aside, the other.
+	SameFile(&'static str, &'static str, PathBuf),
 	/// A flag that is not to be given without what the second says.
 	Needs(&'static str, &'static str),
 	/// A file of configuration that could not be read, and why.
@@ -169,6 +172,13 @@ impl fmt::Display for Usage {
 				}
 			}
 			Usage::Clash(one, other) => write!(f, "{} and {} cannot both be given", one, other),
+			Usage::SameFile(one, other, file) => write!(
+				f,
+				"{} and {} are both the file '{}': each is to be a file of its own",
+				one,
+				other,
+				file.display()
+			),
 			Usage::Needs(flag, needed) => write!(f, "{} needs {}", flag, needed),
 			Usage::TooMany(flag, value, most_flag, most) => write!(
 				f,
@@ -1288,6 +1298,56 @@ fn check_log(name: &'static str, log: &Option<PathBuf>) -> Result<(), Usage> {
 	}
 }
 
+/// Whether the files that the node writes are each a file of its own:
+/// the logs, the miner's table of the work, and the files of the data
+/// (the wallet, the store and the state). A log is written at the end of
+/// whatever has its name, and put aside under another; the table is
+/// written over from its beginning: so two of them that are given one
+/// name, as by one who would have all the logs in one file or by a name
+/// that is typed wrong, write into each other, or put each other aside.
+fn check_files(config: &NodeConfig) -> Result<(), Usage> {
+	let logs = config
+		.logs_path
+		.clone()
+		.or_else(|| default_logs_path().ok());
+	let data = config
+		.data_path
+		.clone()
+		.or_else(|| default_data_path().ok());
+	let mut files: Vec<(&'static str, PathBuf)> = Vec::new();
+	if let Some(logs) = &logs {
+		files.push(("--main-log", config.main_log_path(logs)));
+		files.push(("--stat-log", config.stat_log_path(logs)));
+		if config.logs_requests() {
+			files.push(("--request-log", config.request_log_path(logs)));
+		}
+	}
+	if let Some(data) = &data {
+		if !config.no_mine {
+			files.push(("--pow-table", config.pow_table_path(data)));
+		}
+		for file in [
+			crate::server::WALLET_FILE,
+			crate::server::STORE_FILE,
+			crate::kept::STATE_FILE,
+			crate::kept::COMING_FILE,
+		] {
+			files.push(("--data-path", data.join(file)));
+		}
+	}
+	let whole = |path: &Path| std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+	for (at, (one, path)) in files.iter().enumerate() {
+		let path = whole(path);
+		if let Some((other, _)) = files[at + 1..]
+			.iter()
+			.find(|(_, other)| whole(other) == path)
+		{
+			return Err(Usage::SameFile(one, other, path));
+		}
+	}
+	Ok(())
+}
+
 /// Whether `config` is one the node can run with.
 pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	if let Some(dir) = &config.logs_path {
@@ -1296,6 +1356,7 @@ pub fn check_config(config: &NodeConfig) -> Result<(), Usage> {
 	check_log("--main-log", &config.main_log)?;
 	check_log("--stat-log", &config.stat_log)?;
 	check_log("--request-log", &config.request_log)?;
+	check_files(config)?;
 	// What the log of requests is to have in it is said of a log that
 	// there is.
 	if config.verbose_request_log && !config.request_logs_enabled {
@@ -1822,7 +1883,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn check_logs_not_one_file() {
 		// Each log has what writes it, which goes by the name alone,
 		// and by its own count of what it wrote. So two logs that are
@@ -1863,7 +1923,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn check_log_not_a_file_of_the_data() {
 		// A log is written at the end of whatever has its name, which
 		// is then given another name when the log is put aside: so a
@@ -1896,7 +1955,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn check_pow_table_not_another_file() {
 		// The file of the miner's table is looked to as a log's is: for
 		// the directory that it is in, and no more. And a file with its

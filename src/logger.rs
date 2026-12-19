@@ -165,6 +165,15 @@ struct Writer {
 	/// When the log was last put aside: or when this was made, if it has
 	/// not been.
 	last_rotate: u64,
+	/// Whether the log is never to be put aside: its name is a link, or
+	/// leads to what is no file (a pipe or a device, as `/dev/stdout` and
+	/// `/dev/null` are). Given another name, such a name is no longer
+	/// where all else looks for it, and a file is made in its place.
+	fixed: bool,
+	/// Whether the file was last put aside and its name could not be
+	/// changed: it is then counted from naught when it is opened again,
+	/// as one that was put aside is, and not tried again with each line.
+	unrenamed: bool,
 }
 
 impl Writer {
@@ -174,6 +183,8 @@ impl Writer {
 			file: None,
 			size: 0,
 			last_rotate: time::now(),
+			fixed: false,
+			unrenamed: false,
 		}
 	}
 
@@ -203,7 +214,7 @@ impl Writer {
 		let last = self.last_rotate;
 		let old = max_age > 0 && (now < last || now - last > max_age);
 		let large = max_size > 0 && self.size > max_size;
-		if self.size == 0 {
+		if self.size == 0 || self.fixed {
 			if old {
 				self.last_rotate = now;
 			}
@@ -246,7 +257,9 @@ impl Writer {
 			again += 1;
 			to = self.rotated_path(now, again);
 		}
+		self.unrenamed = true;
 		rename(&self.config.path, &to)?;
+		self.unrenamed = false;
 		Ok(())
 	}
 
@@ -279,7 +292,9 @@ impl Writer {
 	/// is made so before anything is written to it. One that the node
 	/// cannot make so, being another's, as where the logs are put in a
 	/// place that others write to, is not written to at all: the error
-	/// is given.
+	/// is given. What is no file, as a pipe or a device, is written to
+	/// as it is, its mode as it was: and it is never put aside, nor is a
+	/// log whose name is a link ([`Writer::fixed`]).
 	fn check(&mut self) -> Result<(), Error> {
 		if self.file.is_none() {
 			let mut options = OpenOptions::new();
@@ -290,14 +305,22 @@ impl Writer {
 				options.mode(PRIVATE);
 			}
 			let file = options.open(&self.config.path)?;
+			let link = std::fs::symlink_metadata(&self.config.path)?
+				.file_type()
+				.is_symlink();
+			let metadata = file.metadata()?;
+			self.fixed = link || !metadata.is_file();
 			#[cfg(unix)]
-			{
+			if metadata.is_file() {
 				use std::os::unix::fs::PermissionsExt;
 				// (Of the file that is open, and not of whatever has the
 				// name by now: and so of one that is the node's own.)
 				file.set_permissions(std::fs::Permissions::from_mode(PRIVATE))?;
 			}
-			self.size = file.metadata()?.len();
+			self.size = match std::mem::take(&mut self.unrenamed) {
+				true => 0,
+				false => metadata.len(),
+			};
 			self.file = Some(file);
 		}
 		Ok(())
@@ -619,7 +642,6 @@ mod test {
 
 	#[cfg(target_os = "linux")]
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn log_pipe_not_put_aside() {
 		use std::os::fd::AsRawFd;
 		use std::os::unix::fs::FileTypeExt;
@@ -669,7 +691,6 @@ mod test {
 
 	#[cfg(target_os = "linux")]
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn log_pipe_keeps_its_mode() {
 		use std::os::fd::AsRawFd;
 		use std::os::unix::fs::PermissionsExt;
@@ -703,7 +724,6 @@ mod test {
 
 	#[cfg(unix)]
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn log_link_not_put_aside() {
 		// A log may be given a name that is a link to a file elsewhere:
 		// as where the logs are kept on another disk than the node's
@@ -759,7 +779,6 @@ mod test {
 
 	#[cfg(unix)]
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn log_not_rotated_not_tried_with_each_line() {
 		// A log that could not be put aside is as one that was: it is
 		// not tried again until as long has gone by, or as much been

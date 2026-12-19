@@ -2182,16 +2182,23 @@ impl Wallet {
 		// what they paid is what this block makes of those, and of no
 		// other transaction that makes the same output.
 		let mut landing = Vec::new();
+		// (All that it spends is spent first: so that what is let go of
+		// a transaction that is not in it, below, is none of that.)
+		let mut was_of = Vec::new();
 		for spent in &body.spent {
 			let Some(owned) = self.outputs.get_mut(spent) else {
 				continue;
 			};
 			let was = std::mem::replace(&mut owned.state, State::Spent(height));
-			let key = owned.key;
+			was_of.push((owned.key, was));
+		}
+		for (key, was) in was_of {
 			// A transaction of the wallet's that it was sending is in
 			// this block: or another version of it, one whose place it
 			// took or one that took its place, which a miner that had it
 			// first put in instead, and which the block's outputs tell.
+			// Or neither: what it spends was spent by another, which it
+			// is no version of, and it is never to be in a block.
 			if let State::Sent(sent) = was
 				&& let Some(sending) = self.sending.remove(&sent)
 			{
@@ -2200,8 +2207,16 @@ impl Wallet {
 					true => None,
 					false => others.and_then(|others| others.iter().position(|(_, was)| made(was))),
 				};
-				let row = self.settle(sent, sending, instead, height);
-				landing.extend(self.payment_of(row).map(|(number, _)| number));
+				match made(&sending) || instead.is_some() {
+					true => {
+						let row = self.settle(sent, sending, instead, height);
+						landing.extend(self.payment_of(row).map(|(number, _)| number));
+					}
+					false => {
+						self.spent_from_under(sent, sending);
+						self.signed_elsewhere(key);
+					}
+				}
 			}
 			// And one that the wallet was not sending spent it: another
 			// wallet of the phrase's, or this wallet's own, if its file
@@ -2498,6 +2513,16 @@ impl Wallet {
 			.push(Settled::Sent(landed, sending.paid, height));
 		self.staged(row, Stage::Confirmed(height));
 		self.landed.insert(landed, (height, sending));
+		// The versions that did not land are never to: what one of them
+		// alone spent, which is held for it still, is the wallet's to
+		// spend again.
+		for (lost, _) in &others {
+			for owned in self.outputs.values_mut() {
+				if owned.state == State::Sent(*lost) {
+					owned.state = State::Unspent;
+				}
+			}
+		}
 		if !others.is_empty() {
 			self.versions.insert(landed, others);
 		}
@@ -2582,14 +2607,20 @@ impl Wallet {
 
 	/// The commitment `commit`, with `memo`, which the block of the
 	/// height `height` made at `position`: if it is the wallet's
-	/// commitment to a name, that is where it lies. One whose memo is
+	/// commitment to a name, that is where it lies, unless one of the
+	/// same digest lies before it. (A commitment's digest is for all to
+	/// read once a block has it, and anyone may commit to it again, under
+	/// any memo: the first is the wallet's, or as good, and a name is
+	/// revealed in time by it; a later copy is not to put that off, nor
+	/// is taking back the copy's block to take back the wallet's.) One
+	/// whose memo is
 	/// the wallet's, and whose name it does not know, as a wallet made
 	/// again does not, is kept to be revealed when it is told the name.
 	fn committed(&mut self, commit: &Digest, memo: &[u8; MEMO], position: u64, height: u32) {
 		let own = |named: &&Named| self.commitment(named) == *commit;
 		let name = self.names.values().find(own).map(|named| named.name);
 		if let Some(named) = name.and_then(|name| self.names.get_mut(&name)) {
-			named.committed = Some((position, height));
+			named.committed.get_or_insert((position, height));
 			return;
 		}
 		// (A commitment says nothing that the key could be checked
@@ -2733,8 +2764,10 @@ impl Wallet {
 				if record.amount == 0 {
 					match commits.get(&record.commitment) {
 						Some(name) => {
+							// (The first, as it is when the blocks come:
+							// [`Wallet::committed`].)
 							let named = self.names.get_mut(name).expect("a name");
-							named.committed = Some((position, record.made));
+							named.committed.get_or_insert((position, record.made));
 						}
 						None => {
 							self.committed(&record.commitment, &record.memo, position, record.made)
@@ -2772,6 +2805,19 @@ impl Wallet {
 		// what it makes; still sent, if what it spends is unspent, and
 		// that not the wallet's to spend again; else in a block of no
 		// later than now, what it made being spent since.
+		// (What one that the wallet gave up spent, where all of it is
+		// spent now, as it was the wallet's alone to spend: it is in a
+		// block, as below, and what else spends any of it never is.)
+		let gone_by_given_up: HashSet<u64> = (self.given_up.values().map(|(_, sending)| sending))
+			.chain(self.versions.values().flatten().map(|(_, sending)| sending))
+			.map(|sending| &sending.transaction)
+			.filter(|transaction| {
+				let mut spends = transaction.spends().peekable();
+				spends.peek().is_some()
+					&& spends.all(|at| had.contains_key(&at) && !self.outputs.contains_key(&at))
+			})
+			.flat_map(|transaction| transaction.spends())
+			.collect();
 		let ids: Vec<Digest> = self.sending.keys().copied().collect();
 		let mut landing = Vec::new();
 		for id in ids {
@@ -2779,6 +2825,19 @@ impl Wallet {
 			let unspent = spends
 				.iter()
 				.any(|position| self.outputs.contains_key(position));
+			// Never to be in a block: what it spends is spent in part, or
+			// by one that the wallet gave up, and no block made what it
+			// makes. Its row is as one that was, and what else it spent is
+			// the wallet's again. (It is not kept as given up: what it
+			// spent being spent, it would be found below as one that a
+			// block had.)
+			let partly = unspent && spends.iter().any(|at| !self.outputs.contains_key(at));
+			let taken = spends.iter().any(|at| gone_by_given_up.contains(at));
+			if !mined.contains_key(&id) && (partly || taken) {
+				let sending = self.sending.remove(&id).expect("one that is sent");
+				self.staged(sending.row, Stage::Cancelled);
+				continue;
+			}
 			let (version, height) = match (mined.get(&id), unspent) {
 				(Some((version, made)), _) => (*version, *made),
 				(None, true) => {
@@ -5120,6 +5179,26 @@ impl Wallet {
 			self.give_up(*id, sending);
 		}
 		for (version, sending) in self.versions.remove(id).into_iter().flatten() {
+			self.give_up(version, sending);
+		}
+	}
+
+	/// The transaction `id`, which the wallet was sending as `sending`,
+	/// is never to be in a block: what it spends was spent by another,
+	/// which is none of its versions (a payment that the wallet gave up
+	/// and that a miner had, of which it is another's version; or what
+	/// the wallet knows nothing of). It is given up, and its versions
+	/// with it, its row as one that was: and what else it spent is the
+	/// wallet's to spend again, as it is sent no longer.
+	fn spent_from_under(&mut self, id: Digest, sending: Sending) {
+		for owned in self.outputs.values_mut() {
+			if owned.state == State::Sent(id) {
+				owned.state = State::Unspent;
+			}
+		}
+		self.staged(sending.row, Stage::Cancelled);
+		self.give_up(id, sending);
+		for (version, sending) in self.versions.remove(&id).into_iter().flatten() {
 			self.give_up(version, sending);
 		}
 	}
@@ -7911,7 +7990,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_given_up_lands_instead_of_one_that_spends_more() {
 		// A payment by slate of one coin, given up; and another made of
 		// that coin and one more, which is sent. A miner that had the
@@ -7966,7 +8044,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_given_up_lands_instead_of_two_that_each_spend_part() {
 		// A payment of two coins, given up; and two more made after it, of
 		// one of those coins each, which are sent. A miner that had the
@@ -8019,7 +8096,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_given_up_lands_instead_of_two_that_each_spend_more() {
 		// A payment of two coins, given up; and two more made after it,
 		// each of one of those coins and one more of its own, which are
@@ -8074,7 +8150,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_given_up_found_by_scan_instead_of_two_that_each_spend_part() {
 		// The same two payments, of one coin each of a payment given up
 		// that a miner puts in a block all the same: and the wallet comes
@@ -8128,7 +8203,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_given_up_found_by_scan_instead_of_two_that_each_spend_more() {
 		// And the two that each spend one coin of the payment given up
 		// and one more of its own: the first is in a block all the same,
@@ -8182,7 +8256,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_coin_spent_by_what_it_knows_not_of_lands_not_what_it_sent() {
 		// A wallet whose file is an older copy, put back: of before a
 		// payment of one coin was sent, which it knows nothing of (as it
@@ -10623,7 +10696,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_reveals_its_own_commitment_despite_a_copy_of_it() {
 		// A commitment's digest is for all to see once a block has it,
 		// and anyone may commit to the same digest again. The wallet's
@@ -10843,7 +10915,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_reveals_its_own_commitment_despite_a_copy_of_its_memo_too() {
 		// The memo of a commitment is for all to see as its digest is,
 		// and a copy may have both: it is then the same output as the
@@ -10885,7 +10956,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_read_again_reveals_its_own_commitment_despite_a_copy_of_it() {
 		// A wallet that reads every output of the chain again, as one
 		// does that cannot go through the blocks it has not seen, finds
@@ -10925,7 +10995,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn wallet_holds_its_commitment_when_the_block_of_a_copy_is_taken_back() {
 		// A block has a copy of the commitment's digest, and the chain
 		// goes over to a branch that has not that block: the copy is in
