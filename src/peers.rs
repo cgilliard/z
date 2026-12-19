@@ -116,10 +116,12 @@ pub const SAVE_EVERY: u64 = 60_000;
 /// How many anchors there are at the most.
 pub const ANCHORS: usize = 2;
 /// How long a node that this one sought has to answer a PING, once it
-/// answered the HELLO, in milliseconds: a node holds as a peer only one
-/// that has answered it as a peer ([`Peers::handle`]). One that refused
-/// it, for want of room, answers no PING, and is a peer no more after
-/// this: and is tried again no sooner than it would have been.
+/// answered the HELLO and told of its peers, in milliseconds: a node holds
+/// as a peer only one that has answered it as a peer ([`Peers::handle`]).
+/// One that refused it, for want of room, tells of its peers at once and
+/// answers no PING, and is a peer no more after this: and is tried again
+/// no sooner than it would have been. (One that answers nothing at all, as
+/// one that is busy does, is waited for as any peer is.)
 pub const JOIN_WITHIN: u64 = 5_000;
 /// How long one that came to this node holds its place, at the least,
 /// in milliseconds, where those of a network or a host cannot be told
@@ -568,6 +570,10 @@ struct Live {
 	/// Whether this node sought it, and it has not yet answered a PING:
 	/// until it does, it may have refused this node ([`JOIN_WITHIN`]).
 	joining: bool,
+	/// Whether it has told this node of its peers since: as one does at
+	/// once that refused it for want of room, and one that is busy does
+	/// not.
+	told: bool,
 	/// How long it was waited for, the last time that it was tried: so
 	/// that one that answered a HELLO and was no peer is tried again no
 	/// sooner than it would have been.
@@ -917,6 +923,9 @@ impl Peers {
 			Message::Peers { echo, peers } if self.cookie_ok(&from, &echo, now) => {
 				let mut guard = self.state.lock().unwrap();
 				let state = &mut *guard;
+				if let Some(live) = state.live.get_mut(&from) {
+					live.told = true;
+				}
 				let asked = state.asked.remove(&from);
 				if asked.is_some() {
 					let mut wanted = self.limits.outbound.saturating_sub(state.outbound());
@@ -1359,6 +1368,7 @@ impl Peers {
 				seed,
 				since: now,
 				joining: outbound,
+				told: false,
 				wait,
 			};
 			state.live.insert(addr, live);
@@ -1547,12 +1557,19 @@ impl Peers {
 			// taken by the peer before the GET_PEERS that came with it, by
 			// another of its threads, and before it has this node for a
 			// peer; or either may be lost.)
+			// (But only one that has answered at all, by telling of its
+			// peers, as one that refused it does at once: one that is busy,
+			// and answers nothing, is waited for as any peer is.)
 			if live.joining {
-				match now.saturating_sub(live.since) >= JOIN_WITHIN {
-					true => quiet.push(*addr),
-					false => tick.send.push((*addr, self.ping(addr, live.theirs, now))),
+				let over = now.saturating_sub(live.since) >= JOIN_WITHIN;
+				if over && live.told {
+					quiet.push(*addr);
+					continue;
 				}
-				continue;
+				if !over {
+					tick.send.push((*addr, self.ping(addr, live.theirs, now)));
+					continue;
+				}
 			}
 			let silence = now.saturating_sub(live.peer.last_seen);
 			let (after, again) = (self.limits.ping_after, self.limits.ping_again);
