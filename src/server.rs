@@ -878,6 +878,15 @@ fn said(
 		);
 		(direct, events) = (outs, more);
 		queue.extend(moved);
+		// With relays of onion mode, all that the wallet says goes along
+		// ways: nothing of it from the node's own address, as to a
+		// relay that is listed no longer, or a seed. Else what is due
+		// to one that the file lists no more, and so has no way to it,
+		// goes as it would in init mode, and that node has whose wallet
+		// it is.
+		if !relays.is_empty() {
+			direct.clear();
+		}
 	}
 	loop {
 		let (moved, rest) = routed.down(std::mem::take(&mut acts), now);
@@ -4846,6 +4855,9 @@ impl Listener {
 		let now = time::now();
 		let read = |this: &Self| {
 			let forgotten;
+			// (Whether it is the wallet's own, which is given to one node
+			// alone and so is not kept for whoever asks next.)
+			let mut own_only = false;
 			let bytes = {
 				let mut guard = chained(shared);
 				forgotten = this.served.forgotten();
@@ -4863,7 +4875,10 @@ impl Listener {
 					sync::Object::Announce | sync::Object::Sealed => {
 						let relayed = guard.relay.as_ref().and_then(|relay| relay.object(id));
 						let by_ways = guard.by_ways();
-						let own = || guard.online.as_ref()?.object_for(id, &from, by_ways);
+						let own = || {
+							own_only = true;
+							guard.online.as_ref()?.object_for(id, &from, by_ways)
+						};
 						relayed.or_else(own)?.to_vec()
 					}
 				}
@@ -4871,7 +4886,7 @@ impl Listener {
 			(kind.hash(&bytes) == *id).then_some(Read {
 				bytes: Arc::new(bytes),
 				least: 0,
-				kept: Some((Kind::Other, forgotten)),
+				kept: (!own_only).then_some((Kind::Other, forgotten)),
 			})
 		};
 		// (Kept by the kind and the hash together: what is kept by the
