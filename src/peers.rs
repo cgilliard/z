@@ -3446,6 +3446,11 @@ mod test {
 		assert!(outcome.confirmed.unwrap().new);
 		assert!(outcome.save);
 		assert_eq!((a.known_len(), a.len()), (1, 1));
+		// (What a sends it in answer is carried: and b, having a for a
+		// peer, answers the PING that asks so.)
+		for (to, message) in outcome.send {
+			carry_at(&both, 1, to, message, now);
+		}
 		assert_eq!(tick(&both, 1, now + 1000).0, NONE);
 	}
 
