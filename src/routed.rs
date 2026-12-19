@@ -58,10 +58,11 @@ use crate::onion::{Handshakes, Made, Work};
 use crate::online::{self, Event, Online};
 use crate::relay::{Act, Notice, Relay, Values};
 use crate::sealed;
+use crate::shares::Shares;
 use crate::subname;
 use crate::sync::Object;
 use crate::way::{self, Came, Certs, Limits, Purpose, Relayed, Step, Way};
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 
 /// How long what came along a way whole is kept for the wallet to be
 /// given, and the ids of what came down its way, in milliseconds: and
@@ -293,13 +294,21 @@ pub struct Routed {
 	heaviest: BTreeSet<(usize, SocketAddr, u64)>,
 	heaviest_of: BTreeSet<(SocketAddr, usize, u64)>,
 	coming: HashMap<Digest, Coming>,
-	/// How many things the neighbours of each host told of are being
-	/// asked for, whatever their ports ([`COMING_EACH`]).
-	coming_of: HashMap<SocketAddr, usize>,
-	/// The steps that are being put together of their parts; and the
-	/// hashes of those that came whole of late, the oldest first.
+	/// Those of the neighbours of each host, whatever their ports, the
+	/// oldest first ([`COMING_EACH`]); and of each host, those of each way,
+	/// known by the neighbour and its number: so that one way does not take
+	/// the room of a host's others, nor one host the room of all, and none
+	/// keeps its place by telling first ([`crate::shares`]).
+	coming_of: Shares<SocketAddr, Digest, u64>,
+	coming_ways: HashMap<SocketAddr, Shares<(SocketAddr, u64), Digest, u64>>,
+	/// The steps that are being put together of their parts, and those of
+	/// each host, the oldest first ([`GATHERING_EACH`]); and the hashes of
+	/// those that came whole of late, the oldest first, and the same to be
+	/// looked in.
 	gathering: HashMap<Parted, Gathering>,
+	gathering_of: Shares<SocketAddr, Parted, u64>,
 	had: std::collections::VecDeque<(SocketAddr, Digest)>,
+	had_in: HashSet<(SocketAddr, Digest)>,
 	/// What is to be said along a way that is not open yet: for what, to
 	/// which node, and since when.
 	waiting: Vec<(Purpose, Listed, Vec<u8>, u64)>,
@@ -405,9 +414,12 @@ impl Routed {
 			heaviest: BTreeSet::new(),
 			heaviest_of: BTreeSet::new(),
 			coming: HashMap::new(),
-			coming_of: HashMap::new(),
+			coming_of: Shares::new(),
+			coming_ways: HashMap::new(),
 			gathering: HashMap::new(),
+			gathering_of: Shares::new(),
 			had: std::collections::VecDeque::new(),
+			had_in: HashSet::new(),
 			waiting: Vec::new(),
 			suspect: HashMap::new(),
 			stash: HashMap::new(),
@@ -553,8 +565,11 @@ impl Routed {
 					.map(|most| (most.1, (most.0, most.2))),
 				false => (self.heaviest.last()).map(|most| (most.0, (most.1, most.2))),
 			};
+			// (A way that holds as much as this one would then: by turns, so
+			// that ways of one short step each, however many, do not shut a
+			// neighbour; this one's own is not let go for it.)
 			let oldest = most
-				.filter(|most| most.0 > would)
+				.filter(|most| most.0 >= would && most.1 != along)
 				.and_then(|most| self.held.get(&most.1)?.1.front().copied());
 			let Some(oldest) = oldest else {
 				return Vec::new();
@@ -671,12 +686,14 @@ impl Routed {
 	/// has not come from there before. It is remembered, so that it does
 	/// not come twice: in parts, and then asked for.
 	fn first(&mut self, from: SocketAddr, hash: Digest) -> bool {
-		if self.had.contains(&(from, hash)) {
+		if !self.had_in.insert((from, hash)) {
 			return false;
 		}
 		self.had.push_back((from, hash));
-		if self.had.len() > HAD {
-			self.had.pop_front();
+		if self.had.len() > HAD
+			&& let Some(gone) = self.had.pop_front()
+		{
+			self.had_in.remove(&gone);
 		}
 		true
 	}
@@ -733,17 +750,17 @@ impl Routed {
 			return None;
 		}
 		let key = (from, circuit, kind, count, check);
-		if !self.gathering.contains_key(&key) {
-			let of = |key: &&Parted| key.0 == from;
-			let of = self.gathering.keys().filter(of).count();
-			if self.gathering.len() >= GATHERING || of >= GATHERING_EACH {
-				return None;
-			}
+		if !self.gathering.contains_key(&key) && !self.gather_room(&from) {
+			return None;
 		}
 		let new = || Gathering {
 			parts: vec![None; total],
 			at: now,
 		};
+		if !self.gathering.contains_key(&key) {
+			self.gathering_of
+				.insert(crate::serve::host(&from), key, now);
+		}
 		let gathering = self.gathering.entry(key).or_insert_with(new);
 		if gathering.parts.len() != total {
 			return None;
@@ -752,10 +769,40 @@ impl Routed {
 		if gathering.parts.iter().any(Option::is_none) {
 			return None;
 		}
-		let parts = self.gathering.remove(&key)?.parts;
+		let parts = self.ungather(&key)?.parts;
 		let whole: Vec<u8> = parts.into_iter().flatten().flatten().collect();
 		let hash = blake3::hash(&whole);
 		(hash[..CHECK] == check && self.first(from, hash)).then_some(whole)
+	}
+
+	/// Whether a step that comes in parts from `from` may be put together:
+	/// room is made for it, if there is none. Of the host's, where it has as
+	/// many as may be, the oldest; and where as many are being put together
+	/// in all as may be, the oldest of the host that has the most, where
+	/// this one's would then have no more: so that neighbours that send first
+	/// parts and no more, however many, do not keep another's steps from
+	/// being put together ([`crate::shares`]).
+	fn gather_room(&mut self, from: &SocketAddr) -> bool {
+		let host = crate::serve::host(from);
+		let own = self.gathering_of.count(&host);
+		let gone = match () {
+			_ if own >= GATHERING_EACH => self.gathering_of.of(&host).next().map(|(_, key)| *key),
+			_ if self.gathering.len() >= GATHERING => match self.gathering_of.room(own + 1) {
+				Some(gone) => Some(gone),
+				None => return false,
+			},
+			_ => None,
+		};
+		if let Some(gone) = gone {
+			self.ungather(&gone);
+		}
+		true
+	}
+
+	/// The step that is being put together, known by `key`, is no more.
+	fn ungather(&mut self, key: &Parted) -> Option<Gathering> {
+		self.gathering_of.remove(key);
+		self.gathering.remove(key)
 	}
 
 	/// What was told of to `from`, which asks for it by `hash`.
@@ -792,7 +839,7 @@ impl Routed {
 		// asked for.)
 		let fits = length as usize <= most && length > 0 && self.known(from, circuit, kind);
 		// (What came whole already, in its parts, is not asked for.)
-		let had = self.had.contains(&(from, hash));
+		let had = self.had_in.contains(&(from, hash));
 		if !fits || had {
 			return false;
 		}
@@ -804,10 +851,27 @@ impl Routed {
 		if let Some(coming) = self.coming.get(&hash) {
 			return coming.from == from;
 		}
-		let host = crate::serve::host(&from);
-		let of = self.coming_of.get(&host).copied().unwrap_or(0);
-		if self.coming.len() >= COMING || of >= COMING_EACH {
-			return false;
+		// Where as many are asked for of the neighbour's host as may be, the
+		// oldest of its way that has the most goes, where this one's would
+		// then have no more; and where as many are asked for in all as may be,
+		// the oldest of the host that has the most, likewise. So one opener's
+		// ways, through a relay that carries everybody's, do not take the
+		// room of the others; nor a few hosts the room of all.
+		let (host, way) = (crate::serve::host(&from), (from, circuit));
+		if self.coming_of.count(&host) >= COMING_EACH {
+			let ways = self.coming_ways.get(&host);
+			let own = ways.map_or(0, |ways| ways.count(&way));
+			let Some(gone) = ways.and_then(|ways| ways.room(own + 1)) else {
+				return false;
+			};
+			self.uncome(&gone);
+		}
+		if self.coming.len() >= COMING {
+			let own = self.coming_of.count(&host);
+			let Some(gone) = self.coming_of.room(own + 1) else {
+				return false;
+			};
+			self.uncome(&gone);
 		}
 		let coming = Coming {
 			from,
@@ -817,8 +881,23 @@ impl Routed {
 			at: now,
 		};
 		self.coming.insert(hash, coming);
-		*self.coming_of.entry(host).or_default() += 1;
+		self.coming_of.insert(host, hash, now);
+		(self.coming_ways.entry(host).or_default()).insert(way, hash, now);
 		true
+	}
+
+	/// What was told of by `hash` is asked for no more: what it was.
+	fn uncome(&mut self, hash: &Digest) -> Option<Coming> {
+		let coming = self.coming.remove(hash)?;
+		let host = crate::serve::host(&coming.from);
+		self.coming_of.remove(hash);
+		if let Some(ways) = self.coming_ways.get_mut(&host) {
+			ways.remove(hash);
+			if ways.is_empty() {
+				self.coming_ways.remove(&host);
+			}
+		}
+		Some(coming)
 	}
 
 	/// The step that `from` told of by `hash` has come whole, `bytes`:
@@ -831,14 +910,7 @@ impl Routed {
 	) -> Option<(u64, u8, u64)> {
 		let coming = self.coming.get(hash).filter(|coming| coming.from == from)?;
 		let step = (coming.circuit, coming.kind, coming.count);
-		self.coming.remove(hash);
-		let host = crate::serve::host(&from);
-		if let Some(of) = self.coming_of.get_mut(&host) {
-			*of = of.saturating_sub(1);
-			if *of == 0 {
-				self.coming_of.remove(&host);
-			}
-		}
+		self.uncome(hash);
 		(blake3::hash(bytes) == *hash && self.first(from, *hash)).then_some(step)
 	}
 
@@ -1073,17 +1145,20 @@ impl Routed {
 		self.certs.prune(now / 1000);
 		self.waiting
 			.retain(|waits| now.saturating_sub(waits.3) < WAITS);
-		self.coming
-			.retain(|_, coming| now.saturating_sub(coming.at) < KEPT);
-		self.coming_of.clear();
-		for coming in self.coming.values() {
-			*self
-				.coming_of
-				.entry(crate::serve::host(&coming.from))
-				.or_default() += 1;
+		let old: Vec<Digest> = (self.coming.iter())
+			.filter(|(_, coming)| now.saturating_sub(coming.at) >= KEPT)
+			.map(|(hash, _)| *hash)
+			.collect();
+		for hash in old {
+			self.uncome(&hash);
 		}
-		self.gathering
-			.retain(|_, gathering| now.saturating_sub(gathering.at) < GATHERED);
+		let old: Vec<Parted> = (self.gathering.iter())
+			.filter(|(_, gathering)| now.saturating_sub(gathering.at) >= GATHERED)
+			.map(|(key, _)| *key)
+			.collect();
+		for key in old {
+			self.ungather(&key);
+		}
 		// (What went at once, was told of, and is not asked for a while
 		// after, is asked for no more: the neighbour has it, or was not
 		// told.)
@@ -2056,7 +2131,9 @@ mod test {
 		for count in 0..fits as u64 {
 			assert!(!routed.carry(step(count), T).is_empty(), "{}", count);
 		}
-		assert!(routed.carry(step(fits as u64), T).is_empty());
+		// (Another, along a way that holds none: by turns, and no more is
+		// kept.)
+		assert!(!routed.carry(step(fits as u64), T).is_empty());
 		assert_eq!(routed.leaving_bytes, fits * way::MAX_STEP);
 		// (One that is short goes whole, and is kept by nobody.)
 		let short = Step {
@@ -3855,14 +3932,19 @@ mod test {
 		assert!(told(&mut routed, 1, 0));
 		assert!(!told(&mut routed, 2, 0));
 		// A neighbour of the same host, at another port, has the share of
-		// the host.
+		// the host: and its way, which has none, takes the place of the
+		// oldest of the way that has the most, by turns. The way that has
+		// the most has no more, of itself.
 		let port = SocketAddr::new(at(1).ip(), 4747);
 		routed.relayed.hold_blank((port, 7), T);
 		let step = (7, way::FORWARD, 5000);
-		assert!(!routed.told(port, step, (hash(5000), 2000), T));
+		assert!(routed.told(port, step, (hash(5000), 2000), T));
+		let host = crate::serve::host(&at(1));
+		assert_eq!(routed.coming_of.count(&host), each as usize);
+		assert!(!told(&mut routed, 1, each + 1));
 		// One that comes, though it is not what was told of, is asked for
 		// no more: and there is room for another.
-		assert_eq!(routed.fetched(at(1), &hash(0), b"other"), None);
+		assert_eq!(routed.fetched(at(1), &hash(1), b"other"), None);
 		assert!(told(&mut routed, 1, each + 1));
 		assert!(!told(&mut routed, 1, each + 2));
 		// What did not come is let go: and there is room.
@@ -3872,7 +3954,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn routed_gathering_and_coming_a_few_neighbours_do_not_shut_another() {
 		// A few neighbours that send first parts and no more, and tell of
 		// what they never give, each within its share, do not keep the
@@ -3949,7 +4030,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn routed_coming_one_opener_does_not_shut_the_other_ways_of_a_neighbour() {
 		// What a neighbour tells of comes along the ways that go through
 		// it, and each of those is of whoever opened it: who need be no
@@ -3987,7 +4067,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn routed_gathering_many_neighbours_that_hold_one_each_do_not_shut_a_listed_relay() {
 		// As many neighbours as steps are put together of at once, each
 		// at a host of its own, send one first part each and no more: so
@@ -4096,7 +4175,11 @@ mod test {
 			let long = step(4, circuit, 0, way::MAX_STEP);
 			assert!(!routed.carry(long, T).is_empty(), "{}", circuit);
 		}
-		assert!(routed.carry(step(4, 999, 0, way::MAX_STEP), T).is_empty());
+		// (And another way's, which holds none, by turns: the neighbour's
+		// share is no more for it.)
+		let bytes_of = |routed: &Routed, to: u8| routed.leaving_of.get(&at(to)).map(|of| of.1);
+		assert!(!routed.carry(step(4, 999, 0, way::MAX_STEP), T).is_empty());
+		assert_eq!(bytes_of(&routed, 4), Some(fits * way::MAX_STEP));
 		assert!(!routed.carry(step(5, 999, 0, way::MAX_STEP), T).is_empty());
 		// Old, all is let go, and nothing is counted of it.
 		kept(&mut routed, T + super::KEPT);
@@ -4298,7 +4381,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn routed_leaving_one_step_along_each_of_many_ways_does_not_shut_a_neighbour() {
 		// One host opens as many ways as it may at each of two relays of
 		// the list, and has them all pass through this node and go on to
@@ -4334,7 +4416,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn routed_leaving_one_step_along_each_of_many_ways_does_not_shut_every_neighbour() {
 		// The same, in all: one host opens as many ways as it may at each
 		// of sixteen relays of the list, and has them all pass through

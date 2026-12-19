@@ -71,6 +71,7 @@ use crate::hash::Digest;
 use crate::name::Name;
 use crate::online::{LASTS, RESEND, SAY_EVERY};
 use crate::sealed::{self, ANSWER_OVERHEAD, MAX_SEALED, OVERHEAD};
+use crate::shares::Shares;
 use crate::subname;
 use crate::sync::Object;
 use crate::way;
@@ -289,13 +290,6 @@ pub enum Where {
 }
 
 impl Where {
-	/// The host that it is of, or that the way comes from.
-	fn host(&self) -> IpAddr {
-		match self {
-			Where::Addr(addr) | Where::Way(addr, _) => addr.ip(),
-		}
-	}
-
 	/// Who it is counted as, of those that give messages: a way as
 	/// itself, and a node at an address as its host, whatever its port,
 	/// since ports cost nothing.
@@ -550,6 +544,12 @@ impl Share {
 		}
 	}
 
+	/// The oldest route of all, of whatever rank.
+	fn oldest(&self) -> Option<Digest> {
+		let firsts = self.aged.iter().filter_map(BTreeSet::first);
+		firsts.min().map(|(_, id)| *id)
+	}
+
 	/// Of the rank `rank`, the oldest route of the giver that has the most.
 	fn most(&self, rank: usize) -> Option<Digest> {
 		let (_, _, giver) = self.first[rank].first()?;
@@ -659,16 +659,34 @@ pub struct Relay {
 	/// another.
 	evicted: u64,
 	sessions: HashMap<Digest, Session>,
+	/// The sessions, of whom each is held for ([`Where::giver`]), each
+	/// ranked by what is let go first ([`Hold`]): so that how many a host or
+	/// a way has, which has the most, and which of them goes first, are
+	/// found without going through them all ([`crate::shares`]). And by the
+	/// hash of what each announced.
+	holds: Shares<Where, Digest, Hold>,
+	by_hash: HashMap<Digest, Digest>,
+	/// Until when what each announced holds (in seconds), the first to run
+	/// out first: a session is let go once it has ([`Relay::tick`]).
+	until: HashMap<Digest, u64>,
+	running_out: BTreeSet<(u64, Digest)>,
+	/// Where this relay is in the list of relays that wallets are reached
+	/// at, and of how many, as of the height of the chain: so that a session
+	/// of a wallet that is not reached here is let go first ([`Hold`]).
+	place: Option<(usize, usize, u32)>,
 	asked: HashMap<Digest, Asked>,
-	/// How many announcements are being asked for of each host.
-	asking: HashMap<IpAddr, usize>,
+	/// The announcements being asked for, by their hashes, of each host,
+	/// the oldest first ([`crate::shares`]).
+	asking: Shares<IpAddr, Digest, u64>,
 	held: HashMap<Digest, Held>,
 	/// How many messages are kept of each giver ([`Where::giver`]), and
 	/// for each wallet or message that they are for.
 	gave: HashMap<Where, usize>,
 	held_for: HashMap<Digest, usize>,
-	/// And how many are held for each ([`Held::holder`]).
-	holding: HashMap<Where, usize>,
+	/// And of each that they are held for ([`Held::holder`]), the first to
+	/// go first ([`Keep`]); and of each that they are for, which.
+	keeps: Shares<Where, Digest, Keep>,
+	kept_for: HashMap<Digest, BTreeSet<Digest>>,
 	/// Whom each message that was passed on came of, by its id: for its
 	/// answer to go back to.
 	routes: HashMap<Digest, Route>,
@@ -690,6 +708,8 @@ pub struct Relay {
 	/// signed it, until no certificate of a lower number can hold
 	/// ([`Order`]). It outlasts the session, however that is let go.
 	orders: HashMap<Digest, Order>,
+	/// The same, of each name, the first to run out first.
+	named: Shares<Name, Digest, u64>,
 }
 
 /// The highest certificate that was held for a name under a name: of the
@@ -705,6 +725,45 @@ struct Order {
 	by: Digest,
 	seq: u64,
 	until: u64,
+}
+
+/// What a session is let go by, where room is made of its holder, the
+/// least first: whether its wallet is reached here (one that is not goes
+/// first: [`Relay::placed`]); whether it is of a name under a name, which
+/// goes first of a holder that has more of them than a wallet has
+/// ([`weigh_holds`]); and since when its announcement's number has been
+/// held here. Not when it was last heard: saying so again costs nothing,
+/// and a new number costs a signature, which a wallet makes each time it
+/// renews.
+type Hold = (bool, bool, u64);
+
+/// What a kept message is let go by, where room is made of whom it is held
+/// for: whether it was passed on (one that is coming yet goes first, where
+/// it was offered long enough ago that it is not coming: [`RESEND`]), and
+/// when it was given ([`Relay::first_kept`]).
+type Keep = (bool, u64);
+
+/// What a holder of sessions weighs, of their ranks ([`Hold`]): its own,
+/// and of names under names, those past as many as a wallet is reached by
+/// ([`subname::DEFAULT_MAX_NAMES`]), where it has its own: and which of
+/// them goes first. Those names are the wallet's, which has one way, and
+/// are counted as no more of the way's: more than that, or those at the
+/// end of a way that holds no session but of names, are counted as any
+/// other, and go first: else one that has a name, and gives names under
+/// it as many as it likes, would hold all the room there is.
+fn weigh_holds(entries: &BTreeSet<(Hold, Digest)>) -> (usize, Option<(Hold, Digest)>) {
+	let named = |entry: &&(Hold, Digest)| !entry.0.1;
+	let names = entries.iter().filter(named).count();
+	let own = entries.len() - names;
+	let free = match own {
+		0 => 0,
+		_ => names.min(subname::DEFAULT_MAX_NAMES),
+	};
+	let first = match names > free {
+		true => entries.iter().find(named),
+		false => entries.iter().find(|entry| entry.0.1),
+	};
+	(own + names - free, first.copied())
 }
 
 impl Relay {
@@ -724,12 +783,18 @@ impl Relay {
 			limits: limits.fitted(),
 			evicted: 0,
 			sessions: HashMap::new(),
+			holds: Shares::weighed(weigh_holds),
+			by_hash: HashMap::new(),
+			until: HashMap::new(),
+			running_out: BTreeSet::new(),
+			place: None,
 			asked: HashMap::new(),
-			asking: HashMap::new(),
+			asking: Shares::new(),
 			held: HashMap::new(),
 			gave: HashMap::new(),
 			held_for: HashMap::new(),
-			holding: HashMap::new(),
+			keeps: Shares::new(),
+			kept_for: HashMap::new(),
 			routes: HashMap::new(),
 			shares: HashMap::new(),
 			most_held: BTreeSet::new(),
@@ -737,6 +802,7 @@ impl Relay {
 			gone_routes: 0,
 			back_down: HashMap::new(),
 			orders: HashMap::new(),
+			named: Shares::new(),
 		}
 	}
 
@@ -761,47 +827,28 @@ impl Relay {
 		self.sessions.get(id)
 	}
 
-	/// How many sessions are held of the host `at`.
-	fn of_host(&self, at: &IpAddr) -> usize {
-		let same = |session: &&Session| session.at.host() == *at;
-		self.sessions.values().filter(same).count()
-	}
-
-	/// How many sessions are held at `at`.
-	fn of_way(&self, at: &Where) -> usize {
-		let same = |session: &&Session| session.at == *at;
-		self.sessions.values().filter(same).count()
-	}
-
 	/// Whether as many sessions are held as may be of the host that `at`
 	/// is of, or at the end of the way that `at` is. (Of a way, the host
 	/// is the relay before this one, through which the ways of everybody
 	/// come: so it is the way that is held to a number, and not the
-	/// host.)
+	/// host. Nor is a host held to the number of the ways through it.)
 	fn crowded(&self, at: &Where) -> bool {
-		match at {
-			Where::Addr(_) => self.of_host(&at.host()) >= self.limits.sessions_each_host,
-			Where::Way(..) => self.of_way(at) >= self.limits.sessions_each_way,
-		}
+		let most = match at {
+			Where::Addr(_) => self.limits.sessions_each_host,
+			Where::Way(..) => self.limits.sessions_each_way,
+		};
+		self.holds.count(&at.giver()) >= most
 	}
 
 	/// Whether there is room for a session of a wallet that has none,
 	/// at `at`: none, if there are as many of its host or its way as
 	/// may be. With as many sessions held in all as may be, there is
-	/// room if another host or way has more than this one would then
-	/// have: the session of the one that has the most that it is
-	/// longest since it was seen is what is to be let go for it, and is
-	/// given.
-	///
-	/// (Of the names under names that a wallet is reached by along its
-	/// way, beside its own id, as many as a wallet is reached by
-	/// ([`subname::DEFAULT_MAX_NAMES`]) are counted as no more of the
-	/// way's, and are not let go for another: they are the wallet's, which
-	/// has one way, and a wallet that is reached by names would else be
-	/// the first to lose them. More than that, or those at the end of a
-	/// way that holds no session but of names, are counted as any other,
-	/// and are let go first: else one that has a name, and gives names
-	/// under it as many as it likes, holds all the room there is.)
+	/// room if no holder would then have more than the one that has the
+	/// most: whose first to go is let go for it ([`Hold`]), and is given.
+	/// So none keeps its place by coming first: a wallet that comes to a
+	/// relay full of others, as at the change of the points that wallets
+	/// are reached at, has one, of those that are reached here least or
+	/// were renewed longest ago ([`crate::shares`]).
 	fn room(&self, at: &Where) -> Option<Option<Digest>> {
 		if self.crowded(at) {
 			return None;
@@ -809,61 +856,97 @@ impl Relay {
 		if self.sessions.len() < self.limits.sessions {
 			return Some(None);
 		}
-		// Of each holder: how many sessions of its own, and how many of
-		// names; and of each kind, the one that it is longest since it was
-		// seen.
-		#[derive(Default)]
-		struct Holder {
-			own: usize,
-			named: usize,
-			oldest_own: Option<(u64, Digest)>,
-			oldest_named: Option<(u64, Digest)>,
-		}
-		let older = |oldest: &mut Option<(u64, Digest)>, of: (u64, Digest)| {
-			if oldest.is_none_or(|oldest| of < oldest) {
-				*oldest = Some(of);
-			}
+		// (What the holder would weigh with one more of its own.)
+		let holder = at.giver();
+		let mut entries: BTreeSet<(Hold, Digest)> = self.holds.of(&holder).copied().collect();
+		entries.insert(((true, true, u64::MAX), [0xff; 32]));
+		let (would, _) = weigh_holds(&entries);
+		self.holds.room(would).map(Some)
+	}
+
+	/// Whether the wallet `id` is reached at this relay, as far as it is
+	/// known where this relay is ([`Relay::placed`]).
+	fn reached(&self, id: &Digest) -> bool {
+		self.place
+			.is_none_or(|(at, of, height)| sealed::reached_points(id, height, of).contains(&at))
+	}
+
+	/// This relay is the `at`th of `of` that wallets are reached at, as of
+	/// the chain's height `height`; or it is not known to be any. The
+	/// sessions are ranked anew where that is other than it was
+	/// ([`Hold`]): once an epoch, and not for each that comes.
+	pub fn placed(&mut self, place: Option<(usize, usize, u32)>) {
+		let epochs = |place: Option<(usize, usize, u32)>| {
+			place.map(|(at, of, height)| (at, of, sealed::reached_epochs(height)))
 		};
-		let mut holders: HashMap<Where, Holder> = HashMap::new();
-		for (id, session) in &self.sessions {
-			let holder = holders.entry(session.at.giver()).or_default();
-			let named = matches!(session.at, Where::Way(..)) && session.cert.is_some();
-			match named {
-				true => {
-					holder.named += 1;
-					older(&mut holder.oldest_named, (session.seen, *id));
-				}
-				false => {
-					holder.own += 1;
-					older(&mut holder.oldest_own, (session.seen, *id));
-				}
+		let was = std::mem::replace(&mut self.place, place);
+		if epochs(was) == epochs(place) {
+			return;
+		}
+		let ids: Vec<Digest> = self.sessions.keys().copied().collect();
+		for id in ids {
+			if let Some((holder, (_, named, since))) = self.holds.get(&id).copied() {
+				let reached = self.reached(&id);
+				self.holds.insert(holder, id, (reached, named, since));
 			}
 		}
-		// How many of a holder are counted, and which of them is let go
-		// first: of names, those past what a wallet has, where it has its
-		// own session.
-		let counted = |holder: &Holder| {
-			let free = match holder.own {
-				0 => 0,
-				_ => holder.named.min(subname::DEFAULT_MAX_NAMES),
-			};
-			let first = match holder.named > free {
-				true => holder.oldest_named,
-				false => holder.oldest_own,
-			};
-			(holder.own + holder.named - free, first)
+	}
+
+	/// Holds `session` for the wallet `id`, at `now`, what it announced
+	/// holding until `until` (in seconds): in the place of what was held for
+	/// it, if anything was. Since when its number has been held is kept,
+	/// where it is the same number ([`Hold`]).
+	fn hold(&mut self, id: Digest, session: Session, until: u64, now: u64) {
+		let since = match self.sessions.get(&id) {
+			Some(was) if was.seq == session.seq => self.holds.get(&id).map_or(now, |held| held.1.2),
+			_ => now,
 		};
-		let own = holders
-			.get(&at.giver())
-			.map_or(0, |holder| counted(holder).0);
-		let most = holders
-			.values()
-			.filter_map(|holder| match counted(holder) {
-				(count, Some(first)) => Some((count, first)),
-				_ => None,
-			})
-			.max_by_key(|(count, first)| (*count, std::cmp::Reverse(*first)))?;
-		(most.0 > own + 1).then_some(Some(most.1.1))
+		if let Some(was) = self.sessions.get(&id) {
+			self.by_hash.remove(&was.hash);
+		}
+		let named = matches!(session.at, Where::Way(..)) && session.cert.is_some();
+		let rank = (self.reached(&id), !named, since);
+		self.holds.insert(session.at.giver(), id, rank);
+		self.by_hash.insert(session.hash, id);
+		if let Some(was) = self.until.insert(id, until) {
+			self.running_out.remove(&(was, id));
+		}
+		self.running_out.insert((until, id));
+		self.sessions.insert(id, session);
+		self.held_now(&id, true);
+	}
+
+	/// Holds the session of the wallet `id` no more: what was held.
+	fn unhold(&mut self, id: &Digest) -> Option<Session> {
+		let session = self.sessions.remove(id)?;
+		self.holds.remove(id);
+		if let Some(until) = self.until.remove(id) {
+			self.running_out.remove(&(until, *id));
+		}
+		if self.by_hash.get(&session.hash) == Some(id) {
+			self.by_hash.remove(&session.hash);
+		}
+		self.held_now(id, false);
+		Some(session)
+	}
+
+	/// Holds `session` for the wallet `id`, as since when it was last heard,
+	/// as the tests put sessions that they make.
+	#[cfg(test)]
+	fn put(&mut self, id: Digest, session: Session) {
+		let seen = session.seen;
+		self.hold(id, session, u64::MAX, seen);
+	}
+
+	/// Holds no more the sessions that `gone` says so of.
+	fn unhold_all(&mut self, gone: impl Fn(&Session) -> bool) {
+		let ids: Vec<Digest> = (self.sessions.iter())
+			.filter(|(_, session)| gone(session))
+			.map(|(id, _)| *id)
+			.collect();
+		for id in ids {
+			self.unhold(&id);
+		}
 	}
 
 	/// Whether there is room to keep a message given by `from` for
@@ -898,17 +981,35 @@ impl Relay {
 		if self.held.len() < self.limits.held {
 			return Some(None);
 		}
-		let own = of(self.holding.get(&holder.giver()));
-		let (most, count) = self
-			.holding
-			.iter()
-			.max_by_key(|(holder, count)| (**count, **holder))?;
-		if *count <= own + 1 {
+		let would = self.keeps.count(&holder.giver()) + 1;
+		let (most, weight, _) = self.keeps.heaviest()?;
+		if would > weight {
 			return None;
 		}
-		let of_most = (self.held.iter()).filter(|(_, held)| held.holder() == *most);
-		let oldest = of_most.min_by_key(|(id, held)| (held.at, **id))?;
-		Some(Some(*oldest.0))
+		self.first_kept(&most, now).map(Some)
+	}
+
+	/// Which message held for `holder` goes first, at `now`: one offered
+	/// that has not come though it was asked for a while since ([`RESEND`]);
+	/// then one passed on longer ago than it takes to come ([`IN_FLIGHT`]);
+	/// and else the oldest. (A holder has as many coming as a giver may
+	/// give at once, at the most: [`Limits::held_each_giver`].)
+	fn first_kept(&self, holder: &Where, now: u64) -> Option<Digest> {
+		let mut kept = self.keeps.of(holder);
+		let coming = kept.next().filter(|((passed, _), _)| !passed);
+		let passed = self.keeps.of(holder).find(|((passed, _), _)| *passed);
+		let stale = |(at, since): (u64, u64)| now.saturating_sub(at) >= since;
+		if let Some((_, id)) = coming.filter(|((_, at), _)| stale((*at, RESEND))) {
+			return Some(*id);
+		}
+		if let Some((_, id)) = passed.filter(|((_, at), _)| stale((*at, IN_FLIGHT))) {
+			return Some(*id);
+		}
+		let oldest = coming
+			.into_iter()
+			.chain(passed)
+			.min_by_key(|((_, at), id)| (*at, *id));
+		oldest.map(|(_, id)| *id)
 	}
 
 	/// Which message, of those kept for `to` where they are as many as
@@ -944,11 +1045,12 @@ impl Relay {
 		// (Of a share, which is but so many: each giver, how many of it
 		// they have, and their first to go, whether it is coming yet or
 		// passed on, and how old. This one's is the newest of all. What is
-		// kept is looked through, as where all is full: which is only where
-		// a share is.)
+		// kept for it is looked through, and nothing else.)
 		type First = Option<(u8, u64, Digest)>;
 		let mut givers: Vec<(Where, usize, First)> = vec![(giver, 1, None)];
-		for (id, held) in self.held.iter().filter(|(_, held)| held.to == *to) {
+		let kept = self.kept_for.get(to).into_iter().flatten();
+		let kept = kept.filter_map(|id| Some((id, self.held.get(id)?)));
+		for (id, held) in kept {
 			let since = now.saturating_sub(held.at);
 			// (What was never sent first; and last, what was passed on of
 			// late, and is on its way to the wallet, with what is coming
@@ -990,19 +1092,36 @@ impl Relay {
 
 	/// Keeps the message `id`: counted to whoever gave it, and to whom it
 	/// is for.
+	///
+	/// (To whoever gave it while it is coming of them: once it is passed
+	/// on, it is held for whom it was passed on to, and takes nothing more of
+	/// the giver's share. Else one that never takes what it is given, at an
+	/// address, would fill the share of whoever gives to it.)
 	fn keep(&mut self, id: Digest, held: Held) {
-		*self.gave.entry(held.from.giver()).or_default() += 1;
+		if held.passed.is_none() {
+			*self.gave.entry(held.from.giver()).or_default() += 1;
+		}
 		*self.held_for.entry(held.to).or_default() += 1;
-		*self.holding.entry(held.holder()).or_default() += 1;
+		let keep = (held.passed.is_some(), held.at);
+		self.keeps.insert(held.holder().giver(), id, keep);
+		self.kept_for.entry(held.to).or_default().insert(id);
 		self.held.insert(id, held);
 	}
 
 	/// Keeps the message `id` no more, if it is kept: what was kept.
 	fn let_go(&mut self, id: &Digest) -> Option<Held> {
 		let held = self.held.remove(id)?;
-		less(&mut self.gave, &held.from.giver());
+		if held.passed.is_none() {
+			less(&mut self.gave, &held.from.giver());
+		}
 		less(&mut self.held_for, &held.to);
-		less(&mut self.holding, &held.holder());
+		self.keeps.remove(id);
+		if let Some(ids) = self.kept_for.get_mut(&held.to) {
+			ids.remove(id);
+			if ids.is_empty() {
+				self.kept_for.remove(&held.to);
+			}
+		}
 		Some(held)
 	}
 
@@ -1040,7 +1159,16 @@ impl Relay {
 		}
 		if held > own + 1 {
 			let (_, wallet) = self.most_held.last()?;
-			return self.let_go_of(wallet, None, now).map(Some);
+			// (A wallet that has none is not refused, though all of that
+			// one's are on their way: the oldest of them goes. There are more
+			// routes than one for each session: [`Limits::fitted`].)
+			let gone = self.let_go_of(wallet, None, now);
+			let oldest = || {
+				(own == 0)
+					.then(|| self.shares.get(wallet)?.oldest())
+					.flatten()
+			};
+			return gone.or_else(oldest).map(Some);
 		}
 		self.let_go_of(to, Some(&giver), now).map(Some)
 	}
@@ -1097,7 +1225,10 @@ impl Relay {
 		if let Some(id) = untold.filter(|id| !on_its_way(id)) {
 			return Some(id);
 		}
-		let oldest = share.aged[1].iter().find(|(_, id)| !on_its_way(id));
+		// (Of the oldest alone: the others are younger, and so on their way
+		// if it is, of the one wallet: and a share is not gone through for
+		// each that is refused.)
+		let oldest = share.aged[1].first().filter(|(_, id)| !on_its_way(id));
 		if let Some((_, id)) = oldest {
 			return Some(*id);
 		}
@@ -1153,13 +1284,6 @@ impl Relay {
 		let count = share.count;
 		self.ranked(wallet, !held, (count, 0));
 		self.ranked(wallet, held, (0, count));
-	}
-
-	/// The sessions `gone` are held no more.
-	fn unheld(&mut self, gone: Vec<Digest>) {
-		for id in gone {
-			self.held_now(&id, false);
-		}
 	}
 
 	/// Remembers that the message `id`, for the wallet `to`, came of
@@ -1282,6 +1406,7 @@ impl Relay {
 					seq,
 					until,
 				};
+				self.named.insert(name, id, until);
 			}
 			return;
 		}
@@ -1290,7 +1415,9 @@ impl Relay {
 				return;
 			};
 			self.orders.remove(&gone);
+			self.named.remove(&gone);
 		}
+		self.named.insert(name, id, until);
 		self.orders.insert(
 			id,
 			Order {
@@ -1303,22 +1430,14 @@ impl Relay {
 	}
 
 	/// Which order is to be let go for one of the name `name`, where as
-	/// many are kept as may be ([`Relay::ordered`]).
+	/// many are kept as may be ([`Relay::ordered`]): the first to run out of
+	/// the name that has the most, where this one's would then have no more;
+	/// and else this one's own first to run out, if it has one.
 	fn unordered(&self, name: &Name) -> Option<Digest> {
-		// (Of each name: how many, and the one first to run out.)
-		let mut names: HashMap<Name, (usize, (u64, Digest))> = HashMap::new();
-		for (id, order) in &self.orders {
-			let of = names.entry(order.name).or_insert((0, (order.until, *id)));
-			of.0 += 1;
-			of.1 = of.1.min((order.until, *id));
-		}
-		let own = names.get(name).copied();
-		let (count, first) =
-			(names.values()).max_by_key(|(count, first)| (*count, std::cmp::Reverse(*first)))?;
-		if *count > own.map_or(0, |own| own.0) + 1 {
-			return Some(first.1);
-		}
-		own.map(|own| own.1.1)
+		let own = self.named.count(name);
+		self.named
+			.room(own + 1)
+			.or_else(|| self.named.of(name).next().map(|(_, id)| *id))
 	}
 
 	/// The node at `from` says that the wallet `id` is there, and that
@@ -1367,12 +1486,23 @@ impl Relay {
 			}
 			return (held_seq, None);
 		}
-		// (And room to ask: so many are asked for in all, and of one
-		// host. What is not asked for now is when it is said again.)
+		// (And room to ask: so many are asked for of one host, and in all.
+		// Where as many are asked for in all as may be, one more is asked for
+		// of a host that would then have no more than the host that has the
+		// most, whose oldest is asked for no more: so no host keeps its place
+		// by coming first. What is not asked for now is when it is said
+		// again.)
 		let host = from.ip();
-		let of_host = self.asking.get(&host).copied().unwrap_or(0);
-		if self.asked.len() >= self.limits.asked || of_host >= self.limits.asked_each {
+		let of_host = self.asking.count(&host);
+		if of_host >= self.limits.asked_each {
 			return (held_seq, None);
+		}
+		if self.asked.len() >= self.limits.asked {
+			let Some(gone) = self.asking.room(of_host + 1) else {
+				return (held_seq, None);
+			};
+			self.asked.remove(&gone);
+			self.asking.remove(&gone);
 		}
 		let asked = Asked {
 			id,
@@ -1382,7 +1512,7 @@ impl Relay {
 			also: None,
 		};
 		self.asked.insert(hash, asked);
-		*self.asking.entry(host).or_default() += 1;
+		self.asking.insert(host, hash, now);
 		(held_seq, Some(Act::Fetch(from, Object::Announce, hash)))
 	}
 
@@ -1408,7 +1538,7 @@ impl Relay {
 			return Heard::Ignored;
 		}
 		self.asked.remove(hash);
-		less(&mut self.asking, &from.ip());
+		self.asking.remove(hash);
 		let Some((id, read, cert)) = subname::reached(&bytes, now / 1000, values) else {
 			return match subname::forged(&bytes) {
 				true => Heard::Forged,
@@ -1445,14 +1575,14 @@ impl Relay {
 			match self.room(&at) {
 				Some(gone) => {
 					if let Some(gone) = gone {
-						self.sessions.remove(&gone);
-						self.held_now(&gone, false);
+						self.unhold(&gone);
 						self.evicted += 1;
 					}
 				}
 				None => return Heard::Ignored,
 			}
 		}
+		let until = read.expires();
 		let session = Session {
 			at,
 			seq: asked.seq,
@@ -1463,8 +1593,7 @@ impl Relay {
 			signer,
 			contested: None,
 		};
-		self.sessions.insert(asked.id, session);
-		self.held_now(&asked.id, true);
+		self.hold(asked.id, session, until, now);
 		self.ordered(asked.id, signer, cert, now);
 		Heard::Held
 	}
@@ -1529,12 +1658,10 @@ impl Relay {
 				contested,
 			};
 			if let Some(gone) = gone {
-				self.sessions.remove(&gone);
-				self.held_now(&gone, false);
+				self.unhold(&gone);
 				self.evicted += 1;
 			}
-			self.sessions.insert(id, session);
-			self.held_now(&id, true);
+			self.hold(id, session, read.expires(), now);
 			self.ordered(id, signer, cert, now);
 		}
 		// (Turned away, being held elsewhere and not quiet there: where,
@@ -1600,7 +1727,10 @@ impl Relay {
 		if let Some(held) = self.held.get(id) {
 			return held.bytes.clone();
 		}
-		let session = self.sessions.values().find(|session| session.hash == *id);
+		let session = self
+			.by_hash
+			.get(id)
+			.and_then(|wallet| self.sessions.get(wallet));
 		session.map(|session| Arc::clone(&session.announce))
 	}
 
@@ -1805,8 +1935,14 @@ impl Relay {
 		let Some(first) = back.iter().find_map(|at| *at) else {
 			return vec![notice(from, id, Notice::Refused)];
 		};
-		let Some(gone) = self.room_held(&from, &to, &first, now) else {
-			return vec![notice(from, id, Notice::Refused)];
+		// (Room is asked for only where it is kept: an answer that goes
+		// back down ways keeps nothing here.)
+		let gone = match first {
+			Where::Addr(_) => match self.room_held(&from, &to, &first, now) {
+				Some(gone) => gone,
+				None => return vec![notice(from, id, Notice::Refused)],
+			},
+			Where::Way(..) => None,
 		};
 		// (Answered by the wallet, from where it is held: and not by
 		// whoever else knows the message's id, which would have its route
@@ -1979,19 +2115,17 @@ impl Relay {
 		let stands = |session: &Session| {
 			(session.signer.as_ref()).is_none_or(|(name, by)| values(name) == Some(*by))
 		};
-		let mut gone = Vec::new();
-		self.sessions.retain(|id, session| {
-			let kept = stands(session);
+		self.unhold_all(|session| !stands(session));
+		// (And the order of what it gave: a new owner's numbers begin
+		// anew.)
+		let named = &mut self.named;
+		self.orders.retain(|id, order| {
+			let kept = values(&order.name) == Some(order.by);
 			if !kept {
-				gone.push(*id);
+				named.remove(id);
 			}
 			kept
 		});
-		self.unheld(gone);
-		// (And the order of what it gave: a new owner's numbers begin
-		// anew.)
-		self.orders
-			.retain(|_, order| values(&order.name) == Some(order.by));
 		was - self.sessions.len()
 	}
 
@@ -2004,22 +2138,39 @@ impl Relay {
 	pub fn tick(&mut self, now: u64) -> Vec<Act> {
 		// (A name under a name whose certificate ran out is let go.)
 		let holds = |session: &Session| session.cert.is_none_or(|cert| cert.1 > now / 1000);
-		let mut gone = Vec::new();
-		self.sessions.retain(|id, session| {
-			let kept = now.saturating_sub(session.seen) < IDLE && holds(session);
-			if !kept {
-				gone.push(*id);
+		self.unhold_all(|session| now.saturating_sub(session.seen) >= IDLE || !holds(session));
+		// (And one whose announcement ran out, however often it is said to
+		// be there yet: it can be paid no more, and one signature would else
+		// hold a place for good. The first to run out first.)
+		while let Some(&(until, id)) = self.running_out.first() {
+			if until > now / 1000 {
+				break;
 			}
-			// (Where it was turned away, once that has been quiet a while.)
+			self.running_out.remove(&(until, id));
+			self.unhold(&id);
+		}
+		// (Where it was turned away, once that has been quiet a while.)
+		for session in self.sessions.values_mut() {
 			if session.contested(now).is_none() {
 				session.contested = None;
 			}
+		}
+		let named = &mut self.named;
+		self.orders.retain(|id, order| {
+			let kept = order.until > now / 1000;
+			if !kept {
+				named.remove(id);
+			}
 			kept
 		});
-		self.unheld(gone);
-		self.orders.retain(|_, order| order.until > now / 1000);
-		self.asked
-			.retain(|_, asked| now.saturating_sub(asked.at) < KEPT);
+		let asking = &mut self.asking;
+		self.asked.retain(|hash, asked| {
+			let kept = now.saturating_sub(asked.at) < KEPT;
+			if !kept {
+				asking.remove(hash);
+			}
+			kept
+		});
 		// What has been too long in coming of the node that it was
 		// asked of is asked for of another that said it had it.
 		let mut told = Vec::new();
@@ -2027,12 +2178,9 @@ impl Relay {
 			let late = now.saturating_sub(asked.at) >= ASK_LATE;
 			if let Some(other) = asked.also.take_if(|_| late) {
 				(asked.from, asked.at) = (other, now);
+				self.asking.insert(other.ip(), *hash, now);
 				told.push(Act::Fetch(other, Object::Announce, *hash));
 			}
-		}
-		self.asking.clear();
-		for asked in self.asked.values() {
-			*self.asking.entry(asked.from.ip()).or_default() += 1;
 		}
 		let old: Vec<Digest> = (self.routes.iter())
 			.filter(|(_, route)| now.saturating_sub(route.at) >= ROUTED)
@@ -2088,15 +2236,7 @@ impl Relay {
 	pub fn ways_gone(&mut self, gone: impl Fn(&(SocketAddr, u64)) -> bool) {
 		let of =
 			|at: &Where| matches!(at, Where::Way(before, circuit) if gone(&(*before, *circuit)));
-		let mut left = Vec::new();
-		self.sessions.retain(|id, session| {
-			let kept = !of(&session.at);
-			if !kept {
-				left.push(*id);
-			}
-			kept
-		});
-		self.unheld(left);
+		self.unhold_all(|session| of(&session.at));
 		// (Of each way, and not of each route.)
 		let ways: Vec<(SocketAddr, u64)> = (self.back_down.keys())
 			.filter(|way| gone(way))
@@ -2636,13 +2776,27 @@ mod test {
 
 	#[test]
 	fn relay_room() {
-		// No more sessions than the relay holds, nor of one host.
+		// No more sessions than the relay holds, nor of one host: but none
+		// keeps its place by coming first. Of a relay full of hosts of one
+		// each, another host's wallet is asked for, and takes the place of
+		// the session whose number was held longest ([`crate::shares`]).
 		let mut relay = Relay::new(2);
 		hold(&mut relay, &wallet(1), addr(1, 1), 1);
 		hold(&mut relay, &wallet(2), addr(2, 1), 1);
 		let carol = wallet(3);
-		let hash = sealed::announce_hash(&announced(&carol, 1));
-		assert_eq!(relay.said(addr(3, 1), (carol.2, 1, hash), 1000), (0, None));
+		let bytes = announced(&carol, 1);
+		let hash = sealed::announce_hash(&bytes);
+		let asked = relay.said(addr(3, 1), (carol.2, 1, hash), 1000);
+		assert_eq!(
+			asked,
+			(0, Some(Act::Fetch(addr(3, 1), Object::Announce, hash)))
+		);
+		let heard = relay.announced(addr(3, 1), &hash, bytes, &none, 1000);
+		assert_eq!(
+			(heard, relay.sessions(), relay.evicted()),
+			(Heard::Held, 2, 1)
+		);
+		assert!(relay.session(&carol.2).is_some());
 		let mut relay = Relay::new(1000);
 		for at in 0..EACH_HOST as u16 {
 			let w = wallet(10 + at as u8);
@@ -2876,18 +3030,19 @@ mod test {
 		let (for_bob, for_carol) = (sent_to(&bob), sent_to(&carol));
 		let ways = [(addr(9, 1), 7), (addr(9, 1), 8), (addr(9, 1), 9)];
 		let passed = |acts: &[Act]| matches!(acts, [Act::Offer(..)]);
-		// Of one giver: half for Bob, half for Carol.
+		// Of one giver: half for Bob, half for Carol. What is passed on is
+		// held for whom it was passed on to, and is of the giver's share no
+		// more: so the giver is held to what is kept for each wallet, and
+		// not to its own share, by what it gave that was passed on.
 		for count in 0..EACH_GIVER as u32 {
 			let of = [&for_bob, &for_carol][count as usize % 2];
 			let acts = relay.give(ways[0], nth(of, count), 1000);
 			assert!(passed(&acts), "{}", count);
 		}
 		let more = nth(&for_bob, 1000);
-		assert_eq!(
-			relay.give(ways[0], more.clone(), 1000),
-			refused(ways[0], &more)
-		);
 		assert_eq!(relay.held(), EACH_GIVER);
+		let first = Where::Way(ways[0].0, ways[0].1);
+		assert_eq!(relay.gave.get(&first), None);
 		// Another giver is not refused, until as many are kept for Bob as
 		// may be: and then room is made for it of them, the oldest of the
 		// giver that has the most, this one's counted with them. One that
@@ -2906,9 +3061,16 @@ mod test {
 		assert!(!relay.held.contains_key(&id(2000)) && relay.held.contains_key(&id(0)));
 		// One that has none kept, where those that have are as many: the
 		// oldest of them is let go, whoever's.
-		let first = Where::Way(ways[0].0, ways[0].1);
+		let of_first = |relay: &Relay| {
+			relay
+				.held
+				.values()
+				.filter(|held| held.from == first)
+				.count()
+		};
+		assert_eq!(of_first(&relay), EACH_GIVER);
 		assert!(passed(&relay.give(ways[2], nth(&for_bob, 4000), 2000)));
-		assert_eq!(relay.gave.get(&first), Some(&(EACH_GIVER - 1)));
+		assert_eq!(of_first(&relay), EACH_GIVER - 1);
 		let offered = relay.offered(addr(4, 1), (bob.2, [8; 32], more.len() as u32), 2000);
 		assert_eq!(
 			offered,
@@ -3111,8 +3273,9 @@ mod test {
 			assert!(passed(&acts), "{}", count);
 		}
 		assert_eq!(relay.held(), 6);
-		// Others are made room for, of Carol's, the oldest first: until
-		// none has more than one.
+		// Others are made room for, of Carol's, the oldest first: and once
+		// none has more than one, of whoever's goes first, by turns: what is
+		// coming yet, before what was passed on.
 		let len = for_bob.len() as u32;
 		for host in 4..8u8 {
 			let (from, id) = (addr(host, 1), [host; 32]);
@@ -3122,17 +3285,21 @@ mod test {
 			assert!(!relay.held.contains_key(&gone), "{}", host);
 		}
 		let offered = relay.offered(addr(20, 1), (bob.2, [20; 32], len), 2000);
-		assert!(matches!(offered, Some(Act::Notice(_, _, Notice::Refused))));
+		assert_eq!(
+			offered,
+			Some(Act::Fetch(addr(20, 1), Object::Sealed, [20; 32]))
+		);
+		assert!(!relay.held.contains_key(&[4; 32]));
+		assert_eq!(relay.held(), 6);
 		// Bob's was not let go, nor is whom it came of forgotten.
 		let id = sealed::sealed_id(&bobs);
 		assert!(relay.held.contains_key(&id) && relay.routes.contains_key(&id));
-		assert_eq!(relay.holding.values().sum::<usize>(), relay.held());
+		assert_eq!(relay.keeps.len(), relay.held());
 		relay.tick(2000 + KEPT);
-		assert!(relay.holding.is_empty());
+		assert!(relay.keeps.is_empty());
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_one_message_each_for_many_wallets_keeps_another_from_being_paid() {
 		// One that has many ways, as ways cost little, holds a wallet at
 		// the end of each, and gives each of them one message, which none
@@ -3170,7 +3337,7 @@ mod test {
 			assert_eq!(down(&acts), Some(at), "{}", n);
 		}
 		assert_eq!(relay.held(), 4);
-		assert_eq!(relay.holding.values().max(), Some(&1));
+		assert_eq!(relay.keeps.heaviest().map(|(_, weight, _)| weight), Some(1));
 		// Bob, and Alice who pays him: long after those were passed on,
 		// and before they are kept no more.
 		let (bob_way, alice) = ((addr(2, 1), 7), (addr(1, 1), 3));
@@ -3230,7 +3397,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_messages_for_wallets_whose_ways_are_gone_keeps_another_from_being_paid() {
 		// The same, of one that holds but one wallet at a time. Mallory
 		// holds a wallet at the end of a way, has it given a message, which
@@ -3273,7 +3439,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_one_message_each_keeps_no_answer_from_going_back_down_a_way() {
 		// The other way. Bob took what Alice gave for him, while there was
 		// room for it: and then the relay is full, of Mallory's, one for
@@ -3319,7 +3484,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_offers_never_sent_one_of_each_host_keeps_another_from_being_paid() {
 		// As many hosts as the relay keeps messages offer one each, for a
 		// wallet that is held, and none sends its own when it is asked for.
@@ -3361,7 +3525,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_two_messages_each_keeps_wallet_that_awaits_one_from_being_paid_again() {
 		// Not only a wallet that has nothing waiting. Mallory's wallets
 		// are given two messages each, long since, and say of none that
@@ -3404,7 +3567,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_answers_that_one_payer_never_takes_keep_wallet_from_answering_no_other() {
 		// A share of the same store, kept the same way: what is kept of
 		// one giver. An answer that goes back to an address is kept until
@@ -3463,7 +3625,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_asking_for_what_never_comes_of_a_few_hosts_asks_all_the_same_of_one_that_has_none() {
 		// And of what is asked for: the announcements of wallets said to
 		// be at an address. As many are asked for in all as so many hosts
@@ -3753,7 +3914,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_ways_that_hold_one_each_serves_a_wallet_that_has_none() {
 		// Ways cost little, and ids nothing: so a crowd holds one session
 		// of a made-up wallet at the end of each of as many ways as the
@@ -3794,7 +3954,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_ways_that_hold_one_each_serves_a_wallet_said_from_an_address() {
 		// The same crowd, one session at the end of each of as many ways as
 		// the relay holds sessions. A wallet that has none is said to be
@@ -3827,7 +3986,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_ways_through_every_relay_before_it_serves_a_wallet_through_one_of_them() {
 		// The crowd again, one session at the end of each way: but its ways
 		// come through every relay that is before this one, as many through
@@ -3867,7 +4025,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_holds_the_name_of_a_wallet_that_it_holds_where_others_have_more() {
 		// A relay holds as many sessions as it may: two at the end of each
 		// of two ways, of whoever has them, and Alice's own at the end of
@@ -3909,7 +4066,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_session_is_not_held_past_the_time_that_what_it_announced_holds_until() {
 		// What a wallet announces holds until a time that it says, and is
 		// not held if that is past when it comes. A wallet announces anew
@@ -3954,7 +4110,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_wallet_at_the_address_of_a_relay_is_held_though_ways_come_through_it() {
 		// As many sessions as are held of one host, each at the end of a
 		// way that comes through one relay before this one: they are of
@@ -4104,7 +4259,7 @@ mod test {
 		// does not ask twice for what it is asking for.)
 		assert!(said(&mut relay, first, 5));
 		assert_eq!(relay.asked.len(), 1);
-		assert_eq!(relay.asking.get(&first.ip()), Some(&1));
+		assert_eq!(relay.asking.count(&first.ip()), 1);
 		assert!(relay.tick(1000 + super::ASK_LATE - 1).is_empty());
 		let late = 1000 + super::ASK_LATE;
 		let acts = relay.tick(late);
@@ -4237,7 +4392,7 @@ mod test {
 			contested: None,
 		};
 		// (They are for a wallet that is there.)
-		relay.sessions.insert([9; 32], session(9, 0));
+		relay.put([9; 32], session(9, 0));
 		let digest = |count: u32, of: u8| {
 			let mut digest = [of; 32];
 			digest[..4].copy_from_slice(&count.to_le_bytes());
@@ -4260,45 +4415,40 @@ mod test {
 		assert!(!relay.held.contains_key(&digest(0, 1)));
 		assert!(relay.held.contains_key(&digest(1, 1)));
 		assert_eq!(relay.gave.values().sum::<usize>(), 6);
-		// The giver with two is not made room for by the one with
-		// three, nor is that one by itself.
-		assert!(!offered(&mut relay, 2, 12, 301));
-		assert!(!offered(&mut relay, 1, 4, 302));
-		assert!(offered(&mut relay, 3, 21, 303));
+		// The giver with two has room too, that would then have as many as
+		// the one with three: whose oldest is let go. And so by turns, none
+		// keeping its place by coming first.
+		assert!(offered(&mut relay, 2, 12, 301));
 		assert!(!relay.held.contains_key(&digest(1, 1)));
-		// With all at two, a giver that has none has room: and one that
-		// has two has none.
-		assert!(offered(&mut relay, 4, 30, 304));
+		assert!(offered(&mut relay, 1, 4, 302));
+		assert!(!relay.held.contains_key(&digest(10, 1)));
 		assert_eq!(relay.held(), 6);
 		assert_eq!(relay.gave.values().sum::<usize>(), 6);
-		assert_eq!(relay.gave.values().max(), Some(&2));
-		let two = *relay.gave.iter().find(|(_, count)| **count == 2).unwrap().0;
-		let Where::Addr(two) = two else {
-			panic!("a way");
-		};
-		let of = ([9; 32], digest(99, 1), len);
-		let refused = relay.offered(SocketAddr::new(two.ip(), 1), of, 305);
-		assert!(matches!(refused, Some(Act::Notice(_, _, Notice::Refused))));
+		// But not one that would then have more than any other: of itself.
+		assert_eq!(relay.gave.get(&Where::Addr(addr(1, 0))), Some(&3));
+		assert!(!offered(&mut relay, 1, 5, 303));
+		assert_eq!(relay.held(), 6);
 
 		// Sessions: of two hosts, one with two and one with one, when
 		// three are held in all. A third host has room, and the session
-		// of the host with two that it is longest since it was seen is
-		// let go: a host that has as many as any has none.
+		// of the host with two whose number was held longest is let go: and
+		// so has the second, that would then have as many: but not the
+		// first, that would then have more than any.
 		let mut relay = Relay::with(super::Limits {
 			sessions: 3,
 			..super::Limits::default()
 		});
-		relay.sessions.insert([1; 32], session(1, 50));
-		relay.sessions.insert([2; 32], session(1, 40));
-		relay.sessions.insert([3; 32], session(2, 10));
+		relay.put([1; 32], session(1, 50));
+		relay.put([2; 32], session(1, 40));
+		relay.put([3; 32], session(2, 10));
 		assert_eq!(relay.room(&Where::Addr(addr(3, 1))), Some(Some([2; 32])));
-		assert_eq!(relay.room(&Where::Addr(addr(2, 1))), None);
+		assert_eq!(relay.room(&Where::Addr(addr(2, 1))), Some(Some([2; 32])));
 		assert_eq!(relay.room(&Where::Addr(addr(1, 1))), None);
-		relay.sessions.remove(&[2; 32]);
+		relay.unhold(&[2; 32]);
 		assert_eq!(relay.room(&Where::Addr(addr(3, 1))), Some(None));
 		// A wallet reached along its way by names under names, beside its
-		// own id, does not lose them for another way that has none: but a
-		// host with more than one does lose one.
+		// own id, is counted as one: so it takes turns with another way, as
+		// one: but a host with more than one loses one first.
 		let mut relay = Relay::with(super::Limits {
 			sessions: 4,
 			..super::Limits::default()
@@ -4309,14 +4459,14 @@ mod test {
 			cert,
 			..session(5, 10)
 		};
-		relay.sessions.insert([1; 32], on_way(None));
+		relay.put([1; 32], on_way(None));
 		for n in 2..=4u8 {
-			relay.sessions.insert([n; 32], on_way(Some((1, u64::MAX))));
+			relay.put([n; 32], on_way(Some((1, u64::MAX))));
 		}
-		assert_eq!(relay.room(&Where::Way(addr(6, 1), 8)), None);
-		relay.sessions.remove(&[4; 32]);
-		relay.sessions.insert([5; 32], session(1, 50));
-		relay.sessions.insert([6; 32], session(1, 40));
+		assert_eq!(relay.room(&Where::Way(addr(6, 1), 8)), Some(Some([1; 32])));
+		relay.unhold(&[4; 32]);
+		relay.put([5; 32], session(1, 50));
+		relay.put([6; 32], session(1, 40));
 		relay.limits.sessions = 5;
 		assert_eq!(relay.room(&Where::Way(addr(6, 1), 8)), Some(Some([6; 32])));
 	}
@@ -4348,27 +4498,27 @@ mod test {
 		// longest since it was seen is let go for another way.
 		let mut relay = Relay::new(4);
 		for n in 1..=4u8 {
-			relay.sessions.insert(id(n), named(way, 10 + u64::from(n)));
+			relay.put(id(n), named(way, 10 + u64::from(n)));
 		}
 		assert_eq!(relay.room(&other), Some(Some(id(1))));
 		// A way with its own and more names than a wallet has: a name is let
 		// go, and not its own, though that is the oldest.
 		let names = subname::DEFAULT_MAX_NAMES as u8;
 		let mut relay = Relay::new(names as usize + 3);
-		relay.sessions.insert(id(100), own(way, 1));
+		relay.put(id(100), own(way, 1));
 		for n in 1..=names + 2 {
-			relay.sessions.insert(id(n), named(way, 10 + u64::from(n)));
+			relay.put(id(n), named(way, 10 + u64::from(n)));
 		}
 		assert_eq!(relay.room(&other), Some(Some(id(1))));
-		// And with as many names as a wallet has, none.
-		relay.sessions.remove(&id(1));
-		relay.sessions.remove(&id(2));
+		// And with as many names as a wallet has, it counts as one: and
+		// takes turns with another way, as one, its own first.
+		relay.unhold(&id(1));
+		relay.unhold(&id(2));
 		relay.limits.sessions = names as usize + 1;
-		assert_eq!(relay.room(&other), None);
+		assert_eq!(relay.room(&other), Some(Some(id(100))));
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_takes_sessions_said_of_wallets_not_held_quickly() {
 		// A relay that holds as many sessions as it may, at the ends of
 		// the ways of three hosts, as many at each as may be: which costs
@@ -4400,7 +4550,7 @@ mod test {
 				signer: None,
 				contested: None,
 			};
-			relay.sessions.insert(digest(count, 1), session);
+			relay.put(digest(count, 1), session);
 		}
 		assert_eq!(relay.sessions(), super::DEFAULT_MOST);
 		let (from, each) = (addr(9, 1), 2000u32);
@@ -4455,7 +4605,7 @@ mod test {
 				signer: None,
 				contested: None,
 			};
-			relay.sessions.insert(made_up(count, 1), session);
+			relay.put(made_up(count, 1), session);
 		}
 		assert_eq!(relay.sessions(), super::DEFAULT_MOST);
 		relay
@@ -4493,7 +4643,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_takes_one_session_said_again_and_again_quickly() {
 		// The same, of a peer that says one wallet is there, which is not
 		// held, by the one hash, again and again. Its announcement is asked
@@ -4532,7 +4681,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_takes_sessions_said_by_what_ran_out_and_is_given_quickly() {
 		// And of a peer that gives what it is asked for. It says that a
 		// wallet is there, by the hash of an announcement that ran out:
@@ -4581,7 +4729,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_takes_what_is_said_at_the_end_of_a_way_and_not_held_quickly() {
 		// The same along a way, where nothing is asked for, and nothing is
 		// counted of a host. Whoever is at the end of a way says that a
@@ -4623,7 +4770,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_is_asked_for_what_it_has_not_quickly() {
 		// What a peer asks for the parts of, by an id that nothing is known
 		// by, is looked for among the announcements that the relay holds,
@@ -4651,7 +4797,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_full_of_orders_takes_names_said_in_turn_quickly() {
 		// The orders of names under names are kept as the sessions are: as
 		// many as the relay holds sessions, each outlasting its session
@@ -4693,6 +4838,7 @@ mod test {
 					until: u64::MAX,
 				};
 				relay.orders.insert(made_up(count, 20), order);
+				relay.named.insert(shop, made_up(count, 20), u64::MAX);
 			}
 			relay
 		};
@@ -4718,7 +4864,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_share_of_routes_on_their_way_refuses_more_quickly() {
 		// Bob's share of routes is full of messages that are on their way
 		// to him: given of late, each down a way of its own, and not yet
@@ -5308,7 +5453,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn relay_routes_full_of_messages_on_their_way_spare_one_for_a_wallet_that_has_none() {
 		// As many routes as are remembered in all, each of a message for
 		// one of Mallory's wallets, which are held here: as many for each as

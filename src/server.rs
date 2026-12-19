@@ -702,6 +702,19 @@ impl Chained {
 	/// ([`Chained::sending`]), or else of the seeds that are looked up,
 	/// those that its id and the chain's height choose
 	/// ([`sealed::reached_points`]).
+	/// Where this node's relay is among the relays that wallets are reached
+	/// at ([`Chained::reached_at`]), and of how many, as of the chain's
+	/// height: none, if it is none of them ([`crate::relay::Relay::placed`]).
+	pub(crate) fn relay_place(&self) -> Option<(usize, usize, u32)> {
+		let own = sealed::id_of(self.relay_key.as_ref()?.public_key());
+		let relays = match self.all_listed() {
+			(_, before, true) => before,
+			(now, _, _) => now,
+		};
+		let at = relays.iter().position(|relay| relay.0 == own)?;
+		Some((at, relays.len(), self.chain.height()))
+	}
+
 	pub(crate) fn reached_at(&self, id: &Digest) -> Vec<SocketAddr> {
 		let height = self.chain.height();
 		let relays = match self.all_listed() {
@@ -7718,6 +7731,7 @@ impl Listener {
 				let peers: Vec<SocketAddr> = reachable.iter().map(|(at, _)| *at).collect();
 				let (republished, given_up) = Self::republish(&mut guard, now);
 				let relays = guard.onion_relays();
+				let place = guard.relay_place();
 				let unresolved = guard.unresolved(now);
 				// Where the wallet is reached: for its id, and for each name
 				// under a name that it holds.
@@ -7768,6 +7782,9 @@ impl Listener {
 					let values =
 						|name: &Name| chain.names().record(name).map(|record| record.value);
 					relay.unbound(&values);
+					// (And where it is among the relays: so that sessions of
+					// wallets that are not reached here go first.)
+					relay.placed(place);
 				}
 				let plan = Plan {
 					relays: &relays,

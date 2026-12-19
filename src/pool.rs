@@ -596,6 +596,8 @@ pub struct Pool {
 	/// oldest first: of which the oldest are kept from being put out
 	/// ([`Pool::protected_until`]).
 	reserved: BTreeMap<(u64, u64), Digest>,
+	/// And how many bytes those are.
+	reserved_bytes: usize,
 	/// The positions that they spend, by an input or by an operation
 	/// on names, with the id of the one that spends each.
 	spent: HashMap<u64, Digest>,
@@ -903,6 +905,7 @@ impl Pool {
 			placed_small: BTreeSet::new(),
 			naught: BTreeSet::new(),
 			reserved: BTreeMap::new(),
+			reserved_bytes: 0,
 			spent: HashMap::new(),
 			named: HashMap::new(),
 			bytes: 0,
@@ -1070,19 +1073,26 @@ impl Pool {
 		if !takes.reserved() {
 			return false;
 		}
+		// (Of those older that the reserve has: all of them, for one that is
+		// younger than every one, as one that comes now is, whose bytes are
+		// counted as they come and go. Else they are gone through, those the
+		// reserve has alone, as far as the budget.)
 		let budget = self.protect_budget();
+		let youngest = self
+			.reserved
+			.last_key_value()
+			.is_none_or(|(last, _)| *last < age);
+		if youngest {
+			return self.reserved_bytes + size <= budget;
+		}
 		let mut used = size;
-		for id in self.by_age.range(..age).map(|(_, id)| id) {
-			let entry = &self.held[id];
-			if !entry.takes.reserved() {
-				continue;
-			}
-			used += entry.size;
+		for id in self.reserved.range(..age).map(|(_, id)| id) {
+			used += self.held[id].size;
 			if used > budget {
 				return false;
 			}
 		}
-		used <= budget
+		true
 	}
 
 	/// Takes `transaction`, if it would hold in a block of the height
@@ -1567,6 +1577,7 @@ impl Pool {
 		}
 		if entry.takes.reserved() {
 			self.reserved.insert(entry.age(), entry.id);
+			self.reserved_bytes += entry.size;
 		}
 		self.held.insert(entry.id, entry);
 	}
@@ -1587,7 +1598,9 @@ impl Pool {
 		self.placed.remove(&entry.ranked());
 		self.placed_small.remove(&entry.ranked());
 		self.naught.remove(&(Reverse(entry.age()), entry.id));
-		self.reserved.remove(&entry.age());
+		if self.reserved.remove(&entry.age()).is_some() {
+			self.reserved_bytes -= entry.size;
+		}
 		Some(entry)
 	}
 
@@ -1750,6 +1763,7 @@ impl Pool {
 		self.placed_small.clear();
 		self.naught.clear();
 		self.reserved.clear();
+		self.reserved_bytes = 0;
 		self.spent.clear();
 		self.named.clear();
 		self.bytes = 0;

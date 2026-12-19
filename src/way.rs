@@ -27,7 +27,9 @@
 
 use crate::hash::Digest;
 use crate::onion::{self, Bench, Cert, Handshakes, Hop, Opening, Pending};
-use std::collections::{HashMap, HashSet, VecDeque};
+use crate::shares::Shares;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 
 /// The kinds of steps. OPEN begins a way at a relay, and OPENED is its
@@ -479,6 +481,27 @@ pub enum Out {
 	Later(Vec<u8>),
 }
 
+/// What a way is let go by, where room is made of whoever holds it, the
+/// least first: whether it has its keys (one that does not goes first, and
+/// is let go once it has been waited on for as long as an opening is:
+/// [`OPENING`]); and how young it is, the youngest first. Not when
+/// something last passed along it, which whoever opened it sets for
+/// nothing: one that was opened long since, and has its keys, is one that
+/// was paid for.
+type Held = (bool, Reverse<u64>);
+
+/// Who holds a way that comes from `from`, where that is a relay of the
+/// list (`listed`): the relay, by its address and port, through which the
+/// ways of everybody come; or else the host, whatever its port, as ports
+/// cost nothing. (So a node that is not a relay of the list, at the address
+/// of one that is, is counted by itself.)
+fn holder(from: SocketAddr, listed: bool) -> SocketAddr {
+	match listed {
+		true => from,
+		false => SocketAddr::new(from.ip(), 0),
+	}
+}
+
 /// The ways through a relay.
 ///
 /// Each is found by who is before the relay on it, as whatever goes
@@ -492,10 +515,17 @@ pub struct Relayed {
 	through: HashMap<(SocketAddr, u64), Through>,
 	/// Who is before the relay on the way that goes on to each.
 	onward: HashMap<(SocketAddr, u64), (SocketAddr, u64)>,
-	/// The ways of each host that is before the relay.
-	of_host: HashMap<IpAddr, HashSet<(SocketAddr, u64)>>,
+	/// The ways of each that holds them ([`holder`]), each ranked by what
+	/// is let go first ([`Held`]): so that how many a host has, which has
+	/// the most, and which of its goes first, are found without going
+	/// through them ([`crate::shares`]).
+	held: Shares<SocketAddr, (SocketAddr, u64), Held>,
+	/// The ways by when they are to be looked at for whether nothing has
+	/// passed along them for too long: no later than they would be, as of
+	/// when each was last looked at ([`Relayed::prune`]).
+	idle: BTreeSet<(u64, (SocketAddr, u64))>,
 	/// How many ways each host opened in the second of this number.
-	opened: (u64, HashMap<IpAddr, usize>),
+	opened: (u64, HashMap<SocketAddr, usize>),
 	/// When the ways that nothing passes along were last looked for.
 	pruned: u64,
 	/// How many ways were let go to make room for another.
@@ -508,7 +538,8 @@ impl Relayed {
 			limits,
 			through: HashMap::new(),
 			onward: HashMap::new(),
-			of_host: HashMap::new(),
+			held: Shares::new(),
+			idle: BTreeSet::new(),
 			opened: (0, HashMap::new()),
 			pruned: 0,
 			evicted: 0,
@@ -519,35 +550,52 @@ impl Relayed {
 	/// nothing, which goes on to nobody: for the tests of what passes.
 	#[cfg(test)]
 	pub(crate) fn hold_blank(&mut self, before: (SocketAddr, u64), now: u64) {
-		self.hold(Through {
-			before,
-			after: None,
-			hop: crate::onion::Hop::blank(),
-			pending: None,
-			out: 0,
-			window: 1,
-			passed: Window::default(),
-			passed_back: Window::default(),
-			said: 0,
-			seen: now,
-			out_left: Allowance::full(&self.limits, now),
-			back_left: Allowance::full(&self.limits, now),
-			extending: false,
-			left: 0,
-		});
+		self.hold(
+			Through {
+				before,
+				after: None,
+				hop: crate::onion::Hop::blank(),
+				pending: None,
+				out: 0,
+				window: 1,
+				passed: Window::default(),
+				passed_back: Window::default(),
+				said: 0,
+				seen: now,
+				out_left: Allowance::full(&self.limits, now),
+				back_left: Allowance::full(&self.limits, now),
+				extending: false,
+				left: 0,
+			},
+			false,
+			now,
+		);
 	}
 
-	/// Holds the way `through`.
-	fn hold(&mut self, through: Through) {
+	/// Holds the way `through`, which comes from a relay of the list if
+	/// `listed` ([`holder`]), at `now`: of no keys yet, where it is waiting on
+	/// them.
+	fn hold(&mut self, through: Through, listed: bool, now: u64) {
 		let before = through.before;
-		self.of_host
-			.entry(before.0.ip())
-			.or_default()
-			.insert(before);
+		let keyed = through.pending.is_none();
+		self.held
+			.insert(holder(before.0, listed), before, (keyed, Reverse(now)));
+		self.idle.insert((self.looked_at(&through, now), before));
 		if let Some(after) = through.after {
 			self.onward.insert(after, before);
 		}
 		self.through.insert(before, through);
+	}
+
+	/// When the way `through` is to be let go, if nothing passes along it
+	/// meanwhile: when it has been idle for too long; or, while it has no
+	/// keys, when it has waited on them for as long as an opening is
+	/// ([`OPENING`]), whatever passes. Of one held since `opened`.
+	fn looked_at(&self, through: &Through, opened: u64) -> u64 {
+		match through.pending {
+			Some(_) => opened.saturating_add(OPENING),
+			None => through.seen.saturating_add(self.limits.idle),
+		}
 	}
 
 	/// Holds the way known by who is `before` the relay on it no more:
@@ -557,13 +605,9 @@ impl Relayed {
 		if let Some(after) = through.after {
 			self.onward.remove(&after);
 		}
-		let host = before.0.ip();
-		if let Some(ways) = self.of_host.get_mut(&host) {
-			ways.remove(before);
-			if ways.is_empty() {
-				self.of_host.remove(&host);
-			}
-		}
+		self.held.remove(before);
+		// (What is kept of when it is to be looked at is let go when it is
+		// looked at: [`Relayed::prune`].)
 		Some(through)
 	}
 
@@ -585,22 +629,6 @@ impl Relayed {
 	/// relay began.
 	pub fn evicted(&self) -> u64 {
 		self.evicted
-	}
-
-	/// The way that is let go to make room for one of a host that has
-	/// `own` ways: of the host that has the most, the one that it is
-	/// longest since anything passed along. None, if no host has more
-	/// than that host would then have.
-	fn most_held(&self, own: usize) -> Option<(SocketAddr, u64)> {
-		let (_, ways) = self
-			.of_host
-			.iter()
-			.max_by_key(|(host, ways)| (ways.len(), **host))?;
-		if ways.len() <= own + 1 {
-			return None;
-		}
-		let seen = |way: &&(SocketAddr, u64)| (self.through.get(*way).map(|way| way.seen), **way);
-		ways.iter().min_by_key(seen).copied()
 	}
 
 	fn of_before(&mut self, from: SocketAddr, circuit: u64) -> Option<&mut Through> {
@@ -636,53 +664,64 @@ impl Relayed {
 		listed: bool,
 		now: u64,
 	) -> Option<Step> {
-		// (Once a second, and not for each opening: it is to go through
-		// all the ways.)
+		// (Once a second, and not for each opening: and of no more ways than
+		// may be idle by now, whatever the relay holds.)
 		if now.saturating_sub(self.pruned) >= 1000 {
 			self.prune(now);
 		}
-		let of_host = self.of_host.get(&from.ip()).map_or(0, HashSet::len);
-		let room = listed || of_host < self.limits.each_host;
-		if !room || self.of_before(from, circuit).is_some() {
-			return None;
-		}
-		let full = self.through.len() >= self.limits.most;
-		let makes_room = match full {
-			true => Some(self.most_held(of_host)?),
-			false => None,
-		};
+		// How many a host opened in this second, first of all: it costs
+		// nothing to count.
 		if self.opened.0 != now / 1000 {
 			self.opened = (now / 1000, HashMap::new());
 		}
-		let lately = self.opened.1.get(&from.ip()).copied().unwrap_or(0);
+		let of = holder(from, listed);
+		let lately = self.opened.1.get(&of).copied().unwrap_or(0);
 		if !listed && lately >= self.limits.opens {
 			return None;
 		}
+		let holds = self.held.count(&of);
+		let room = listed || holds < self.limits.each_host;
+		if !room || self.of_before(from, circuit).is_some() {
+			return None;
+		}
+		// With as many ways as may be, room is made of whoever holds the
+		// most, where this one would then hold no more: none keeps its place
+		// by opening first ([`Held`], [`crate::shares`]). Found at once,
+		// whatever the relay holds.
+		let full = self.through.len() >= self.limits.most;
+		let makes_room = match full {
+			true => Some(self.held.room(holds + 1)?),
+			false => None,
+		};
 		let (pending, answer) = bench.answer(handshakes, hello, chance)??;
 		if let Some(gone) = makes_room {
 			self.let_go(&gone);
 			self.evicted += 1;
 		}
-		*self.opened.1.entry(from.ip()).or_default() += 1;
+		*self.opened.1.entry(of).or_default() += 1;
 		// (What it says back is counted on from after what the relay before
 		// it said, as the opening says: [`opening`].)
 		let said = pending.first.begun_back(left >> 2);
-		self.hold(Through {
-			before: (from, circuit),
-			after: None,
-			hop: pending.first.clone(),
-			pending: Some(pending),
-			out: 0,
-			window: 1,
-			passed: Window::default(),
-			passed_back: Window::default(),
-			said,
-			seen: now,
-			out_left: Allowance::full(&self.limits, now),
-			back_left: Allowance::full(&self.limits, now),
-			extending: false,
-			left: (left & 3).min(FARTHEST),
-		});
+		self.hold(
+			Through {
+				before: (from, circuit),
+				after: None,
+				hop: pending.first.clone(),
+				pending: Some(pending),
+				out: 0,
+				window: 1,
+				passed: Window::default(),
+				passed_back: Window::default(),
+				said,
+				seen: now,
+				out_left: Allowance::full(&self.limits, now),
+				back_left: Allowance::full(&self.limits, now),
+				extending: false,
+				left: (left & 3).min(FARTHEST),
+			},
+			listed,
+			now,
+		);
 		Some(Step {
 			to: from,
 			circuit,
@@ -773,6 +812,11 @@ impl Relayed {
 					return Out::Nothing;
 				};
 				(way.hop, way.pending) = (hop, None);
+				// (Ranked as one that has its keys: [`Held`].)
+				let before = (from, circuit);
+				if let Some(&(holder, (_, since))) = self.held.get(&before) {
+					self.held.insert(holder, before, (true, since));
+				}
 				under = opened;
 				&under[..]
 			}
@@ -927,14 +971,29 @@ impl Relayed {
 	}
 
 	/// Forgets the ways that nothing has passed along for too long.
+	///
+	/// And those that have waited on their keys for as long as an opening is
+	/// ([`OPENING`]). Each is looked at no sooner than it may be idle, and
+	/// is looked at again later if something passed along it since: so no
+	/// more are looked at than may be by now, whatever the relay holds.
 	pub fn prune(&mut self, now: u64) {
-		let idle = self.limits.idle;
-		let idle = |through: &&Through| now.saturating_sub(through.seen) >= idle;
-		let gone: Vec<(SocketAddr, u64)> = (self.through.values().filter(idle))
-			.map(|through| through.before)
-			.collect();
-		for before in gone {
-			self.let_go(&before);
+		while let Some(&(at, before)) = self.idle.first() {
+			if at > now {
+				break;
+			}
+			self.idle.pop_first();
+			let Some(through) = self.through.get(&before) else {
+				continue;
+			};
+			let opened = self
+				.held
+				.get(&before)
+				.map_or(now, |(_, (_, since))| since.0);
+			let due = self.looked_at(through, opened);
+			match due <= now {
+				true => drop(self.let_go(&before)),
+				false => drop(self.idle.insert((due, before))),
+			}
 		}
 		self.pruned = now;
 	}
@@ -2080,45 +2139,28 @@ mod test {
 				)
 				.is_some()
 		);
-		assert!(
-			relay
-				.open(
-					(&key, &mut Bench::new()),
-					at(5),
-					(52, FARTHEST),
-					&hello(52),
-					&[0; 32],
-					false,
-					1000
-				)
-				.is_none()
-		);
-		assert!(
-			relay
-				.open(
-					(&key, &mut Bench::new()),
-					at(5),
-					(52, FARTHEST),
-					&hello(52),
-					&[0; 32],
-					true,
-					1000
-				)
-				.is_some()
-		);
-		assert!(
-			relay
-				.open(
-					(&key, &mut Bench::new()),
-					at(5),
-					(52, FARTHEST),
-					&hello(52),
-					&[0; 32],
-					true,
-					1000
-				)
-				.is_none()
-		);
+		// The ways of a relay of the list at that address are not the
+		// host's: it has nine, and may have one more, and then none.
+		let mut open = |circuit: u8, listed: bool| {
+			let from = (&key, &mut Bench::new());
+			let hello = hello(circuit);
+			let opened = relay.open(
+				from,
+				at(5),
+				(circuit.into(), FARTHEST),
+				&hello,
+				&[0; 32],
+				listed,
+				1000,
+			);
+			opened.is_some()
+		};
+		assert!(open(52, false));
+		assert!(!open(53, false));
+		// The relay of the list is held to no number: but a way that is open
+		// is not opened again.
+		assert!(open(53, true));
+		assert!(!open(53, true));
 	}
 
 	#[test]
@@ -2161,38 +2203,35 @@ mod test {
 		let has = |relay: &mut Relayed, host: u8, circuit: u64| {
 			relay.of_before(at(host), circuit).is_some()
 		};
-		// A third host: the oldest way of the host with four makes room.
+		// A third host: of the host with four, its youngest way makes room,
+		// none of them having its keys ([`super::Held`]).
 		assert!(open(&mut relay, 7, 20, 30));
 		assert_eq!(relay.len(), 6);
-		assert!(!has(&mut relay, 5, 0) && has(&mut relay, 5, 1) && has(&mut relay, 7, 20));
-		// The host with two: of the host with three, which has more than
-		// it would then have? It would have three: no more than that
-		// one, so it is not made room for. Nor is the host that has the
-		// most itself.
-		assert!(!open(&mut relay, 6, 12, 31));
-		assert!(!open(&mut relay, 5, 4, 32));
-		// The third host again, which would then have two.
-		assert!(open(&mut relay, 7, 21, 33));
-		assert!(!has(&mut relay, 5, 1) && has(&mut relay, 5, 2));
+		assert!(!has(&mut relay, 5, 3) && has(&mut relay, 5, 0) && has(&mut relay, 7, 20));
+		// The host with two, which would then have as many as the host with
+		// three: that one's youngest goes. And so by turns: none keeps its
+		// place by opening first.
+		assert!(open(&mut relay, 6, 12, 31));
+		assert!(!has(&mut relay, 5, 2));
+		assert!(open(&mut relay, 5, 4, 32));
+		assert!(!has(&mut relay, 6, 12));
+		// But not one that would then have more than any other: of itself.
+		assert!(!open(&mut relay, 5, 5, 33));
 		assert_eq!(relay.len(), 6);
-		// With all at two, a host that has none has room, of one of
-		// them, whose older way is let go: and one that has two has
-		// none.
+		// A host that has none has room, of the host that has the most.
 		assert!(open(&mut relay, 8, 30, 34));
-		assert!(!has(&mut relay, 7, 20) && has(&mut relay, 7, 21));
+		assert!(!has(&mut relay, 5, 4) && has(&mut relay, 5, 1));
 		assert_eq!(relay.len(), 6);
-		assert!(!open(&mut relay, 6, 12, 35));
 		// What is let go, for want of use or because whoever is before
 		// says so, is found by nothing after.
 		assert!(relay.close(at(6), 10).is_none());
 		assert!(!has(&mut relay, 6, 10) && relay.len() == 5);
-		assert_eq!(relay.of_host[&at(6).ip()].len(), 1);
+		assert_eq!(relay.held.count(&super::holder(at(6), false)), 1);
 		relay.prune(60_040);
-		assert!(relay.is_empty() && relay.of_host.is_empty() && relay.onward.is_empty());
+		assert!(relay.is_empty() && relay.held.is_empty() && relay.onward.is_empty());
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_in_use_not_let_go_for_ways_one_host_opens_by_many_relays() {
 		// A wallet is reached at a relay, by a way that comes to it through
 		// a relay of the list: the relay has the keys, and the wallet says
@@ -2337,7 +2376,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_in_use_not_let_go_for_newer_ways_that_one_host_keeps_fresh() {
 		// A wallet is reached at a relay, by a way that came to it through
 		// a relay of the list, and says along it that it is there, every
@@ -2388,7 +2426,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_that_passes_on_not_let_go_for_newer_ways_that_one_host_keeps_fresh() {
 		// The same, of a way that does not end at the relay: a wallet's
 		// way came to it through a relay of the list and goes on from it
@@ -2495,7 +2532,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_through_listed_relay_opened_at_a_relay_full_of_ways_never_keyed() {
 		// One host opens as many ways as it may at each of four relays of
 		// the list (four at each, here) and has them all go on to one
@@ -2550,7 +2586,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_of_a_node_beside_a_listed_relay_not_held_to_what_the_relay_brings() {
 		// A relay of the list brings to another the ways of everybody
 		// that pass through it, and is held to no number of them. At its
@@ -2596,7 +2631,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_full_relay_refuses_openings_without_looking_through_ways() {
 		// A relay that holds as many ways as it may, which came through
 		// ten relays of the list, as many through each: as whoever opens
@@ -2670,7 +2704,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_full_relay_looks_not_through_ways_for_what_is_no_hello() {
 		// A relay that holds as many ways as it may, all one party's. And
 		// a host that is not of the list, which has opened nothing this
@@ -2747,7 +2780,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_full_relay_makes_room_for_ways_from_a_listed_relay_without_looking_through_ways() {
 		// A relay that holds as many ways as it may, all one party's. And
 		// ways that come on to it from a relay of the list that it holds
@@ -2778,7 +2810,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn way_full_relay_makes_room_for_many_hosts_without_looking_through_ways() {
 		// A relay that holds as many ways as it may, all one party's. And
 		// fifty hosts that are not of the list, each of which opens four

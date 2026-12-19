@@ -94,6 +94,7 @@ pub mod scrypt;
 pub mod sealed;
 pub mod serve;
 pub mod server;
+pub mod shares;
 pub mod signature;
 pub mod signed;
 pub mod slate;

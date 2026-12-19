@@ -227,6 +227,7 @@ use crate::payment::Transaction;
 use crate::pool::Pool;
 use crate::request::Whole;
 use crate::sealed;
+use crate::shares::Shares;
 use crate::tree;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
@@ -1602,7 +1603,9 @@ impl Crew {
 		let waiting = |(peer, _): &&(SocketAddr, Cookie)| {
 			!self.has(peer) && !self.gone.contains_key(peer) && can(peer)
 		};
-		let now_waiting: Vec<SocketAddr> = peers
+		// (Looked up, and not looked for: the peers are as many as a node
+		// has, and this is done for each message of the chain.)
+		let now_waiting: HashSet<SocketAddr> = peers
 			.iter()
 			.filter(waiting)
 			.map(|(peer, _)| *peer)
@@ -2796,7 +2799,10 @@ pub struct Sync {
 	/// what kind each is.
 	objects: HashMap<Digest, Fetch>,
 	/// How many of each kind are asked of each host ([`Sync::object_room`]).
-	object_hosts: HashMap<(Object, SocketAddr), usize>,
+	object_hosts: HashMap<Object, Shares<SocketAddr, Digest, u64>>,
+	/// And how many bytes those of each kind are, as far as it is known
+	/// ([`Sync::object_bytes`]).
+	object_known: HashMap<Object, usize>,
 	kinds: HashMap<Digest, Object>,
 	waiting: VecDeque<(Digest, SocketAddr)>,
 	/// The same, to be looked in: so that whether one waits is not found
@@ -3836,10 +3842,8 @@ impl Sync {
 		let tag = self.tag();
 		self.objects.insert(*hash, Fetch::new(peer, tag, now));
 		self.kinds.insert(*hash, object);
-		*self
-			.object_hosts
-			.entry((object, crate::serve::host(&peer)))
-			.or_default() += 1;
+		let holds = self.object_hosts.entry(object).or_default();
+		holds.insert(crate::serve::host(&peer), *hash, now);
 		self.ask_object(peers, hash, now, &mut outcome);
 		outcome
 	}
@@ -3854,57 +3858,54 @@ impl Sync {
 	/// given. (Not for the node's own: it asks again.)
 	fn object_room(&self, object: Object, of: Option<&SocketAddr>) -> Option<Option<Digest>> {
 		let (most, each, bytes) = object.room();
-		// (Where the host's share is full, as it is counted as they are
-		// asked for and let go: without going through all that is asked
-		// for, of every kind and every host, each time that it tells of
-		// one more.)
-		let host = |of: &SocketAddr| (object, crate::serve::host(of));
-		let counted = of.and_then(|of| self.object_hosts.get(&host(of)));
-		if counted.is_some_and(|own| *own >= each) {
+		// (Of how many each host has, as they are counted as they are asked
+		// for and let go: without going through all that is asked for.)
+		let holds = self.object_hosts.get(&object);
+		let own = of.map_or(0, |of| {
+			holds.map_or(0, |holds| holds.count(&crate::serve::host(of)))
+		});
+		if own >= each {
 			return None;
 		}
-		let mut hosts: HashMap<SocketAddr, (usize, (u64, Digest))> = HashMap::new();
-		let mut count = 0;
-		for (hash, fetch) in self.of_kind(object) {
-			count += 1;
-			let first = (u64::MAX, *hash);
-			let host = hosts
-				.entry(crate::serve::host(&fetch.peer))
-				.or_insert((0, first));
-			host.0 += 1;
-			host.1 = host.1.min((fetch.began, *hash));
-		}
-		let own = of.and_then(|of| hosts.get(&crate::serve::host(of)));
-		let own = own.map_or(0, |host| host.0);
-		if own >= each || self.object_bytes(object) >= bytes {
-			return None;
-		}
-		if count < most {
+		let count = holds.map_or(0, Shares::len);
+		if count < most && self.object_bytes(object) < bytes {
 			return Some(None);
 		}
+		// Where as many are asked for as may be, or as many bytes are to come
+		// as far as it is known: the oldest of the host that has the most,
+		// where this one's would then have no more. So hosts that say of what
+		// they tell of that it is as long as it may be, however many, keep no
+		// other's from coming ([`crate::shares`]).
 		of?;
-		let most = hosts
-			.values()
-			.max_by_key(|(count, first)| (*count, std::cmp::Reverse(*first)))?;
-		(most.0 > own + 1).then_some(Some(most.1.1))
+		holds?.room(own + 1).map(Some)
+	}
+
+	/// Notes that the thing of the hash `hash` is said to be `length` bytes,
+	/// as the first part of it that came says.
+	fn object_said(&mut self, hash: &Digest, length: u32) {
+		if let Some(object) = self.kinds.get(hash) {
+			*self.object_known.entry(*object).or_default() += length as usize;
+		}
 	}
 
 	/// Asks for the thing of the hash `hash` no longer: what was asked.
 	fn object_out(&mut self, hash: &Digest) -> Option<Fetch> {
 		let fetch = self.objects.remove(hash)?;
 		if let Some(kind) = self.kinds.remove(hash) {
-			let host = (kind, crate::serve::host(&fetch.peer));
-			if let Some(count) = self.object_hosts.get_mut(&host) {
-				*count -= 1;
-				if *count == 0 {
-					self.object_hosts.remove(&host);
-				}
+			if let Some(holds) = self.object_hosts.get_mut(&kind) {
+				holds.remove(hash);
+			}
+			if let (Some(known), Some((_, length))) =
+				(self.object_known.get_mut(&kind), fetch.whole)
+			{
+				*known = known.saturating_sub(length as usize);
 			}
 		}
 		Some(fetch)
 	}
 
 	/// The things of the kind `object` that are being asked for.
+	#[cfg(test)]
 	fn of_kind(&self, object: Object) -> impl Iterator<Item = (&Digest, &Fetch)> {
 		let kind = move |hash: &Digest| self.kinds.get(hash) == Some(&object);
 		self.objects.iter().filter(move |(hash, _)| kind(hash))
@@ -3914,8 +3915,7 @@ impl Sync {
 	/// for are, as far as it is known: each as long as the first part of
 	/// it that came said, and nothing until one has.
 	fn object_bytes(&self, object: Object) -> usize {
-		let known = |(_, fetch): (&Digest, &Fetch)| fetch.whole.map_or(0, |whole| whole.1 as usize);
-		self.of_kind(object).map(known).sum()
+		self.object_known.get(&object).copied().unwrap_or(0)
 	}
 
 	/// Notes that the transaction `id` was asked for, or told of: so
@@ -6248,13 +6248,28 @@ impl Sync {
 		// (Nor of these, likewise.)
 		let came = fetch.place_of(link, round, (check, length), index, bytes, now, most);
 		let unknown = fetch.whole.is_none();
-		// One whose length is known now, and is more than there is room
-		// for of its kind, is asked for no longer: as if there had been no
-		// room to ask for it ([`Object::room`]).
-		let over = || self.object_bytes(object) > object.room().2;
-		if was_unknown && !unknown && !matches!(came, Came::All) && over() {
-			self.object_out(&hash);
-			return;
+		if was_unknown && !unknown {
+			self.object_said(&hash, length);
+		}
+		// One whose length is known now, where there is no room for so many
+		// bytes of its kind ([`Object::room`]): room is made of the host that
+		// has the most, by its oldest, while this one's host would have no
+		// more; and else it is asked for no longer, as if there had been no
+		// room to ask for it. So hosts that say that what they tell of is as
+		// long as it may be keep no other's from coming.
+		if was_unknown && !unknown && !matches!(came, Came::All) {
+			let host = crate::serve::host(&from);
+			while self.object_bytes(object) > object.room().2 {
+				let holds = self.object_hosts.get(&object);
+				let own = holds.map_or(0, |holds| holds.count(&host));
+				match holds.and_then(|holds| holds.room(own)) {
+					Some(gone) if gone != hash => drop(self.object_out(&gone)),
+					_ => {
+						self.object_out(&hash);
+						return;
+					}
+				}
+			}
 		}
 		match came {
 			// One that is more than one of its kind may be is asked for
@@ -9206,10 +9221,13 @@ mod test {
 		let peers = net.peers(1);
 		let node = &mut net.nodes[1];
 		let of = |at: u32| Some(addr(2 + at as usize % 18));
+		// (And then by turns, the host that has the most giving way: but no
+		// more are asked for at once than there is room for.)
 		let asked = (0..2 * STEPS_MOST as u32)
 			.filter(|at| ask(node, &peers, (Object::Step, *at), of(*at)))
 			.count();
-		assert_eq!(asked, STEPS_MOST);
+		assert!(asked >= STEPS_MOST);
+		assert_eq!(node.sync.objects.len(), STEPS_MOST);
 		// But not more bytes than so many, as far as they are known.
 		let step = crate::way::MAX_STEP;
 		let fill = STEPS_BYTES / step;
@@ -9217,13 +9235,18 @@ mod test {
 		for hash in gone {
 			node.sync.object_out(&hash);
 		}
-		for fetch in node.sync.objects.values_mut() {
+		let hashes: Vec<Digest> = node.sync.objects.keys().copied().collect();
+		for hash in &hashes {
+			let fetch = node.sync.objects.get_mut(hash).unwrap();
 			fetch.whole = Some((Default::default(), step as u32));
+			node.sync.object_said(hash, step as u32);
 		}
 		// One whose first part says that it is longer than there is room
-		// for is asked for no longer, and one that is not, is.
+		// for: room is made of the host that has the most, by its oldest,
+		// this one's having fewer; and no more bytes are to come than so
+		// many, as far as they are known.
 		let left = STEPS_BYTES - fill * step;
-		for (length, kept) in [(left + 1, false), (left, true)] {
+		for length in [left + 1, left] {
 			let bytes = vec![length as u8; length];
 			let hash = Object::Step.hash(&bytes);
 			let kind = (Object::Step, &hash);
@@ -9242,13 +9265,14 @@ mod test {
 			let part = given.send.swap_remove(0).1;
 			let (chain, pool) = (&mut node.chain, &mut node.pool);
 			node.sync.handle(chain, pool, &peers, addr(0), part, NOW);
-			assert_eq!(node.sync.objects.contains_key(&hash), kept, "{length}");
+			assert!(node.sync.objects.contains_key(&hash), "{length}");
+			assert!(node.sync.object_bytes(Object::Step) <= STEPS_BYTES);
 		}
-		assert!(!ask(node, &peers, (Object::Step, 1 << 20), Some(addr(0))));
+		// And of a host that has few, by turns.
+		assert!(ask(node, &peers, (Object::Step, 1 << 20), Some(addr(0))));
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn sync_steps_said_long_by_a_few_hosts_keep_no_other_step_from_coming() {
 		// A few hosts tell of steps of ways, no more each than one host
 		// is asked for at once, and send of each the first part alone:
@@ -9274,9 +9298,12 @@ mod test {
 		}
 		// What the first part of each said that it is: the last of them
 		// as long as there is room left for.
-		for (at, fetch) in node.sync.objects.values_mut().enumerate() {
-			let length = if at < fill { step } else { left };
-			fetch.whole = Some((Default::default(), length as u32));
+		let hashes: Vec<Digest> = node.sync.objects.keys().copied().collect();
+		for (at, hash) in hashes.iter().enumerate() {
+			let length = if at < fill { step } else { left } as u32;
+			let fetch = node.sync.objects.get_mut(hash).unwrap();
+			fetch.whole = Some((Default::default(), length));
+			node.sync.object_said(hash, length);
 		}
 		let bytes = vec![7u8; crate::onion::HELLO_LEN];
 		let hash = Object::Step.hash(&bytes);
@@ -9285,7 +9312,7 @@ mod test {
 		let asked = node.sync.fetch_object(&peers, kind, Some(other), NOW);
 		let mut asks: VecDeque<Message> = asked.send.into_iter().map(|(_, ask)| ask).collect();
 		let mut whole = Vec::new();
-		while let Some(Message::GetParts { tag, runs, .. }) = asks.pop_front() {
+		while let Some(Message::GetObject { tag, runs, .. }) = asks.pop_front() {
 			let mut given = Outcome::default();
 			let of = (tag, check_of(&bytes));
 			parts_of(&mut given, (addr(1), [0; 16]), of, &bytes, &runs);
