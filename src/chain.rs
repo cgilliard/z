@@ -3782,7 +3782,7 @@ pub(crate) mod test {
 		pub(crate) room: AtomicUsize,
 		pub(crate) asked: Mutex<Vec<(usize, bool, usize)>>,
 		/// How many outputs a transaction has at the most for there to
-		/// be room for it, other than as the first: nothing, and any.
+		/// be room for it, the first as any other: nothing, and any.
 		pub(crate) wide: AtomicUsize,
 	}
 
@@ -3843,10 +3843,16 @@ pub(crate) mod test {
 			let asked = (pooled.len(), last.is_some(), most);
 			self.asked.lock().unwrap().push(asked);
 			let wide = self.wide.load(Ordering::Relaxed);
+			if room == 0 && wide == 0 {
+				return None;
+			}
 			let unfit = |transaction: &Transaction| wide > 0 && transaction.outputs.len() > wide;
-			let first_unfit = pooled.iter().skip(1).position(unfit).map(|at| at + 1);
-			let room = (room > 0).then_some(room.min(pooled.len()));
-			room.into_iter().chain(first_unfit).min()
+			let first_unfit = pooled.iter().position(unfit);
+			let room = (room > 0).then_some(room);
+			[Some(pooled.len()), room, first_unfit]
+				.into_iter()
+				.flatten()
+				.min()
 		}
 
 		/// One leaf: and a second, of another size, if the block

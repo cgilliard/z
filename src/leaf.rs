@@ -850,13 +850,12 @@ pub fn room(
 		held += items(transaction);
 		let with: Vec<Rows> = taken[..held].iter().chain(after).copied().collect();
 		let leaves = plan(sizes, &with, rooted).ok_or(Unfit::TooLarge)?.len();
-		if leaves > most && count > 0 {
-			break;
-		}
-		count += 1;
+		// (The first as any other: what is of more leaves than whoever
+		// proves is to prove is not had, and is for one who proves more.)
 		if leaves > most {
 			break;
 		}
+		count += 1;
 	}
 	Ok(count)
 }
@@ -1561,15 +1560,14 @@ mod test {
 			let sizes = planned(circuits, &sizes, chain, &block);
 			assert_eq!(sizes, Ok([1, 3][..leaves].to_vec()));
 		}
-		// The first is counted though it is more by itself: here a
-		// transaction of three leaves, where one is allowed. Nothing
-		// is with it then.
+		// The first as any other: here a transaction of three leaves,
+		// which is not had where one is allowed, and is where three are.
 		let large = [split(&[0, 1], subsidy(1), 5)];
 		assert_eq!(
 			leaves_of(circuits, &sizes, chain, &[large[0].clone(), reward.clone()]),
 			3
 		);
-		assert_eq!(held(&large, 1), Ok(1));
+		assert_eq!(held(&large, 1), Ok(0));
 		assert_eq!(held(&large, 3), Ok(1));
 		// Transactions that do not hold together, with that reward,
 		// are of no block, and nothing is said of them.

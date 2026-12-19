@@ -239,6 +239,29 @@ pub enum Unproven {
 	/// not the name of: so its names are not its programs', and were
 	/// made for other circuits than these ([`Prover::kept`]).
 	Named,
+	/// Whoever asked for the proof wants it no more ([`stop_with`]).
+	Stopped,
+}
+
+thread_local! {
+	/// What says, on the thread that proves, that the proof is wanted no
+	/// more ([`stop_with`]).
+	static STOP: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> =
+		const { std::cell::RefCell::new(None) };
+}
+
+/// Has a proof that is made on this thread from now be given up between
+/// one leaf and the next, once `stop` is set: as a miner's is, once the
+/// chain has another last block, and the proof of its own is of no use.
+pub fn stop_with(stop: std::sync::Arc<std::sync::atomic::AtomicBool>) {
+	STOP.with(|held| *held.borrow_mut() = Some(stop));
+}
+
+/// Whether the proof made on this thread is wanted no more.
+fn stopped() -> bool {
+	STOP.with(|held| {
+		(held.borrow().as_ref()).is_some_and(|stop| stop.load(std::sync::atomic::Ordering::Relaxed))
+	})
 }
 
 impl From<Unfit> for Unproven {
@@ -405,6 +428,9 @@ impl Prover {
 		let mut chained: Option<Chained> = None;
 		let mut end = before.statement;
 		loop {
+			if stopped() {
+				return Err(Unproven::Stopped);
+			}
 			let began = std::time::Instant::now();
 			let Some((at, leaf)) = leaves.following().map_err(Unproven::from)? else {
 				break;

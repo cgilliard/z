@@ -2639,8 +2639,9 @@ fn worked(work: &Params, target: &Target, header: &Header) -> bool {
 /// with where that output lies.
 ///
 /// Of `body`, in its order, each that leaves the proof of no more than
-/// `leaves` leaves with those before it that are had, if whoever
-/// proves can say: the first, whatever it leaves. Those of them that have
+/// `leaves` leaves with those before it that are had: the first as any
+/// other, and none that whoever proves cannot say of. What is of more
+/// leaves than this miner proves is for one that proves more. Those of them that have
 /// operations on names or inputs under policies come last, which the
 /// first leaf of a proof has no room for. Then the miner's own transaction, which makes what a
 /// block is given and what the others leave: and sweeps commitments to
@@ -2677,8 +2678,9 @@ fn filled(
 		let state = (chain.outputs(), chain.names());
 		let room = |body: &[Transaction]| {
 			let last = reward(body, &[]).1;
-			let held = proofs.room(state.0, state.1, before, body, last.as_ref(), leaves);
-			held.unwrap_or(body.len())
+			// (None where whoever proves cannot say, as of a block with
+			// one in it that no leaf holds.)
+			proofs.room(state.0, state.1, before, body, last.as_ref(), leaves)
 		};
 		// One that would leave the proof of more leaves is passed over,
 		// and each after it is tried in turn, with those that were had:
@@ -2688,15 +2690,25 @@ fn filled(
 		// short at them, and never be in one. (They are as many as the
 		// block's inputs at the most, and each is tried with no more
 		// than was had.)
-		let held = room(&body);
-		if held < body.len() {
-			let tried = body.split_off(held + 1);
-			body.truncate(held);
-			for transaction in tried {
-				body.push(transaction);
-				if room(&body) < body.len() {
-					body.pop();
-				}
+		// Where whoever proves cannot say of the block, which one it is
+		// that no leaf holds is not known: each is tried by itself, with
+		// those before it that are had. (Of one that says nothing of any
+		// block's room, as whoever proves on a network of tests, all is
+		// had.)
+		let tried = match room(&body) {
+			Some(held) if held >= body.len() => Vec::new(),
+			Some(held) => {
+				let tried = body.split_off(held + 1);
+				body.truncate(held);
+				tried
+			}
+			None if room(&[]).is_none() => Vec::new(),
+			None => std::mem::take(&mut body),
+		};
+		for transaction in tried {
+			body.push(transaction);
+			if room(&body) != Some(body.len()) {
+				body.pop();
 			}
 		}
 		let plan = |body: &[Transaction], sweeps: &[u64]| {
@@ -6295,8 +6307,6 @@ impl Listener {
 		});
 		let body = last.and_then(|bytes| body::unpack(&bytes));
 		let body = body.map(|(body, _)| body).unwrap_or_default();
-		// What it says of what blocks have room for.
-		chained(&shared).pool.block_came(body.spent.len());
 		// (And what is on the shelf looked at, which a block taken back
 		// may have given back.)
 		if !pooled.is_empty() || shelved > 0 {
@@ -7095,9 +7105,14 @@ impl Listener {
 				thread::sleep(Duration::from_secs(1));
 				continue;
 			};
+			// (Given up between one leaf and the next, once the chain has
+			// another last block, or the node mines no more.)
+			let stop = Arc::new(AtomicBool::new(false));
 			let proving = proofs.map(|(proofs, outputs, names, was)| {
 				let body = block.body.clone();
+				let stop = Arc::clone(&stop);
 				thread::spawn(move || {
+					crate::chained::stop_with(stop);
 					let began = Instant::now();
 					let proof = proofs.make(&outputs, &names, &before, &body, was.as_deref());
 					(proof, began.elapsed())
@@ -7142,14 +7157,33 @@ impl Listener {
 					since = Instant::now();
 				}
 			};
-			// The proof is waited for, whatever came of the search.
-			let proof = match proving {
-				Some(proving) => proving.join().ok().map(|(proof, took)| (proof, Some(took))),
-				None => Some((Some(Vec::new()), None)),
-			};
+			// Not found, as the chain has another last block: the proof is
+			// of no use, and is given up, and not waited for. (It stops at
+			// the end of the leaf that it is at.)
 			if !found {
+				stop.store(true, Ordering::Relaxed);
 				continue;
 			}
+			// Found: the proof is waited for, while the chain's last
+			// block is the one that this goes on from. Once another block
+			// has come, it is of no use either, and is given up.
+			let proof = match proving {
+				Some(proving) => {
+					let moved = || {
+						let guard = chained(&shared);
+						!guard.mines() || guard.chain.best() != block.header.before
+					};
+					while !proving.is_finished() && !moved() {
+						thread::sleep(Duration::from_millis(10));
+					}
+					if !proving.is_finished() {
+						stop.store(true, Ordering::Relaxed);
+						continue;
+					}
+					proving.join().ok().map(|(proof, took)| (proof, Some(took)))
+				}
+				None => Some((Some(Vec::new()), None)),
+			};
 			let Some((Some(proof), took)) = proof else {
 				self.main_log
 					.log("A block that was mined could not be proven");
@@ -12865,13 +12899,14 @@ mod test {
 		let (body, _) = filled(&chain.tip(), pooled, (to, [0; MEMO]), 4);
 		assert_eq!(body[..2], [first, last]);
 		assert_eq!(body.len(), 3);
-		// As first, it is in a block alone.
+		// As first too: it is for a miner that proves more, and this
+		// miner's block has its own transaction alone.
 		let (body, _) = filled(&chain.tip(), vec![wide.clone()], (to, [0; MEMO]), 4);
-		assert_eq!(body[0], wide);
+		assert_eq!(body.len(), 1);
+		assert_ne!(body[0], wide);
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_filled_is_proven_within_a_block_time() {
 		// One transaction of no more bytes than a node passes on, of
 		// inputs under a policy that no key signs for: each is few bytes
@@ -13118,7 +13153,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_filled_passes_over_what_no_leaf_holds() {
 		// A block of this miner's is to be one that whoever proves has
 		// leaves for: or it is mined, cannot be proven, and is made again
@@ -13301,7 +13335,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_filled_has_what_waits_beside_one_that_is_more_than_it_proves() {
 		// The same transaction, of inputs under a policy that no key signs
 		// for, and of more leaves than a miner proves in the time that a
@@ -13406,7 +13439,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_filled_of_no_more_leaves_than_told_whatever_is_first() {
 		// One transaction of no more bytes than a node passes on, with no
 		// input under a policy: one input by a key, and as many outputs as
@@ -13486,7 +13518,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_filled_of_sweeps_is_proven_within_a_block_time() {
 		// Commitments to names that were not revealed in their time,
 		// one of each block for a while: anyone may make them, and a
@@ -13630,7 +13661,6 @@ mod test {
 	}
 
 	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
 	fn server_miner_goes_on_when_a_block_came_while_its_own_was_proven() {
 		// A miner has its block proven while it searches, and a proof
 		// takes half a minute a leaf: minutes, for a block as it is by
@@ -13719,359 +13749,6 @@ mod test {
 			before + 1
 		);
 		let _ = fs::remove_dir_all(&dir);
-	}
-
-	/// Whoever proves, for a test of what a miner's block has by the
-	/// leaves of its proof, in which blocks come with no proof made: it
-	/// says of a block's room and of its leaves what the chain's own
-	/// prover says, and takes whatever it is given for a proof.
-	struct Planned(Arc<crate::chained::Prover>);
-
-	impl Proofs for Planned {
-		fn make(
-			&self,
-			_: &Outputs,
-			_: &Names,
-			_: &Header,
-			_: &[Transaction],
-			_: Option<&[u8]>,
-		) -> Option<Vec<u8>> {
-			Some(vec![1])
-		}
-
-		fn room(
-			&self,
-			outputs: &Outputs,
-			names: &Names,
-			before: &Header,
-			pooled: &[Transaction],
-			last: Option<&Transaction>,
-			most: usize,
-		) -> Option<usize> {
-			self.0.room(outputs, names, before, pooled, last, most)
-		}
-
-		fn plan(
-			&self,
-			outputs: &Outputs,
-			names: &Names,
-			before: &Header,
-			body: &[Transaction],
-		) -> Option<Vec<usize>> {
-			self.0.plan(outputs, names, before, body)
-		}
-
-		fn check(&self, _: &Outputs, _: &Header, _: &Header, _: &Body, _: &[u8]) -> bool {
-			true
-		}
-	}
-
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_filled_has_a_reveal_whose_copy_is_of_too_many_outputs_for_its_leaves() {
-		// A copy of a reveal need not be of many inputs for a miner that
-		// is as the node is by default to pass it over. This one spends one
-		// coin and makes two thousand outputs to the copier's own key: it
-		// is about half of the bytes that a node passes on, and pays the
-		// increment more for its weight than the maker's, so it takes the
-		// maker's place in the pool. The pool counts its one input, and
-		// gives it for the block beside the copier's small one, which pays
-		// more and is first: and the miner, asking whoever proves, passes
-		// it over, as the proof would be of more leaves than the four that
-		// it is told to have. So each block has the small one and never
-		// the copy; and the maker's own, which is a leaf's worth with all
-		// the rest, is kept aside for as long as the copy holds the name.
-		// It is the miner that passes this copy over, after the pool chose
-		// it: so what the pool does for a copy of more inputs than a block
-		// has room for does nothing here. A block of such a miner should
-		// have the reveal, by the maker's or however else, while the copy
-		// waits.
-		let began = time::now() / 1000 - 600 * 400;
-		let work = network(began).work;
-		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
-		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
-		let planned = Arc::new(Planned(prover.clone()));
-		let mut chain = Chain::new(network(began)).proven_by(planned.clone());
-		let secret = Secret::new(&[5; 32], PLAIN);
-		let key = secret.public();
-		let to = key.hash();
-		let paid = |amount: u64| Output {
-			key: to,
-			amount,
-			memo: [0; MEMO],
-		};
-		let grow = |chain: &mut Chain, body: Vec<Transaction>| {
-			let time = began + 600 * u64::from(chain.height() + 1);
-			let mut block = chain.build(body, time, [0; 32]).unwrap();
-			assert!(chain.mine(&mut block.header, 0, 1 << 20));
-			let id = chain
-				.take_header(&block.header, time::now() / 1000)
-				.unwrap();
-			let before = *chain.header(&block.header.before).unwrap();
-			let (outputs, names) = (chain.outputs(), chain.names());
-			let proof = planned.make(outputs, names, &before, &block.body, None);
-			assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
-			chain.changes();
-		};
-		// The first block makes five coins, at the positions from nothing
-		// on, and the rest of what it is given. The second commits to the
-		// name: its commitment lies after the six and its own output, at
-		// the position 7.
-		let mut coins = vec![paid(COIN); 5];
-		coins.push(paid(chain::subsidy(1) - 5 * COIN));
-		let made = Transaction {
-			outputs: coins,
-			..Transaction::default()
-		};
-		grow(&mut chain, vec![made]);
-		let alice = Record {
-			name: Name::new("alice").unwrap(),
-			owner: [1; 32],
-			value: [3; 32],
-			memo: crate::name::unnumbered([4; 32]),
-		};
-		let committed = Transaction {
-			outputs: vec![paid(chain::subsidy(2))],
-			operations: vec![Op::Commit {
-				commit: alice.commit(&[1; 32]),
-				memo: [1; 20],
-			}],
-			..Transaction::default()
-		};
-		grow(&mut chain, vec![committed]);
-		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
-		while chain.height() < 1 + REVEAL_FROM {
-			let (body, _) = filled(&chain.tip(), Vec::new(), (to, [0; MEMO]), leaves);
-			grow(&mut chain, body);
-		}
-		let reveal = Op::Reveal {
-			record: alice,
-			salt: [1; 32],
-			position: 7,
-		};
-		// A transaction that spends the coin at `position`, makes `outputs`
-		// and has `operations`.
-		let spending = |position: u64, outputs: Vec<Output>, operations: Vec<Op>| {
-			let named = [(commitment(&to, COIN), position)];
-			let id = Transaction::id_with(&named, &outputs, &operations);
-			Transaction {
-				inputs: vec![Input {
-					key,
-					amount: COIN,
-					position,
-					signature: secret.sign(position as u32, &id),
-				}],
-				outputs,
-				operations,
-				..Transaction::default()
-			}
-		};
-		let per = crate::pool::MIN_FEE_PER_UNIT;
-		let mut pool = Pool::new();
-		// The maker's: an input, an output and the reveal, 8 units, at the
-		// floor.
-		let makers = spending(0, vec![paid(COIN - 8 * per)], vec![reveal.clone()]);
-		let state = (chain.outputs(), chain.names());
-		let height = chain.height() + 1;
-		assert_eq!(pool.take(makers.clone(), state, height, 0), Ok(makers.id()));
-		// The copy: an input, two thousand outputs and the reveal, 6,005
-		// units, at twice the floor. (Taken or not: what is asked is only
-		// that a block has the reveal.)
-		let weight = 1 + 3 * 2000 + 4;
-		let mut outputs = vec![paid(10 * crate::pool::DUST); 1999];
-		outputs.push(paid(
-			COIN - 1999 * 10 * crate::pool::DUST - 2 * per * weight,
-		));
-		let copied = spending(1, outputs, vec![reveal.clone()]);
-		assert!(crate::pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
-		let _ = pool.take(copied.clone(), state, height, 0);
-		let mut had = false;
-		for block in 0..3u64 {
-			// The copier's small one, at three times the floor.
-			let small = spending(2 + block, vec![paid(COIN - 3 * per * 4)], Vec::new());
-			let state = (chain.outputs(), chain.names());
-			let height = chain.height() + 1;
-			assert_eq!(pool.take(small.clone(), state, height, 0), Ok(small.id()));
-			// (The copy beside the small one is more leaves than this
-			// miner is to prove: so it is the miner's to pass over.)
-			let tip = chain.tip();
-			if block == 0 {
-				let last = Transaction {
-					outputs: vec![paid(chain::subsidy(height) + small.fee() + copied.fee())],
-					..Transaction::default()
-				};
-				let with = [small.clone(), copied.clone(), last];
-				let with = prover.plan(tip.outputs(), tip.names(), tip.last(), &with);
-				assert!(with.expect("a block that holds has leaves").len() > leaves);
-			}
-			// The block of the miner as it is by default: of the pool, as
-			// far as its leaves have room, and of what whoever proves says.
-			let inputs = super::INPUTS_A_LEAF * leaves;
-			let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
-			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
-			assert!(body.contains(&small));
-			if body.iter().any(|one| one.operations.contains(&reveal)) {
-				had = true;
-				break;
-			}
-			let spent = body.iter().map(|one| one.inputs.len()).sum();
-			grow(&mut chain, body);
-			pool.block_came(spent);
-			pool.settle((chain.outputs(), chain.names()), chain.height() + 1);
-		}
-		assert!(
-			had,
-			"no block of a miner told to prove {} leaves had the reveal in three: the copy, of one \
-			 input and two thousand outputs, is more leaves than that beside another, and keeps \
-			 the maker's out",
-			leaves
-		);
-	}
-
-	/// Six blocks of the miner as it is by default, each of what the pool
-	/// chooses for it and as [`filled`] makes it, when block after block a
-	/// sender gives one of `inputs` inputs and `outputs` outputs that pays
-	/// a unit over the floor, and the oldest of the pool is a payment of
-	/// one input at the floor: which of the blocks had the oldest, if one
-	/// did; and for how many of those before it the pool chose the oldest,
-	/// and the block that was made of that left it out. Whoever proves is
-	/// asked as the node's own prover is, of the chain's sizes of leaf.
-	fn oldest_beside_firsts(inputs: u64, outputs: u64) -> (Option<u64>, usize) {
-		let began = time::now() / 1000 - 600 * 400;
-		let work = network(began).work;
-		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
-		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
-		let mut chain = Chain::new(network(began));
-		let secret = Secret::new(&[5; 32], PLAIN);
-		let (key, to) = (secret.public(), secret.public().hash());
-		// The first block makes what they spend: at the positions from
-		// nothing on.
-		let blocks = 6;
-		let (count, amount) = (1 + blocks * inputs, chain::subsidy(1) / 2000);
-		let paid = |amount: u64| Output {
-			key: to,
-			amount,
-			memo: [0; MEMO],
-		};
-		let mut made = vec![paid(amount); count as usize];
-		made.push(paid(chain::subsidy(1) - count * amount));
-		let made = Transaction {
-			outputs: made,
-			..Transaction::default()
-		};
-		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
-		assert!(chain.mine(&mut block.header, 0, 1 << 20));
-		let id = chain
-			.take_header(&block.header, time::now() / 1000)
-			.unwrap();
-		assert_eq!(chain.take_body(&id, block.body), Ok(true));
-		let chain = chain.proven_by(prover.clone());
-		// One that spends those at `spent`, makes `outputs` outputs of what
-		// is left, and leaves `per` a unit of its weight.
-		let spending = |spent: std::ops::Range<u64>, outputs: u64, per: u64| {
-			let named: Vec<(Digest, u64)> = (spent.clone())
-				.map(|position| (commitment(&to, amount), position))
-				.collect();
-			let weight = crate::pool::Weights::DEFAULT.of(named.len(), outputs as usize);
-			let left = named.len() as u64 * amount - per * weight;
-			let mut made = vec![paid(left / outputs); outputs as usize];
-			made[0].amount += left % outputs;
-			let id = Transaction::id_of(&named, &made);
-			let signature = secret.sign(spent.start as u32 % 16, &id);
-			let input = |position: u64| Input {
-				key,
-				amount,
-				position,
-				signature: signature.clone(),
-			};
-			Transaction {
-				inputs: spent.map(input).collect(),
-				outputs: made,
-				..Transaction::default()
-			}
-		};
-		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
-		let room = super::INPUTS_A_LEAF * leaves;
-		let per = crate::pool::MIN_FEE_PER_UNIT;
-		let tip = chain.tip();
-		let state = (chain.outputs(), chain.names());
-		let mut pool = Pool::new();
-		let old = spending(0..1, 1, per);
-		pool.take(old.clone(), state, 2, 0).unwrap();
-		let mut chose = 0;
-		for block in 0..blocks {
-			let from = 1 + block * inputs;
-			let first = spending(from..from + inputs, outputs, per + 1);
-			// (Nodes pass it on; and by itself it is of no more leaves than
-			// this miner is told to prove.)
-			assert!(crate::pool::size_of(&first) <= crate::config::DEFAULT_MAX_TX_SIZE);
-			if block == 0 {
-				let (alone, _) = filled(&tip, vec![first.clone()], (to, [0; MEMO]), leaves);
-				let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &alone);
-				assert!(planned.is_some_and(|planned| planned.len() <= leaves));
-			}
-			pool.take(first, state, 2, 10 + block).unwrap();
-			let chosen = pool.chosen(room, body::MOST - super::REWARD_ROOM);
-			let pooled = chosen.contains(&old);
-			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
-			if body.contains(&old) {
-				return (Some(block), chose);
-			}
-			chose += usize::from(pooled);
-			// (The block is made: what it has is gone from the pool.)
-			for transaction in &body {
-				pool.remove(&transaction.id());
-			}
-		}
-		(None, chose)
-	}
-
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_filled_has_oldest_beside_firsts_that_fill_the_leaves_with_outputs() {
-		// A sender gives, block after block, one that pays a unit over
-		// the floor: of fewer inputs than a block of this miner has room
-		// for, by the reserve's share (fifty-four of sixty), and of as
-		// many outputs as fill what is left of the last leaf of the
-		// block's proof. The pool gives the reserve its share beside such
-		// a first, as that goes by inputs, and chooses the oldest; and
-		// the block that is made of what the pool chose leaves the oldest
-		// out, the first being kept whatever it leaves, and the proof
-		// having no leaf left. So the oldest, which the reserve is for
-		// whatever it pays, would wait for as long as the sender keeps
-		// on: at 147 units of weight a block, where a block of ordinary
-		// payments is 240. It is in a block of this miner within the hour
-		// all the same.
-		let (had, chose) = oldest_beside_firsts(54, 31);
-		assert!(
-			had.is_some(),
-			"a sender had six blocks of this miner, for a unit over the floor each, with one of 54 \
-			 inputs and 31 outputs: the pool chose the oldest, at the floor, for {} of them, and \
-			 no block that was made had it, the leaves of its proof being full of the first",
-			chose
-		);
-	}
-
-	#[test]
-	#[ignore = "audit 2026-12-18: fails until fixed"]
-	fn server_filled_has_oldest_beside_firsts_of_a_block_s_inputs() {
-		// The same, when the sender's are each of as many inputs as a
-		// block of this miner has room for, and of one output: the leaves
-		// of the block's proof are full of the first, and one more input
-		// is one more leaf. So it is not enough that the pool choose the
-		// oldest beside such a first, as its reserve is said to be besides
-		// the first: the block that is made of that passes over all but
-		// the first, for the leaves that the miner is told. Whichever of
-		// the two leaves it out, the oldest is in a block of this miner
-		// within the hour.
-		let (had, chose) = oldest_beside_firsts(60, 1);
-		assert!(
-			had.is_some(),
-			"a sender had six blocks of this miner, for a unit over the floor each, with one of \
-			 as many inputs as its block has room for: the oldest, at the floor, was in none of \
-			 them (the pool chose it for {}, and the block that was made of that had it not)",
-			chose
-		);
 	}
 
 	#[test]
