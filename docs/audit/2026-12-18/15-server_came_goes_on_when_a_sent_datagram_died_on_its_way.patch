@@ -1,0 +1,31 @@
+diff --git a/src/server.rs b/src/server.rs
+index 49dba8b..2c04985 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -9196,6 +9196,26 @@ mod test {
+ 		assert_eq!(err.code(), Code::PermissionDenied);
+ 	}
+ 
++	#[test]
++	fn server_came_goes_on_when_a_sent_datagram_died_on_its_way() {
++		// A datagram that the node sent may die on its way, its time to
++		// live spent, and the host that let it die tells the node so.
++		// Windows hands that to the next wait on the socket as an error
++		// of its own (WSAENETRESET, 10052), which is of no kind that the
++		// standard library has a name for. It is no fault of the socket,
++		// and anybody that the node sends a datagram to can have it told:
++		// so the wait is begun again, and the thread does not stop, as
++		// the node stops with the first thread that does.
++		const WSAENETRESET: i32 = 10052;
++		let died = io::Error::from_raw_os_error(WSAENETRESET);
++		let waits_again = came(Err(died)).map_err(|err| err.code());
++		assert_eq!(
++			waits_again,
++			Ok(None),
++			"a datagram that died on its way stops the thread that waits on the socket"
++		);
++	}
++
+ 	/// The lines of the main log in `dir` that tell of a peer, each from
+ 	/// the address of the peer on.
+ 	fn of_peers(dir: &Path) -> Vec<String> {

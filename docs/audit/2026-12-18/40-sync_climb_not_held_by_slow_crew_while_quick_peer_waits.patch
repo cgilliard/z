@@ -1,0 +1,69 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 081ea80..4ef82d2 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -13609,6 +13609,64 @@ mod test {
+ 		}
+ 	}
+ 
++	#[test]
++	fn sync_climb_not_held_by_slow_crew_while_quick_peer_waits() {
++		// Nine peers have a chain of some thousands of blocks, and tell
++		// of it. The eight whose addresses come first fill the crew of
++		// the climb, and each answers every asking truly, but slowly: a
++		// message of four headers each 1800 ms, in their order. Each
++		// that comes gives its asking longer, and the run is whole just
++		// within the longest that an asking may be given: so none of
++		// them ever runs out of time, none is let go, and the ninth,
++		// which would send each run in one round trip, is never taken
++		// on. So it should not be: where a peer that has the chain is
++		// there to be asked, a crew that is slow does not keep the
++		// headers from the node, and within a minute it knows them all,
++		// as of that peer alone it would within seconds.
++		const HEADERS: u32 = 2000;
++		const DRIP: u64 = 1800;
++		let nodes = 10;
++		let mut net = chain_held_by(nodes, HEADERS);
++		net.lag = vec![20; nodes];
++		let slow = |node: usize| node != 1 && node != 9;
++		// (The runs that each of the slow was asked for, by where each
++		// begins: a message of its answer is of the run that begins
++		// nearest below it, and is so many messages into it.)
++		let mut runs: HashMap<usize, BTreeSet<u32>> = HashMap::new();
++		net.meddle = Some(Box::new(move |from, to, message, _| match message {
++			Message::GetHeaders { from: first, .. } if slow(to) => {
++				runs.entry(to).or_default().insert(*first);
++				Some(0)
++			}
++			Message::Headers { from: first, .. } if slow(from) => {
++				let run = runs.get(&from)?.range(..=*first).next_back()?;
++				let nth = (*first - *run) / crate::message::MAX_HEADERS as u32;
++				Some(DRIP * u64::from(nth + 1))
++			}
++			_ => Some(0),
++		}));
++		told(&mut net);
++		let known = |net: &Net| {
++			let best = net.nodes[0].chain.best();
++			net.nodes[1].chain.header(&best).is_some()
++		};
++		let took = net.run(60_000, known);
++		let sync = &net.nodes[1].sync;
++		let climbed = sync.climb.as_ref().map(|climb| climb.next);
++		let crew = sync.climb.as_ref().map(|climb| climb.crew.peers());
++		let crew: Vec<usize> = crew.unwrap_or_default().iter().map(node_of).collect();
++		let asked_quick = asked_of(&net, "GET_HEADERS").contains(&9);
++		assert!(
++			took.is_some(),
++			"after a minute the last of {} headers is not known: the climb is at {:?}, its \
++			 crew is {:?}, and the quick peer was asked for headers: {}",
++			HEADERS,
++			climbed,
++			crew,
++			asked_quick
++		);
++	}
++
+ 	/// How long the second node of `net` takes to come to the chain of
+ 	/// the first, and how many parts it was sent, when all that is sent
+ 	/// to it goes through one narrow place: of `rate` bits a second,

@@ -5939,6 +5939,390 @@ pub(crate) mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_goes_on_after_refused_block() {
+		// A block whose work is done, and whose proof holds for what its
+		// header states, but whose body does not come to the state that
+		// the header says, is refused: and nothing of what it touched is
+		// left in mind for it. Whoever makes blocks does not wait on it,
+		// and the block that does hold is applied after it, as it would
+		// be had the other never come. The limits are those of a node,
+		// and the body is one that a node reads.
+		let given = 1500 * COIN;
+		let (mut store, mut kept, dir) = store("chain_goes_on_after_refused_block");
+		let mut ours = Chain::new(network()).proven_by(Arc::new(Stated::default()));
+		let first = mined(&ours, vec![reward(given, 1)]);
+		let id = ours.take_header(&first.header, due(12)).unwrap();
+		let proof = first.header.statement.to_vec();
+		assert_eq!(ours.take_block(&id, first.body.clone(), proof), Ok(true));
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		assert_eq!(ours.in_mind(), (0, 0));
+		// The block after it, which holds: and two others of the same
+		// header but for what it says its block spends and makes, with
+		// the work done again. Each states what that block does, so that
+		// the proof of that block is a proof of it: but its body is that
+		// block's with as many records of names as a body has room for.
+		let honest = mined(&ours, vec![reward(given, 2)]);
+		let stated = honest.header.statement.to_vec();
+		let other = |chain: &Chain, tag: u8| {
+			let mut body = Body::of(&honest.body);
+			let room = (body::MOST - body.len()) / body::NAMED;
+			let record = |at: usize| Record {
+				name: Name::new(&format!("n{tag}_{at}")).unwrap(),
+				owner: [tag; 32],
+				value: [3; 32],
+				memo: [0; 32],
+			};
+			body.named = (0..room).map(|at| (1, record(at))).collect();
+			assert_eq!(Body::decode(&body.encode()).as_ref(), Some(&body));
+			let (spends, makes) = body.hashes();
+			let mut header = honest.header;
+			header.body = body_of(&spends, &makes);
+			assert!(chain.mine(&mut header, 0, 10_000));
+			(header, body)
+		};
+		assert!(!ours.waits_to_be_kept());
+		for tag in [1, 2] {
+			let (header, body) = other(&ours, tag);
+			let id = ours.take_header(&header, due(12)).unwrap();
+			let taken = ours.take_block(&id, body, stated.clone());
+			assert!(taken.is_err(), "{taken:?}");
+			assert_eq!((ours.height(), ours.best()), (1, first.header.id()));
+			// Nothing was applied since the state was kept: there is
+			// nothing for whoever makes blocks to wait for.
+			assert!(
+				!ours.waits_to_be_kept(),
+				"whoever makes blocks waits for a refused block to be kept: {:?} in mind",
+				ours.in_mind()
+			);
+		}
+		// The block that holds comes after them, and is applied.
+		let id = ours.take_header(&honest.header, due(12)).unwrap();
+		assert_eq!(
+			ours.take_block(&id, honest.body.clone(), stated),
+			Ok(true),
+			"the block that holds is not applied: {:?} in mind",
+			ours.in_mind()
+		);
+		assert_eq!((ours.height(), ours.best()), (2, id));
+		drop(stored);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_read_with_refused_block_waits_for_nothing() {
+		// A block whose proof held, and that was had and not yet applied
+		// when the node stopped, is in the store when the node starts
+		// again: as one is that waited for the state to be kept. It is
+		// applied as the chain is read, with no proof checked, and if
+		// its body does not come to the state that its header says it
+		// is refused there, and told of as bad. Nothing of what it
+		// touched is left in mind for it: the chain that was read is
+		// over the store as it is, and whoever makes blocks waits for
+		// nothing, as nothing was applied. Starting again is what a node
+		// that such blocks have stopped is to be set right by. The
+		// limits are those of a node, and the body is one that a node
+		// reads.
+		let given = 1500 * COIN;
+		let (mut store, mut kept, dir) = store("chain_read_with_refused_block_waits_for_nothing");
+		let stated: Arc<Stated> = Arc::new(Stated::default());
+		let mut ours = Chain::new(network()).proven_by(stated.clone());
+		let first = mined(&ours, vec![reward(given, 1)]);
+		let id = ours.take_header(&first.header, due(12)).unwrap();
+		let proof = first.header.statement.to_vec();
+		assert_eq!(ours.take_block(&id, first.body.clone(), proof), Ok(true));
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
+		// The block after it, which holds: and another of the same header
+		// but for what it says its block spends and makes, whose body is
+		// that block's with as many records of names as a body has room
+		// for. The proof of the one is a proof of the other.
+		let honest = mined(&ours, vec![reward(given, 2)]);
+		let stating = honest.header.statement.to_vec();
+		let mut body = Body::of(&honest.body);
+		let room = (body::MOST - body.len()) / body::NAMED;
+		let record = |at: usize| Record {
+			name: Name::new(&format!("n_{at}")).unwrap(),
+			owner: [1; 32],
+			value: [3; 32],
+			memo: [0; 32],
+		};
+		body.named = (0..room).map(|at| (1, record(at))).collect();
+		assert_eq!(Body::decode(&body.encode()).as_ref(), Some(&body));
+		let (spends, makes) = body.hashes();
+		let mut header = honest.header;
+		header.body = body_of(&spends, &makes);
+		assert!(ours.mine(&mut header, 0, 10_000));
+		let refused = header.id();
+		// The store has it, as it has a block that was proven and waits.
+		let mut txn = store.begin();
+		save_header(&mut txn, &header).unwrap();
+		super::save_encoded(&mut txn, &refused, &body::pack(&body, &stating)).unwrap();
+		txn.commit().unwrap();
+		drop((ours, stored));
+		let loaded = load(&store, kept.state(), network(), Some(stated)).unwrap();
+		assert_eq!(
+			(loaded.state, loaded.chain.height(), loaded.bad),
+			(Some(1), 1, vec![refused])
+		);
+		// The chain is set over the store as it is, as a node's is when it
+		// starts: with no change of the state kept since it was read, as
+		// there was none.
+		let mut read = loaded.chain;
+		let over: Over = (Stored::of(&store), kept.snapshot());
+		set_over(&mut read, &over, 0);
+		assert!(
+			!read.waits_to_be_kept(),
+			"whoever makes blocks waits, after the node started again, for a refused block to \
+			 be kept: {:?} in mind",
+			read.in_mind()
+		);
+		// And the block that holds is applied when it comes.
+		let id = read.take_header(&honest.header, due(12)).unwrap();
+		assert_eq!(read.take_block(&id, honest.body.clone(), stating), Ok(true));
+		assert_eq!((read.height(), read.best()), (2, id));
+		drop((read, over));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_refused_block_keeps_nothing_of_block_before_in_mind() {
+		// A block that is refused for its state, and that touched what
+		// the block before it put, which was in mind and not yet kept:
+		// here it spends the output that the block before made, and does
+		// nothing else. The state is as it was, there and then, with as
+		// much in mind as there was. And what the block before put is in
+		// mind no longer than it would have been: once that block is
+		// kept, and the chain set over it, nothing is in mind, and
+		// whoever makes blocks waits for nothing, however little he
+		// would wait for.
+		let given = 1500 * COIN;
+		let (mut store, mut kept, dir) =
+			store("chain_refused_block_keeps_nothing_of_block_before_in_mind");
+		let mut ours = Chain::new(network()).proven_by(Arc::new(Stated::default()));
+		let grow = |chain: &mut Chain, memo: u8| {
+			let block = mined(chain, vec![reward(given, memo)]);
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			let proof = block.header.statement.to_vec();
+			assert_eq!(chain.take_block(&id, block.body.clone(), proof), Ok(true));
+			block
+		};
+		let first = grow(&mut ours, 1);
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		assert_eq!(ours.in_mind(), (0, 0));
+		// The second block is applied, and not yet kept: what it put is
+		// in mind.
+		let second = grow(&mut ours, 2);
+		let position = ours.outputs().next() - 1;
+		let state = |chain: &Chain| {
+			let outputs = chain.outputs();
+			(
+				outputs.root(),
+				outputs.next(),
+				outputs.record(position),
+				chain.names().root(),
+			)
+		};
+		let (was, minded) = (state(&ours), ours.in_mind());
+		assert!(was.2.is_some() && minded.0 > 0);
+		// A third, whose header is that of the block that holds, but for
+		// what it says its block spends and makes: which is the output
+		// that the second made, spent, and nothing made.
+		let honest = mined(&ours, vec![reward(given, 3)]);
+		let stating = honest.header.statement.to_vec();
+		let body = Body {
+			spent: vec![position],
+			..Body::default()
+		};
+		let (spends, makes) = body.hashes();
+		let mut header = honest.header;
+		header.body = body_of(&spends, &makes);
+		assert!(ours.mine(&mut header, 0, 10_000));
+		let id = ours.take_header(&header, due(12)).unwrap();
+		let taken = ours.take_block(&id, body, stating.clone());
+		assert!(taken.is_err(), "{taken:?}");
+		assert_eq!((ours.height(), ours.best()), (2, second.header.id()));
+		// The state is as it was, though the store has not the second
+		// block's yet: and no more or less of it is in mind.
+		assert_eq!((state(&ours), ours.in_mind()), (was, minded));
+		// The second block is kept, and the chain set over it: nothing
+		// was applied since.
+		let stored = written(&mut store, &mut kept, &mut ours, &[&second], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		assert_eq!(state(&ours), was);
+		ours.mind_most = 0;
+		assert!(
+			!ours.waits_to_be_kept(),
+			"what a kept block put is still in mind, for a refused block that touched it: {:?}",
+			ours.in_mind()
+		);
+		// And the block that holds is applied after it.
+		let id = ours.take_header(&honest.header, due(12)).unwrap();
+		assert_eq!(ours.take_block(&id, honest.body.clone(), stating), Ok(true));
+		assert_eq!((ours.height(), ours.best()), (3, id));
+		drop(stored);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_goes_on_to_blocks_before_refused_block() {
+		// Blocks that waited together, the last of which does not come
+		// to the state that its header says: the chain stopped after the
+		// first of them, for having much in mind that was not kept, and
+		// goes on when that is kept. The last is refused then, and
+		// forgotten: and the blocks before it, which hold and are had,
+		// are what the chain is at, as they would be had the last never
+		// come. They are not taken back for it and left so.
+		let given = 1500 * COIN;
+		let (mut store, mut kept, dir) = store("chain_goes_on_to_blocks_before_refused_block");
+		let proven = || Chain::new(network()).proven_by(Arc::new(Stated::default()));
+		let give = |chain: &mut Chain, id: &Digest, block: &Block| {
+			let proof = block.header.statement.to_vec();
+			chain.take_block(id, block.body.clone(), proof)
+		};
+		let grow = |chain: &mut Chain, memo: u8| {
+			let block = mined(chain, vec![reward(given, memo)]);
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			assert_eq!(give(chain, &id, &block), Ok(true));
+			block
+		};
+		let (mut ours, mut whole) = (proven(), proven());
+		let first = grow(&mut whole, 1);
+		let id = ours.take_header(&first.header, due(12)).unwrap();
+		assert_eq!(give(&mut ours, &id, &first), Ok(true));
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		// Three blocks after it, which hold: and a fourth, whose header is
+		// that of a block that holds but for what it says its block spends
+		// and makes, and whose body puts a record of a name besides.
+		let blocks: Vec<Block> = (2..=4).map(|memo| grow(&mut whole, memo)).collect();
+		let honest = mined(&whole, vec![reward(given, 5)]);
+		let mut body = Body::of(&honest.body);
+		let record = Record {
+			name: Name::new("refused").unwrap(),
+			owner: [1; 32],
+			value: [3; 32],
+			memo: [0; 32],
+		};
+		body.named = vec![(1, record)];
+		let (spends, makes) = body.hashes();
+		let mut header = honest.header;
+		header.body = body_of(&spends, &makes);
+		assert!(whole.mine(&mut header, 0, 10_000));
+		let ids: Vec<Digest> = (blocks.iter())
+			.map(|block| ours.take_header(&block.header, due(12)).unwrap())
+			.collect();
+		let refused = ours.take_header(&header, due(12)).unwrap();
+		// All but the first of them come, and wait for it.
+		for at in [2, 1] {
+			assert_eq!(give(&mut ours, &ids[at], &blocks[at]), Ok(false));
+		}
+		let stating = honest.header.statement.to_vec();
+		assert_eq!(ours.take_block(&refused, body, stating), Ok(false));
+		// The first comes, with much in mind: the chain stops after it.
+		(ours.mind_most, ours.mind_stop) = (1, usize::MAX);
+		assert_eq!(give(&mut ours, &ids[0], &blocks[0]), Ok(true));
+		assert_eq!((ours.height(), ours.best()), (2, ids[0]));
+		// That is kept, and the chain goes on: as a node does, with the
+		// limits of one.
+		let stored = written(&mut store, &mut kept, &mut ours, &[&blocks[0]], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		(ours.mind_most, ours.mind_stop) = (super::MIND_MOST, super::MIND_STOP);
+		for _ in 0..4 {
+			ours.go_on();
+		}
+		assert!(!ours.has(&refused));
+		assert_eq!(
+			(ours.height(), ours.best()),
+			(4, ids[2]),
+			"the blocks that hold, and are had, are not gone on to after the refused one"
+		);
+		let (had, have) = (ours.outputs(), whole.outputs());
+		assert_eq!((had.root(), had.next()), (have.root(), have.next()));
+		drop(stored);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_goes_on_to_block_beside_refused_block() {
+		// A chain that has more in mind than it may applies no block
+		// until that is kept, though one came by itself. The block that
+		// holds comes then, and waits: and after it another of the same
+		// height and the same work, which does not come to the state
+		// that its header says, and waits as the first does. When what
+		// was in mind is kept the chain goes on: the second is refused,
+		// and forgotten, and the first, which holds and is had, is what
+		// the chain is at. It is not left unapplied for the one that
+		// came after it.
+		let given = 1500 * COIN;
+		let (mut store, mut kept, dir) = store("chain_goes_on_to_block_beside_refused_block");
+		let mut ours = Chain::new(network()).proven_by(Arc::new(Stated::default()));
+		let grow = |chain: &mut Chain, memo: u8| {
+			let block = mined(chain, vec![reward(given, memo)]);
+			let id = chain.take_header(&block.header, due(12)).unwrap();
+			let proof = block.header.statement.to_vec();
+			assert_eq!(chain.take_block(&id, block.body.clone(), proof), Ok(true));
+			block
+		};
+		let first = grow(&mut ours, 1);
+		let mut seq = 0;
+		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		// The second block is applied, and not yet kept: what it put is
+		// in mind, and that is more than the chain may have there.
+		let second = grow(&mut ours, 2);
+		(ours.mind_most, ours.mind_stop) = (1, 1);
+		assert!(ours.in_mind().0 > 1);
+		// The third, which holds: and another, whose header is the same
+		// but for what it says its block spends and makes, and whose
+		// body puts a record of a name besides.
+		let honest = mined(&ours, vec![reward(given, 3)]);
+		let stating = honest.header.statement.to_vec();
+		let mut body = Body::of(&honest.body);
+		let record = Record {
+			name: Name::new("refused").unwrap(),
+			owner: [1; 32],
+			value: [3; 32],
+			memo: [0; 32],
+		};
+		body.named = vec![(1, record)];
+		let (spends, makes) = body.hashes();
+		let mut header = honest.header;
+		header.body = body_of(&spends, &makes);
+		assert!(ours.mine(&mut header, 0, 10_000));
+		let id = ours.take_header(&honest.header, due(12)).unwrap();
+		let taken = ours.take_block(&id, honest.body.clone(), stating.clone());
+		assert_eq!((taken, ours.height()), (Ok(false), 2));
+		let refused = ours.take_header(&header, due(12)).unwrap();
+		assert_eq!(ours.take_block(&refused, body, stating), Ok(false));
+		// The second is kept, and the chain goes on: as a node does, with
+		// the limits of one.
+		let stored = written(&mut store, &mut kept, &mut ours, &[&second], &mut seq);
+		set_over(&mut ours, &stored, seq);
+		(ours.mind_most, ours.mind_stop) = (super::MIND_MOST, super::MIND_STOP);
+		for _ in 0..4 {
+			ours.go_on();
+		}
+		assert!(!ours.has(&refused));
+		assert_eq!(
+			(ours.height(), ours.best()),
+			(3, id),
+			"the block that holds, and is had, is not gone on to after the refused one"
+		);
+		drop(stored);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn chain_goes_on_back() {
 		// A way that takes a block back is applied as far as a chain of
 		// more work than the one it left, and, with much in mind, no
@@ -6744,6 +7128,98 @@ pub(crate) mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_settled_read_of_another_network_refused() {
+		// A store and a state that are of one network's chain, long
+		// enough that some of it is settled, are not read as the chain
+		// of another network: one whose first header is not theirs. A
+		// node of that other network is refused them, or begins at its
+		// own first header: it is not at the tip of a chain that is not
+		// its network's, to go on from there and write to it.
+		let ((store, kept, dir), (ours, _), _, _) =
+			settling("chain_settled_read_of_another_network_refused", 80);
+		let other = Network {
+			named: [9; 32],
+			..network()
+		};
+		let (first, theirs) = (other.beginning().id(), network().beginning().id());
+		assert_ne!(first, theirs);
+		// (What is settled at the beginning is the first header of the
+		// network whose chain it is: and not the other's.)
+		assert_eq!(ours.at(0), Some(theirs));
+		let loaded = super::load_with(&store, kept.state(), other, None, 4);
+		let read = loaded.ok().map(|loaded| {
+			let chain = loaded.chain;
+			(chain.at(0), chain.height(), chain.best())
+		});
+		assert!(
+			read.is_none_or(|read| (read.0, read.1) == (Some(first), 0)),
+			"the chain of another network was read as this one's: first header {:?}, where this network's is {:?}, at height {} and tip {:?}, where the other chain's tip is {:?}",
+			read.and_then(|read| read.0),
+			first,
+			read.map_or(0, |read| read.1),
+			read.map(|read| read.2),
+			ours.best()
+		);
+		drop(kept);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_first_state_of_another_network_not_begun_with() {
+		// A state that is after no block is the state that its network
+		// begins with: which may be outputs of that network's own, as
+		// those of a network of tests are, written to the state's file
+		// before any block. A node of another network, whose chain
+		// begins with none, is not begun with them: it is refused that
+		// state, or begins with what its own network begins with, and
+		// so takes the first block of its own network's chain.
+		use crate::fill::{self, Fill};
+		let dir = scratch("chain_first_state_of_another_network_not_begun_with");
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let fill = Fill {
+			n: 300,
+			spacing: 5,
+			load: 0,
+		};
+		let filled = Network {
+			start: Some((fill::made(&fill), fill.next())),
+			..network()
+		};
+		let (theirs, first) = (filled.beginning().id(), network().beginning().id());
+		assert_ne!(theirs, first);
+		let backend = FileBackend::open(&dir.join(kept::STATE_FILE)).unwrap();
+		let (state, root) = fill::write(backend, &fill, &theirs, UNDO).unwrap();
+		// (The state says which first header it is after: the other's.)
+		assert_eq!((state.tip(), filled.outputs()), ((0, theirs), root));
+		drop(state);
+		let store = Store::open(&dir.join("store")).unwrap();
+		// The first block of this network's chain, as any node of it
+		// has it.
+		let block = mined(&Chain::new(network()), vec![reward(1500 * COIN, 1)]);
+		// As a node of this network opens what is there: the state,
+		// with its own first header, and then the chain. (Whichever of
+		// the two refuses, it is refused.)
+		let read = kept::open(&dir, first, UNDO).ok().and_then(|kept| {
+			let loaded = load(&store, kept.state(), network(), None).ok()?;
+			let mut chain = loaded.chain;
+			let begun = (chain.outputs().root(), chain.outputs().next());
+			Some((begun, taken(&mut chain, &block)))
+		});
+		assert!(
+			read.is_none_or(|read| read == ((network().outputs(), 0), Ok(true))),
+			"a chain was begun with the state of another network: outputs of the root {:?} and the next position {}, where this network begins with those of the root {:?} and none; and the first block of this network's chain was taken as {:?}",
+			read.map(|read| read.0.0),
+			read.map_or(0, |read| read.0.1),
+			network().outputs(),
+			read.map(|read| read.1)
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn chain_settled_left() {
 		// A node goes over to a chain of more work that left its own
 		// under the settled headers, by the proof of a block of it:
@@ -7116,6 +7592,64 @@ pub(crate) mod test {
 		super::save_settled(&mut txn, (&[], unsettled)).unwrap();
 		txn.commit().unwrap();
 		assert_eq!(super::settled_to(&Stored::of(&store)), 20);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn chain_sunk_read_of_another_network_refused() {
+		// A node that has applied nothing, and stopped while it took
+		// the headers of its network's chain to begin from a block of
+		// it, leaves a store with headers settled and a state that is
+		// after no block. They are not read as headers of the chain of
+		// another network, whose first header is not theirs: a node of
+		// that other network is refused them, or has none of them. It
+		// is not left with another network's chain as the one of the
+		// most work that it knows, to begin from a block of it.
+		let (mut store, kept, dir) = store("chain_sunk_read_of_another_network_refused");
+		drop(kept);
+		let mut kept = reopened(&dir, 4);
+		let stamped = Stamped::new(true);
+		let (theirs, blocks, _) = proven_chain(&stamped, &[], 1..=80);
+		let all: Vec<&Block> = blocks.iter().map(|(block, _)| block).collect();
+		let (tip, none) = (theirs.best(), HashSet::new());
+		let mut ours = Chain::new(network()).proven_by(stamped.clone());
+		ours.keep_undo(4);
+		ours.live = 4;
+		sunk(&mut store, &mut kept, &mut ours, &[], &Default::default());
+		for block in &all {
+			ours.take_header(&block.header, due(250)).unwrap();
+		}
+		let settled = ours.sinks();
+		sunk(&mut store, &mut kept, &mut ours, &all, &settled);
+		// (What is settled at the beginning is the first header of the
+		// network whose chain it is: and the state is after no block.)
+		let stored = Stored::of(&store);
+		assert_eq!((ours.sunk, super::settled_to(&stored)), (44, 44));
+		let lowest = super::Blocks::settled(&*stored, 0).map(|(id, _)| id);
+		assert_eq!(lowest, Some(network().beginning().id()));
+		assert_eq!(kept.state().tip().0, 0);
+		let other = Network {
+			named: [9; 32],
+			..network()
+		};
+		assert_ne!(other.beginning().id(), network().beginning().id());
+		let proofs: Option<Arc<dyn Proofs>> = Some(stamped.clone());
+		let loaded = super::load_with(&store, kept.state(), other, proofs, 4);
+		let read = loaded.ok().map(|loaded| {
+			let chain = loaded.chain;
+			let known = all.iter().filter(|block| chain.knows(&block.header));
+			(known.count(), chain.heaviest(&none), chain.begins_at(&tip))
+		});
+		assert!(
+			read.is_none_or(|read| read == (0, None, false)),
+			"the headers of another network's chain were read as this one's: {} of its 80 are known, the header of the most work is {:?}, where the other chain's last is {:?} at the height 80, and whether the node would begin from that block is {}",
+			read.map_or(0, |read| read.0),
+			read.and_then(|read| read.1),
+			tip,
+			read.is_some_and(|read| read.2)
+		);
+		drop(kept);
 		let _ = fs::remove_dir_all(&dir);
 	}
 

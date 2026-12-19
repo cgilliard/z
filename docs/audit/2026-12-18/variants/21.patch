@@ -1,0 +1,178 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index 9414437..ed09d40 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -3402,6 +3402,106 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn routed_coming_one_opener_does_not_shut_the_other_ways_of_a_neighbour() {
++		// What a neighbour tells of comes along the ways that go through
++		// it, and each of those is of whoever opened it: who need be no
++		// neighbour of this node, nor a peer of it at all. One that opens
++		// a few ways through a relay, and sends along each as many long
++		// steps as the relay keeps for a way, has the relay tell of them
++		// all: and those that are not asked for yet, or that the relay let
++		// go of to make room before they were, are being asked for of it
++		// still. They are not to be all that is asked for of that relay:
++		// the step of another's way through it is asked for all the same.
++		let mut routed = Routed::new(1);
++		let relay = at(1);
++		let ways = (super::COMING_EACH / super::LEAVING_WAY) as u64;
++		for circuit in 1..=ways + 1 {
++			routed.relayed.hold_blank((relay, circuit), T);
++		}
++		let hash = |circuit: u64, count: u64| {
++			crate::blake3::hash(&[circuit.to_le_bytes(), count.to_le_bytes()].concat())
++		};
++		// (Longer than goes at once: told of, and asked for.)
++		let length = super::PUSHED as u32 + 1;
++		for circuit in 1..=ways {
++			for count in 0..super::LEAVING_WAY as u64 {
++				let step = (circuit, way::FORWARD, count);
++				routed.told(relay, step, (hash(circuit, count), length), T);
++			}
++		}
++		let other = (ways + 1, way::FORWARD, 0);
++		let asked = routed.told(relay, other, (hash(ways + 1, 0), length), T + 1);
++		assert!(
++			asked,
++			"a step of another's way through the relay is not asked for, {} ways of one opener having all that is asked for of the relay",
++			ways
++		);
++	}
++
++	#[test]
++	fn routed_gathering_many_neighbours_that_hold_one_each_do_not_shut_a_listed_relay() {
++		// As many neighbours as steps are put together of at once, each
++		// at a host of its own, send one first part each and no more: so
++		// none of them holds more than another that comes would, and none
++		// is the one to let go of anything for it. A relay of the list
++		// carries the ways of everybody, and its steps are not to wait on
++		// such: the opening that it sends, in its parts, is put together
++		// and answered all the same.
++		let (mut here, mut there) = (Routed::new(1), Routed::new(2));
++		let relay = at(1);
++		let keys = crate::onion::relay_of(2, T / 1000).1;
++		let listed = |addr: &SocketAddr| *addr == relay;
++		let mut random = chance();
++		let mut ctx = Ctx {
++			handshakes: Some(&keys),
++			listed: &listed,
++			chance: &mut random,
++		};
++		// The first part, of two, of an opening of the count `count`.
++		let part = |count: u64| {
++			let mut bytes = vec![0; super::PART_HEAD + super::PART_LEN];
++			bytes[1] = 2;
++			bytes[2..super::PART_HEAD].copy_from_slice(&count.to_le_bytes());
++			bytes
++		};
++		// (Eight hosts of each network, as a node has peers of one.)
++		for neighbour in 0..super::GATHERING {
++			let host = [172, (neighbour / 8) as u8, 0, 1 + (neighbour % 8) as u8];
++			let step = (7, way::OPEN | super::PART, neighbour as u64);
++			let first = part(neighbour as u64);
++			there.step(&mut ctx, SocketAddr::from((host, 3737)), step, first, T);
++		}
++		// The relay sends an opening, as it is sent: in parts.
++		let opening = Step {
++			to: at(2),
++			circuit: 7,
++			kind: way::OPEN,
++			count: 2,
++			bytes: crate::onion::Opening::new(&[9; 96], 0).hello().to_vec(),
++		};
++		let mut moved = Vec::new();
++		for sent in here.carry(opening, T) {
++			let part = match sent {
++				Sent::Whole(part) if part.kind == way::OPEN | super::PART => part,
++				other => panic!("{:?}", other),
++			};
++			let step = (part.circuit, part.kind, part.count);
++			moved.extend(there.step(&mut ctx, relay, step, part.bytes, T + 1));
++		}
++		let answered = |moved: &Moved| match moved {
++			Moved::Send(Sent::Whole(step)) => {
++				step.to == relay && step.kind & !super::PART == way::OPENED
++			}
++			_ => false,
++		};
++		assert!(
++			moved.iter().any(answered),
++			"the opening of a listed relay is not answered, {} neighbours holding one first part each",
++			super::GATHERING
++		);
++	}
++
+ 	#[test]
+ 	fn routed_leaving_each() {
+ 		// No more is told of and kept for one neighbour, nor along one
+diff --git a/src/sync.rs b/src/sync.rs
+index 4e6da96..6c23885 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -8708,6 +8708,62 @@ mod test {
+ 		assert!(!ask(node, &peers, (Object::Step, 1 << 20), Some(addr(0))));
+ 	}
+ 
++	#[test]
++	fn sync_steps_said_long_by_a_few_hosts_keep_no_other_step_from_coming() {
++		// A few hosts tell of steps of ways, no more each than one host
++		// is asked for at once, and send of each the first part alone:
++		// which says that the step is as long as one may be, whatever it
++		// was told of as. So as many bytes are to come, as far as it is
++		// known, as all the steps that are asked for may be. The step
++		// that another host tells of is asked for all the same, and
++		// comes: an opening, which is of two parts, that a part of was
++		// lost on its way.
++		use super::{Object, STEPS_BYTES, STEPS_EACH};
++		let mut net = Net::new(20);
++		let peers = net.peers(1);
++		let node = &mut net.nodes[1];
++		let step = crate::way::MAX_STEP;
++		let (fill, left) = (STEPS_BYTES / step, STEPS_BYTES % step);
++		let many = fill + usize::from(left > 0);
++		let few = many.div_ceil(STEPS_EACH);
++		for at in 0..many {
++			let hash = Object::Step.hash(&(at as u32).to_le_bytes());
++			let of = Some(addr(2 + at % few));
++			node.sync
++				.fetch_object(&peers, (Object::Step, &hash), of, NOW);
++		}
++		// What the first part of each said that it is: the last of them
++		// as long as there is room left for.
++		for (at, fetch) in node.sync.objects.values_mut().enumerate() {
++			let length = if at < fill { step } else { left };
++			fetch.whole = Some((Default::default(), length as u32));
++		}
++		let bytes = vec![7u8; crate::onion::HELLO_LEN];
++		let hash = Object::Step.hash(&bytes);
++		let other = addr(19);
++		let kind = (Object::Step, &hash);
++		let asked = node.sync.fetch_object(&peers, kind, Some(other), NOW);
++		let mut asks: VecDeque<Message> = asked.send.into_iter().map(|(_, ask)| ask).collect();
++		let mut whole = Vec::new();
++		while let Some(Message::GetParts { tag, runs, .. }) = asks.pop_front() {
++			let mut given = Outcome::default();
++			let of = (tag, check_of(&bytes));
++			parts_of(&mut given, (addr(1), [0; 16]), of, &bytes, &runs);
++			for (_, part) in given.send {
++				let (chain, pool) = (&mut node.chain, &mut node.pool);
++				let outcome = node.sync.handle(chain, pool, &peers, other, part, NOW);
++				whole.extend(outcome.objects);
++				asks.extend(outcome.send.into_iter().map(|(_, ask)| ask));
++			}
++		}
++		assert!(
++			whole == [(Object::Step, hash, bytes, other)],
++			"the step of another host does not come, {} hosts having said of {} steps that they are as long as all may be",
++			few,
++			many
++		);
++	}
++
+ 	#[test]
+ 	fn sync_file_silent() {
+ 		// A peer that sends nothing of a consensus file is asked for it

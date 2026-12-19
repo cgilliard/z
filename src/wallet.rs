@@ -7306,6 +7306,353 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_invoice_answered_again_proves_one_payment_for_one_note() {
+		// A payer whose wallet is changed, given an invoice: it is
+		// answered, and asks again by a slate of the same number, amount
+		// and tag, but of another note; then pays once. Were the second
+		// answered with a receipt of that note, the one output would be
+		// its proof of two payments, each for what its note says: of
+		// which the wallet paid was paid one. An invoice is answered again
+		// as it was, or not at all.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let none = |_: &Name| None;
+		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
+		let slate = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
+		let secret = payer.begun[&number].secret;
+		let answer = paid.answer(&slate, &none, 10).unwrap();
+		// The same slate, but for the note: by hand, as no wallet makes it.
+		let noted = Slate {
+			note: b"order 2".to_vec(),
+			..slate.clone()
+		};
+		// Refused: then there is one receipt, and one proof.
+		let Ok(other) = paid.answer(&noted, &none, 10) else {
+			return;
+		};
+		// The one payment, in a block: proven by the payer's wallet, for
+		// the note that it was first answered for.
+		let payment = payer.finish(&answer, None).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		payer.follow(&chain);
+		paid.follow(&chain);
+		assert!(proven_on(&payer, row, &chain));
+		assert_eq!(paid.balance().spendable + paid.balance().pending, 700);
+		let (made, position) = payer.payments()[&row].landed.unwrap();
+		// The second proof, made by hand of the second answer: of the
+		// same output, and the other note.
+		let output = Output {
+			key: other.to.unwrap(),
+			amount: other.amount,
+			memo: other.memo,
+		};
+		let digest = crate::proofs::Paid {
+			output: &output,
+			slate: &number,
+			tag: &noted.tag,
+			note: &noted.note,
+			name: &other.name,
+		}
+		.digest();
+		let receipt = other.receipt.clone().unwrap();
+		// (A receipt that is not of that note is none for it.)
+		let Some(word) = receipt.answered(&payer.identity(), &digest) else {
+			return;
+		};
+		let height = chain.height();
+		let proof = crate::proofs::Proof {
+			made,
+			at: height,
+			position,
+			output,
+			path: chain.outputs().beside(position),
+			names: chain.names().root(),
+			next: chain.outputs().next(),
+			claim: crate::proofs::Claim::Payment {
+				secret,
+				slate: number,
+				note: noted.note.clone(),
+				name: other.name.clone(),
+				bundle: other.bundle.clone(),
+				receipt,
+				payer: word,
+			},
+		};
+		let header = chain.header(&chain.at(height).unwrap()).unwrap();
+		let first = &payer.payments()[&row].proof;
+		assert!(
+			proof.check(&header.before, &header.statement).is_err(),
+			"one payment of 700 is proven twice, of the same output ({}), \
+			 from the same payer to the same wallet ({}): for {:?} and for {:?}",
+			proof.output == first.output && proof.position == first.position,
+			proof.parties() == first.parties(),
+			String::from_utf8_lossy(&slate.note),
+			String::from_utf8_lossy(&noted.note)
+		);
+	}
+
+	/// Whether a second proof holds against the last block of `chain`,
+	/// made by hand of `other`: an answer of the wallet paid that is not
+	/// the one that `payer` finished, on its row `row`, by the one
+	/// payment that a block has. It is of the output that `other` says
+	/// is to be paid, where that one payment's is, and of `note` and
+	/// `name`, which are what `other` was asked for. Not, where the
+	/// receipt of `other` is not of those: then there is nothing to make
+	/// it of.
+	fn proven_twice(
+		(payer, row): (&Wallet, u32),
+		chain: &Chain,
+		other: &Slate,
+		(note, name): (&[u8], &[u8]),
+	) -> bool {
+		let first = &payer.payments()[&row].proof;
+		let crate::proofs::Claim::Payment { secret, .. } = &first.claim else {
+			return false;
+		};
+		let (Some(key), Some(receipt)) = (other.to, other.receipt.clone()) else {
+			return false;
+		};
+		let output = Output {
+			key,
+			amount: other.amount,
+			memo: other.memo,
+		};
+		let digest = crate::proofs::Paid {
+			output: &output,
+			slate: &other.id,
+			tag: &other.tag,
+			note,
+			name,
+		}
+		.digest();
+		let Some(word) = receipt.answered(&payer.identity(), &digest) else {
+			return false;
+		};
+		let proof = crate::proofs::Proof {
+			output,
+			claim: crate::proofs::Claim::Payment {
+				secret: *secret,
+				slate: other.id,
+				note: note.to_vec(),
+				name: name.to_vec(),
+				bundle: other.bundle.clone(),
+				receipt,
+				payer: word,
+			},
+			..first.clone()
+		};
+		let header = chain.header(&chain.at(chain.height()).unwrap()).unwrap();
+		proof.parties() == first.parties() && proof.check(&header.before, &header.statement).is_ok()
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_invoice_answered_again_proves_one_payment_to_one_name() {
+		// As of the note, so of the name. The payer of an invoice, whose
+		// wallet is changed, is answered; and asks again by a slate of the
+		// same number, amount, tag and note, which says besides that it
+		// is paid to a name: one that stands for the wallet paid, as any
+		// name does whose holder has it say so. Then it pays once. Were
+		// the second answered with a receipt of that name, the one output
+		// would be its proof of two payments, one to the address and one
+		// to the name, with no note to tell them apart. A wallet that
+		// holds the note alone to what it first answered is not held to
+		// this.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let id = paid.online_id();
+		let shop = Name::new("shop").unwrap();
+		let ours = |name: &Name| (*name == shop).then_some(id);
+		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
+		let slate = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
+		let answer = paid.answer(&slate, &ours, 10).unwrap();
+		assert!(answer.name.is_empty());
+		// The same slate, but for the name: by hand, as no wallet makes it.
+		let named = Slate {
+			name: b"@shop".to_vec(),
+			..slate.clone()
+		};
+		// Refused: then there is one receipt, and one proof.
+		let Ok(other) = paid.answer(&named, &ours, 10) else {
+			return;
+		};
+		let payment = payer.finish(&answer, None).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		payer.follow(&chain);
+		paid.follow(&chain);
+		assert!(proven_on(&payer, row, &chain));
+		assert_eq!(paid.balance().spendable + paid.balance().pending, 700);
+		assert!(
+			!proven_twice((&payer, row), &chain, &other, (b"", b"@shop")),
+			"one payment of 700 is proven twice, of the one output: as paid to the \
+			 wallet's address, and as paid to {:?}",
+			String::from_utf8_lossy(&named.name)
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_invoice_answered_again_proves_one_payment_as_its_name_changes() {
+		// What a receipt is of is not the slate's alone: the name that it
+		// says is as the chain has it when the slate is answered. So the
+		// very slate that was answered, to the byte, come again, may be
+		// answered for another thing. A payer whose wallet is changed
+		// asks by a slate that says a name which is another's (its own,
+		// say): it is answered, as paid to no name. It has the name stand
+		// for the wallet paid, and sends the same slate again; then pays
+		// once. Were the second answered with a receipt of that name,
+		// the one output would be its proof of two payments. A wallet
+		// that holds the second slate to the note and the name that the
+		// first said is not held to this: only what was signed tells.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let id = paid.online_id();
+		let shop = Name::new("shop").unwrap();
+		let theirs = |name: &Name| (*name == shop).then_some([9; 32]);
+		let ours = |name: &Name| (*name == shop).then_some(id);
+		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
+		let slate = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
+		// (By hand, as no wallet makes it: an invoice is paid to no name.)
+		let named = Slate {
+			name: b"@shop".to_vec(),
+			..slate.clone()
+		};
+		// Refused: then nothing is answered twice.
+		let Ok(answer) = paid.answer(&named, &theirs, 10) else {
+			return;
+		};
+		assert!(answer.name.is_empty());
+		// The name is the wallet's now: and the same slate comes again.
+		let Ok(other) = paid.answer(&named, &ours, 20) else {
+			return;
+		};
+		let payment = payer.finish(&answer, None).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		payer.follow(&chain);
+		paid.follow(&chain);
+		assert!(proven_on(&payer, row, &chain));
+		assert_eq!(paid.balance().spendable + paid.balance().pending, 700);
+		assert!(
+			!proven_twice((&payer, row), &chain, &other, (b"", b"@shop")),
+			"one payment of 700 is proven twice, of the one output, by one slate \
+			 sent twice: as paid to the wallet's address, and as paid to {:?}",
+			String::from_utf8_lossy(&named.name)
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_invoice_answered_again_for_another_note_after_restart() {
+		// What an invoice was first answered for is to be kept with the
+		// invoice, in the wallet's store, as whom it was answered for is:
+		// a wallet read again from it answers a slate of another note no
+		// more than it did before. Were what it holds a second slate to
+		// kept in mind alone, the payer would only wait for the node to
+		// be started again, or ask of a wallet that was.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let none = |_: &Name| None;
+		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
+		let slate = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
+		let answer = paid.answer(&slate, &none, 10).unwrap();
+		let mut paid = Wallet::from_records(&paid.records()).unwrap();
+		let noted = Slate {
+			note: b"order 2".to_vec(),
+			..slate.clone()
+		};
+		// Refused: then there is one receipt, and one proof.
+		let Ok(other) = paid.answer(&noted, &none, 10) else {
+			return;
+		};
+		let payment = payer.finish(&answer, None).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		payer.follow(&chain);
+		assert!(proven_on(&payer, row, &chain));
+		assert!(
+			!proven_twice((&payer, row), &chain, &other, (b"order 2", b"")),
+			"read again from its store, the wallet answered again for another note: \
+			 one payment of 700 is proven twice, for {:?} and for {:?}",
+			String::from_utf8_lossy(&slate.note),
+			String::from_utf8_lossy(&noted.note)
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_invoice_first_answered_signs_no_note_that_it_does_not_keep() {
+		// No second asking is needed for the wallet to sign what it never
+		// saw. An invoice is made for a note of the wallet's own, which
+		// its row keeps; and the first slate of it, of a payer whose
+		// wallet is changed, says another. The slate's note is kept
+		// nowhere (the invoice's stays): were the receipt of it, the
+		// payer's proof would say that the wallet was paid for what it
+		// never asked to be, and its owner could not so much as read
+		// what was signed in its name. (Of a payment that is of no
+		// invoice the slate's note is kept on its row, and seen.) To hold
+		// a slate that comes again to what was first answered does
+		// nothing here: this is what was first answered.
+		let mut paid = Wallet::new([2; 16]);
+		let none = |_: &Name| None;
+		let (number, row) = paid.invoice(700, b"one hat", 1_000).unwrap();
+		// (By hand, as no wallet makes it: an invoice is paid with no note.)
+		let noted = Slate::begun(number, (700, 5), [5; 32], b"ten hats", b"");
+		// Refused: then nothing is signed.
+		let Ok(answer) = paid.answer(&noted, &none, 10) else {
+			return;
+		};
+		let output = Output {
+			key: answer.to.unwrap(),
+			amount: answer.amount,
+			memo: answer.memo,
+		};
+		let said = crate::proofs::Paid {
+			output: &output,
+			slate: &number,
+			tag: &noted.tag,
+			note: &noted.note,
+			name: &[],
+		};
+		let receipt = answer.receipt.clone().unwrap();
+		let kept = paid.note(row).map(<[u8]>::to_vec).unwrap_or_default();
+		assert!(
+			!receipt.verify(&said) || kept == noted.note,
+			"the wallet signed that it is to be paid for {:?}, of an invoice that \
+			 it made for {:?}: which is all that it keeps",
+			String::from_utf8_lossy(&noted.note),
+			String::from_utf8_lossy(&kept)
+		);
+	}
+
+	#[test]
 	fn wallet_invoice_paid_again_proves_the_payment_that_landed() {
 		// A payer whose payment of an invoice the node did not take, and
 		// which pays the invoice again: it is answered again with the
@@ -7495,6 +7842,336 @@ mod test {
 		assert_eq!(stages, (Stage::Confirmed(2), Stage::Cancelled));
 		assert!(proven_on(&payer, row, &chain));
 		assert!(payer.sent().is_empty());
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_given_up_lands_instead_of_one_that_spends_more() {
+		// A payment by slate of one coin, given up; and another made of
+		// that coin and one more, which is sent. A miner that had the
+		// first puts that in a block instead. The other is in no block,
+		// nor ever to be, its first coin being spent: and so the coin
+		// that it alone spent is the wallet's to spend again, not held
+		// for a transaction that the wallet sends no longer.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		paid.follow(&chain);
+		let none = |_: &Name| None;
+		let slate = payer.begin(700, Fee::Total(5), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &none, 0).unwrap();
+		let first = payer.finish(&answer, None).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		payer.release(&first.id());
+		let next = payer.pay(&[9; 32], subsidy(1) + 5, Fee::Total(0)).unwrap();
+		let row_next = payer.rows().last().unwrap().number;
+		let (of_first, of_next): (Vec<u64>, Vec<u64>) =
+			(first.spends().collect(), next.spends().collect());
+		assert_eq!((of_first.len(), of_next.len()), (1, 2));
+		assert!(of_next.contains(&of_first[0]));
+		let other = *of_next.iter().find(|at| **at != of_first[0]).unwrap();
+		let _ = payer.take_settled();
+		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
+		payer.follow(&chain);
+		// It is the first that landed, and the other is given up.
+		let stages = (
+			payer.row_of(row).unwrap().stage,
+			payer.row_of(row_next).unwrap().stage,
+		);
+		assert_eq!(stages, (Stage::Confirmed(3), Stage::Cancelled));
+		// And blocks after it, which change nothing of this.
+		for tag in 1..=2 {
+			grow(&mut chain, &[8; 32], tag, Vec::new());
+			payer.follow(&chain);
+		}
+		let held = (payer.outputs())
+			.find(|(position, _)| *position == other)
+			.map(|(_, owned)| owned.state);
+		assert_eq!(
+			(held, payer.sent(), payer.balance().locked),
+			(Some(State::Unspent), Vec::new(), 0),
+			"the coin that only the payment that did not land spent is held as \
+			 sent still, by a transaction that no block is ever to have"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_given_up_lands_instead_of_two_that_each_spend_part() {
+		// A payment of two coins, given up; and two more made after it, of
+		// one of those coins each, which are sent. A miner that had the
+		// first puts that in a block instead. Neither of the two is in a
+		// block, nor ever to be, its coin being spent: so neither is told
+		// as in one, nor its row confirmed, whichever of them the first is
+		// held to be a version of.
+		let mut chain = Chain::new(network());
+		let mut payer = Wallet::new([1; 16]);
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let paid = subsidy(1) + 5;
+		let first = payer.pay(&[9; 32], paid, Fee::Total(5)).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		payer.release(&first.id());
+		let one = payer.pay(&[7; 32], 700, Fee::Total(5)).unwrap();
+		let row_one = payer.rows().last().unwrap().number;
+		let two = payer.pay(&[6; 32], 900, Fee::Total(5)).unwrap();
+		let row_two = payer.rows().last().unwrap().number;
+		let spends = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
+		let (of_first, of_one, of_two) = (spends(&first), spends(&one), spends(&two));
+		assert_eq!((of_first.len(), of_one.len(), of_two.len()), (2, 1, 1));
+		assert!(of_first.contains(&of_one[0]) && of_first.contains(&of_two[0]));
+		assert_ne!(of_one, of_two);
+		let _ = payer.take_settled();
+		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
+		payer.follow(&chain);
+		// It is the first that landed.
+		assert_eq!(payer.row_of(row).unwrap().stage, Stage::Confirmed(3));
+		let settled: Vec<Settled> = (payer.take_settled().into_iter())
+			.filter(|settled| matches!(settled, Settled::Sent(..) | Settled::SentBy(..)))
+			.collect();
+		let stages = [
+			payer.row_of(row_one).unwrap().stage,
+			payer.row_of(row_two).unwrap().stage,
+		];
+		let in_a_block = |stage: &Stage| matches!(stage, Stage::Confirmed(_) | Stage::By(_));
+		assert!(
+			settled == [Settled::Sent(first.id(), paid, 3)] && !stages.iter().any(in_a_block),
+			"a payment that no block has, nor ever is to have, its coin being spent by \
+			 the one that landed, is told as in a block: the rows of the two are {:?}, \
+			 and what is told as sent is {:?} (the first is {:?})",
+			stages,
+			settled,
+			first.id()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_given_up_lands_instead_of_two_that_each_spend_more() {
+		// A payment of two coins, given up; and two more made after it,
+		// each of one of those coins and one more of its own, which are
+		// sent. A miner that had the first puts that in a block instead.
+		// Neither of the two is ever to be in a block: and the coin that
+		// each alone spent is the wallet's to spend again, of the one that
+		// the first is held to be a version of and of the other alike.
+		let mut chain = Chain::new(network());
+		let mut payer = Wallet::new([1; 16]);
+		payer.follow(&chain);
+		for _ in 0..4 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let paid = subsidy(1) + 5;
+		let first = payer.pay(&[9; 32], paid, Fee::Total(5)).unwrap();
+		payer.release(&first.id());
+		// (Each of the first's coins held by a small payment, which is
+		// given up in its turn, while the other is spent with one more.)
+		let holds = payer.pay(&[5; 32], 700, Fee::Total(5)).unwrap();
+		let held = payer.pay(&[5; 32], 800, Fee::Total(5)).unwrap();
+		payer.release(&holds.id());
+		let one = payer.pay(&[7; 32], paid, Fee::Total(5)).unwrap();
+		payer.release(&held.id());
+		let two = payer.pay(&[6; 32], paid, Fee::Total(5)).unwrap();
+		let spends = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
+		let (of_first, of_one, of_two) = (spends(&first), spends(&one), spends(&two));
+		assert_eq!((of_first.len(), of_one.len(), of_two.len()), (2, 2, 2));
+		let shared = |of: &[u64]| of.iter().filter(|at| of_first.contains(at)).count();
+		assert_eq!((shared(&of_one), shared(&of_two)), (1, 1));
+		assert!(of_one.iter().all(|at| !of_two.contains(at)));
+		let others: Vec<u64> = (of_one.iter().chain(&of_two))
+			.filter(|at| !of_first.contains(at))
+			.copied()
+			.collect();
+		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
+		payer.follow(&chain);
+		// And blocks after it, which change nothing of this.
+		for tag in 1..=2 {
+			grow(&mut chain, &[8; 32], tag, Vec::new());
+			payer.follow(&chain);
+		}
+		let unspent = (payer.outputs())
+			.filter(|(at, owned)| others.contains(at) && owned.state == State::Unspent)
+			.count();
+		assert_eq!(
+			(unspent, payer.sent(), payer.balance().locked),
+			(2, Vec::new(), 0),
+			"a coin that only a payment that did not land spent is held as sent \
+			 still, by a transaction that no block is ever to have"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_given_up_found_by_scan_instead_of_two_that_each_spend_part() {
+		// The same two payments, of one coin each of a payment given up
+		// that a miner puts in a block all the same: and the wallet comes
+		// to it by reading the chain all again, not block by block. The
+		// first is found by what it made, and spent both coins: neither
+		// of the two is told as in a block, of this height or of no later
+		// than now, its coin being gone.
+		let mut chain = Chain::new(network());
+		let mut payer = Wallet::new([1; 16]);
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let paid = subsidy(1) + 5;
+		let first = payer.pay(&[9; 32], paid, Fee::Total(5)).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		assert_eq!(first.outputs.len(), 2, "a payment with change");
+		payer.release(&first.id());
+		let one = payer.pay(&[7; 32], 700, Fee::Total(5)).unwrap();
+		let row_one = payer.rows().last().unwrap().number;
+		let two = payer.pay(&[6; 32], 900, Fee::Total(5)).unwrap();
+		let row_two = payer.rows().last().unwrap().number;
+		let spends = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
+		let (of_first, of_one, of_two) = (spends(&first), spends(&one), spends(&two));
+		assert_eq!((of_first.len(), of_one.len(), of_two.len()), (2, 1, 1));
+		assert!(of_first.contains(&of_one[0]) && of_first.contains(&of_two[0]));
+		assert_ne!(of_one, of_two);
+		let _ = payer.take_settled();
+		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
+		payer.scan(&chain);
+		// It is the first that landed.
+		assert_eq!(payer.row_of(row).unwrap().stage, Stage::Confirmed(3));
+		let settled: Vec<Settled> = (payer.take_settled().into_iter())
+			.filter(|settled| matches!(settled, Settled::Sent(..) | Settled::SentBy(..)))
+			.collect();
+		let stages = [
+			payer.row_of(row_one).unwrap().stage,
+			payer.row_of(row_two).unwrap().stage,
+		];
+		let in_a_block = |stage: &Stage| matches!(stage, Stage::Confirmed(_) | Stage::By(_));
+		assert!(
+			settled == [Settled::Sent(first.id(), paid, 3)] && !stages.iter().any(in_a_block),
+			"a payment that no block has, nor ever is to have, its coin being spent by \
+			 the one that the scan found, is told as in a block: the rows of the two \
+			 are {:?}, and what is told as sent is {:?} (the first is {:?})",
+			stages,
+			settled,
+			first.id()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_given_up_found_by_scan_instead_of_two_that_each_spend_more() {
+		// And the two that each spend one coin of the payment given up
+		// and one more of its own: the first is in a block all the same,
+		// which the wallet comes to by reading the chain all again. It is
+		// found by what it made, and spent a coin of each of the two:
+		// neither is ever to be in a block, and neither is sent still,
+		// with its other coin held for it.
+		let mut chain = Chain::new(network());
+		let mut payer = Wallet::new([1; 16]);
+		payer.follow(&chain);
+		for _ in 0..4 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let paid = subsidy(1) + 5;
+		let first = payer.pay(&[9; 32], paid, Fee::Total(5)).unwrap();
+		let row = payer.rows().last().unwrap().number;
+		assert_eq!(first.outputs.len(), 2, "a payment with change");
+		payer.release(&first.id());
+		// (Each of the first's coins held by a small payment, which is
+		// given up in its turn, while the other is spent with one more.)
+		let holds = payer.pay(&[5; 32], 700, Fee::Total(5)).unwrap();
+		let held = payer.pay(&[5; 32], 800, Fee::Total(5)).unwrap();
+		payer.release(&holds.id());
+		let one = payer.pay(&[7; 32], paid, Fee::Total(5)).unwrap();
+		payer.release(&held.id());
+		let two = payer.pay(&[6; 32], paid, Fee::Total(5)).unwrap();
+		let spends = |transaction: &Transaction| transaction.spends().collect::<Vec<u64>>();
+		let (of_first, of_one, of_two) = (spends(&first), spends(&one), spends(&two));
+		assert_eq!((of_first.len(), of_one.len(), of_two.len()), (2, 2, 2));
+		let shared = |of: &[u64]| of.iter().filter(|at| of_first.contains(at)).count();
+		assert_eq!((shared(&of_one), shared(&of_two)), (1, 1));
+		assert!(of_one.iter().all(|at| !of_two.contains(at)));
+		let others: Vec<u64> = (of_one.iter().chain(&of_two))
+			.filter(|at| !of_first.contains(at))
+			.copied()
+			.collect();
+		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
+		payer.scan(&chain);
+		// It is the first that landed.
+		assert_eq!(payer.row_of(row).unwrap().stage, Stage::Confirmed(5));
+		let unspent = (payer.outputs())
+			.filter(|(at, owned)| others.contains(at) && owned.state == State::Unspent)
+			.count();
+		assert_eq!(
+			(unspent, payer.sent(), payer.balance().locked),
+			(2, Vec::new(), 0),
+			"a coin that only a payment that did not land spent is held as sent \
+			 still, by a transaction that no block is ever to have"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_coin_spent_by_what_it_knows_not_of_lands_not_what_it_sent() {
+		// A wallet whose file is an older copy, put back: of before a
+		// payment of one coin was sent, which it knows nothing of (as it
+		// knows nothing of one given up longer ago than it remembers). It
+		// sends another, of that coin and one more: and a block has the
+		// first. What it sent is in no block, the block making nothing of
+		// what it makes, nor ever to be, its first coin being spent: it is
+		// not told as in one, and the coin that it alone spent is the
+		// wallet's to spend again.
+		let mut chain = Chain::new(network());
+		let mut payer = Wallet::new([1; 16]);
+		payer.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let copy = payer.records();
+		let first = payer.pay(&[9; 32], 700, Fee::Total(5)).unwrap();
+		let mut old = Wallet::from_records(&copy).unwrap();
+		let paid = subsidy(1) + 5;
+		let next = old.pay(&[7; 32], paid, Fee::Total(5)).unwrap();
+		let row_next = old.rows().last().unwrap().number;
+		let (of_first, of_next): (Vec<u64>, Vec<u64>) =
+			(first.spends().collect(), next.spends().collect());
+		assert_eq!((of_first.len(), of_next.len()), (1, 2));
+		assert!(of_next.contains(&of_first[0]));
+		assert!(
+			next.outputs
+				.iter()
+				.all(|made| !first.outputs.contains(made))
+		);
+		let other = *of_next.iter().find(|at| **at != of_first[0]).unwrap();
+		let _ = old.take_settled();
+		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
+		old.follow(&chain);
+		let told = (old.take_settled().into_iter())
+			.any(|settled| matches!(settled, Settled::Sent(..) | Settled::SentBy(..)));
+		// And blocks after it, which change nothing of this.
+		for tag in 1..=2 {
+			grow(&mut chain, &[8; 32], tag, Vec::new());
+			old.follow(&chain);
+		}
+		let stage = old.row_of(row_next).unwrap().stage;
+		let in_a_block = matches!(stage, Stage::Confirmed(_) | Stage::By(_));
+		let held = (old.outputs())
+			.find(|(position, _)| *position == other)
+			.map(|(_, owned)| owned.state);
+		assert_eq!(
+			(in_a_block, told, held, old.sent(), old.balance().locked),
+			(false, false, Some(State::Unspent), Vec::new(), 0),
+			"a payment that no block has is told as in the block that spent one of \
+			 its coins otherwise (its row is {:?}), and the coin that it alone spent \
+			 is held as sent still",
+			stage
+		);
 	}
 
 	#[test]
@@ -8087,6 +8764,68 @@ mod test {
 		);
 	}
 
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_spends_a_key_that_another_paid_many_small_outputs() {
+		// A wallet that was paid, by a slate that it answered: whoever
+		// reads the block knows the key and its memo. Another then pays
+		// that key, in one transaction, as many outputs of the least
+		// amount as one transaction has room for inputs: which the pool
+		// takes, and which costs little. The key then holds one output
+		// more than one transaction spends. The wallet is still to spend
+		// what it was paid: it is not for another to keep it from that, by
+		// paying it more.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		paid.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let amount = subsidy(1) / 2;
+		let slate = payer.begin(amount, Fee::Total(10), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
+		let payment = payer.finish(&answer, None).unwrap();
+		let to = *(payment.outputs.iter())
+			.find(|output| Some(output.key) == answer.to)
+			.unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		payer.follow(&chain);
+		paid.follow(&chain);
+		assert_eq!(paid.balance().spendable, amount);
+		// The small ones: to the same key, under the same memo, as the
+		// block has them.
+		let small = DUST * most_inputs() as u64;
+		let outputs = vec![Output { amount: DUST, ..to }; most_inputs()];
+		let fee = Fee::PerUnit(crate::pool::MIN_FEE_PER_UNIT);
+		let crowd = payer
+			.spend(outputs, Vec::new(), fee, Signing::of(Kind::Sent, small))
+			.unwrap();
+		assert!(pooled(&chain, &crowd));
+		let cost = small + crowd.fee();
+		assert!(cost < COIN / 100);
+		grow(&mut chain, &[8; 32], 1, vec![crowd]);
+		paid.follow(&chain);
+		// What it was paid at first is the wallet's to spend still, as it
+		// says: and half of it is paid on, in a transaction that the nodes
+		// pass on.
+		assert!(paid.balance().spendable >= amount);
+		let made = paid.pay(&[9; 32], amount / 2, fee);
+		assert!(
+			made.is_ok(),
+			"a wallet whose key another paid {} small outputs, for {} base units in all, spends \
+			 nothing of what it holds: {:?} (and of all that it holds: {:?})",
+			most_inputs(),
+			cost,
+			made.as_ref().err(),
+			paid.all(fee).err()
+		);
+		let made = made.unwrap();
+		assert!(crate::body::encode(std::slice::from_ref(&made)).len() <= MOST_BYTES);
+		assert!(pooled(&chain, &made));
+	}
+
 	/// A pool that takes `transaction`, as the next block of `chain`
 	/// would hold it: whether it does.
 	fn pooled(chain: &Chain, transaction: &Transaction) -> bool {
@@ -8094,6 +8833,208 @@ mod test {
 		let state = (chain.outputs(), chain.names());
 		pool.take(transaction.clone(), state, chain.height() + 1, 0)
 			.is_ok()
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_pays_all_of_a_key_that_another_paid_many_small_outputs() {
+		// The same wallet, paid by a slate, and its key then paid as many
+		// small outputs as one transaction has room for inputs: it is to
+		// gather all that it holds, as a miner or an exchange does, by
+		// paying it to itself. What says how much that is goes through the
+		// keys by itself, and not as what chooses what a payment spends
+		// does: so it is held to the same. What the wallet was paid at
+		// first is in what is gathered, and the payment of it is one that
+		// the nodes pass on.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		paid.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let amount = subsidy(1) / 2;
+		let slate = payer.begin(amount, Fee::Total(10), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
+		let payment = payer.finish(&answer, None).unwrap();
+		let to = *(payment.outputs.iter())
+			.find(|output| Some(output.key) == answer.to)
+			.unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		payer.follow(&chain);
+		paid.follow(&chain);
+		let position = *(paid.outputs.iter())
+			.find(|(_, owned)| owned.amount == amount)
+			.unwrap()
+			.0;
+		let small = DUST * most_inputs() as u64;
+		let outputs = vec![Output { amount: DUST, ..to }; most_inputs()];
+		let fee = Fee::PerUnit(crate::pool::MIN_FEE_PER_UNIT);
+		let crowd = payer
+			.spend(outputs, Vec::new(), fee, Signing::of(Kind::Sent, small))
+			.unwrap();
+		assert!(pooled(&chain, &crowd));
+		grow(&mut chain, &[8; 32], 1, vec![crowd]);
+		paid.follow(&chain);
+		// All that it holds: of which what it was paid at first is the
+		// most by far.
+		let all = paid.all(fee);
+		assert!(
+			all.as_ref().is_ok_and(|all| all.paid + all.fee >= amount),
+			"a wallet whose key another paid {} small outputs gathers nothing of the {} that it was \
+			 paid: {:?}",
+			most_inputs(),
+			amount,
+			all
+		);
+		let all = all.unwrap();
+		// And the payment of it to itself is made, of that amount and that
+		// fee: it spends what the wallet was paid, and the nodes pass it
+		// on.
+		let gathered = paid.pay_own(all.paid, Fee::Total(all.fee));
+		assert!(
+			gathered.is_ok(),
+			"what was said to be all that can be paid is not paid: {:?}",
+			gathered.as_ref().err()
+		);
+		let gathered = gathered.unwrap();
+		assert!(gathered.spends().any(|spent| spent == position));
+		assert!(crate::body::encode(std::slice::from_ref(&gathered)).len() <= MOST_BYTES);
+		assert!(pooled(&chain, &gathered));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_sweeps_a_key_that_another_paid_many_small_outputs() {
+		// A wallet paid to its key by one that knew the key and no memo of
+		// it, as a payment to a key's hash is made: a wallet made again
+		// from the seed would not find it, and the wallet says that it is
+		// to be swept. Another then pays that key as many small outputs as
+		// one transaction has room for inputs. The sweep takes all else
+		// that is unspent of the key with it: one output more than a
+		// transaction that the nodes pass on has room for. What the wallet
+		// itself says is to be done is not to make a transaction that no
+		// node passes on, with what it spends held as sent and a one-time
+		// key used for it: the output is swept, or, if that is refused,
+		// gathered by a payment of the wallet's to itself, in a transaction
+		// that the nodes pass on.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		paid.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let amount = subsidy(1) / 2;
+		let fee = Fee::PerUnit(crate::pool::MIN_FEE_PER_UNIT);
+		let to = paid.address();
+		let payment = payer.pay(&to, amount, fee).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![payment]);
+		payer.follow(&chain);
+		paid.follow(&chain);
+		let position = *(paid.outputs.iter())
+			.find(|(_, owned)| owned.amount == amount)
+			.unwrap()
+			.0;
+		assert!(!paid.is_recoverable(position));
+		// The small ones: to the same key, under no memo of the wallet's
+		// either.
+		let small = Output {
+			key: to,
+			amount: DUST,
+			memo: [0; MEMO],
+		};
+		let signing = Signing::of(Kind::Sent, DUST * most_inputs() as u64);
+		let crowd = payer
+			.spend(vec![small; most_inputs()], Vec::new(), fee, signing)
+			.unwrap();
+		assert!(pooled(&chain, &crowd));
+		grow(&mut chain, &[8; 32], 1, vec![crowd]);
+		paid.follow(&chain);
+		assert!(paid.owns(position) && !paid.is_recoverable(position));
+		let made = match paid.sweep_output(position, fee) {
+			Ok(swept) => Ok(swept),
+			// (Refused: then it is the wallet's to gather otherwise.)
+			Err(_) => paid.pay_own(amount / 2, fee),
+		};
+		assert!(
+			made.is_ok(),
+			"what a wallet made again from the seed would not find is neither swept nor gathered: \
+			 {:?}",
+			made.as_ref().err()
+		);
+		let made = made.unwrap();
+		assert!(made.spends().any(|spent| spent == position));
+		let bytes = crate::body::encode(std::slice::from_ref(&made)).len();
+		assert!(
+			bytes <= MOST_BYTES,
+			"the sweep of an output whose key another paid {} small outputs is a transaction of {} \
+			 inputs and {} bytes, more than the nodes pass on ({}): and what it spends is held as \
+			 sent ({} base units)",
+			most_inputs(),
+			made.inputs.len(),
+			bytes,
+			MOST_BYTES,
+			paid.balance().locked
+		);
+		assert!(pooled(&chain, &made));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_spends_what_it_was_paid_after_many_outputs_of_one_unit_in_one_transaction() {
+		// The payer is the one that would keep the wallet from what it is
+		// paid, and mines: it knows the key and its memo by the slate's
+		// answer. Its one transaction makes as many outputs of one base
+		// unit each to that key as one transaction has room for inputs, and
+		// only then the payment: it leaves nothing, and is in a block of
+		// its own, which is asked no least amount and no fee. So the small
+		// ones lie before what is paid, are in the same block, are of less
+		// than any pool takes, and cost a hundred and some base units in
+		// all. The wallet is to spend what it was paid all the same: no
+		// count of outputs to a key, no order of them, no depth of them
+		// and no least amount of the pool's stands for it.
+		let mut chain = Chain::new(network());
+		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		payer.follow(&chain);
+		paid.follow(&chain);
+		for _ in 0..2 {
+			grow_own(&mut chain, &mut payer, Vec::new());
+			payer.follow(&chain);
+		}
+		let amount = subsidy(1) / 2;
+		let slate = payer.begin(amount, Fee::Total(0), b"", b"").unwrap();
+		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
+		let to = Output {
+			key: answer.to.unwrap(),
+			amount,
+			memo: answer.memo,
+		};
+		let mut outputs = vec![Output { amount: 1, ..to }; most_inputs()];
+		outputs.push(to);
+		let cost = most_inputs() as u64;
+		let signing = Signing::of(Kind::Sent, amount + cost);
+		let payment = payer
+			.spend(outputs, Vec::new(), Fee::Total(0), signing)
+			.unwrap();
+		grow_own(&mut chain, &mut payer, vec![payment]);
+		paid.follow(&chain);
+		assert_eq!(paid.balance().spendable, amount + cost);
+		let fee = Fee::PerUnit(crate::pool::MIN_FEE_PER_UNIT);
+		let made = paid.pay(&[9; 32], amount / 2, fee);
+		assert!(
+			made.is_ok(),
+			"a wallet paid {} base units after {} outputs of one base unit each to the same key, in \
+			 the one transaction of a block of the payer's own, spends nothing of it: {:?}",
+			amount,
+			cost,
+			made.as_ref().err()
+		);
+		let made = made.unwrap();
+		assert!(crate::body::encode(std::slice::from_ref(&made)).len() <= MOST_BYTES);
+		assert!(pooled(&chain, &made));
 	}
 
 	#[test]
@@ -9624,6 +10565,361 @@ mod test {
 		// It is kept, unnamed or not.
 		let read = Wallet::from_records(&again.records()).unwrap();
 		assert_eq!(read.records(), again.records());
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_reveals_its_own_commitment_despite_a_copy_of_it() {
+		// A commitment's digest is for all to see once a block has it,
+		// and anyone may commit to the same digest again. The wallet's
+		// own commitment lies where it lay, and is as deep as it was:
+		// the name is revealed from there all the same, and is not put
+		// off until the copy is deep enough.
+		let mut chain = Chain::new(network());
+		let (mut wallet, mut other) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		wallet.follow(&chain);
+		other.follow(&chain);
+		grow_own(&mut chain, &mut wallet, Vec::new());
+		grow_own(&mut chain, &mut other, Vec::new());
+		wallet.follow(&chain);
+		other.follow(&chain);
+		let alice = Name::new("alice").unwrap();
+		let commit = wallet.commit(alice, None, Fee::Total(0)).unwrap();
+		let Op::Commit { commit: digest, .. } = commit.operations[0] else {
+			panic!("no commit");
+		};
+		// The block that has it, and as many after it as a name is to
+		// wait for: it may be revealed, from where it lies.
+		let next = chain.outputs().next();
+		grow(&mut chain, &[8; 32], 0, vec![commit]);
+		let made = chain.height();
+		for _ in 1..REVEAL_FROM {
+			grow(&mut chain, &[8; 32], 0, Vec::new());
+		}
+		wallet.follow(&chain);
+		other.follow(&chain);
+		let named = *wallet.names().next().unwrap();
+		assert_eq!(named.committed, Some((next + 1, made)));
+		let reveal = wallet.reveal(&alice, Fee::Total(0)).unwrap();
+		let Op::Reveal { position, .. } = &reveal.operations[0] else {
+			panic!("no reveal");
+		};
+		assert_eq!(*position, next + 1);
+		// (Not sent: the wallet's owner was not there to send it.)
+		wallet.release(&reveal.id());
+		// Another wallet, that knows the digest and nothing of the name,
+		// commits to it too: a block has that, as the chain allows.
+		let copy = Op::Commit {
+			commit: digest,
+			memo: [9; MEMO],
+		};
+		let signing = Signing::of(Kind::Commit, 0);
+		let copy = (other.spend(Vec::new(), vec![copy], Fee::Total(0), signing)).unwrap();
+		let copied = chain.outputs().next();
+		grow(&mut chain, &[8; 32], 0, vec![copy]);
+		assert!(wallet.follow(&chain));
+		let lies = |position: u64| chain.outputs().record(position).unwrap().commitment;
+		assert_eq!((lies(next + 1), lies(copied + 1)), (digest, digest));
+		// The wallet's own is in the chain still, a block deeper: and
+		// the name is revealed from it, as it was a block ago.
+		let reveal = wallet.reveal(&alice, Fee::Total(0));
+		assert_eq!(
+			reveal.as_ref().err(),
+			None,
+			"another's copy of the commitment's digest put the reveal off"
+		);
+		let reveal = reveal.unwrap();
+		let Op::Reveal { position, .. } = &reveal.operations[0] else {
+			panic!("no reveal");
+		};
+		assert_eq!(*position, next + 1);
+		// And it is in time by its own block, not by the copy's.
+		let named = *wallet.names().next().unwrap();
+		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_updates_a_name_whose_key_another_paid_as_often_as_it_signs() {
+		// The key that owns a name is for all to read, in the name's
+		// record, with its memo: and it is a key of the wallet's as any
+		// other, so that what another pays to it is the wallet's, and is
+		// spent with the rest when the wallet gathers all that it holds, as
+		// a miner or an exchange does: by a signature of that key, with a
+		// one-time key of the few that it has. The same key is the only one
+		// that signs what the name is to become. Another pays it the least
+		// amount as many times as it has one-time keys to sign with, each
+		// time before the wallet gathers. The name is the wallet's to
+		// update all the same: it is not for whoever pays its key to use
+		// up what signs for the name.
+		let mut chain = Chain::new(network());
+		let (mut wallet, mut other) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		wallet.follow(&chain);
+		other.follow(&chain);
+		grow_own(&mut chain, &mut wallet, Vec::new());
+		grow_own(&mut chain, &mut other, Vec::new());
+		wallet.follow(&chain);
+		let alice = Name::new("alice").unwrap();
+		let commit = wallet.commit(alice, None, Fee::Total(0)).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![commit]);
+		for _ in 1..REVEAL_FROM {
+			grow(&mut chain, &[8; 32], 0, Vec::new());
+		}
+		wallet.follow(&chain);
+		let reveal = wallet.reveal(&alice, Fee::Total(0)).unwrap();
+		grow(&mut chain, &[8; 32], 0, vec![reveal]);
+		wallet.follow(&chain);
+		other.follow(&chain);
+		let record = chain.names().record(&alice).unwrap();
+		assert!(wallet.key_of(&record.owner).is_some());
+		// The small ones: one at a time, to the owner, under the memo that
+		// the record has, each in a transaction that the pool takes. After
+		// each, the wallet pays all that it holds to itself.
+		let fee = Fee::PerUnit(crate::pool::MIN_FEE_PER_UNIT);
+		let small = Output {
+			key: record.owner,
+			amount: DUST,
+			memo: memo_in(&record.memo),
+		};
+		let mut cost = 0;
+		for _ in 0..HALF {
+			let signing = Signing::of(Kind::Sent, DUST);
+			let paid = other.spend(vec![small], Vec::new(), fee, signing).unwrap();
+			assert!(pooled(&chain, &paid));
+			cost += DUST + paid.fee();
+			grow(&mut chain, &[8; 32], 0, vec![paid]);
+			wallet.follow(&chain);
+			other.follow(&chain);
+			let all = wallet.all(fee).unwrap();
+			let gathered = wallet.pay_own(all.paid, Fee::Total(all.fee)).unwrap();
+			assert!(pooled(&chain, &gathered));
+			grow(&mut chain, &[8; 32], 0, vec![gathered]);
+			wallet.follow(&chain);
+		}
+		assert!(cost < COIN / 1000);
+		// What the name stands for is said anew: by the key that owns it.
+		let update = wallet.update(&record, None, Some([7; 32]), fee);
+		assert!(
+			update.is_ok(),
+			"a name whose owner another paid {} small outputs, one before each gathering of the \
+			 wallet's, for {} base units in all, is the wallet's to update or to give no more: {:?}",
+			HALF,
+			cost,
+			update.as_ref().err()
+		);
+		grow(&mut chain, &[8; 32], 0, vec![update.unwrap()]);
+		assert_eq!(chain.names().record(&alice).unwrap().value, [7; 32]);
+	}
+
+	/// A chain in which a wallet has committed to the name "alice", as
+	/// many blocks ago as a name is to wait for, and no more: with that
+	/// wallet, which has gone through them all, and another that has
+	/// something to spend. And the commitment's digest and memo, as its
+	/// transaction showed them; where it lies; and the height of its
+	/// block.
+	struct Committed {
+		chain: Chain,
+		wallet: Wallet,
+		other: Wallet,
+		digest: Digest,
+		memo: [u8; MEMO],
+		own: u64,
+		made: u32,
+	}
+
+	/// Such a chain, made anew.
+	fn committed_to_alice() -> Committed {
+		let mut chain = Chain::new(network());
+		let (mut wallet, mut other) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
+		wallet.follow(&chain);
+		other.follow(&chain);
+		grow_own(&mut chain, &mut wallet, Vec::new());
+		grow_own(&mut chain, &mut other, Vec::new());
+		wallet.follow(&chain);
+		other.follow(&chain);
+		let alice = Name::new("alice").unwrap();
+		let commit = wallet.commit(alice, None, Fee::Total(0)).unwrap();
+		let Op::Commit {
+			commit: digest,
+			memo,
+		} = commit.operations[0]
+		else {
+			panic!("no commit");
+		};
+		let next = chain.outputs().next();
+		grow(&mut chain, &[8; 32], 0, vec![commit]);
+		let made = chain.height();
+		for _ in 1..REVEAL_FROM {
+			grow(&mut chain, &[8; 32], 0, Vec::new());
+		}
+		wallet.follow(&chain);
+		other.follow(&chain);
+		let named = *wallet.names().next().unwrap();
+		assert_eq!(named.committed, Some((next + 1, made)));
+		assert!(wallet.confirmations(made) >= REVEAL_FROM);
+		Committed {
+			chain,
+			wallet,
+			other,
+			digest,
+			memo,
+			own: next + 1,
+			made,
+		}
+	}
+
+	/// `chain` takes a block in which `other` commits to `digest` with
+	/// `memo`, knowing nothing of what it is a commitment to: where that
+	/// output lies is given.
+	fn copied(chain: &mut Chain, other: &mut Wallet, digest: Digest, memo: [u8; MEMO]) -> u64 {
+		let copy = Op::Commit {
+			commit: digest,
+			memo,
+		};
+		let signing = Signing::of(Kind::Commit, 0);
+		let copy = (other.spend(Vec::new(), vec![copy], Fee::Total(0), signing)).unwrap();
+		let next = chain.outputs().next();
+		grow(chain, &[8; 32], 0, vec![copy]);
+		let record = chain.outputs().record(next + 1).unwrap();
+		assert_eq!(
+			(record.commitment, record.memo, record.amount),
+			(digest, memo, 0)
+		);
+		next + 1
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_reveals_its_own_commitment_despite_a_copy_of_its_memo_too() {
+		// The memo of a commitment is for all to see as its digest is,
+		// and a copy may have both: it is then the same output as the
+		// wallet's own, but for where it lies and when it was made. The
+		// wallet's own is not to be told from another's by its memo,
+		// then: and the name is revealed all the same, from the one that
+		// is deep enough, and is not put off until the copy is.
+		let Committed {
+			mut chain,
+			mut wallet,
+			mut other,
+			digest,
+			memo,
+			own,
+			made,
+		} = committed_to_alice();
+		let alice = Name::new("alice").unwrap();
+		let copy = copied(&mut chain, &mut other, digest, memo);
+		assert!(wallet.follow(&chain));
+		let lies = |position: u64| {
+			let record = chain.outputs().record(position).unwrap();
+			(record.commitment, record.memo)
+		};
+		assert_eq!((lies(own), lies(copy)), ((digest, memo), (digest, memo)));
+		let reveal = wallet.reveal(&alice, Fee::Total(0));
+		assert_eq!(
+			reveal.as_ref().err(),
+			None,
+			"a copy of the commitment, memo and all, put the reveal off"
+		);
+		let reveal = reveal.unwrap();
+		let Op::Reveal { position, .. } = &reveal.operations[0] else {
+			panic!("no reveal");
+		};
+		assert_eq!(*position, own);
+		// And it is in time by its own block, not by the copy's.
+		let named = *wallet.names().next().unwrap();
+		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_read_again_reveals_its_own_commitment_despite_a_copy_of_it() {
+		// A wallet that reads every output of the chain again, as one
+		// does that cannot go through the blocks it has not seen, finds
+		// where its commitment lies: which is where it lay, though a copy
+		// of the digest lies after it. The name is revealed from there,
+		// and is not put off until the copy is deep enough. (The wallet
+		// never went through the copy's block: it is the reading alone
+		// that is shown.)
+		let Committed {
+			mut chain,
+			mut wallet,
+			mut other,
+			digest,
+			own,
+			made,
+			..
+		} = committed_to_alice();
+		let alice = Name::new("alice").unwrap();
+		let copy = copied(&mut chain, &mut other, digest, [9; MEMO]);
+		wallet.scan(&chain);
+		assert_eq!(wallet.at(), Some((chain.height(), chain.best())));
+		let lies = |position: u64| chain.outputs().record(position).unwrap().commitment;
+		assert_eq!((lies(own), lies(copy)), (digest, digest));
+		let reveal = wallet.reveal(&alice, Fee::Total(0));
+		assert_eq!(
+			reveal.as_ref().err(),
+			None,
+			"read again, the wallet took another's copy for its commitment"
+		);
+		let reveal = reveal.unwrap();
+		let Op::Reveal { position, .. } = &reveal.operations[0] else {
+			panic!("no reveal");
+		};
+		assert_eq!(*position, own);
+		let named = *wallet.names().next().unwrap();
+		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn wallet_holds_its_commitment_when_the_block_of_a_copy_is_taken_back() {
+		// A block has a copy of the commitment's digest, and the chain
+		// goes over to a branch that has not that block: the copy is in
+		// no block now. The wallet's own commitment is in both branches,
+		// where it lay, and was never taken back: the wallet has
+		// committed to the name still, and reveals it from there. It
+		// does not say that it has committed to nothing, and leave its
+		// owner to commit again and pay again.
+		let Committed {
+			mut chain,
+			mut wallet,
+			mut other,
+			digest,
+			own,
+			made,
+			..
+		} = committed_to_alice();
+		let alice = Name::new("alice").unwrap();
+		let mut side = branch(&chain, chain.height());
+		copied(&mut chain, &mut other, digest, [9; MEMO]);
+		assert!(wallet.follow(&chain));
+		// The other branch, longer by a block, with nothing in it.
+		for tag in 1..=2 {
+			grow(&mut side, &[8; 32], tag, Vec::new());
+		}
+		assert!(wallet.follow(&side));
+		assert_eq!(wallet.at(), Some((side.height(), side.best())));
+		let record = side.outputs().record(own).unwrap();
+		assert_eq!((record.commitment, record.made), (digest, made));
+		let reveal = wallet.reveal(&alice, Fee::Total(0));
+		assert_eq!(
+			reveal.as_ref().err(),
+			None,
+			"a copy's block taken back took the wallet's own commitment with it"
+		);
+		let reveal = reveal.unwrap();
+		let Op::Reveal { position, .. } = &reveal.operations[0] else {
+			panic!("no reveal");
+		};
+		assert_eq!(*position, own);
+		let named = *wallet.names().next().unwrap();
+		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
+		// And the name is not to be committed to again meanwhile.
+		wallet.release(&reveal.id());
+		assert_eq!(
+			wallet.commit(alice, None, Fee::Total(0)).err(),
+			Some(Unable::Committed)
+		);
 	}
 
 	#[test]

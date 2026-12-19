@@ -1,0 +1,375 @@
+diff --git a/src/consensus.rs b/src/consensus.rs
+index 9473f59..86c1b18 100644
+--- a/src/consensus.rs
++++ b/src/consensus.rs
+@@ -1710,6 +1710,70 @@ mod test {
+ 		assert_eq!(fresh.current().0.winner, Some((most_hash, EPOCH - 1)));
+ 	}
+ 
++	#[test]
++	fn consensus_file_of_one_vote_stands_not_beside_the_most_voted_when_it_comes() {
++		// The same window: all of it but one block votes for a file, and
++		// that one block for another, whose relays are all its miner's. A
++		// node that begins well past the wait has the lesser file first;
++		// the other it has asked of two peers, neither of which has
++		// answered yet. A moment later, at the same height, the most
++		// voted comes: and that is to be the end of it. The file of one
++		// vote, which no node but this went by, and this one for a moment,
++		// is not to stand beside it for the grace of a change, with ways
++		// through its relays and the wallet said at them for blocks more;
++		// nor to be the one that whoever sends goes by until the other is
++		// preferred, its relays the only ones that this node's payments
++		// and transactions go out through, the right file being had.
++		let mut chain = Chain::new(network());
++		let mut aux = Aux::new(NONE);
++		let most = onion().into_bytes();
++		let one = format!(
++			"mode onion\nrelay {} 10.9.0.1:3737\nrelay {} 10.9.0.2:3737\nrelay {} 10.9.0.3:3737\n",
++			relay_id(7),
++			relay_id(8),
++			relay_id(9)
++		)
++		.into_bytes();
++		let (most_hash, one_hash) = (file_hash(&most), file_hash(&one));
++		while chain.height() < EPOCH {
++			let vote = match chain.height() {
++				70 => one_hash,
++				_ => most_hash,
++			};
++			grow(&mut chain, &mut aux, Some(&vote));
++		}
++		while chain.height() < EPOCH + GRACE {
++			grow(&mut chain, &mut aux, None);
++		}
++		let mut fresh = Consensus::new(Vec::new());
++		assert!(fresh.came(&one_hash, one));
++		// Looked at, and the most voted asked for, as the tick does: twice,
++		// of a peer each time.
++		for _ in 0..2 {
++			let looked = fresh.look(&chain, &aux);
++			assert_eq!(looked.wanted, [most_hash]);
++			fresh.asked(&most_hash);
++		}
++		// It comes, and is in force.
++		assert!(fresh.came(&most_hash, most));
++		fresh.look(&chain, &aux);
++		assert_eq!(fresh.current().0.winner, Some((most_hash, EPOCH - 1)));
++		let height = chain.height();
++		let stands = fresh.before_hashes().any(|hash| hash == Some(one_hash));
++		assert!(
++			!stands,
++			"the file of 1 vote of {} stands beside the file of {} votes on a node that has but \
++			 begun, for {} blocks more, and is gone by for the first {} of them: from block {}, \
++			 the most voted preferred there: {:?}",
++			EPOCH,
++			EPOCH - 1,
++			GRACE - 1,
++			SWITCH,
++			height,
++			fresh.before(height).map(|(_, _, preferred)| preferred)
++		);
++	}
++
+ 	#[test]
+ 	fn consensus_changed_late_stands_beside() {
+ 		// Decided when the wait was over by the votes that were had; and
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..70bc0e0 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12421,6 +12421,295 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	/// A consensus file of onion mode, of three relays at `10.net.0.1`
++	/// and the two after it, with `more` after them: and its hash.
++	fn relays_file(net: u8, more: &str) -> (Vec<u8>, Digest) {
++		let relay = |at: u8| {
++			let id = crate::address::encode(&[net.wrapping_mul(16) + at; 32]);
++			format!("relay {} 10.{}.0.{}:3737\n", id, net, at)
++		};
++		let file = format!("mode onion\n{}{}{}{}", relay(1), relay(2), relay(3), more).into_bytes();
++		let hash = consensus::file_hash(&file);
++		(file, hash)
++	}
++
++	/// Grows `chain` by a block that votes for the consensus file of the
++	/// hash `hash`, and has `aux` have its leaves.
++	fn grown_voting(chain: &mut Chain, aux: &mut auxiliary::Aux, hash: &Digest) {
++		let mut leaves = auxiliary::NONE;
++		leaves[consensus::VOTE] = *hash;
++		let id = crate::chain::test::grown_with(chain, auxiliary::root(&leaves));
++		aux.mined(&id, &leaves);
++	}
++
++	/// A chain as a node has it that is behind `whole`: it has every
++	/// header of `whole`, and has applied its blocks to the height
++	/// `applied` and no further.
++	fn behind_of(whole: &Chain, applied: u32) -> Chain {
++		let mut chain = Chain::new(crate::chain::test::network());
++		for height in 1..=whole.height() {
++			let header = whole.header_at(height).unwrap();
++			match height <= applied {
++				// (Made again as it was made: the same block.)
++				true => assert_eq!(
++					crate::chain::test::grown_with(&mut chain, header.aux),
++					header.id()
++				),
++				false => assert_eq!(chain.take_header(&header, header.time), Ok(header.id())),
++			}
++		}
++		assert_eq!(
++			(chain.height(), chain.known_height()),
++			(applied, whole.height())
++		);
++		chain
++	}
++
++	#[test]
++	fn server_file_of_one_vote_not_gone_by_while_the_node_is_a_day_behind() {
++		// A node that begins from a proof begins a day of blocks under the
++		// best header, and applies that day's blocks itself. While it
++		// does, the last boundary under its own height is the one before
++		// the network's last, and the votes that it counts are those of
++		// the window before. The file most voted for then is one that
++		// nobody votes for now: every node that is where the chain is has
++		// let go of it, and however many peers are asked for it, it comes
++		// of none. A miner that votes in one block of each window for a
++		// file of its own relays has that file voted for still, and so
++		// held, and given, by every node. The node that is behind is not
++		// to go by that file of one vote, the only one of the old window
++		// that is to be had: by the headers that it has it knows itself a
++		// day behind, and what the network goes by it cannot know yet.
++		use crate::auxiliary::{Aux, NONE};
++		use crate::chain::test::network as quick;
++		let (dir, listener, _) = listening("server_file_of_one_vote_a_day_behind", false);
++		let shared = listener.chain.clone().unwrap();
++		let mut guard = chained(&shared);
++		let (before, before_hash) = relays_file(0, "");
++		let (now, now_hash) = relays_file(0, "# another\n");
++		let (one, one_hash) = relays_file(9, "");
++		// The window before votes for the one file, the last window for the
++		// other, and a block of each for the file of the one miner: and on
++		// past the grace of the change.
++		let (first, second) = (consensus::EPOCH, 2 * consensus::EPOCH);
++		let tip = second + 2 * consensus::GRACE;
++		let mut whole = Chain::new(quick());
++		let mut told = Aux::new(NONE);
++		while whole.height() < tip {
++			let vote = match whole.height() {
++				height if height % consensus::EPOCH == 70 => one_hash,
++				height if height < first => before_hash,
++				_ => now_hash,
++			};
++			grown_voting(&mut whole, &mut told, &vote);
++		}
++		// A node that is where the chain is: it goes by the file of the
++		// last window, and holds the file of the one miner, which is voted
++		// for still. (The file of the window before, which nobody votes
++		// for now, such a node lets go of when the change is over.)
++		let mut along = consensus::Consensus::new(Vec::new());
++		for (hash, file) in [(before_hash, &before), (now_hash, &now), (one_hash, &one)] {
++			assert!(along.came(&hash, file.clone()));
++		}
++		along.look(&whole, &told);
++		let votes = consensus::EPOCH - 1;
++		assert_eq!(along.current().0.winner, Some((now_hash, votes)));
++		assert_eq!(along.file(&whole, &one_hash), Some(one.clone()));
++		// The node that begins: a day of blocks under that, past the wait
++		// of the boundary before, with every header, and the leaves of
++		// every block that it has applied.
++		let seeds: Vec<SocketAddr> = (1..=3)
++			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
++			.collect();
++		let wallet = [9; 32];
++		let node = &mut *guard;
++		node.chain = behind_of(&whole, tip - consensus::WINDOW);
++		assert!(node.chain.height() >= first + consensus::WAIT);
++		assert_eq!(
++			node.sync.behind(&node.chain, time::now()),
++			sync::Behind::Blocks {
++				best: whole.best(),
++				height: tip
++			}
++		);
++		node.seeds = seeds.iter().copied().map(Some).collect();
++		node.aux = told;
++		node.consensus = consensus::Consensus::new(Vec::new());
++		// What its peers hold of what it wants, they give it. The file of
++		// the window before it asks for again and again, as the tick does,
++		// of every peer many times over: and it comes of none.
++		assert!(node.consensus.came(&one_hash, one));
++		assert!(node.consensus.came(&now_hash, now));
++		for _ in 0..64 {
++			let looked = node.consensus.look(&node.chain, &node.aux);
++			assert_eq!(looked.wanted, [before_hash]);
++			node.consensus.asked(&before_hash);
++		}
++		node.consensus.look(&node.chain, &node.aux);
++		// The relays that its ways go through, and that are made its peers;
++		// and where its wallet is said to be.
++		let relays = node.onion_relays();
++		let (by_ways, direct) = node.own_points(&wallet, &seeds);
++		let theirs =
++			|at: &SocketAddr| matches!(at.ip(), std::net::IpAddr::V4(ip) if ip.octets()[1] == 9);
++		let mut gone_by: Vec<SocketAddr> = (relays.iter().chain(&by_ways))
++			.map(|relay| relay.1)
++			.filter(theirs)
++			.collect();
++		gone_by.sort();
++		gone_by.dedup();
++		assert!(
++			gone_by.is_empty(),
++			"a node at block {}, that has the headers to block {}, goes by the file of 1 vote of \
++			 the window that ended at block {}, the file of {} votes being had of nobody now: \
++			 its ways go through, and its wallet is said at, the one miner's relays {:?}",
++			node.chain.height(),
++			tip,
++			first,
++			votes,
++			gone_by
++		);
++		// Nor is the network taken to be in init mode meanwhile.
++		assert!(
++			direct.is_empty(),
++			"the wallet is said from the node's own address to the seeds {:?}",
++			direct
++		);
++		drop(guard);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_wallet_not_told_to_seeds_while_the_node_is_behind() {
++		// A network in onion mode, whose file was another in the window
++		// before the last, as it is whenever the relays change. A node
++		// that begins has every header, and has applied none of the
++		// blocks yet, the outputs that it is to begin from being long in
++		// coming: it is at no height, under the first boundary, where
++		// nothing is decided. Or it has begun a day under the best header,
++		// with every vote of the window before, whose file every peer has
++		// let go of. Either way it knows by its headers that it is behind,
++		// and so that it knows not what the network goes by: it is not to
++		// take the network to be in init mode, and say where its wallet
++		// is to the seeds, as itself and from its own address.
++		use crate::auxiliary::{Aux, NONE};
++		use crate::chain::test::network as quick;
++		let (dir, listener, _) = listening("server_wallet_not_told_while_behind", false);
++		let shared = listener.chain.clone().unwrap();
++		let mut guard = chained(&shared);
++		let (_, before_hash) = relays_file(0, "");
++		let (now, now_hash) = relays_file(0, "# another\n");
++		let tip = 2 * consensus::EPOCH + 2 * consensus::GRACE;
++		let mut whole = Chain::new(quick());
++		let mut told = Aux::new(NONE);
++		while whole.height() < tip {
++			let vote = match whole.height() < consensus::EPOCH {
++				true => before_hash,
++				false => now_hash,
++			};
++			grown_voting(&mut whole, &mut told, &vote);
++		}
++		let seeds: Vec<SocketAddr> = (1..=3)
++			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
++			.collect();
++		let wallet = [9; 32];
++		let node = &mut *guard;
++		node.seeds = seeds.iter().copied().map(Some).collect();
++		for applied in [0, tip - consensus::WINDOW] {
++			node.chain = behind_of(&whole, applied);
++			assert_ne!(node.sync.behind(&node.chain, time::now()), sync::Behind::No);
++			node.aux = Aux::new(NONE);
++			for height in 1..=applied {
++				let mut leaves = NONE;
++				leaves[consensus::VOTE] = match height <= consensus::EPOCH {
++					true => before_hash,
++					false => now_hash,
++				};
++				node.aux.mined(&node.chain.at(height).unwrap(), &leaves);
++			}
++			node.consensus = consensus::Consensus::new(Vec::new());
++			// What it wants that its peers hold, they give it: the file of
++			// the window before is asked for many times, and comes of none.
++			for _ in 0..64 {
++				let looked = node.consensus.look(&node.chain, &node.aux);
++				for hash in looked.wanted {
++					match hash == now_hash {
++						true => assert!(node.consensus.came(&hash, now.clone())),
++						false => node.consensus.asked(&hash),
++					}
++				}
++			}
++			node.consensus.look(&node.chain, &node.aux);
++			let direct = node.own_points(&wallet, &seeds).1;
++			assert!(
++				direct.is_empty(),
++				"a node at block {}, that has the headers to block {}, takes the network to be \
++				 in init mode, and its wallet is said from its own address to the seeds {:?}",
++				applied,
++				tip,
++				direct
++			);
++		}
++		drop(guard);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_wallet_not_told_to_seeds_while_the_file_voted_for_is_coming() {
++		// A network in onion mode: every block of the window that decided
++		// voted for one file of relays, and nobody for any other. A node
++		// that begins has the chain, and the leaves of its blocks have
++		// come; the file it has asked of two peers, neither of which has
++		// answered yet. No lesser file is in force with it meanwhile, as
++		// there is none: but neither is the network to be taken for one in
++		// init mode, nothing being in force, and the wallet said to the
++		// seeds from the node's own address, which is what the file, when
++		// it comes, is there to keep from them.
++		use crate::auxiliary::{Aux, NONE};
++		use crate::chain::test::network as quick;
++		let (dir, listener, _) = listening("server_wallet_not_told_file_coming", false);
++		let shared = listener.chain.clone().unwrap();
++		let mut guard = chained(&shared);
++		let (_, hash) = relays_file(0, "");
++		let mut chain = Chain::new(quick());
++		let mut told = Aux::new(NONE);
++		while chain.height() < consensus::EPOCH + 4 * consensus::GRACE {
++			grown_voting(&mut chain, &mut told, &hash);
++		}
++		let seeds: Vec<SocketAddr> = (1..=3)
++			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
++			.collect();
++		let wallet = [9; 32];
++		let node = &mut *guard;
++		node.chain = chain;
++		assert_eq!(node.sync.behind(&node.chain, time::now()), sync::Behind::No);
++		node.seeds = seeds.iter().copied().map(Some).collect();
++		node.aux = told;
++		node.consensus = consensus::Consensus::new(Vec::new());
++		// Looked at, and the file asked for, as the tick does: twice, of a
++		// peer each time.
++		for _ in 0..2 {
++			let looked = node.consensus.look(&node.chain, &node.aux);
++			assert_eq!(looked.wanted, [hash]);
++			node.consensus.asked(&hash);
++		}
++		node.consensus.look(&node.chain, &node.aux);
++		let (_, decided, _) = node.consensus.votes();
++		assert_eq!(decided.counts, [(hash, consensus::EPOCH, consensus::EPOCH)]);
++		let direct = node.own_points(&wallet, &seeds).1;
++		assert!(
++			direct.is_empty(),
++			"a node that has every vote, all {} of them for one file, which it has asked for but \
++			 {} times, takes the network to be in init mode, and its wallet is said from its \
++			 own address to the seeds {:?}",
++			consensus::EPOCH,
++			node.consensus.times_asked(&hash),
++			direct
++		);
++		drop(guard);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_state_paced() {
+ 		// A piece of the state that is not kept already is made for a

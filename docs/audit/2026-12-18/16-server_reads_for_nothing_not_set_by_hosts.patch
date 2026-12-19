@@ -1,0 +1,87 @@
+diff --git a/src/server.rs b/src/server.rs
+index 49dba8b..8b62d75 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12290,6 +12290,82 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn server_reads_for_nothing_not_set_by_hosts() {
++		// As many hosts as may come to a node, each of which had nearly
++		// all read for it of late that one host may, and was sent none of
++		// it: each asks for a part past the end of a block that is not
++		// kept. Such an asking is sent nothing, so nothing waits for it,
++		// and the node's pace holds none of them, however little it is
++		// let send. What the node reads for nothing is not to be set by
++		// how many hosts ask: it reads for a few of them at the most, and
++		// not for every one, some eleven gigabytes having been read of
++		// late with nothing sent.
++		use crate::serve::{self, Serve};
++		const HOSTS: u8 = 240;
++		let (dir, mut listener, block) =
++			listening("server_reads_for_nothing_not_set_by_hosts", false);
++		let shared = listener.chain.clone().unwrap();
++		let id = block.header.id();
++		// The node has its pace, as a node that runs has: nothing is sent
++		// here but waits, and none of it goes.
++		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
++		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
++		let serve = Mutex::new(serve);
++		listener.serving = Some(Arc::new(super::Serving { serve }));
++		let waiting = |listener: &Listener| {
++			let serving = listener.serving.as_ref().unwrap();
++			serving.serve.lock().unwrap().waiting().0
++		};
++		let forget = |listener: &Listener| {
++			// (Each as though it were another block, not kept.)
++			let mut wholes = listener.served.wholes.lock().unwrap();
++			wholes[super::Kind::Block as usize].clear();
++		};
++		// (Addresses that are no host's: nothing is sent to them.)
++		let at = |host: u8| SocketAddr::from(([192, 0, 2, host], 3737));
++		let honest = at(250);
++		let mut reachable = vec![(honest, [5; 16])];
++		reachable.extend((1..=HOSTS).map(|host| (at(host), [6; 16])));
++		// The block can be read, for a host that asks for a part that it
++		// has: and the part waits to be sent.
++		let mut request = Request::new(0, honest, 0);
++		let first = [(0, 1)];
++		listener.parts(&shared, &reachable, honest, (&id, 1, &first), &mut request);
++		assert_eq!(request.sent[0].kind, Some("PART"));
++		assert!(listener.served.get(&id).is_some(), "not read at all");
++		assert_eq!(waiting(&listener), 1);
++		forget(&listener);
++		// The hosts, each short of what one may have read by a byte.
++		let now = time::now();
++		for host in 1..=HOSTS {
++			listener
++				.served
++				.read(&at(host), READ_BURST as usize - 1, now);
++		}
++		let past = [(60_000, 1)];
++		let mut read = 0;
++		for host in 1..=HOSTS {
++			let mut request = Request::new(0, at(host), 0);
++			let asked = (&id, u64::from(host) << 16, &past[..]);
++			listener.parts(&shared, &reachable, at(host), asked, &mut request);
++			// Nothing is sent of it, and nothing waits.
++			assert_eq!(request.sent[0].kind, None);
++			read += usize::from(listener.served.get(&id).is_some());
++			forget(&listener);
++		}
++		assert_eq!(waiting(&listener), 1);
++		assert!(
++			read <= serve::DEFAULT_AT_ONCE,
++			"the block was read for {} of {} hosts that were sent nothing, \
++			 each of which had {} bytes read for it of late",
++			read,
++			HOSTS,
++			READ_BURST - 1
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_state_spares_blocks() {
+ 		// A block that was read for a peer is kept, to be given to the

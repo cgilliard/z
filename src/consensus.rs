@@ -974,9 +974,11 @@ mod test {
 	use crate::chain::test::{grown_with, network};
 	use crate::display;
 	use crate::hash::Digest;
+	use crate::message::Message;
 	use crate::store::Store;
 	use crate::testing::scratch;
 	use std::fs;
+	use std::net::SocketAddr;
 
 	fn id(at: u32) -> Digest {
 		std::array::from_fn(|k| (at * 8 + k as u32) as u8)
@@ -1648,6 +1650,263 @@ mod test {
 			"a file nobody has holds what is in force: the old file is {:?}, lacking {:?}",
 			display::hex(&old_hash[..8]),
 			running.votes().2
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn consensus_file_of_one_vote_not_in_force_while_the_most_voted_is_coming() {
+		// All of a window but one block votes for a file; that one block
+		// votes for another, whose three relays are all its miner's. A
+		// node that begins well past the wait has every block's leaves,
+		// and of the two files the lesser, which came first: the other it
+		// has not so much as asked for yet. The file of one vote is not to
+		// be in force with it meanwhile: its relays would be the only ones
+		// that the node's ways go through, and that its wallet says where
+		// it is at, and they are one party's.
+		let mut chain = Chain::new(network());
+		let mut aux = Aux::new(NONE);
+		let most = onion().into_bytes();
+		let one = format!(
+			"mode onion\nrelay {} 10.9.0.1:3737\nrelay {} 10.9.0.2:3737\nrelay {} 10.9.0.3:3737\n",
+			relay_id(7),
+			relay_id(8),
+			relay_id(9)
+		)
+		.into_bytes();
+		let (most_hash, one_hash) = (file_hash(&most), file_hash(&one));
+		while chain.height() < EPOCH {
+			let vote = match chain.height() {
+				70 => one_hash,
+				_ => most_hash,
+			};
+			grow(&mut chain, &mut aux, Some(&vote));
+		}
+		while chain.height() < EPOCH + GRACE {
+			grow(&mut chain, &mut aux, None);
+		}
+		let mut fresh = Consensus::new(Vec::new());
+		assert!(fresh.came(&one_hash, one.clone()));
+		let looked = fresh.look(&chain, &aux);
+		let (_, decided, _) = fresh.votes();
+		assert_eq!(
+			decided.counts,
+			[(most_hash, EPOCH - 1, EPOCH), (one_hash, 1, 71)]
+		);
+		// The most voted is wanted, and has not been asked for of anyone.
+		assert_eq!(
+			(looked.wanted, fresh.times_asked(&most_hash)),
+			(vec![most_hash], 0)
+		);
+		let winner = fresh.current().0.winner;
+		assert_ne!(
+			winner.map(|(hash, _)| hash),
+			Some(one_hash),
+			"the file of 1 vote of {} is in force, the file of {} votes not having been asked for once: {:?}",
+			EPOCH,
+			EPOCH - 1,
+			fresh.current().0.file
+		);
+		// And when the most voted comes, it is in force.
+		assert!(fresh.came(&most_hash, most));
+		fresh.look(&chain, &aux);
+		assert_eq!(fresh.current().0.winner, Some((most_hash, EPOCH - 1)));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn consensus_file_of_one_vote_stands_not_beside_the_most_voted_when_it_comes() {
+		// The same window: all of it but one block votes for a file, and
+		// that one block for another, whose relays are all its miner's. A
+		// node that begins well past the wait has the lesser file first;
+		// the other it has asked of two peers, neither of which has
+		// answered yet. A moment later, at the same height, the most
+		// voted comes: and that is to be the end of it. The file of one
+		// vote, which no node but this went by, and this one for a moment,
+		// is not to stand beside it for the grace of a change, with ways
+		// through its relays and the wallet said at them for blocks more;
+		// nor to be the one that whoever sends goes by until the other is
+		// preferred, its relays the only ones that this node's payments
+		// and transactions go out through, the right file being had.
+		let mut chain = Chain::new(network());
+		let mut aux = Aux::new(NONE);
+		let most = onion().into_bytes();
+		let one = format!(
+			"mode onion\nrelay {} 10.9.0.1:3737\nrelay {} 10.9.0.2:3737\nrelay {} 10.9.0.3:3737\n",
+			relay_id(7),
+			relay_id(8),
+			relay_id(9)
+		)
+		.into_bytes();
+		let (most_hash, one_hash) = (file_hash(&most), file_hash(&one));
+		while chain.height() < EPOCH {
+			let vote = match chain.height() {
+				70 => one_hash,
+				_ => most_hash,
+			};
+			grow(&mut chain, &mut aux, Some(&vote));
+		}
+		while chain.height() < EPOCH + GRACE {
+			grow(&mut chain, &mut aux, None);
+		}
+		let mut fresh = Consensus::new(Vec::new());
+		assert!(fresh.came(&one_hash, one));
+		// Looked at, and the most voted asked for, as the tick does: twice,
+		// of a peer each time.
+		for _ in 0..2 {
+			let looked = fresh.look(&chain, &aux);
+			assert_eq!(looked.wanted, [most_hash]);
+			fresh.asked(&most_hash);
+		}
+		// It comes, and is in force.
+		assert!(fresh.came(&most_hash, most));
+		fresh.look(&chain, &aux);
+		assert_eq!(fresh.current().0.winner, Some((most_hash, EPOCH - 1)));
+		let height = chain.height();
+		let stands = fresh.before_hashes().any(|hash| hash == Some(one_hash));
+		assert!(
+			!stands,
+			"the file of 1 vote of {} stands beside the file of {} votes on a node that has but \
+			 begun, for {} blocks more, and is gone by for the first {} of them: from block {}, \
+			 the most voted preferred there: {:?}",
+			EPOCH,
+			EPOCH - 1,
+			GRACE - 1,
+			SWITCH,
+			height,
+			fresh.before(height).map(|(_, _, preferred)| preferred)
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn consensus_file_of_fewer_votes_not_in_force_while_votes_are_coming() {
+		// Two thirds of a window vote for a file, and then the last third
+		// for another, whose three relays are all its miners'. A node that
+		// begins well past the wait has both files from its peers, and
+		// none of the leaves: it asks for them a few at a tick, the newest
+		// first, and its peers answer all that it asks. So for a while it
+		// has the votes of the later blocks and not yet those of the
+		// earlier, which it has not so much as asked for. The file of the
+		// fewer votes is not to be in force with it meanwhile, as though
+		// the votes that are yet to come were for nothing: its relays
+		// would be the only ones that the node's ways go through, and
+		// that its wallet says where it is at.
+		let mut chain = Chain::new(network());
+		let mut told = Aux::new(NONE);
+		let most = onion().into_bytes();
+		let fewer = format!(
+			"mode onion\nrelay {} 10.9.0.1:3737\nrelay {} 10.9.0.2:3737\nrelay {} 10.9.0.3:3737\n",
+			relay_id(7),
+			relay_id(8),
+			relay_id(9)
+		)
+		.into_bytes();
+		let (most_hash, fewer_hash) = (file_hash(&most), file_hash(&fewer));
+		let third = EPOCH / 3;
+		while chain.height() < EPOCH {
+			let vote = match chain.height() < EPOCH - third {
+				true => most_hash,
+				false => fewer_hash,
+			};
+			grow(&mut chain, &mut told, Some(&vote));
+		}
+		while chain.height() < EPOCH + 4 * GRACE {
+			grow(&mut chain, &mut told, Some(&most_hash));
+		}
+		// What every node that has all the leaves goes by.
+		let mut running = Consensus::new(Vec::new());
+		for file in [&most, &fewer] {
+			assert!(running.came(&file_hash(file), file.clone()));
+		}
+		running.look(&chain, &told);
+		assert_eq!(running.current().0.winner, Some((most_hash, EPOCH - third)));
+		// The node that begins: each tick the leaves are asked for, a few
+		// of them, and the votes looked at; and what was asked for comes
+		// before the next, leaves and files.
+		let peer: SocketAddr = "10.1.0.1:3737".parse().unwrap();
+		let peers = [(peer, [7; 16])];
+		let mut aux = Aux::new(NONE);
+		let mut fresh = Consensus::new(Vec::new());
+		let (mut ticks, mut wrong) = (0, Vec::new());
+		loop {
+			let asked = aux.wanted(&chain, &peers, 0);
+			let looked = fresh.look(&chain, &aux);
+			if asked.is_empty() && looked.wanted.is_empty() {
+				break;
+			}
+			if fresh.current().0.winner.map(|(hash, _)| hash) == Some(fewer_hash) {
+				let (_, decided, _) = fresh.votes();
+				let had: Vec<u32> = decided.counts.iter().map(|counted| counted.1).collect();
+				wrong.push((ticks, had, decided.missing.len()));
+			}
+			for (peer, message) in asked {
+				let Message::GetLeaves { id, .. } = message else {
+					panic!("not GET_LEAVES");
+				};
+				let leaves = told.of(&chain, &id).unwrap();
+				assert_eq!(aux.came(&chain, &peer, &id, &leaves), Ok(()));
+			}
+			for (hash, file) in [(most_hash, &most), (fewer_hash, &fewer)] {
+				if looked.wanted.contains(&hash) {
+					assert!(fresh.came(&hash, file.clone()));
+				}
+			}
+			ticks += 1;
+			assert!(ticks < 100, "the leaves never all came");
+		}
+		// With all of them, it is as the others have it.
+		let winner = |consensus: &Consensus| consensus.current().0.winner.map(|(hash, _)| hash);
+		assert_eq!(winner(&fresh), Some(most_hash));
+		assert!(
+			wrong.is_empty(),
+			"the file of {} votes of {} was in force with a node that begins, the file of {} \
+			 votes being so of every node that has the leaves: in {} of its {} ticks, the first \
+			 of them (the tick, the votes that it had for each file, and how many votes it had \
+			 not) {:?}",
+			third,
+			EPOCH,
+			EPOCH - third,
+			wrong.len(),
+			ticks,
+			wrong.first()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn consensus_votes_of_file_in_force_are_those_of_the_window_that_decided() {
+		// A file is in force by every vote of a window; and the next
+		// window decides the same file again, by fewer. It is in force as
+		// before, and nothing changes: but the votes that it is said to
+		// be in force by, as the prompt tells them, are those of the
+		// window that decided last, by which whoever reads them sees how
+		// near it is to lapsing, and not those of the first.
+		let mut chain = Chain::new(network());
+		let mut aux = Aux::new(NONE);
+		let file = onion().into_bytes();
+		let hash = file_hash(&file);
+		let mut consensus = Consensus::new(Vec::new());
+		consensus.hold(file).unwrap();
+		while chain.height() < EPOCH {
+			grow(&mut chain, &mut aux, Some(&hash));
+		}
+		consensus.look(&chain, &aux);
+		assert_eq!(consensus.current().0.winner, Some((hash, EPOCH)));
+		let fewer = Current::needed(WINDOW) + 1;
+		for at in 0..WINDOW + GRACE {
+			grow(&mut chain, &mut aux, (at < fewer).then_some(&hash));
+		}
+		consensus.look(&chain, &aux);
+		let (_, decided, _) = consensus.votes();
+		assert_eq!(decided.counts, [(hash, fewer, EPOCH + fewer)]);
+		assert_eq!(consensus.decided_at(), 2 * EPOCH);
+		assert_eq!(
+			consensus.current().0.winner,
+			Some((hash, fewer)),
+			"the file in force is said to be so by the votes of the window before, though the \
+			 window that decided it again gave it {}",
+			fewer
 		);
 	}
 

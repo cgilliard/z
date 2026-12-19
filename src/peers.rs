@@ -2433,6 +2433,172 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_asked_again_and_again_not_sent_many_times_the_bytes() {
+		// A node with more peers than a message holds: so that what it
+		// tells of them is as long as a PEERS can be.
+		let a = node(0);
+		for n in 0..MAX_PEERS + 6 {
+			let from: SocketAddr = format!("10.1.0.{}:3737", n + 1).parse().unwrap();
+			assert!(answer_at(&a, from, NOW).confirmed.is_some());
+		}
+		// One address asks for the peers a thousand times in a second,
+		// each time with the cookie that it was given: as a node does
+		// once, when it comes, and then every five minutes.
+		let from: SocketAddr = "10.2.0.1:3737".parse().unwrap();
+		let (mut came, mut sent, mut told) = (0, 0, 0);
+		for n in 0..1000 {
+			let now = NOW + n;
+			let get = Message::GetPeers {
+				id: id_of(from),
+				echo: cookie_at(&a, from, now),
+				cookie: [0; 16],
+			};
+			came += get.encode().len();
+			for (to, message) in a.handle(from, get, now).send {
+				assert_eq!(to, from);
+				told += usize::from(matches!(message, Message::Peers { .. }));
+				sent += message.encode().len();
+			}
+		}
+		// It is answered, and told of the peers.
+		assert!(told > 0, "the one that asked was not told of the peers");
+		// But the node is not had to send many times what it is sent:
+		// which is more than it sends of all else at its pace, and fills
+		// the way out of it.
+		assert!(
+			sent <= came,
+			"{} bytes of asking, from one address in a second, were answered with {} bytes: {} PEERS",
+			came,
+			sent,
+			told
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_hello_answered_again_and_again_not_sent_many_times_the_bytes() {
+		// A node with more peers than a message holds, and one more that
+		// came to it, as any node may.
+		let a = node(0);
+		for n in 0..MAX_PEERS + 6 {
+			let from: SocketAddr = format!("10.1.0.{}:3737", n + 1).parse().unwrap();
+			assert!(answer_at(&a, from, NOW).confirmed.is_some());
+		}
+		let from: SocketAddr = "10.2.0.1:3737".parse().unwrap();
+		assert!(comes(&a, from, NOW).confirmed.is_some());
+		// After a while the node begins again with it, as it does with
+		// every peer: with a HELLO, whose cookie holds for a minute or
+		// two.
+		let later = NOW + ASK_EVERY;
+		let hellos = a.tick(later).send.into_iter();
+		let mut hellos = hellos.filter_map(|(to, message)| match message {
+			Message::Hello { cookie, .. } if to == from => Some(cookie),
+			_ => None,
+		});
+		let hello = hellos.next().expect("a HELLO to the peer");
+		// The peer answers that one HELLO a thousand times in a second,
+		// and each time it is asked for its peers it tells of none: an
+		// honest peer answers once, and is told of the peers in return
+		// once. No GET_PEERS is sent to the node at all.
+		let (mut came, mut sent, mut told) = (0, 0, 0);
+		for n in 0..1000 {
+			let now = later + n;
+			let ack = Message::HelloAck {
+				id: id_of(from),
+				echo: hello,
+				cookie: [0; 16],
+			};
+			let none = Message::Peers {
+				echo: cookie_at(&a, from, now),
+				peers: Vec::new(),
+			};
+			for message in [ack, none] {
+				came += message.encode().len();
+				for (to, message) in a.handle(from, message, now).send {
+					assert_eq!(to, from);
+					told += usize::from(matches!(message, Message::Peers { .. }));
+					sent += message.encode().len();
+				}
+			}
+		}
+		// It is told of the peers in return, as a peer that is asked is.
+		assert!(
+			told > 0,
+			"the peer that was asked was not told of the peers"
+		);
+		// But not each time: the node is not had to send many times what
+		// it is sent by this way either.
+		assert!(
+			sent <= came,
+			"{} bytes of answers to one HELLO, from one peer in a second, were answered with {} \
+			 bytes: {} PEERS",
+			came,
+			sent,
+			told
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_asked_from_many_ports_of_a_host_not_sent_many_times_the_bytes() {
+		// A node with more peers than a message holds.
+		let a = node(0);
+		for n in 0..MAX_PEERS + 6 {
+			let from: SocketAddr = format!("10.1.0.{}:3737", n + 1).parse().unwrap();
+			assert!(answer_at(&a, from, NOW).confirmed.is_some());
+		}
+		// One host comes from a thousand ports in a second, one after
+		// another: from each it says HELLO, as any address may, and asks
+		// for the peers once, with the cookie that it is given there. No
+		// address of it asks twice, and all but a few of them are no
+		// peers, a host having only so many.
+		let (mut came, mut sent, mut told) = (0, 0, 0);
+		for port in 0..1000u16 {
+			let from: SocketAddr = format!("10.2.0.1:{}", 10_000 + port).parse().unwrap();
+			let now = NOW + u64::from(port);
+			let hello = Message::Hello {
+				id: [9; 32],
+				cookie: [0; 16],
+			};
+			came += hello.encode().len();
+			let mut given = None;
+			for (to, message) in a.handle(from, hello, now).send {
+				assert_eq!(to, from);
+				sent += message.encode().len();
+				if let Message::HelloAck { cookie, .. } = message {
+					given = Some(cookie);
+				}
+			}
+			let get = Message::GetPeers {
+				id: [9; 32],
+				echo: given.expect("a HELLO_ACK"),
+				cookie: [0; 16],
+			};
+			came += get.encode().len();
+			for (to, message) in a.handle(from, get, now).send {
+				assert_eq!(to, from);
+				told += usize::from(matches!(message, Message::Peers { .. }));
+				sent += message.encode().len();
+			}
+		}
+		assert!(a.len() <= MAX_PEERS + 6 + MAX_PER_HOST);
+		// The host is answered, and told of the peers.
+		assert!(told > 0, "the host that asked was not told of the peers");
+		// But it is one host, whatever ports it asks from: and the node
+		// is not had to send it many times what it is sent.
+		assert!(
+			sent <= came,
+			"{} bytes of asking, from {} ports of one host in a second, were answered with {} \
+			 bytes: {} PEERS",
+			came,
+			1000,
+			sent,
+			told
+		);
+	}
+
+	#[test]
 	fn peers_tried() {
 		// An address that the node is told of is tried at the first
 		// tick, and if it does not answer, again and again, each time
@@ -3661,6 +3827,308 @@ mod test {
 		assert!(answer_at(&b, public(7, 1), NOW).confirmed.is_some());
 		assert_eq!(answer_at(&b, public(8, 1), NOW + 2), Outcome::default());
 		assert_eq!(b.len(), 4);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_network_filled_by_one_party_keeps_no_node_out() {
+		// One party has four hosts in the network of an honest node, and
+		// comes to another node from two ports of each: as many as that
+		// node takes of one network, unless another number is set.
+		let (v, h) = (node(1), node(2));
+		let (at_v, at_h) = (public(9, 1), public(7, 200));
+		let theirs: Vec<SocketAddr> = (1..=4u8)
+			.flat_map(|host| [3737, 3738].map(|port| SocketAddr::new(public(7, host).ip(), port)))
+			.collect();
+		for from in &theirs {
+			assert!(comes(&v, *from, NOW).confirmed.is_some());
+		}
+		assert_eq!(v.len(), 8);
+
+		// The honest node starts, and seeks the other, which it found
+		// before. For twenty minutes each looks over its peers every
+		// second, and what they send each other is carried; the eight go
+		// on showing that they are there, as costs them nothing.
+		h.know(&[(at_v, NOW, true)]);
+		let (mut heard, mut held) = (0, 0);
+		let seconds = 1200u64;
+		for second in 0..seconds {
+			let now = NOW + second * 1000;
+			if second % 20 == 0 {
+				for from in &theirs {
+					comes(&v, *from, now);
+				}
+			}
+			let from_h = h.tick(now).send.into_iter().map(|(to, m)| (at_h, to, m));
+			let from_v = v.tick(now).send.into_iter().map(|(to, m)| (at_v, to, m));
+			let mut queue: VecDeque<(SocketAddr, SocketAddr, Message)> =
+				from_h.chain(from_v).collect();
+			while let Some((from, to, message)) = queue.pop_front() {
+				let node = match to {
+					to if to == at_v => &v,
+					to if to == at_h => &h,
+					// (What is sent to the eight is lost.)
+					_ => continue,
+				};
+				for (next, message) in node.handle(from, message, now).send {
+					queue.push_back((to, next, message));
+				}
+			}
+			// Whether the other node hears the honest one now: takes a
+			// message of the chain from it. And whether the honest one
+			// has the other for a peer.
+			heard += u64::from(v.hears(&at_h, &cookie_at(&v, at_h, now), now));
+			held += u64::from(h.peers().iter().any(|(addr, _)| *addr == at_v));
+		}
+		// The honest node is heard at some time: it is not for whoever
+		// came first from its network to keep it from every node there
+		// is, at the cost of four addresses in the one network, and to be
+		// all the peers it has.
+		assert!(
+			heard > 0,
+			"in {} seconds the node was never heard, and held the one that would not hear it \
+			 for a peer in {} of them",
+			seconds,
+			held
+		);
+	}
+
+	/// Has the nodes `v` and `h`, at `at_v` and `at_h`, look over their
+	/// peers every second for `seconds` of them, and carries what they
+	/// send each other: what is sent elsewhere is lost. Every `every`
+	/// seconds each of `theirs` shows `v` that it is there, as one that
+	/// comes does: and so comes anew, if it is a peer no more. Returns in
+	/// how many of the seconds `v` heard `h`, which is to say would take
+	/// a message of the chain from it; and in how many `h` had `v` for a
+	/// peer and was not heard by it.
+	fn beside(
+		(v, at_v): (&Peers, SocketAddr),
+		(h, at_h): (&Peers, SocketAddr),
+		theirs: &[SocketAddr],
+		every: u64,
+		seconds: u64,
+	) -> (u64, u64) {
+		let (mut heard, mut unheard) = (0, 0);
+		for second in 0..seconds {
+			let now = NOW + second * 1000;
+			if second % every == 0 {
+				for from in theirs {
+					comes(v, *from, now);
+				}
+			}
+			let from_h = h.tick(now).send.into_iter().map(|(to, m)| (at_h, to, m));
+			let from_v = v.tick(now).send.into_iter().map(|(to, m)| (at_v, to, m));
+			let mut queue: VecDeque<(SocketAddr, SocketAddr, Message)> =
+				from_h.chain(from_v).collect();
+			while let Some((from, to, message)) = queue.pop_front() {
+				let node = match to {
+					to if to == at_v => v,
+					to if to == at_h => h,
+					_ => continue,
+				};
+				for (next, message) in node.handle(from, message, now).send {
+					queue.push_back((to, next, message));
+				}
+			}
+			let hears = v.hears(&at_h, &cookie_at(v, at_h, now), now);
+			let holds = h.peers().iter().any(|(addr, _)| *addr == at_v);
+			heard += u64::from(hears);
+			unheard += u64::from(holds && !hears);
+		}
+		(heard, unheard)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_host_filled_by_one_party_keeps_no_node_out() {
+		// An honest node is at an address that it shares with others, as
+		// those behind one translation of addresses do. One of them comes
+		// to another node from two ports of that address: as many as that
+		// node takes of one address, unless another number is set. It
+		// costs the one that does so no address at all.
+		assert_eq!(Limits::default().per_host, 2);
+		let (v, h) = (node(1), node(2));
+		let (at_v, shared) = (public(9, 1), public(7, 200).ip());
+		let at_h = SocketAddr::new(shared, 3739);
+		let theirs = [3737, 3738].map(|port| SocketAddr::new(shared, port));
+		for from in &theirs {
+			assert!(comes(&v, *from, NOW).confirmed.is_some());
+		}
+
+		// The honest node starts, and seeks the other, which it found
+		// before: for twenty minutes, as the two go on showing that they
+		// are there.
+		h.know(&[(at_v, NOW, true)]);
+		let seconds = 1200;
+		let (heard, unheard) = beside((&v, at_v), (&h, at_h), &theirs, 20, seconds);
+		// It is heard at some time: the room of an address is not for
+		// ever theirs that came first from it.
+		assert!(
+			heard > 0,
+			"in {} seconds the node was never heard, and held the one that would not hear it \
+			 for a peer in {} of them",
+			seconds,
+			unheard
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_network_filled_by_those_that_came_keeps_out_none_that_the_node_seeks() {
+		// One party comes to a node from eight addresses of one network:
+		// as many as the node takes of it. In that network is an honest
+		// node that this one found before, by seeking it, and that has
+		// been away a while: it knows nothing of this one now, and does
+		// not come to it. It only answers.
+		let (v, h) = (node(1), node(2));
+		let (at_v, at_h) = (public(9, 1), public(7, 200));
+		let theirs: Vec<SocketAddr> = (1..=4u8)
+			.flat_map(|host| [3737, 3738].map(|port| SocketAddr::new(public(7, host).ip(), port)))
+			.collect();
+		for from in &theirs {
+			assert!(comes(&v, *from, NOW).confirmed.is_some());
+		}
+		v.know(&[(at_h, NOW, true)]);
+
+		// For twenty minutes the node seeks it, and it answers each time.
+		let seconds = 1200;
+		let (heard, _) = beside((&v, at_v), (&h, at_h), &theirs, 20, seconds);
+		// The node has it for a peer at some time. Those that came are
+		// not to say which of a network the node may seek: else four
+		// addresses in each network that honest nodes are in leave it
+		// none to seek but theirs, and none to come but theirs.
+		assert!(
+			heard > 0,
+			"in {} seconds the node never had for a peer the one it sought and found there",
+			seconds
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_network_filled_by_one_party_that_comes_back_keeps_no_node_out() {
+		// As in the test before the last: four hosts of one party in the
+		// network of an honest node, two ports of each. But each of the
+		// eight shows itself every second, which costs nothing: so one
+		// that is made to give its place comes for it again in the same
+		// second, while the honest node, if it is put out, is not told
+		// and does not come again for most of a minute.
+		let (v, h) = (node(1), node(2));
+		let (at_v, at_h) = (public(9, 1), public(7, 200));
+		let theirs: Vec<SocketAddr> = (1..=4u8)
+			.flat_map(|host| [3737, 3738].map(|port| SocketAddr::new(public(7, host).ip(), port)))
+			.collect();
+		for from in &theirs {
+			assert!(comes(&v, *from, NOW).confirmed.is_some());
+		}
+		h.know(&[(at_v, NOW, true)]);
+		let seconds = 1200;
+		let (heard, unheard) = beside((&v, at_v), (&h, at_h), &theirs, 1, seconds);
+		// The honest node is heard the greater part of the time. To be
+		// let in for a moment, each time it comes, and put out by the one
+		// it took the place of, is to be kept out.
+		assert!(
+			2 * heard >= seconds,
+			"the node was heard in {} of {} seconds, and held the one that did not hear it for \
+			 a peer in {} of them",
+			heard,
+			seconds,
+			unheard
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_network_filled_from_eight_hosts_keeps_no_node_out() {
+		// One party has eight hosts in the network of an honest node, and
+		// comes to another node from one port of each: so no host of it
+		// has more places there than the honest node would. It is twice
+		// the addresses of the test before the last, and still of the one
+		// network.
+		let (v, h) = (node(1), node(2));
+		let (at_v, at_h) = (public(9, 1), public(7, 200));
+		let theirs: Vec<SocketAddr> = (1..=8u8).map(|host| public(7, host)).collect();
+		for from in &theirs {
+			assert!(comes(&v, *from, NOW).confirmed.is_some());
+		}
+		assert_eq!(v.len(), Limits::default().per_network);
+		h.know(&[(at_v, NOW, true)]);
+		let seconds = 1200;
+		let (heard, unheard) = beside((&v, at_v), (&h, at_h), &theirs, 20, seconds);
+		assert!(
+			heard > 0,
+			"in {} seconds the node was never heard, and held the one that would not hear it \
+			 for a peer in {} of them",
+			seconds,
+			unheard
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_refused_for_want_of_room_holds_not_the_refuser_for_a_peer() {
+		// A node that has room for no more peers, with no party filling
+		// it: four came, each from a network of its own, and four is what
+		// it has room for. None of them makes room for a fifth.
+		let v = node(1).with_limits(Limits {
+			live: 4,
+			..Limits::default()
+		});
+		let h = node(2);
+		let (at_v, at_h) = (public(9, 1), public(7, 200));
+		let theirs: Vec<SocketAddr> = (1..=4u8).map(|net| public(net, 1)).collect();
+		for from in &theirs {
+			assert!(comes(&v, *from, NOW).confirmed.is_some());
+		}
+		// Another seeks it, for twenty minutes.
+		h.know(&[(at_v, NOW, true)]);
+		let seconds = 1200;
+		let (heard, unheard) = beside((&v, at_v), (&h, at_h), &theirs, 20, seconds);
+		// If it is not taken, it does not go on taking the one that
+		// refused it for a peer: which holds one of the few places it has
+		// for those it seeks, and the one it has for the network of that
+		// node, and is where it sends what it has for the chain. (It may
+		// take it for one until it has asked and had no answer, once.)
+		assert!(
+			10 * unheard <= seconds,
+			"the node held one that never heard it for a peer in {} of {} seconds, and was \
+			 heard in {}",
+			unheard,
+			seconds,
+			heard
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn peers_heard_ports_of_one_teller_keep_no_host_from_being_tried() {
+		// A node has two peers. One tells it of two ports at the host of
+		// an honest node, at neither of which there is a node: as many
+		// addresses of one host as are tried on the word of peers.
+		assert_eq!(Limits::default().per_host, 2);
+		let a = node(1);
+		let (theirs, honest) = (public(2, 1), public(3, 1));
+		assert!(answer_at(&a, theirs, NOW).confirmed.is_some());
+		assert!(answer_at(&a, honest, NOW).confirmed.is_some());
+		let at = public(7, 200);
+		let none_at = [1, 2].map(|port| SocketAddr::new(at.ip(), port)).to_vec();
+		a.handle(theirs, peers_to(&a, theirs, none_at), NOW);
+
+		// The other tells it of the honest node, where it is. In twenty
+		// minutes the node tries that address: what one peer told of a
+		// host is not all that the node will hear of it.
+		let hello_to = |send: &[(SocketAddr, Message)]| {
+			(send.iter()).any(|(to, message)| *to == at && message.name() == "HELLO")
+		};
+		let outcome = a.handle(honest, peers_to(&a, honest, vec![at]), NOW);
+		let mut tried = hello_to(&outcome.send);
+		for second in 1..=1200u64 {
+			tried |= hello_to(&a.tick(NOW + second * 1000).send);
+		}
+		assert!(
+			tried,
+			"the address of the node, which an honest peer told of, was never tried"
+		);
 	}
 
 	#[test]

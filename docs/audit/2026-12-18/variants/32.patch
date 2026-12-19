@@ -1,0 +1,586 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index 055b88e..6e92de8 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -3699,6 +3699,364 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A block of this node's miner, as it is by default, comes at the
++	/// height `height`: of what the pool has for it, with what that leaves
++	/// paid out. The pool is told of it, and gone through again. What the
++	/// block had of the pool is given.
++	fn mined(
++		pool: &mut Pool,
++		(outputs, names): (&mut Outputs, &mut Names),
++		height: u32,
++	) -> Vec<Transaction> {
++		let chosen = pool.chosen(pool::MINER_BLOCK_INPUTS, body::MOST);
++		let mut body = chosen.clone();
++		body.push(Transaction {
++			outputs: vec![paid(fees(&chosen), 0)],
++			..Transaction::default()
++		});
++		outputs
++			.apply_with(names, height, 0, [0; 32], &body)
++			.unwrap();
++		pool.block_came(chosen.iter().map(|one| one.inputs.len()).sum());
++		pool.settle((&*outputs, &*names), height + 1);
++		chosen
++	}
++
++	#[test]
++	fn pool_reveal_copy_of_many_inputs_that_came_first_keeps_it_out_of_small_blocks() {
++		// A node has the copy before it has the maker's own: one that was
++		// started again, as what a name's contest put out is not kept from
++		// one run to the next; or one that came to the network after the
++		// copy; or one that the copier gave the copy to first. The copy is
++		// of more inputs than a block of this node's miner has room for
++		// beside another, and says that it pays twice the floor; and block
++		// after block the copier has one small one in the pool that pays
++		// more. The maker's own, which the maker sends again before each
++		// block, is turned away for the name: it was never put out, so it
++		// is not so much as kept aside, and whatever is done for one that a
++		// copy put out does nothing for it. A block of such a miner should
++		// have the reveal all the same, by the maker's or however else.
++		let alice = named_record("alice", 1);
++		let (mut outputs, mut names) = rich_committed(70, &[(alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 71,
++		};
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// Sixty-one inputs, an output and the reveal: 68 units, at twice
++		// the floor.
++		let copied = revealing(1..62, 2 * per * 68, vec![reveal.clone()], 2);
++		assert!(pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
++		let taken = pool.take(copied.clone(), (&outputs, &names), 14, 0);
++		assert_eq!(taken, Ok(copied.id()));
++		// One input, an output and the reveal: 8 units, at the floor.
++		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
++		let mut had = false;
++		for block in 0..3u32 {
++			let (height, at) = (14 + block, 62 + u64::from(block));
++			let _ = pool.take(makers.clone(), (&outputs, &names), height, 0);
++			// The copier's small one, at three times the floor.
++			let small = paying(at..at + 1, 3 * per);
++			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
++			assert_eq!(taken, Ok(small.id()));
++			let body = mined(&mut pool, (&mut outputs, &mut names), height);
++			assert!(body.contains(&small));
++			if body.iter().any(|one| one.operations.contains(&reveal)) {
++				had = true;
++				break;
++			}
++		}
++		assert!(
++			had,
++			"no block of this miner had the reveal in three: the copy came first, and the maker's, sent again before each block, was turned away and not kept"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_copy_of_many_inputs_sent_again_each_block_keeps_it_out_of_small_blocks() {
++		// Were the maker's had again once a block had passed the copy
++		// over, the copier would send the copy again after each block: as
++		// another transaction of the same coins, which leaves a unit more
++		// than the last, and so pays the increment more for its weight
++		// than the maker's, as the first did. It takes the maker's place
++		// again, and is passed over again; and nothing of what the copies
++		// say that they pay is ever paid. So the maker's holds the name
++		// only between a block and the next copy, and when a block is made
++		// it is the copy that the pool has. A block of this node's miner
++		// should have the reveal while copies come so.
++		let alice = named_record("alice", 1);
++		let (mut outputs, mut names) = rich_committed(70, &[(alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 71,
++		};
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// One input, an output and the reveal: 8 units, at the floor.
++		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
++		let taken = pool.take(makers.clone(), (&outputs, &names), 14, 0);
++		assert_eq!(taken, Ok(makers.id()));
++		let mut had = false;
++		for block in 0..3u32 {
++			let (height, at) = (14 + block, 62 + u64::from(block));
++			// The copy, of sixty-one inputs, an output and the reveal: 68
++			// units, at twice the floor, and a unit more each time. (It is
++			// taken or not, as the pool has the one before it still, or
++			// has the maker's again, or has such a copy count for nothing:
++			// what is asked is only that a block has the reveal.)
++			let fee = 2 * per * 68 + u64::from(block);
++			let copied = revealing(1..62, fee, vec![reveal.clone()], 2);
++			assert!(pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
++			let _ = pool.take(copied, (&outputs, &names), height, 0);
++			// The copier's small one, at three times the floor.
++			let small = paying(at..at + 1, 3 * per);
++			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
++			assert_eq!(taken, Ok(small.id()));
++			let body = mined(&mut pool, (&mut outputs, &mut names), height);
++			assert!(body.contains(&small));
++			if body.iter().any(|one| one.operations.contains(&reveal)) {
++				had = true;
++				break;
++			}
++		}
++		assert!(
++			had,
++			"no block of this miner had the reveal in three: a copy of more inputs than it has room for, sent again before each block, keeps the maker's out"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_copied_in_fewer_inputs_than_a_block_has_keeps_it_out_of_small_blocks() {
++		// The copy need not be of more inputs than a block of this node's
++		// miner has: one of fifty-four, six fewer than the sixty of such a
++		// block, is passed over as well. The first of the block is the one
++		// that pays most, and the reserve has six of the oldest, whatever
++		// they pay (the copy is more than its share, so it has it never):
++		// that is seven inputs, and the copy would be the sixty-first. So
++		// the copier has in the pool, block after block, one small one that
++		// pays more than the copy and six at the floor (or the pool has as
++		// many of others, as a pool that is not empty does): they are had,
++		// and cost what seven small payments do. The maker's, of one input,
++		// which a block has room for beside all seven, is kept aside the
++		// while. A block of such a miner should have the reveal, by the
++		// maker's or however else, while the copy waits.
++		let alice = named_record("alice", 1);
++		let (mut outputs, mut names) = rich_committed(80, &[(alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 81,
++		};
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// One input, an output and the reveal: 8 units, at the floor.
++		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
++		let taken = pool.take(makers.clone(), (&outputs, &names), 14, 0);
++		assert_eq!(taken, Ok(makers.id()));
++		// Fifty-four inputs, an output and the reveal: 61 units, at twice
++		// the floor. (Taken or not: what is asked is only that a block has
++		// the reveal.)
++		let copied = revealing(1..55, 2 * per * 61, vec![reveal.clone()], 2);
++		assert!(copied.inputs.len() < pool::MINER_BLOCK_INPUTS);
++		let _ = pool.take(copied, (&outputs, &names), 14, 0);
++		let mut had = false;
++		for block in 0..3u32 {
++			let (height, at) = (14 + block, 55 + 7 * u64::from(block));
++			// The copier's small one, at three times the floor; and six
++			// at the floor, for the reserve.
++			let small = paying(at..at + 1, 3 * per);
++			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
++			assert_eq!(taken, Ok(small.id()));
++			for old in at + 1..at + 7 {
++				let old = paying(old..old + 1, per);
++				let taken = pool.take(old.clone(), (&outputs, &names), height, 0);
++				assert_eq!(taken, Ok(old.id()));
++			}
++			let body = mined(&mut pool, (&mut outputs, &mut names), height);
++			assert!(body.contains(&small));
++			if body.iter().any(|one| one.operations.contains(&reveal)) {
++				had = true;
++				break;
++			}
++		}
++		assert!(
++			had,
++			"no block of this miner had the reveal in three: a copy of fewer inputs than the block has room for was passed over each time, and keeps the maker's out"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_copy_widened_at_no_less_for_its_weight_keeps_it_out_of_small_blocks() {
++		// The copier need not send the wide copy against the maker's own.
++		// A copy of one input, paying the increment more for its weight,
++		// takes the maker's place, as a miner has it sooner; and then the
++		// copier takes the place of that copy by spending what it spends,
++		// with sixty more inputs of theirs besides, at no less for its
++		// weight and more in all: which is all that is asked of one that
++		// takes a place so. So were a copy of more inputs than a block of
++		// this node's miner has room for turned away where it vies for the
++		// name with the maker's, it would come by this way instead: and
++		// the pool has what it had before, the maker's kept aside, and a
++		// copy that such a miner passes over while one small one pays
++		// more. A block of such a miner should have the reveal all the
++		// same, by the maker's or however else.
++		let alice = named_record("alice", 1);
++		let (mut outputs, mut names) = rich_committed(70, &[(alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 71,
++		};
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// One input, an output and the reveal: 8 units, at the floor.
++		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
++		let taken = pool.take(makers.clone(), (&outputs, &names), 14, 0);
++		assert_eq!(taken, Ok(makers.id()));
++		// The copy, of as much weight, at twice the floor; and the one
++		// that takes its place, of sixty-one inputs, the first of them the
++		// copy's, an output and the reveal: 68 units, at twice the floor
++		// as well. (Each is taken or not: what is asked is only that a
++		// block has the reveal.)
++		let copied = revealing(1..2, 2 * per * 8, vec![reveal.clone()], 2);
++		let _ = pool.take(copied, (&outputs, &names), 14, 0);
++		let widened = revealing(1..62, 2 * per * 68, vec![reveal.clone()], 3);
++		assert!(pool::size_of(&widened) <= crate::config::DEFAULT_MAX_TX_SIZE);
++		let _ = pool.take(widened, (&outputs, &names), 14, 0);
++		let mut had = false;
++		for block in 0..3u32 {
++			let (height, at) = (14 + block, 62 + u64::from(block));
++			// The copier's small one, at three times the floor.
++			let small = paying(at..at + 1, 3 * per);
++			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
++			assert_eq!(taken, Ok(small.id()));
++			let body = mined(&mut pool, (&mut outputs, &mut names), height);
++			assert!(body.contains(&small));
++			if body.iter().any(|one| one.operations.contains(&reveal)) {
++				had = true;
++				break;
++			}
++		}
++		assert!(
++			had,
++			"no block of this miner had the reveal in three: a copy that took the maker's place was widened, at no less for its weight, to more inputs than the block has room for"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_put_out_by_a_copy_is_had_again_on_a_node_started_again() {
++		// The maker's reveal is put out of the pool by a copy that pays
++		// more for its weight, and is kept aside. The node is then started
++		// again: what it keeps of its pool from one run to the next is
++		// what the pool holds, which is the copy, and nothing of what is
++		// kept aside; and the maker's own, given again as a node that
++		// starts gives what its wallet sent, is turned away for the name,
++		// and kept nowhere. Whoever made the copy then has a block spend
++		// what the copy spends, without the reveal, and the copy is let
++		// go. The pool has nothing of the name now: so it takes another's
++		// reveal of it, of a commitment made after they saw the maker's,
++		// which a block of any miner then has, and the name with it. The
++		// pool should have the maker's reveal still, as one that was not
++		// started again has, and turn the other's away.
++		let (alice, taker) = (named_record("alice", 1), named_record("alice", 9));
++		let (outputs, names) = rich_committed(4, &[(alice, 1), (taker, 2)]);
++		let reveal = |record: Record, salt: u8, position: u64| Op::Reveal {
++			record,
++			salt: [salt; 32],
++			position,
++		};
++		let own = reveal(alice, 1, 5);
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// One input, an output and the reveal: 8 units, at 10 a unit; and
++		// the copy, of as much weight, at 20 a unit.
++		let makers = revealing(0..1, 10 * per * 8, vec![own.clone()], 1);
++		assert_eq!(pool.take(makers.clone(), state, 14, 0), Ok(makers.id()));
++		let copied = revealing(1..2, 20 * per * 8, vec![own.clone()], 2);
++		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
++		// The node is started again, and has the maker's given it again.
++		let kept = pool.kept();
++		let mut pool = Pool::new();
++		pool.load(&kept, state, 14, 0);
++		let _ = pool.take(makers, state, 14, 0);
++		// The block that spends what the copy spends.
++		let (mut after, mut named) = (outputs.clone(), names.clone());
++		let spent = spending(&[(1, COIN)], vec![paid(COIN, 7)], 3);
++		after
++			.apply_with(&mut named, 14, 0, [0; 32], &[spent])
++			.unwrap();
++		pool.settle((&after, &named), 15);
++		assert!(pool.get(&copied.id()).is_none());
++		// The other's reveal of the name, of the later commitment.
++		let taking = revealing(2..3, 20 * per * 8, vec![reveal(taker, 2, 7)], 4);
++		assert_eq!(
++			pool.take(taking, (&after, &named), 15, 0),
++			Err(Unwanted::Named),
++			"another's reveal of the name was taken once the copy was let go: the node had been started again, and kept nothing of the maker's"
++		);
++		let all = pool.all();
++		assert!(
++			all.iter()
++				.any(|entry| entry.transaction.operations.contains(&own))
++		);
++	}
++
++	#[test]
++	fn pool_update_copied_in_many_inputs_keeps_it_out_of_small_blocks() {
++		// An update of a name is signed by its owner, and not with the
++		// transaction that has it: so it is copied as a reveal is. The
++		// copier puts the owner's update in one of their own of more inputs
++		// than a block of this node's miner has room for beside another,
++		// paying more for its weight than the owner's; and has one small
++		// one in the pool, block after block, that pays more still. Each
++		// block of such a miner has the small one and never the copy, and
++		// the owner's is kept aside for as long as the copy holds the name:
++		// which, an update having no time that it is to be in a block by,
++		// is for as long as the copier goes on. So a name is not handed on,
++		// nor given another key when its own is no longer to be trusted,
++		// for a few small fees a block. A block of such a miner should have
++		// the update, by the owner's or however else, while the copy waits.
++		let (mut outputs, mut names, update) = handed_on(70);
++		let mut pool = Pool::with_policy(pool::Policy {
++			replacement_per_unit: 0,
++			..pool::Policy::NONE
++		});
++		// The owner's: one input, an output and the update, which weigh 5,
++		// leaving 10, or 2 a unit.
++		let owners = naming_from(&[1], 90, vec![update.clone()], 1);
++		let taken = pool.take(owners.clone(), (&outputs, &names), 16, 0);
++		assert_eq!(taken, Ok(owners.id()));
++		// The copier's: sixty-one inputs, an output and the update, which
++		// weigh 65, leaving 195, or 3 a unit. (Taken or not: what is asked
++		// is only that a block has the update.)
++		let positions: Vec<u64> = (8..69).collect();
++		let copy = naming_from(&positions, 6100 - 195, vec![update.clone()], 2);
++		let _ = pool.take(copy, (&outputs, &names), 16, 0);
++		let mut had = false;
++		for block in 0..3u32 {
++			let (height, at) = (16 + block, 69 + u64::from(block));
++			// The copier's small one: an input and an output, which weigh
++			// 4, leaving 16, or 4 a unit.
++			let small = naming_from(&[at], 84, Vec::new(), 3);
++			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
++			assert_eq!(taken, Ok(small.id()));
++			let body = mined(&mut pool, (&mut outputs, &mut names), height);
++			assert!(body.contains(&small));
++			if body.iter().any(|one| one.operations.contains(&update)) {
++				had = true;
++				break;
++			}
++		}
++		assert!(
++			had,
++			"no block of this miner had the update in three: the copy is of more inputs than it has room for, and keeps the owner's out"
++		);
++	}
++
+ 	#[test]
+ 	fn pool_update_not_dropped_by_copier() {
+ 		// An update is signed by the owner of the name, and not with the
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..6a44418 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12035,6 +12035,212 @@ mod test {
+ 		);
+ 	}
+ 
++	/// Whoever proves, for a test of what a miner's block has by the
++	/// leaves of its proof, in which blocks come with no proof made: it
++	/// says of a block's room and of its leaves what the chain's own
++	/// prover says, and takes whatever it is given for a proof.
++	struct Planned(Arc<crate::chained::Prover>);
++
++	impl Proofs for Planned {
++		fn make(
++			&self,
++			_: &Outputs,
++			_: &Names,
++			_: &Header,
++			_: &[Transaction],
++			_: Option<&[u8]>,
++		) -> Option<Vec<u8>> {
++			Some(vec![1])
++		}
++
++		fn room(
++			&self,
++			outputs: &Outputs,
++			names: &Names,
++			before: &Header,
++			pooled: &[Transaction],
++			last: Option<&Transaction>,
++			most: usize,
++		) -> Option<usize> {
++			self.0.room(outputs, names, before, pooled, last, most)
++		}
++
++		fn plan(
++			&self,
++			outputs: &Outputs,
++			names: &Names,
++			before: &Header,
++			body: &[Transaction],
++		) -> Option<Vec<usize>> {
++			self.0.plan(outputs, names, before, body)
++		}
++
++		fn check(&self, _: &Outputs, _: &Header, _: &Header, _: &Body, _: &[u8]) -> bool {
++			true
++		}
++	}
++
++	#[test]
++	fn server_filled_has_a_reveal_whose_copy_is_of_too_many_outputs_for_its_leaves() {
++		// A copy of a reveal need not be of many inputs for a miner that
++		// is as the node is by default to pass it over. This one spends one
++		// coin and makes two thousand outputs to the copier's own key: it
++		// is about half of the bytes that a node passes on, and pays the
++		// increment more for its weight than the maker's, so it takes the
++		// maker's place in the pool. The pool counts its one input, and
++		// gives it for the block beside the copier's small one, which pays
++		// more and is first: and the miner, asking whoever proves, passes
++		// it over, as the proof would be of more leaves than the four that
++		// it is told to have. So each block has the small one and never
++		// the copy; and the maker's own, which is a leaf's worth with all
++		// the rest, is kept aside for as long as the copy holds the name.
++		// It is the miner that passes this copy over, after the pool chose
++		// it: so what the pool does for a copy of more inputs than a block
++		// has room for does nothing here. A block of such a miner should
++		// have the reveal, by the maker's or however else, while the copy
++		// waits.
++		let began = time::now() / 1000 - 600 * 400;
++		let work = network(began).work;
++		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
++		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
++		let planned = Arc::new(Planned(prover.clone()));
++		let mut chain = Chain::new(network(began)).proven_by(planned.clone());
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let key = secret.public();
++		let to = key.hash();
++		let paid = |amount: u64| Output {
++			key: to,
++			amount,
++			memo: [0; MEMO],
++		};
++		let grow = |chain: &mut Chain, body: Vec<Transaction>| {
++			let time = began + 600 * u64::from(chain.height() + 1);
++			let mut block = chain.build(body, time, [0; 32]).unwrap();
++			assert!(chain.mine(&mut block.header, 0, 1 << 20));
++			let id = chain
++				.take_header(&block.header, time::now() / 1000)
++				.unwrap();
++			let before = *chain.header(&block.header.before).unwrap();
++			let (outputs, names) = (chain.outputs(), chain.names());
++			let proof = planned.make(outputs, names, &before, &block.body, None);
++			assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
++			chain.changes();
++		};
++		// The first block makes five coins, at the positions from nothing
++		// on, and the rest of what it is given. The second commits to the
++		// name: its commitment lies after the six and its own output, at
++		// the position 7.
++		let mut coins = vec![paid(COIN); 5];
++		coins.push(paid(chain::subsidy(1) - 5 * COIN));
++		let made = Transaction {
++			outputs: coins,
++			..Transaction::default()
++		};
++		grow(&mut chain, vec![made]);
++		let alice = Record {
++			name: Name::new("alice").unwrap(),
++			owner: [1; 32],
++			value: [3; 32],
++			memo: crate::name::unnumbered([4; 32]),
++		};
++		let committed = Transaction {
++			outputs: vec![paid(chain::subsidy(2))],
++			operations: vec![Op::Commit {
++				commit: alice.commit(&[1; 32]),
++				memo: [1; 20],
++			}],
++			..Transaction::default()
++		};
++		grow(&mut chain, vec![committed]);
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		while chain.height() < 1 + REVEAL_FROM {
++			let (body, _) = filled(&chain.tip(), Vec::new(), (to, [0; MEMO]), leaves);
++			grow(&mut chain, body);
++		}
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 7,
++		};
++		// A transaction that spends the coin at `position`, makes `outputs`
++		// and has `operations`.
++		let spending = |position: u64, outputs: Vec<Output>, operations: Vec<Op>| {
++			let named = [(commitment(&to, COIN), position)];
++			let id = Transaction::id_with(&named, &outputs, &operations);
++			Transaction {
++				inputs: vec![Input {
++					key,
++					amount: COIN,
++					position,
++					signature: secret.sign(position as u32, &id),
++				}],
++				outputs,
++				operations,
++				..Transaction::default()
++			}
++		};
++		let per = crate::pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// The maker's: an input, an output and the reveal, 8 units, at the
++		// floor.
++		let makers = spending(0, vec![paid(COIN - 8 * per)], vec![reveal.clone()]);
++		let state = (chain.outputs(), chain.names());
++		let height = chain.height() + 1;
++		assert_eq!(pool.take(makers.clone(), state, height, 0), Ok(makers.id()));
++		// The copy: an input, two thousand outputs and the reveal, 6,005
++		// units, at twice the floor. (Taken or not: what is asked is only
++		// that a block has the reveal.)
++		let weight = 1 + 3 * 2000 + 4;
++		let mut outputs = vec![paid(10 * crate::pool::DUST); 1999];
++		outputs.push(paid(
++			COIN - 1999 * 10 * crate::pool::DUST - 2 * per * weight,
++		));
++		let copied = spending(1, outputs, vec![reveal.clone()]);
++		assert!(crate::pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
++		let _ = pool.take(copied.clone(), state, height, 0);
++		let mut had = false;
++		for block in 0..3u64 {
++			// The copier's small one, at three times the floor.
++			let small = spending(2 + block, vec![paid(COIN - 3 * per * 4)], Vec::new());
++			let state = (chain.outputs(), chain.names());
++			let height = chain.height() + 1;
++			assert_eq!(pool.take(small.clone(), state, height, 0), Ok(small.id()));
++			// (The copy beside the small one is more leaves than this
++			// miner is to prove: so it is the miner's to pass over.)
++			let tip = chain.tip();
++			if block == 0 {
++				let last = Transaction {
++					outputs: vec![paid(chain::subsidy(height) + small.fee() + copied.fee())],
++					..Transaction::default()
++				};
++				let with = [small.clone(), copied.clone(), last];
++				let with = prover.plan(tip.outputs(), tip.names(), tip.last(), &with);
++				assert!(with.expect("a block that holds has leaves").len() > leaves);
++			}
++			// The block of the miner as it is by default: of the pool, as
++			// far as its leaves have room, and of what whoever proves says.
++			let inputs = super::INPUTS_A_LEAF * leaves;
++			let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
++			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
++			assert!(body.contains(&small));
++			if body.iter().any(|one| one.operations.contains(&reveal)) {
++				had = true;
++				break;
++			}
++			let spent = body.iter().map(|one| one.inputs.len()).sum();
++			grow(&mut chain, body);
++			pool.block_came(spent);
++			pool.settle((chain.outputs(), chain.names()), chain.height() + 1);
++		}
++		assert!(
++			had,
++			"no block of a miner told to prove {} leaves had the reveal in three: the copy, of one \
++			 input and two thousand outputs, is more leaves than that beside another, and keeps \
++			 the maker's out",
++			leaves
++		);
++	}
++
+ 	#[test]
+ 	fn server_points_placed() {
+ 		// A wallet is reached at relays chosen by their places in the

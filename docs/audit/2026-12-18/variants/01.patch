@@ -1,0 +1,303 @@
+diff --git a/src/payments.rs b/src/payments.rs
+index 4ff2e94..f72e06e 100644
+--- a/src/payments.rs
++++ b/src/payments.rs
+@@ -616,13 +616,16 @@ impl Block {
+ 
+ #[cfg(test)]
+ mod test {
++	use crate::hash::Digest;
+ 	use crate::items::SIGNED;
+ 	use crate::logic::{Refused, Registers};
++	use crate::name::{Name, Op, Record};
+ 	use crate::names::Names;
+ 	use crate::outputs::{HEIGHT, Outputs};
+ 	use crate::payment::{Input, Output, Transaction, commitment};
+ 	use crate::payments::{Block, Ends, Going, Rows};
+-	use crate::signature::{Public, Secret};
++	use crate::policy::{self, Condition, Policy, Shown, Spend};
++	use crate::signature::{Public, Secret, Signature};
+ 	use crate::{body, pool};
+ 	use std::panic::{AssertUnwindSafe, catch_unwind};
+ 	use std::sync::OnceLock;
+@@ -902,4 +905,160 @@ mod test {
+ 			"a key of no levels was read and held by the pool, and stopped the thread that gathered it"
+ 		);
+ 	}
++
++	/// The key of no levels that the first one-time key of the tests'
++	/// key is by itself: its hash is the root, and there is no way up.
++	fn bare() -> Public {
++		let seed = key().public().seed;
++		Public {
++			root: key().sign(0, &[0; 32]).one_time(&seed, &[0; 32]),
++			seed,
++			height: 0,
++		}
++	}
++
++	/// That key's signature of `message`: the one-time key's, with
++	/// nothing beside the way.
++	fn bare_signed(message: &Digest) -> Signature {
++		let mut signature = key().sign(0, message);
++		signature.beside.clear();
++		signature
++	}
++
++	/// Whether the thread that gathers `spend` goes on, for a block of
++	/// the height two after `outputs` and `names`: when the
++	/// transaction is as it comes from a peer, read, and held to what
++	/// a pool holds one to. One that is refused there comes to no
++	/// miner, and all is well. What a pool holds, a miner gathers to
++	/// see what room it takes: and whatever that comes to, a block or
++	/// a refusal, the thread is to go on.
++	fn gatherer_goes_on(outputs: &Outputs, names: &Names, spend: Transaction) -> bool {
++		let held = |read: &Vec<Transaction>| {
++			let holds = |transaction| pool::holds(transaction, (outputs, names), 2).is_ok();
++			read.iter().all(holds)
++		};
++		let Some(read) = body::decode(&body::encode(&[spend])).filter(held) else {
++			return true;
++		};
++		catch_unwind(AssertUnwindSafe(|| {
++			let going = Going::begin(outputs, names, 2, 0, &read);
++			going.and_then(|going| going.taken()).is_ok()
++		}))
++		.is_ok()
++	}
++
++	/// The outputs after a first block that makes one output of a
++	/// thousand under `policy`, at the position nothing.
++	fn under(policy: &Policy) -> Outputs {
++		let mut outputs = Outputs::new();
++		let to = Output {
++			key: policy.root(),
++			amount: 1000,
++			memo: [0; 20],
++		};
++		let reward = Transaction {
++			outputs: vec![to],
++			..Transaction::default()
++		};
++		gather(&mut outputs, 1, 1000, &[reward]).unwrap();
++		outputs
++	}
++
++	#[test]
++	fn payments_policy_signer_of_no_levels_stops_no_gatherer() {
++		// As the key that an output is paid to, so a key that signs for
++		// an output under a policy: a policy names its keys by their
++		// hashes, and anyone can make one that names the hash of a key
++		// of no levels, and have an output paid to it. It is not the
++		// input's key that is of no levels here, but a signer's: which
++		// is read apart, and found signed apart.
++		let bare = bare();
++		let one = Condition::Signed {
++			by: 1,
++			keys: vec![bare.hash()],
++		};
++		let policy = Policy(vec![vec![one]]);
++		let outputs = under(&policy);
++		// And the transaction that spends it, with that key for its
++		// one signer.
++		let mut spend = Transaction {
++			outputs: vec![paid(1000)],
++			policies: vec![Spend::of(&policy, 0, 1000, 0).unwrap()],
++			..Transaction::default()
++		};
++		let signer = Some((bare, bare_signed(&spend.id())));
++		spend.policies[0].shown = vec![Shown::Signers(vec![signer])];
++		assert!(
++			gatherer_goes_on(&outputs, &Names::new(), spend),
++			"a signer of no levels under a policy was read and held by the pool, and stopped the thread that gathered it"
++		);
++	}
++
++	#[test]
++	fn payments_channel_signer_of_no_levels_stops_no_gatherer() {
++		// A channel's keys sign no transaction, but the channel, its
++		// state and the covered outputs: each with the one-time key of
++		// the state's number. A key of no levels has the one, so it
++		// signs the state of the number nothing: and that is a spend
++		// that a pool holds, of an output that anyone can have made.
++		let (bare, channel) = (bare(), [7; 32]);
++		let keys = Condition::Rebind {
++			by: 1,
++			keys: vec![bare.hash()],
++			channel,
++		};
++		let policy = Policy(vec![vec![keys]]);
++		let outputs = under(&policy);
++		let mut spend = Transaction {
++			outputs: vec![paid(1000)],
++			policies: vec![Spend::of(&policy, 0, 1000, 0).unwrap()],
++			covered: 1,
++			..Transaction::default()
++		};
++		let message = policy::rebind(&channel, &spend.cover(), 0);
++		let signer = Some((bare, bare_signed(&message)));
++		spend.policies[0].shown = vec![Shown::Signers(vec![signer])];
++		assert!(
++			gatherer_goes_on(&outputs, &Names::new(), spend),
++			"a channel's signer of no levels was read and held by the pool, and stopped the thread that gathered it"
++		);
++	}
++
++	#[test]
++	fn payments_name_owner_of_no_levels_stops_no_gatherer() {
++		// A name is owned by the hash of a key, which whoever reveals
++		// the name says: so anyone can have a name that a key of no
++		// levels owns. Its update spends nothing: it is that key's
++		// signature of what the record is to become, and no input's.
++		let bare = bare();
++		let was = Record {
++			name: Name::new("carol").unwrap(),
++			owner: bare.hash(),
++			value: [3; 32],
++			memo: [0; 32],
++		};
++		let mut names = Names::new();
++		names.put(was);
++		let outputs = Outputs::new();
++		// The update, to another owner: as a name is given away.
++		let record = Record {
++			owner: key().public().hash(),
++			..was
++		}
++		.with_serial(1);
++		let update = Op::Update {
++			record,
++			was: was.hash(),
++			key: bare,
++			signature: bare_signed(&record.to_sign(&was.hash())),
++		};
++		let named = Transaction {
++			operations: vec![update],
++			..Transaction::default()
++		};
++		assert!(
++			gatherer_goes_on(&outputs, &names, named),
++			"an update by a key of no levels was read and held by the pool, and stopped the thread that gathered it"
++		);
++	}
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..5143d2e 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -7541,7 +7541,7 @@ mod test {
+ 		Update, Waiting, came, chained, coloured, filled, painted, points_of, purse, resolve_due,
+ 		start, store_full_line, updates, worked, write,
+ 	};
+-	use crate::signature::{PLAIN, Secret};
++	use crate::signature::{PLAIN, Public, Secret};
+ 	use crate::stats::Stats;
+ 	use crate::store::Store;
+ 	use crate::sync::{self, Keep, Sync};
+@@ -12035,6 +12035,106 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn server_filled_of_a_pool_that_holds_a_key_of_no_levels_is_laid_out() {
++		// A key of no levels: one one-time key, whose hash is the key's
++		// own root. Anyone can make one, have an output paid to it, and
++		// send what spends it, which leaves more than anything else of
++		// the pool and so is the first that a miner has. Should a pool
++		// take it, the miner that fills its block of that pool is to go
++		// on: and it is not enough that its thread does not stop. What
++		// it fills is to be a block that whoever proves can lay out,
++		// with the pool's other transactions in it. Else the miner
++		// makes block after block that is never proven, each with that
++		// transaction first, for as long as the pool has it: and
++		// nothing of the pool is mined. Whoever proves is asked as the
++		// node's own prover is.
++		let began = time::now() / 1000 - 600 * 400;
++		let work = network(began).work;
++		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
++		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
++		let mut chain = Chain::new(network(began));
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let (key, to) = (secret.public(), secret.public().hash());
++		let bare = Public {
++			root: secret.sign(0, &[0; 32]).one_time(&key.seed, &[0; 32]),
++			seed: key.seed,
++			height: 0,
++		};
++		// The first block pays that key, at the position nothing, and
++		// a key of four levels after it.
++		let half = chain::subsidy(1) / 2;
++		let paid = |key: Digest, amount: u64| Output {
++			key,
++			amount,
++			memo: [0; MEMO],
++		};
++		let made = Transaction {
++			outputs: vec![paid(bare.hash(), half), paid(to, half)],
++			..Transaction::default()
++		};
++		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
++		assert!(chain.mine(&mut block.header, 0, 1 << 20));
++		let id = chain
++			.take_header(&block.header, time::now() / 1000)
++			.unwrap();
++		assert_eq!(chain.take_body(&id, block.body), Ok(true));
++		let chain = chain.proven_by(prover.clone());
++		// What spends the first, and leaves all of it: signed by the
++		// one-time key, with nothing beside the way. And what spends
++		// the other, as anyone's payment does, and leaves less.
++		let spending = |key: Public, position: u64, leaf: u32, outputs: Vec<Output>| {
++			let id = Transaction::id_of(&[(commitment(&key.hash(), half), position)], &outputs);
++			let mut signature = secret.sign(leaf, &id);
++			signature.beside.truncate(key.height);
++			Transaction {
++				inputs: vec![Input {
++					key,
++					amount: half,
++					position,
++					signature,
++				}],
++				outputs,
++				..Transaction::default()
++			}
++		};
++		let stuck = spending(bare, 0, 0, Vec::new());
++		let honest = spending(key, 1, 1, vec![paid(to, half - half / 4)]);
++		// As it comes from a peer: read, and taken by the pool.
++		// Refused there, it comes to no miner, and all is well.
++		let mut pool = Pool::new();
++		let state = (chain.outputs(), chain.names());
++		let read = body::decode(&body::encode(std::slice::from_ref(&stuck)));
++		let read = read.and_then(|mut all| all.pop());
++		if !read.is_some_and(|read| pool.take(read, state, 2, 0).is_ok()) {
++			return;
++		}
++		assert_eq!(pool.take(honest.clone(), state, 2, 0), Ok(honest.id()));
++		// The block of the miner as it is by default, of that pool.
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		let inputs = super::INPUTS_A_LEAF * leaves;
++		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
++		let tip = chain.tip();
++		let filling = || filled(&tip, chosen, (to, [0; MEMO]), leaves).0;
++		let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(filling));
++		let Ok(body) = body else {
++			panic!(
++				"a key of no levels was read and taken by the pool, and stopped the miner as it \
++				 filled its block"
++			);
++		};
++		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
++		assert!(
++			planned.is_some(),
++			"the miner's block of a pool that holds a key of no levels is one that no proof can \
++			 be laid out for: it is never proven, and is made again of the same pool"
++		);
++		assert!(
++			body.contains(&honest),
++			"the miner's block has not the payment that the pool held beside a key of no levels"
++		);
++	}
++
+ 	#[test]
+ 	fn server_points_placed() {
+ 		// A wallet is reached at relays chosen by their places in the

@@ -1,0 +1,69 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 081ea80..025f280 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -11834,6 +11834,64 @@ mod test {
+ 		assert!(outcome.moved && node.chain.base() == 4);
+ 	}
+ 
++	#[test]
++	fn sync_roots_of_fine_names_hold_not_the_chain() {
++		use std::time::{Duration, Instant};
++		// A peer that is asked for the roots gives as many parts of the
++		// names' tree as are taken at the most, each a name's own place
++		// and far from the next: bytes that are roots as they are sent,
++		// and of the hash that they were said to have. They are not the
++		// chain's, and the node begins from nothing of them. But the
++		// root of the names is not to be made of them, a hundred levels
++		// and more over each, while the chain is held: for no other
++		// message is handled meanwhile, by any thread, and a peer would
++		// have so long of the node for each strike.
++		let (mut net, ..) = proven(6, true);
++		let target = net.nodes[0].chain.at(4).unwrap();
++		let fine: Parts = (0..super::NAME_PARTS_MOST as u128)
++			.map(|at| ((0, at << 112), [1; 32]))
++			.collect();
++		let bytes = roots_bytes(0, &[], &fine);
++		assert!(roots_from(&bytes).is_some());
++		let count = super::parts(bytes.len() as u32) as usize;
++		let served = (state_id(&target), check_of(&bytes), bytes);
++		net.nodes[0].served.push_front(served);
++		net.announce(0);
++		// Each message is given to the node as the server gives it,
++		// with the chain held: how many parts came, and how long the
++		// message that was longest in the handling was.
++		let (mut came, mut longest) = (0, Duration::ZERO);
++		while let Some((from, to, message)) = net.sent.pop_front() {
++			if to != 1 {
++				net.deliver_one(from, to, message);
++				continue;
++			}
++			came += usize::from(message.name() == "PART");
++			let peers = net.peers(1);
++			let node = &mut net.nodes[1];
++			let (chain, pool) = (&mut node.chain, &mut node.pool);
++			let began = Instant::now();
++			let outcome = node
++				.sync
++				.handle(chain, pool, &peers, addr(from), message, net.now);
++			longest = longest.max(began.elapsed());
++			let waiting = node.chain.unverified();
++			net.act(1, outcome);
++			net.check_these(1, waiting);
++		}
++		// The roots came, every part of them: and nothing is kept of
++		// them, nor does the node begin from any block.
++		assert!(came >= count);
++		let ours = &net.nodes[1];
++		assert!(!ours.kept.iter().any(|keep| matches!(keep, Keep::Want(..))));
++		assert_eq!((ours.chain.height(), ours.chain.base()), (0, 0));
++		assert!(
++			longest < Duration::from_millis(250),
++			"the chain was held for {:?} over one message of a peer",
++			longest
++		);
++	}
++
+ 	#[test]
+ 	fn sync_serves_outputs() {
+ 		// A node gives the roots and the pieces of the outputs after

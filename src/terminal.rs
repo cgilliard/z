@@ -781,8 +781,42 @@ impl Prompt {
 }
 
 #[cfg(test)]
-mod test {
-	use crate::terminal::{Came, Key, Line, keys};
+pub(crate) mod test {
+	use crate::terminal::{Came, Key, Line, Prompt, Shown, keys, shown};
+
+	/// A line being typed at the prompt, as one is from when it is asked
+	/// for until it is done ([`Prompt::read`]): for the tests of what is
+	/// told above it, which have no terminal to type at.
+	pub(crate) fn typing(prompt: &str) {
+		let mut line = Line::new(Box::new(|_| (0, Vec::new())));
+		for c in "pay 1.5 to".chars() {
+			line.key(Key::Char(c));
+		}
+		let (_, drawn) = line.draw(prompt, 80, (0, 0));
+		*shown() = Some(Shown {
+			prompt: prompt.to_string(),
+			line,
+			drawn,
+		});
+	}
+
+	/// The same, with `struck` keys typed at it, which the prompt takes
+	/// and draws the line for, each in its turn, as it does those of a
+	/// terminal ([`Prompt::keys`]): on a thread of its own, as the prompt
+	/// is. (When they are all taken it reads for more, and what the tests
+	/// read from has none.)
+	pub(crate) fn typing_on(prompt: &str, struck: usize) {
+		typing(prompt);
+		let mut prompt = Prompt {
+			line: None,
+			edited: true,
+			pending: vec![b'x'; struck],
+			hush: crate::terminal::Hush::default(),
+		};
+		std::thread::spawn(move || {
+			let _ = prompt.keys();
+		});
+	}
 
 	fn line(could: &'static [&'static str]) -> Line {
 		Line::new(Box::new(move |before: &str| {

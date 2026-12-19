@@ -1,0 +1,469 @@
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..e9446a3 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12935,6 +12935,423 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	/// A node in onion mode whose wallet's transaction was given to a
++	/// relay to tell of, and which no relay has yet said that it took:
++	/// its directory, its listener, that transaction, and another, of
++	/// another key, which holds as well and which the node has not.
++	fn withholding(test: &str) -> (PathBuf, Listener, [Transaction; 2]) {
++		withholding_named(test, None)
++	}
++
++	/// The same, where `named` is a name's record: the block that pays
++	/// the two keys commits to it, the wallet's transaction reveals it,
++	/// and the other, which pays less, is a copy of that reveal in a
++	/// transaction of someone else's.
++	fn withholding_named(
++		test: &str,
++		named: Option<Record>,
++	) -> (PathBuf, Listener, [Transaction; 2]) {
++		let salt = [8; 32];
++		let (dir, mut listener, _) = listening(test, false);
++		let shared = listener.chain.clone().unwrap();
++		let secrets = [5u8, 6].map(|seed| Secret::new(&[seed; 32], PLAIN));
++		let keys = [secrets[0].public(), secrets[1].public()];
++		// The relays of onion mode are in force, and a block pays the two
++		// keys.
++		let (amounts, position) = {
++			let mut guard = chained(&shared);
++			let relay = |at: u8| crate::address::encode(&[at; 32]);
++			let text = format!(
++				"mode onion\nrelay {} 10.0.0.2:3737\nrelay {} 10.0.0.3:3737\n\
++				 relay {} 10.0.0.4:3737\n",
++				relay(2),
++				relay(3),
++				relay(4)
++			);
++			guard.consensus.force(text.as_bytes());
++			assert!(guard.by_ways());
++			let chain = &mut guard.chain;
++			let time = time::now() / 1000;
++			let given = chain::subsidy(chain.height() + 1);
++			let amounts = [given / 2, given - given / 2];
++			let paid = |at: usize| Output {
++				key: keys[at].hash(),
++				amount: amounts[at],
++				memo: [0; MEMO],
++			};
++			let commit = |record: &Record| Op::Commit {
++				commit: record.commit(&salt),
++				memo: [0; MEMO],
++			};
++			let reward = Transaction {
++				inputs: Vec::new(),
++				outputs: vec![paid(0), paid(1)],
++				operations: named.iter().map(commit).collect(),
++				..Transaction::default()
++			};
++			let mut paying = chain.build(vec![reward], time, [0; 32]).unwrap();
++			assert!(chain.mine(&mut paying.header, 0, 1 << 20));
++			let id = chain.take_header(&paying.header, time).unwrap();
++			assert_eq!(chain.take_body(&id, paying.body.clone()), Ok(true));
++			let position = u64::from(chain.height()) - 1;
++			for at in 0..2 {
++				let paid = chain.outputs().record(position + at as u64).unwrap();
++				assert_eq!(paid.commitment, commitment(&keys[at].hash(), amounts[at]));
++			}
++			// (And as many blocks on as a name may be revealed after its
++			// commitment, which is the output after the two.)
++			if let Some(record) = &named {
++				let made = chain.outputs().record(position + 2).unwrap();
++				assert_eq!((made.commitment, made.amount), (record.commit(&salt), 0));
++				for later in 1..REVEAL_FROM {
++					grown(chain, time + u64::from(later));
++				}
++			}
++			(amounts, position)
++		};
++		// Each key's is spent whole by a transaction of its own: which
++		// reveals the name, if there is one, the second making an output
++		// of half of what it spends, and so paying less.
++		let spend = |at: usize| {
++			let (key, amount, position) = (keys[at], amounts[at], position + at as u64);
++			let reveal = |record: &Record| Op::Reveal {
++				record: *record,
++				salt,
++				position: position + 2 - at as u64,
++			};
++			let operations: Vec<Op> = named.iter().map(reveal).collect();
++			let outputs = match (&named, at) {
++				(Some(_), 1) => vec![Output {
++					key: key.hash(),
++					amount: amount / 2,
++					memo: [0; MEMO],
++				}],
++				_ => Vec::new(),
++			};
++			let spent = [(commitment(&key.hash(), amount), position)];
++			let id = Transaction::id_with(&spent, &outputs, &operations);
++			Transaction {
++				inputs: vec![Input {
++					key,
++					amount,
++					position,
++					signature: secrets[at].sign(0, &id),
++				}],
++				outputs,
++				operations,
++				..Transaction::default()
++			}
++		};
++		// The wallet's: taken, and given to a relay to tell of.
++		let (withheld, other) = (spend(0), spend(1));
++		let id = withheld.id();
++		assert_eq!(listener.submit(withheld.clone()), Ok(id));
++		assert!(
++			chained(&shared).publishing.contains_key(&id),
++			"given to no relay"
++		);
++		(dir, listener, [withheld, other])
++	}
++
++	/// What has come to `socket` and was not read: all of it.
++	fn heard(socket: &UdpSocket) -> Vec<Message> {
++		let mut datagram = [0u8; 1500];
++		let mut all = Vec::new();
++		while let Ok((len, _)) = socket.recv_from(&mut datagram) {
++			all.extend(Message::decode(&datagram[..len]));
++		}
++		all
++	}
++
++	/// A peer of `listener`'s that has just come to be one, and that
++	/// `id` tells from another: its socket, where it is, the cookie that
++	/// it echoes to the node, and what the node told it as it came.
++	fn peered(
++		listener: &mut Listener,
++		id: u8,
++	) -> (UdpSocket, SocketAddr, message::Cookie, Vec<Message>) {
++		let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
++		socket
++			.set_read_timeout(Some(Duration::from_millis(250)))
++			.unwrap();
++		let from = socket.local_addr().unwrap();
++		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
++			panic!("not a HELLO");
++		};
++		let ack = Message::HelloAck {
++			id: [id; 32],
++			echo: cookie,
++			cookie: [id; 16],
++		};
++		listener.take(&mut Request::new(0, from, 0), &ack.encode());
++		let told = heard(&socket);
++		let ours = told.iter().find_map(|message| match message {
++			Message::GetPeers { cookie, .. } => Some(*cookie),
++			_ => None,
++		});
++		(socket, from, ours.expect("a GET_PEERS"), told)
++	}
++
++	/// The peer at `from` tells `listener` of `transaction`, and gives it
++	/// every part of it that the node then asks for: whether it was
++	/// asked for any.
++	fn told_and_given(
++		listener: &mut Listener,
++		(socket, from, ours): (&UdpSocket, SocketAddr, message::Cookie),
++		transaction: &Transaction,
++	) -> bool {
++		let id = transaction.id();
++		let bytes = body::encode(std::slice::from_ref(transaction));
++		let have = Message::Have {
++			echo: ours,
++			ids: vec![id],
++		};
++		listener.take(&mut Request::new(0, from, 0), &have.encode());
++		let mut asked = false;
++		for _ in 0..8 {
++			let mut given = sync::Outcome::default();
++			for message in heard(socket) {
++				if let Message::GetParts {
++					id: of, tag, runs, ..
++				} = message
++					&& of == id
++				{
++					let of = (tag, sync::check_of(&bytes));
++					sync::parts_of(&mut given, (from, ours), of, &bytes, &runs);
++				}
++			}
++			if given.send.is_empty() {
++				break;
++			}
++			asked = true;
++			for (_, part) in &given.send {
++				listener.take(&mut Request::new(0, from, 0), &part.encode());
++			}
++		}
++		asked
++	}
++
++	/// Whether any of `told` tells of the transaction `id`.
++	fn tells_of(told: &[Message], id: &Digest) -> bool {
++		let has =
++			|message: &Message| matches!(message, Message::Have { ids, .. } if ids.contains(id));
++		told.iter().any(has)
++	}
++
++	/// What the peer at `from` is sent when it asks `listener` for the
++	/// first part of what is known by `id`.
++	fn asked_of(listener: &mut Listener, from: SocketAddr, id: &Digest) -> Option<&'static str> {
++		let shared = listener.chain.clone().unwrap();
++		let reachable = listener.peers.reachable();
++		let mut request = Request::new(0, from, 0);
++		let runs = [(0, 1)];
++		listener.parts(&shared, &reachable, from, (id, 1, &runs), &mut request);
++		request.sent[0].kind
++	}
++
++	#[test]
++	fn server_withheld_not_had_of_this_node_when_relay_took_it_and_told_none() {
++		// The relay that was given the wallet's transaction says that it
++		// took it, and tells nobody of it: which costs it nothing. This
++		// node is then no more to be the first that anyone has it from
++		// than it was before the relay answered: until a peer has told
++		// of it, nobody but that relay and this node has it. So a peer
++		// that comes is not told of it, and one that asks for it by its
++		// id is given nothing: else the relay need only say that it took
++		// it, and ask.
++		let name = "server_withheld_not_had_of_this_node_when_relay_took_it_and_told_none";
++		let (dir, mut listener, [withheld, _]) = withholding(name);
++		let shared = listener.chain.clone().unwrap();
++		let id = withheld.id();
++		listener.published(&shared, &id, true);
++		listener.tick(time::now());
++		let (_socket, from, _, greeted) = peered(&mut listener, 9);
++		let block = chained(&shared).chain.best();
++		assert_eq!(asked_of(&mut listener, from, &block), Some("PART"));
++		assert!(
++			!tells_of(&greeted, &id),
++			"a relay said that it took the wallet's transaction, and no peer has told of it: this node tells a peer that comes of it, the first to"
++		);
++		assert_eq!(
++			asked_of(&mut listener, from, &id),
++			None,
++			"a relay said that it took the wallet's transaction, and no peer has told of it: this node gives it to a peer that asks for it by its id"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_withheld_not_had_of_this_node_when_no_relay_took_it() {
++		// No relay says that it took the wallet's transaction: each that
++		// is given it is waited for, and then it is given up, and the
++		// log says that it is told of by nobody. So it is to be: a peer
++		// that comes after is not told of it by this node, which alone
++		// has it, and one that asks for it by its id is given nothing.
++		// (Relays that will not take it, or that keep quiet, are all
++		// that it takes.)
++		let name = "server_withheld_not_had_of_this_node_when_no_relay_took_it";
++		let (dir, mut listener, [withheld, _]) = withholding(name);
++		let shared = listener.chain.clone().unwrap();
++		let id = withheld.id();
++		let now = time::now();
++		for waited in 1..=u64::from(super::PUBLISH_TRIES) + 1 {
++			listener.tick(now + waited * (super::PUBLISH_WAIT + 1000));
++		}
++		let (_socket, from, _, greeted) = peered(&mut listener, 9);
++		let block = chained(&shared).chain.best();
++		assert_eq!(asked_of(&mut listener, from, &block), Some("PART"));
++		assert!(
++			!tells_of(&greeted, &id),
++			"no relay took the wallet's transaction, which is said to be told of by nobody: this node tells a peer that comes of it, the first to"
++		);
++		assert_eq!(
++			asked_of(&mut listener, from, &id),
++			None,
++			"no relay took the wallet's transaction, which is said to be told of by nobody: this node gives it to a peer that asks for it by its id"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_withheld_asked_for_of_a_peer_that_tells_of_it() {
++		// A node that is told of a transaction that it has not asks
++		// whoever told it for it. The node whose wallet gave one to a
++		// relay to tell of has it: but is to ask as the others do, while
++		// it is withheld. Else whoever knows its id, as that relay does,
++		// tells each node of it, and the one that asks for nothing is
++		// the node of whoever pays.
++		let name = "server_withheld_asked_for_of_a_peer_that_tells_of_it";
++		let (dir, mut listener, [withheld, other]) = withholding(name);
++		let (socket, from, ours, _) = peered(&mut listener, 9);
++		let peer = (&socket, from, ours);
++		assert!(
++			told_and_given(&mut listener, peer, &other),
++			"what the node has not was not asked for"
++		);
++		assert!(
++			told_and_given(&mut listener, peer, &withheld),
++			"a peer told of the transaction that is withheld for a relay to tell of, and this node did not ask for it, as every node that has it not does"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_withheld_that_came_of_a_peer_is_told_of_as_any_other() {
++		// A peer tells the node of the transaction that it withholds, and
++		// gives it what it asks for. A node that had it not has it now,
++		// and tells its other peers of it at once, as it does of the
++		// other transaction here: and so is this node to, which has it
++		// of a peer now as any node might. Were it to ask and then keep
++		// quiet, one who is two peers of each node would tell by the one
++		// and listen by the other: and the node that says nothing on is
++		// the node of whoever pays.
++		let name = "server_withheld_that_came_of_a_peer_is_told_of_as_any_other";
++		let (dir, mut listener, [withheld, other]) = withholding(name);
++		let (socket, from, ours, _) = peered(&mut listener, 9);
++		let (listens, _, _, _) = peered(&mut listener, 10);
++		let peer = (&socket, from, ours);
++		told_and_given(&mut listener, peer, &other);
++		assert!(
++			tells_of(&heard(&listens), &other.id()),
++			"what came of one peer was not told to the other"
++		);
++		told_and_given(&mut listener, peer, &withheld);
++		assert!(
++			tells_of(&heard(&listens), &withheld.id()),
++			"the transaction that is withheld for a relay to tell of came of a peer, as it comes to every node, and this node alone did not tell its other peer of it"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_withheld_not_told_of_when_it_comes_back_to_the_pool() {
++		// What the pool let go of, as the block that made what it spends
++		// was taken back, comes back to it when that is there again: and
++		// the peers are told of it again, as nobody else may have it
++		// whole. But not of what is withheld for a relay to tell of, which
++		// comes back as the other does: no peer has had it of anyone yet,
++		// and this node would be the first to tell of it.
++		let name = "server_withheld_not_told_of_when_it_comes_back_to_the_pool";
++		let (dir, mut listener, [withheld, other]) = withholding(name);
++		let shared = listener.chain.clone().unwrap();
++		let (socket, _, _, _) = peered(&mut listener, 9);
++		{
++			// (The pool is gone through as when nothing of that block is
++			// there: it lets go of both, and keeps them aside.)
++			let mut guard = chained(&shared);
++			let seconds = time::now() / 1000;
++			let taken = guard.pool.take_checked(other.clone(), seconds);
++			assert_eq!(taken, Ok(other.id()));
++			let height = guard.chain.height();
++			let gone = guard.pool.settle((&Outputs::new(), &Names::new()), height);
++			assert!(gone.iter().any(|entry| entry.id == other.id()));
++			assert!(guard.pool.is_empty() && guard.pool.shelved() > 0);
++		}
++		// The chain is where it was: and what was let go is in the pool
++		// again.
++		let reachable = listener.peers.reachable();
++		listener.moved(&reachable, time::now());
++		assert!(chained(&shared).pool.get(&other.id()).is_some());
++		let told = heard(&socket);
++		assert!(
++			tells_of(&told, &other.id()),
++			"what came back to the pool was not told of"
++		);
++		assert!(
++			!tells_of(&told, &withheld.id()),
++			"the transaction that is withheld for a relay to tell of came back to the pool, and this node told its peers of it, the first to"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_withheld_reveal_not_found_by_a_copy_of_it() {
++		// The wallet's transaction reveals a name, and is given to a
++		// relay to tell of. Whoever has it, as that relay has, may put
++		// the reveal in a transaction of their own, which pays no more:
++		// a pool that has not the wallet's takes the copy, and a pool
++		// that has the wallet's refuses it for that one's sake. So the
++		// copy is told of to every node, and each is then asked for it by
++		// its id: the one that has it not is the node of whoever has the
++		// name. While its own is withheld, the node is to take what a
++		// peer gives it, tell of it and give it, as a node that has not
++		// the wallet's does.
++		let name = "server_withheld_reveal_not_found_by_a_copy_of_it";
++		let record = Record {
++			name: Name::new("alice").unwrap(),
++			owner: [9; 32],
++			value: [3; 32],
++			memo: crate::name::unnumbered([4; 32]),
++		};
++		let (dir, mut listener, [_, copy]) = withholding_named(name, Some(record));
++		let shared = listener.chain.clone().unwrap();
++		// (A pool that has nothing takes the copy.)
++		{
++			let guard = chained(&shared);
++			let chain = &guard.chain;
++			let state = (chain.outputs(), chain.names());
++			let seconds = time::now() / 1000;
++			let taken = Pool::new().take(copy.clone(), state, chain.height() + 1, seconds);
++			assert_eq!(taken, Ok(copy.id()));
++		}
++		let (socket, from, ours, _) = peered(&mut listener, 9);
++		let (listens, other, _, _) = peered(&mut listener, 10);
++		assert!(
++			told_and_given(&mut listener, (&socket, from, ours), &copy),
++			"the copy was not asked for"
++		);
++		assert!(
++			tells_of(&heard(&listens), &copy.id()),
++			"a copy of the reveal that this node withholds came of a peer: every node that has not the wallet's takes it and tells of it, and this node alone did not"
++		);
++		assert_eq!(
++			asked_of(&mut listener, other, &copy.id()),
++			Some("PART"),
++			"a copy of the reveal that this node withholds is given by every node that has not the wallet's, and this node alone gave nothing"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_sealed_by_ways_not_given_to_a_peer_that_asks() {
+ 		// Onion mode: a wallet answers a slate that came down its way,
+diff --git a/src/sync.rs b/src/sync.rs
+index 4e6da96..9968d66 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -9830,6 +9830,36 @@ mod test {
+ 		assert!(!again.is_empty());
+ 	}
+ 
++	#[test]
++	fn sync_withheld_not_given_by_id() {
++		// What is withheld is the wallet's own, given to a relay to tell
++		// of: the peers are not told of it, and neither is one of them
++		// that asks for it by its id given it, as it is given a block.
++		// Whoever knows the id, as that relay does, would else ask every
++		// node, and have it of the one that it came from.
++		let spend = spending(&[0]);
++		let mut net = settled(2);
++		let id = spend.id();
++		let node = &mut net.nodes[0];
++		let state = (node.chain.outputs(), node.chain.names());
++		let taken = node.pool.take(spend, state, node.chain.height() + 1, 0);
++		assert_eq!(taken, Ok(id));
++		node.sync.withheld.insert(id);
++		let block = node.chain.best();
++		let asks = |id: Digest| Message::GetParts {
++			echo: [0; 16],
++			id,
++			tag: 1,
++			runs: vec![(0, 1)],
++		};
++		assert_eq!(answered(&mut net, 0, 1, asks(block)).len(), 1);
++		let given = answered(&mut net, 0, 1, asks(id));
++		assert!(
++			given.is_empty(),
++			"a transaction that is withheld was given to a peer that asked for it by its id"
++		);
++	}
++
+ 	#[test]
+ 	fn sync_tells_back() {
+ 		// A node that is behind tells a peer where it is, and the peer,

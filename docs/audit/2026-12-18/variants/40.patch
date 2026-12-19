@@ -1,0 +1,239 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 4e6da96..85eebaf 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -14042,6 +14042,234 @@ mod test {
+ 		);
+ 	}
+ 
++	/// What is done with the messages of a net whose nodes that are
++	/// `slow` answer every asking for headers truly, and slowly: each
++	/// message of four headers of a run 1800 ms after the one before
++	/// it, in their order. Each that comes gives its asking longer, and
++	/// the run is whole just within the longest that an asking may be
++	/// given: so no asking of such a node ever runs out of time.
++	fn headers_dripped_by(slow: impl Fn(usize) -> bool + 'static) -> Meddle {
++		const DRIP: u64 = 1800;
++		// (The runs that each of the slow was asked for, by where each
++		// begins: a message of its answer is of the run that begins
++		// nearest below it, and is so many messages into it.)
++		let mut runs: HashMap<usize, BTreeSet<u32>> = HashMap::new();
++		Box::new(move |from, to, message, _| match message {
++			Message::GetHeaders { from: first, .. } if slow(to) => {
++				runs.entry(to).or_default().insert(*first);
++				Some(0)
++			}
++			Message::Headers { from: first, .. } if slow(from) => {
++				let run = runs.get(&from)?.range(..=*first).next_back()?;
++				let nth = (*first - *run) / crate::message::MAX_HEADERS as u32;
++				Some(DRIP * u64::from(nth + 1))
++			}
++			_ => Some(0),
++		})
++	}
++
++	/// Whether the second node of `net` knows the last header of the
++	/// chain of the first.
++	fn headers_known(net: &Net) -> bool {
++		let best = net.nodes[0].chain.best();
++		net.nodes[1].chain.header(&best).is_some()
++	}
++
++	/// Where the climb of the second node of `net` is, and the nodes of
++	/// its crew, if it is climbing: and how many runs of headers it has
++	/// asked the node `of` for.
++	fn climb_of(net: &Net, of: usize) -> (Option<u32>, Vec<usize>, usize) {
++		let climb = net.nodes[1].sync.climb.as_ref();
++		let crew = climb.map(|climb| climb.crew.peers()).unwrap_or_default();
++		let run = |(from, to, message): &&(usize, usize, Message)| {
++			*from == 1 && *to == of && message.name() == "GET_HEADERS"
++		};
++		(
++			climb.map(|climb| climb.next),
++			crew.iter().map(node_of).collect(),
++			net.asked.iter().filter(run).count(),
++		)
++	}
++
++	#[test]
++	fn sync_climb_not_held_by_slow_crew_whose_quick_member_is_last() {
++		// Eight peers have a chain of some thousands of blocks, and tell
++		// of it: no more than fill the crew of the climb, so that every
++		// one of them is of it, and none waits. Seven answer every asking
++		// truly and slowly, and are never out of time; the eighth, whose
++		// address comes last, would send each run in one round trip. The
++		// runs are handed out in the order of the crew, as far as what
++		// all are asked for at once is enough for: so those that come
++		// first are asked for nearly all of them, each for more at once
++		// as its runs come whole, and the quick one for next to none;
++		// and the run that all the rest wait on is asked of the first of
++		// the crew. So it should not be: a peer of the crew that sends
++		// at once is not kept waiting behind those that do not, wherever
++		// its address comes, and within a minute the node knows all the
++		// headers, as it does within seconds where the quick one comes
++		// first. (Taking a peer that waits into the crew mends nothing
++		// here: none waits, and the quick one is of it already.)
++		const HEADERS: u32 = 2000;
++		let (nodes, quick) = (9, 8);
++		let mut net = chain_held_by(nodes, HEADERS);
++		net.lag = vec![20; nodes];
++		net.meddle = Some(headers_dripped_by(move |node| node != 1 && node != quick));
++		told(&mut net);
++		let took = net.run(60_000, headers_known);
++		let (climbed, crew, asked) = climb_of(&net, quick);
++		assert!(
++			took.is_some(),
++			"after a minute the last of {} headers is not known: the climb is at {:?}, its \
++			 crew is {:?}, and the quick peer, the last of it, was asked for {} runs",
++			HEADERS,
++			climbed,
++			crew,
++			asked
++		);
++	}
++
++	#[test]
++	fn sync_climb_not_held_by_slow_crew_of_first_tellers() {
++		// Eight peers tell a node of a chain of some thousands of blocks
++		// before any other does, and fill the crew of the climb: each
++		// answers every asking truly and slowly, and is never out of
++		// time. Five seconds after, a ninth tells of the chain, which
++		// would send each run in one round trip: and its address comes
++		// before all of theirs. It is never taken on, for no place of the
++		// crew is ever free: not by its address, which is the first, but
++		// because a place once taken is kept for as long as its peer is
++		// in time. So it should not be: whoever told first, a crew that
++		// is slow does not keep the headers from the node while a peer
++		// that has the chain waits, and within a minute of that peer's
++		// telling it knows them all. (Filling the crew in another order
++		// than that of the addresses mends nothing here: it was full
++		// before the quick peer came.)
++		const HEADERS: u32 = 2000;
++		let (nodes, quick) = (10, 0);
++		let mut net = chain_held_by(nodes, HEADERS);
++		net.lag = vec![20; nodes];
++		net.meddle = Some(headers_dripped_by(move |node| node != 1 && node != quick));
++		net.away[quick] = true;
++		told(&mut net);
++		assert_eq!(net.run(5_000, headers_known), None);
++		net.away[quick] = false;
++		net.announce(quick);
++		let took = net.run(60_000, headers_known);
++		let (climbed, crew, asked) = climb_of(&net, quick);
++		assert!(
++			took.is_some(),
++			"a minute after the quick peer told of the chain the last of {} headers is not \
++			 known: the climb is at {:?}, its crew is {:?}, and the quick peer was asked for \
++			 {} runs",
++			HEADERS,
++			climbed,
++			crew,
++			asked
++		);
++	}
++
++	#[test]
++	fn sync_blocks_not_held_by_slow_crew_while_quick_peer_waits() {
++		// Nine peers have a chain of some hundreds of blocks, and tell of
++		// it. The eight whose addresses come first fill the crew of the
++		// blocks, and each sends every block that it is asked for, 900
++		// ms after: in time for each asking, and for the block, as
++		// blocks are found to take, no block ever coming of any other
++		// peer by which to tell. So none of them ever runs out of time,
++		// none is let go, and the ninth, which would send each block at
++		// once, is never asked for one. So it should not be: where a
++		// peer that has the blocks is there to be asked, a crew that is
++		// slow does not keep them from the node, and within a minute it
++		// has the chain, as of that peer alone it has in a quarter of
++		// that.
++		const BLOCKS: u32 = 800;
++		let (nodes, quick) = (10, 9);
++		let mut net = chain_held_by(nodes, BLOCKS);
++		net.lag = vec![20; nodes];
++		net.meddle = Some(Box::new(move |from, to, message, _| {
++			let part = matches!(message, Message::Part { .. });
++			Some(if part && to == 1 && from != quick {
++				900
++			} else {
++				0
++			})
++		}));
++		told(&mut net);
++		let took = net.run(60_000, same);
++		let ours = &net.nodes[1];
++		let crew: Vec<usize> = ours.sync.crew.peers().iter().map(node_of).collect();
++		assert!(
++			took.is_some(),
++			"after a minute the node has {} blocks of {}: the crew of the blocks is {:?}, and \
++			 the quick peer was asked for blocks: {}",
++			ours.chain.height(),
++			BLOCKS,
++			crew,
++			asked_of(&net, "GET_PARTS").contains(&quick)
++		);
++	}
++
++	#[test]
++	fn sync_crew_of_one_lets_go_of_peer_that_sends_nothing() {
++		// A node that is told to take of one peer at a time
++		// (--sync-peers 1) has two peers that tell of a chain. The one
++		// whose address comes first is the whole crew: of the headers, of
++		// the blocks, and of the state that a node begins from. And it
++		// sends nothing of what it is asked for. A peer that is the only
++		// one of a crew is not let go for running out of time, as there
++		// is none to take its place: but that is told by the crew, which
++		// is of one however many peers there are, and not by the peers.
++		// One is there to take its place, which has all that is asked
++		// for and would send it at once, and is never asked: the node
++		// stands where it is for as long as the first is a peer. So it
++		// should not be: a peer that sends nothing is let go where
++		// another can be asked, however few are asked at once, and
++		// within a minute the node has what it asked for, as it has
++		// within seconds where the crew is of two.
++		let taken = |kind: usize, crew: usize| -> Option<u64> {
++			let mut net = match kind {
++				2 => held_by(3, 1_100, 5),
++				_ => chain_held_by(3, 200),
++			};
++			net.lag = vec![20; 3];
++			net.nodes[1].sync.sync_peers = Some(crew);
++			// (The first node is asked, and gives nothing: the third has
++			// the same chain, and gives what it is asked for.)
++			net.meddle = Some(Box::new(move |_, to, message, _| {
++				let asks = match kind {
++					0 => matches!(message, Message::GetHeaders { .. }),
++					1 => matches!(message, Message::GetParts { .. }),
++					_ => matches!(message, Message::GetState { .. }),
++				};
++				(!(asks && to == 0)).then_some(0)
++			}));
++			told(&mut net);
++			match kind {
++				0 => net.run(60_000, headers_known),
++				1 => net.run(60_000, same),
++				_ => net.run(60_000, caught),
++			}
++		};
++		let kinds = ["the headers", "the blocks", "the state to begin from"];
++		let mut kept = Vec::new();
++		for (kind, what) in kinds.into_iter().enumerate() {
++			let two = taken(kind, 2);
++			assert!(
++				two.is_some_and(|took| took <= 15_000),
++				"{what}, with a crew of two: {two:?}"
++			);
++			if taken(kind, 1).is_none() {
++				kept.push(what);
++			}
++		}
++		assert!(
++			kept.is_empty(),
++			"with a crew of one, a peer that sends nothing of what it is asked for kept the node \
++			 for a minute from {kept:?}: though another peer has them, and sent them within \
++			 seconds where the crew was of two"
++		);
++	}
++
+ 	/// How long the second node of `net` takes to come to the chain of
+ 	/// the first, and how many parts it was sent, when all that is sent
+ 	/// to it goes through one narrow place: of `rate` bits a second,

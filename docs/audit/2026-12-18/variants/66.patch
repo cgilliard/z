@@ -1,0 +1,160 @@
+diff --git a/src/way.rs b/src/way.rs
+index d84e61d..4848c0b 100644
+--- a/src/way.rs
++++ b/src/way.rs
+@@ -2321,6 +2321,155 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A relay that holds as many ways as it may, which came through ten
++	/// relays of the list (the hosts 1 to 10), as many through each: as
++	/// whoever opens ways at many relays, all on to one, has it hold
++	/// them.
++	fn full_of_one_party(limits: Limits) -> Relayed {
++		let mut relay = Relayed::new(limits);
++		let each = limits.most as u64 / 10;
++		for host in 1..=10u8 {
++			for circuit in 0..each {
++				relay.hold_blank((at(host), circuit), 0);
++			}
++		}
++		assert_eq!(relay.len(), limits.most);
++		relay
++	}
++
++	#[test]
++	fn way_full_relay_looks_not_through_ways_for_what_is_no_hello() {
++		// A relay that holds as many ways as it may, all one party's. And
++		// a host that is not of the list, which has opened nothing this
++		// second: what it sends as openings are no hellos, a single byte
++		// each, or as long as a hello and nothing that keys are agreed
++		// of. None is opened, so none is counted against what the host
++		// may open in a second, however many come: and it may send as
++		// many as it likes, each in one small datagram. Each is refused
++		// at no more cost than one that is over that number: the relay
++		// does not go through the ways that it holds for any of them.
++		let key = relay_of(1, 0).1;
++		let limits = Limits::default();
++		let mut relay = full_of_one_party(limits);
++		let short = vec![1u8];
++		let long = vec![0xff; onion::HELLO_LEN];
++		assert!(onion::answer(&key, &short, &[0; 32]).is_none());
++		assert!(onion::answer(&key, &long, &[0; 32]).is_none());
++		let began = std::time::Instant::now();
++		let opened = (0..500u64)
++			.filter(|circuit| {
++				let hello = [&short, &long][(circuit % 2) as usize];
++				let from = (&key, &mut Bench::new());
++				let opened = relay.open(
++					from,
++					at(50),
++					(*circuit, FARTHEST),
++					hello,
++					&[0; 32],
++					false,
++					0,
++				);
++				opened.is_some()
++			})
++			.count();
++		let took = began.elapsed();
++		assert_eq!(opened, 0);
++		assert_eq!(relay.len(), limits.most);
++		// (What is no hello is seen to be none in a few thousandths of a
++		// millisecond: a tenth of a millisecond each is many times that.)
++		assert!(
++			took < std::time::Duration::from_millis(50),
++			"500 openings that are no hellos, of a host that opened nothing this second, each refused, took {:?} of a full relay",
++			took
++		);
++	}
++
++	/// How long `relay` takes to open `many` ways for each of `hosts`, in
++	/// one second, each known by a number of its own: all are opened.
++	fn opening_takes(
++		relay: &mut Relayed,
++		hosts: &[SocketAddr],
++		many: u64,
++		listed: bool,
++	) -> std::time::Duration {
++		let key = relay_of(1, 0).1;
++		let hello = onion::Opening::new(&[1; 96], 0).hello().to_vec();
++		let began = std::time::Instant::now();
++		for host in hosts {
++			for circuit in 0..many {
++				let from = (&key, &mut Bench::new());
++				let opened = relay.open(
++					from,
++					*host,
++					(1_000_000 + circuit, FARTHEST),
++					&hello,
++					&[0; 32],
++					listed,
++					0,
++				);
++				assert!(opened.is_some(), "a way of {} is not opened", host);
++			}
++		}
++		began.elapsed()
++	}
++
++	#[test]
++	fn way_full_relay_makes_room_for_ways_from_a_listed_relay_without_looking_through_ways() {
++		// A relay that holds as many ways as it may, all one party's. And
++		// ways that come on to it from a relay of the list that it holds
++		// none through yet: as most ways come to a relay, a wallet's
++		// among them, and as that party's come when it has them go on
++		// from one relay more. A relay of the list is held to no number
++		// in a second, so each is made room for, and opened. Making room
++		// costs little more than opening a way where there is room: the
++		// relay does not go through the ways that it holds for each, of
++		// which there are very many, with all else that the node does
++		// waiting.
++		let limits = Limits::default();
++		let from = [at(11)];
++		// (Where there is room: what the agreeing of keys takes, which
++		// is the same for both.)
++		let mut roomy = Relayed::new(limits);
++		let plain = opening_takes(&mut roomy, &from, 200, true);
++		let mut relay = full_of_one_party(limits);
++		let took = opening_takes(&mut relay, &from, 200, true);
++		assert_eq!(relay.len(), limits.most);
++		assert_eq!(relay.evicted(), 200);
++		assert!(
++			took < plain * 3 + std::time::Duration::from_millis(20),
++			"200 ways that came on from a relay of the list were opened in {:?} by a full relay, each made room for: and in {:?} by one that has room",
++			took,
++			plain
++		);
++	}
++
++	#[test]
++	fn way_full_relay_makes_room_for_many_hosts_without_looking_through_ways() {
++		// A relay that holds as many ways as it may, all one party's. And
++		// fifty hosts that are not of the list, each of which opens four
++		// ways in a second: half of what one host may. As many wallets
++		// do at a busy time, and as that party does from as many
++		// addresses, of which it has more than these already. None is
++		// over its number, so each is made room for, and opened. Making
++		// room costs little more than opening a way where there is room:
++		// the relay does not go through the ways that it holds for each.
++		let limits = Limits::default();
++		assert!(limits.opens >= 4);
++		let hosts: Vec<SocketAddr> = (50..100u8).map(at).collect();
++		let mut roomy = Relayed::new(limits);
++		let plain = opening_takes(&mut roomy, &hosts, 4, false);
++		let mut relay = full_of_one_party(limits);
++		let took = opening_takes(&mut relay, &hosts, 4, false);
++		assert_eq!(relay.len(), limits.most);
++		assert_eq!(relay.evicted(), 200);
++		assert!(
++			took < plain * 3 + std::time::Duration::from_millis(20),
++			"200 ways of fifty hosts, four of each in a second, were opened in {:?} by a full relay, each made room for: and in {:?} by one that has room",
++			took,
++			plain
++		);
++	}
++
+ 	#[test]
+ 	fn way_allowance() {
+ 		// No more passes along a way than may: so much at once, and so

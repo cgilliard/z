@@ -1,0 +1,53 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index f3d7879..b57ace5 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2899,6 +2899,48 @@ mod test {
+ 		assert_eq!(pool.chosen(60, body::MOST), [broad, old, low]);
+ 	}
+ 
++	#[test]
++	fn pool_oldest_is_had_while_firsts_fill_each_block() {
++		// A sender gives, block after block, one of as many inputs as a
++		// block of this node's miner has room for, at a unit over the
++		// floor: which is the most that anything pays while the pool is
++		// short, and so it is the first of each block. The oldest, at the
++		// floor, is what the reserve is for, whatever it pays: so it is in
++		// a block all the same, and does not wait for as long as the
++		// sender keeps on. (Six blocks here, an hour of them: it is the
++		// oldest of the pool from the first of them.)
++		let inputs = pool::MINER_BLOCK_INPUTS;
++		let blocks = 6;
++		let outputs = rich((1 + blocks * inputs) as u16);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		let old = paying(0..1, per);
++		pool.take(old.clone(), state, 2, 0).unwrap();
++		let mut had = None;
++		for block in 0..blocks {
++			let from = (1 + block * inputs) as u64;
++			let wide = paying(from..from + inputs as u64, per + 1);
++			pool.take(wide, state, 2, 10 + block as u64).unwrap();
++			let chosen = pool.chosen(inputs, body::MOST);
++			if chosen.contains(&old) {
++				had = Some(block);
++				break;
++			}
++			// (The block is made: what it has is gone from the pool.)
++			for transaction in &chosen {
++				pool.remove(&transaction.id());
++			}
++		}
++		assert!(
++			had.is_some(),
++			"a sender had {} blocks to itself, for a unit over the floor each, and the oldest, \
++			 at the floor, was in none of them: the reserve had no share of a block whose first \
++			 filled it",
++			blocks
++		);
++	}
++
+ 	#[test]
+ 	fn pool_ranks_many_inputs_by_their_rate() {
+ 		// Those of more inputs than a block of this node's miner has room

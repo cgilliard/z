@@ -1,0 +1,97 @@
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..78f485f 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -9413,6 +9413,92 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn server_came_goes_on_when_a_sent_datagram_found_no_way_to_its_host() {
++		// A datagram that the node sent may find no way to the host that
++		// it is for, or to the network that the host is of: a peer is
++		// gone, and the last router before it says so, as routers do
++		// every day with no ill meant, and as anybody that the node sends
++		// a datagram to can have said. A system that hands such word to
++		// the next wait on the socket hands it as an error of one of
++		// these two kinds (on Windows WSAEHOSTUNREACH, 10065, and
++		// WSAENETUNREACH, 10051). It is no more a fault of the socket
++		// than a port that nobody listens at, or a time to live that was
++		// spent: so the wait is begun again, and the thread does not
++		// stop, as the node stops with the first thread that does.
++		for kind in [ErrorKind::HostUnreachable, ErrorKind::NetworkUnreachable] {
++			let waits_again = came(Err(kind.into())).map_err(|err| err.code());
++			assert_eq!(
++				waits_again,
++				Ok(None),
++				"a datagram that found no way ({:?}) stops the thread that waits on the socket",
++				kind
++			);
++		}
++		// (And as Windows itself gives them, by their numbers: which are
++		// of those kinds there, and of no kind elsewhere.)
++		#[cfg(windows)]
++		for number in [10065, 10051] {
++			let found_no_way = io::Error::from_raw_os_error(number);
++			let waits_again = came(Err(found_no_way)).map_err(|err| err.code());
++			assert_eq!(
++				waits_again,
++				Ok(None),
++				"a datagram that found no way ({}) stops the thread that waits on the socket",
++				number
++			);
++		}
++	}
++
++	#[test]
++	fn server_came_goes_on_when_the_system_is_short_for_a_moment() {
++		// The system may fail a wait on the socket for what is its own
++		// state at that moment, and nothing of the socket's: the network
++		// is down (WSAENETDOWN on Windows, which its `recvfrom` is said
++		// to give), or there is no memory to hand a datagram over with
++		// (ENOMEM, which `recv` is said to give elsewhere). The socket is
++		// as it was, and datagrams come to it again when the moment is
++		// past: so the wait is begun again. A node that stopped here
++		// would be down until somebody started it, for what was over in
++		// a second.
++		for kind in [ErrorKind::NetworkDown, ErrorKind::OutOfMemory] {
++			let waits_again = came(Err(kind.into())).map_err(|err| err.code());
++			assert_eq!(
++				waits_again,
++				Ok(None),
++				"what the system lacked for a moment ({:?}) stops the thread that waits on the socket",
++				kind
++			);
++		}
++	}
++
++	#[test]
++	fn server_came_goes_on_however_many_sent_datagrams_died_running() {
++		// Whoever can have the node told once that a datagram of its own
++		// died on its way, or found nobody there, can have it told as
++		// often as he will, one upon another, with no datagram come
++		// between: each costs him a packet. So such word is not counted
++		// against the socket, to stop the thread when there has been
++		// much of it running, any more than the first of it stops the
++		// thread: ten thousand running, of the two that Windows tells of
++		// this way, and the wait is begun again after every one.
++		const WSAENETRESET: i32 = 10052;
++		let told = 10_000;
++		let waited_again = (0..told)
++			.filter(|at| {
++				let died: io::Error = match at % 2 {
++					0 => io::Error::from_raw_os_error(WSAENETRESET),
++					_ => ErrorKind::ConnectionReset.into(),
++				};
++				matches!(came(Err(died)), Ok(None))
++			})
++			.count();
++		assert_eq!(
++			waited_again, told,
++			"the thread that waits on the socket stops when datagrams that it sent die one upon another"
++		);
++	}
++
+ 	/// The lines of the main log in `dir` that tell of a peer, each from
+ 	/// the address of the peer on.
+ 	fn of_peers(dir: &Path) -> Vec<String> {

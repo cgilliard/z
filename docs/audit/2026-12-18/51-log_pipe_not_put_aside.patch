@@ -1,0 +1,60 @@
+diff --git a/src/logger.rs b/src/logger.rs
+index a34ff56..bcbbe55 100644
+--- a/src/logger.rs
++++ b/src/logger.rs
+@@ -617,6 +617,55 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[cfg(target_os = "linux")]
++	#[test]
++	fn log_pipe_not_put_aside() {
++		use std::os::fd::AsRawFd;
++		use std::os::unix::fs::FileTypeExt;
++		// A log may be given a name that is of no file: `/dev/stdout`,
++		// as where the node is run in a container, which is a link to
++		// the pipe that its output goes into; or `/dev/null`, for a log
++		// that is not wanted. Such a thing is not a file, to be put
++		// aside when enough is written to it: given another name, it is
++		// no longer where all else looks for it, and a file is made in
++		// its place, that what is written goes into from then on. Here
++		// the name is a link to a pipe, as `/dev/stdout` is.
++		let (dir, mut w) = writer("log_pipe_not_put_aside", "out", 0, 3);
++		let (mut reader, pipe) = std::io::pipe().unwrap();
++		let fd = format!("/proc/self/fd/{}", pipe.as_raw_fd());
++		std::os::unix::fs::symlink(&fd, dir.join("out")).unwrap();
++		// Lines enough for the log to be put aside twice, were it a
++		// file. (A line that the log refuses, if it will not write to
++		// such a thing at all, is not looked for in the pipe.)
++		let mut written = String::new();
++		for line in ["one\n", "two\n", "three\n"] {
++			if not_rotated(w.write(line, 1000)).is_ok() {
++				written.push_str(line);
++			}
++		}
++		let there = names(&dir);
++		let pipe_still = fs::metadata(dir.join("out")).map(|m| m.file_type().is_fifo());
++		// What went into the pipe: all of it, the pipe being closed.
++		drop(w);
++		drop(pipe);
++		let mut read = String::new();
++		reader.read_to_string(&mut read).unwrap();
++		let _ = fs::remove_dir_all(&dir);
++		assert_eq!(
++			there,
++			["out"],
++			"the pipe was put aside under another name, as a file is"
++		);
++		assert!(
++			pipe_still.unwrap_or(false),
++			"the name of the log is no longer that of the pipe"
++		);
++		assert_eq!(
++			read, written,
++			"lines that the log said were written did not go into the pipe"
++		);
++	}
++
+ 	#[test]
+ 	fn log_kind_of() {
+ 		// The kind of thing that went wrong, whichever way the error

@@ -1,0 +1,58 @@
+diff --git a/src/outputs.rs b/src/outputs.rs
+index 159b4e7..6c6c591 100644
+--- a/src/outputs.rs
++++ b/src/outputs.rs
+@@ -1330,6 +1330,53 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn outputs_tried_no_longer_for_what_is_in_mind() {
++		// Whether a transaction holds is asked of every one that a pool
++		// has, each time a block comes: and by the miner, whose block
++		// could not be made, with the chain held all the while. So it
++		// is to take no longer for the outputs in mind that the
++		// transaction has nothing to do with, as those of the block
++		// that just came are: else going through the pool takes the
++		// pool times the block, and all who want the chain wait for it.
++		// Here one payment of one input is tried where few outputs are
++		// in mind, and where a hundred thousand are: fewer than a full
++		// block may leave there, of what it spent and made.
++		use std::time::{Duration, Instant};
++		let names = Names::default();
++		let made = |count: usize| {
++			let mut outputs = Outputs::new();
++			let reward = spending(&[], vec![paid(600); count], 0);
++			let given = 600 * count as u64;
++			outputs.apply(1, given, [0; 32], &[reward]).unwrap();
++			outputs
++		};
++		let (few, many) = (made(8), made(100_000));
++		let block = [spending(&[(0, 600)], vec![paid(600)], 0)];
++		// The best of some rounds, each of some tries: what else the
++		// machine does is not counted against either.
++		let took = |outputs: &Outputs| {
++			let round = || {
++				let began = Instant::now();
++				for _ in 0..16 {
++					assert_eq!(outputs.tried(&names, 2, 0, &block, true), Ok(()));
++				}
++				began.elapsed()
++			};
++			(0..5).map(|_| round()).min().unwrap_or(Duration::MAX)
++		};
++		let (with_few, with_many) = (took(&few), took(&many));
++		// (Many times as long is let pass: what is looked up among more
++		// is found a little later. Not hundreds of times.)
++		assert!(
++			with_many < with_few * 20,
++			"trying one payment of one input took {:?} with 8 outputs in mind and {:?} with 100,000: \
++			 all that is in mind is copied for each transaction that is tried",
++			with_few / 16,
++			with_many / 16
++		);
++	}
++
+ 	#[test]
+ 	fn outputs_bytes() {
+ 		// The outputs are read back as they were written: their root,

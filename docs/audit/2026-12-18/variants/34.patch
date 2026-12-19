@@ -1,0 +1,182 @@
+diff --git a/src/outputs.rs b/src/outputs.rs
+index 8224d16..5705ca7 100644
+--- a/src/outputs.rs
++++ b/src/outputs.rs
+@@ -1377,6 +1377,82 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn outputs_tried_no_longer_for_the_names_in_mind() {
++		// A reveal or an update of a name is tried as a payment is, for
++		// every one that a pool has, each time a block comes: and the
++		// names are copied for it as the outputs are, and the hashes of
++		// their tree with them, which are a hundred and more for each
++		// name in mind. So it is to take no longer for the names in mind
++		// that it has nothing to do with, as those that the last block
++		// put are: else one who has some thousands of names, and updates
++		// them block after block, has every node go through what its
++		// pool holds of names at the pool times the block, and a miner
++		// with the chain held. Were the outputs alone no longer copied,
++		// this would be as it is. Here one update of one name is tried
++		// where few names are in mind, and where four thousand are:
++		// fewer than half of what one block may update.
++		use std::time::{Duration, Instant};
++		let owner = key().public();
++		let alice = name::Record {
++			name: Name::new("alice").unwrap(),
++			owner: owner.hash(),
++			value: [3; 32],
++			memo: crate::name::unnumbered([4; 32]),
++		};
++		let named = |count: usize| {
++			let mut names = Names::new();
++			names.put(alice);
++			for at in 0..count {
++				let name = Name::new(&format!("n{}", at)).unwrap();
++				names.put(name::Record { name, ..alice });
++			}
++			names
++		};
++		let (few, many) = (named(8), named(4000));
++		// Few outputs are in mind, in both: it is not for them.
++		let mut outputs = Outputs::new();
++		let reward = spending(&[], vec![paid(600)], 0);
++		outputs.apply(1, 600, [0; 32], &[reward]).unwrap();
++		// Alice is handed to another key, by her own.
++		let next = Secret::new(&[7; 32], 2);
++		let later = name::Record {
++			owner: next.public().hash(),
++			..alice
++		}
++		.with_serial(1);
++		let update = Op::Update {
++			record: later,
++			was: alice.hash(),
++			key: owner,
++			signature: key().sign(1, &later.to_sign(&alice.hash())),
++		};
++		let block = [naming(7, vec![update])];
++		// The best of some rounds, each of some tries: what else the
++		// machine does is not counted against either.
++		let took = |names: &Names| {
++			let round = || {
++				let began = Instant::now();
++				for _ in 0..8 {
++					assert_eq!(outputs.tried(names, 2, 7, &block, true), Ok(()));
++				}
++				began.elapsed()
++			};
++			(0..5).map(|_| round()).min().unwrap_or(Duration::MAX)
++		};
++		let (with_few, with_many) = (took(&few), took(&many));
++		// (Many times as long is let pass: what is looked up among more
++		// is found a little later. Not hundreds of times.)
++		assert!(
++			with_many < with_few * 20,
++			"trying one update of one name took {:?} with 8 other names in mind and {:?} with 4,000: \
++			 all the names in mind, and the hashes of their tree, are copied for each transaction \
++			 that is tried",
++			with_few / 8,
++			with_many / 8
++		);
++	}
++
+ 	#[test]
+ 	fn outputs_bytes() {
+ 		// The outputs are read back as they were written: their root,
+diff --git a/src/pool.rs b/src/pool.rs
+index 055b88e..b7d3993 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -4481,4 +4481,90 @@ mod test {
+ 		assert_eq!(pool.settle((&after, &names), 6).len(), 1);
+ 		assert_eq!(pool.chosen(8, body::MOST), [second]);
+ 	}
++
++	#[test]
++	fn pool_full_takes_one_more_no_longer_for_how_many_it_holds() {
++		// A pool is had with the chain: whoever asks whether it would take
++		// a transaction, or has it take one, holds the chain meanwhile, as
++		// the miner does that goes through it. And a pool that is full
++		// goes through all that it holds for each that comes, to say what
++		// counts for less and would be put out: and puts all of it in
++		// order, for each that it takes. Whether it would take one is
++		// asked before anything of the transaction is checked, of one that
++		// only says it pays well, and spends what is not there: so with a
++		// pool that is full, as whoever fills it with small ones has it,
++		// each that a peer gives has the node go through its pool with the
++		// chain held, and all who want the chain wait. What one more costs
++		// a full pool is to be no longer for how many it holds. Here a
++		// full pool of two hundred is given some, and one of forty
++		// thousand: a tenth of the small ones that the pool has room for.
++		use std::time::{Duration, Instant};
++		let per = pool::MIN_FEE_PER_UNIT;
++		// One of one input and one output, that leaves `rate` a unit of
++		// its weight: with a signature of nothing, which is not looked at
++		// where one is taken as checked, so that it is small, as one of an
++		// input under a policy is.
++		let one = |position: u64, rate: u64| Transaction {
++			inputs: vec![Input {
++				key: key().public(),
++				amount: COIN,
++				position,
++				signature: crate::signature::Signature {
++					leaf: 0,
++					randomizer: [0; 32],
++					chains: Vec::new(),
++					beside: Vec::new(),
++				},
++			}],
++			outputs: vec![paid(COIN - 4 * rate, position as u8)],
++			operations: Vec::new(),
++			..Transaction::default()
++		};
++		let size = pool::size_of(&one(0, per));
++		// A pool that is full of `count` of them, each paying a little
++		// over the floor: with the same few of the oldest kept from being
++		// put out, whatever it holds.
++		let full = |count: u64| {
++			let mut pool = Pool::with_policy(pool::Policy {
++				capacity: size * count as usize,
++				protect_bytes: size * 8,
++				..pool::Policy::MAIN
++			});
++			for at in 0..count {
++				let taken = pool.take_checked(one(at, per + 1 + at % 50), 0);
++				assert!(taken.is_ok());
++			}
++			pool
++		};
++		let (mut few, mut many) = (full(200), full(40_000));
++		// Each that comes pays well: whether the pool would take it is
++		// asked, as of one that a peer gave, and it is taken, the least
++		// being put out for it. The best of some rounds, each of some that
++		// come: what else the machine does is not counted against either.
++		let mut next = 1_000_000;
++		let mut took = |pool: &mut Pool| {
++			let mut round = || {
++				let coming: Vec<Transaction> =
++					(0..8).map(|at| one(next + at, 1000 * per)).collect();
++				next += 8;
++				let began = Instant::now();
++				for transaction in coming {
++					assert_eq!(pool.would_take(&transaction, 0), Ok(()));
++					assert!(pool.take_checked(transaction, 0).is_ok());
++				}
++				began.elapsed()
++			};
++			(0..5).map(|_| round()).min().unwrap_or(Duration::MAX)
++		};
++		let (with_few, with_many) = (took(&mut few), took(&mut many));
++		// (Many times as long is let pass: what is looked up among more
++		// is found a little later. Not hundreds of times.)
++		assert!(
++			with_many < with_few * 20,
++			"one more that came to a full pool took {:?} where the pool holds 200 and {:?} where it \
++			 holds 40,000: all that it holds is gone through, and put in order, for each that comes",
++			with_few / 8,
++			with_many / 8
++		);
++	}
+ }

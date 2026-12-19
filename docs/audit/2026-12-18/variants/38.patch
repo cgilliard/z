@@ -1,0 +1,322 @@
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..0acb4f3 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -13022,6 +13022,317 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	/// Makes the socket `wire` a peer of the node that `listener` is a
++	/// thread of, as one that the node was told of when it started, which
++	/// is banned for nothing: the cookie that the node hears it by.
++	fn peered_v38(listener: &mut Listener, wire: &UdpSocket) -> message::Cookie {
++		let (at, own) = (
++			wire.local_addr().unwrap(),
++			listener.socket.local_addr().unwrap(),
++		);
++		listener.peers.seed(&[at]);
++		let Message::Hello { cookie, .. } = listener.peers.hello(&at, time::now()) else {
++			panic!("not a HELLO");
++		};
++		let ack = Message::HelloAck {
++			id: [9; 32],
++			echo: cookie,
++			cookie: [5; 16],
++		};
++		listener.take(&mut Request::new(0, at, 0), &ack.encode());
++		assert_eq!(listener.peers.len(), 1);
++		let mut datagram = [0u8; 1500];
++		loop {
++			let (len, from) = wire.recv_from(&mut datagram).unwrap();
++			if let Ok(Message::GetPeers { cookie, .. }) = Message::decode(&datagram[..len])
++				&& from == own
++			{
++				return cookie;
++			}
++		}
++	}
++
++	/// Passes on what two nodes sent to the socket `wire`, which is a peer
++	/// of both and stands for the way between them: each GET_PARTS and
++	/// each PART, as it was sent, to the other, with the cookie of
++	/// `cookies` that the other hears the socket by, until neither sends
++	/// more. Which of the two sent each that was passed on, and what kind
++	/// of message it was.
++	fn passed(
++		wire: &UdpSocket,
++		nodes: (&mut Listener, &mut Listener),
++		cookies: [message::Cookie; 2],
++	) -> Vec<(usize, &'static str)> {
++		let at = wire.local_addr().unwrap();
++		let (first, second) = nodes;
++		let of = [
++			first.socket.local_addr().unwrap(),
++			second.socket.local_addr().unwrap(),
++		];
++		let (mut went, mut datagram) = (Vec::new(), [0u8; 1500]);
++		while let Ok((len, from)) = wire.recv_from(&mut datagram) {
++			let Some(sender) = of.iter().position(|addr| *addr == from) else {
++				continue;
++			};
++			let name = match Message::decode(&datagram[..len]) {
++				Ok(message @ (Message::GetParts { .. } | Message::Part { .. })) => message.name(),
++				_ => continue,
++			};
++			went.push((sender, name));
++			// (The cookie is at the same place in every message of the
++			// chain.)
++			datagram[6..22].copy_from_slice(&cookies[1 - sender]);
++			let to = match sender {
++				0 => &mut *second,
++				_ => &mut *first,
++			};
++			to.take(&mut Request::new(0, at, 0), &datagram[..len]);
++		}
++		went
++	}
++
++	/// A block more on the chain of the node of `shared`, whose miner
++	/// votes in it for the consensus file of the hash `hash`: the node has
++	/// its leaves, and so counts the vote.
++	fn voted(shared: &Shared, hash: Digest) {
++		let mut guard = chained(shared);
++		let node = &mut *guard;
++		let mut leaves = auxiliary::NONE;
++		leaves[consensus::VOTE] = hash;
++		let time = time::now() / 1000;
++		let reward = Transaction {
++			outputs: vec![Output {
++				key: [1; 32],
++				amount: chain::subsidy(node.chain.height() + 1),
++				memo: [0; MEMO],
++			}],
++			..Transaction::default()
++		};
++		let root = auxiliary::root(&leaves);
++		let mut block = node.chain.build(vec![reward], time, root).unwrap();
++		assert!(node.chain.mine(&mut block.header, 0, 1 << 20));
++		let id = node.chain.take_header(&block.header, time).unwrap();
++		assert_eq!(node.chain.take_body(&id, block.body.clone()), Ok(true));
++		node.aux.mined(&id, &leaves);
++	}
++
++	/// What goes between a node and its one peer in `seconds` seconds,
++	/// the node doing each second what it does then, and the socket `wire`
++	/// passing on what each sends of parts ([`passed`]): how many times the
++	/// node asked the peer for parts, how many of those times the peer
++	/// sent some, and how many parts it sent in all.
++	fn had_of_peer(
++		wire: &UdpSocket,
++		(node, peer): (&mut Listener, &mut Listener),
++		cookies: [message::Cookie; 2],
++		seconds: u64,
++	) -> (usize, usize, usize) {
++		let start = time::now();
++		let (mut asked, mut answered, mut parts) = (0, 0, 0);
++		for second in 0..seconds {
++			node.tick(start + second * 1000);
++			let mut unanswered = false;
++			for went in passed(wire, (&mut *node, &mut *peer), cookies) {
++				match went {
++					(0, "GET_PARTS") => (asked, unanswered) = (asked + 1, true),
++					(1, "PART") => {
++						answered += usize::from(std::mem::take(&mut unanswered));
++						parts += 1;
++					}
++					_ => {}
++				}
++			}
++		}
++		(asked, answered, parts)
++	}
++
++	#[test]
++	fn server_file_voted_by_the_id_of_a_block_not_had_of_a_peer_every_second() {
++		// A miner votes for a consensus file by the id of a block of the
++		// chain. A node that counts the vote asks a peer for the file of
++		// that hash, and the peer, which is honest, sends the block that it
++		// has by that id: which is no file of that hash, and is not held.
++		// So the node wants it still: and it is not to ask for it again the
++		// next second, and the next, and have a block sent it whole each
++		// time, for as long as the vote is counted. Else one vote has every
++		// node take a block a second of its peers for a day, and four
++		// votes four, whether or not the peers are struck for it: and
++		// their blocks wait behind those.
++		let name = "server_file_voted_by_the_id_of_a_block";
++		let (dir, mut node, _) = listening(name, false);
++		let (other, mut peer, block) = listening(&format!("{}_peer", name), false);
++		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
++		wire.set_read_timeout(Some(PATIENCE)).unwrap();
++		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
++		wire.set_read_timeout(Some(Duration::from_millis(20)))
++			.unwrap();
++		let hash = block.header.id();
++		let long = {
++			let guard = chained(peer.chain.as_ref().unwrap());
++			let bytes = guard.chain.block(&hash).expect("the peer's block");
++			assert!(bytes.len() <= consensus::MOST);
++			bytes.len().div_ceil(message::PART_LEN)
++		};
++		voted(node.chain.as_ref().unwrap(), hash);
++		const SECONDS: u64 = 20;
++		let (asked, _, parts) = had_of_peer(&wire, (&mut node, &mut peer), cookies, SECONDS);
++		let times = parts / long;
++		assert!(
++			4 * times as u64 <= SECONDS,
++			"in {SECONDS} seconds the node asked a peer {asked} times for the file that a miner \
++			 voted for by the id of a block, and was sent the block whole {times} times"
++		);
++		let _ = fs::remove_dir_all(&dir);
++		let _ = fs::remove_dir_all(&other);
++	}
++
++	#[test]
++	fn server_file_voted_by_the_id_of_a_long_block_not_begun_of_a_peer_every_second() {
++		// The same, the block being longer than a consensus file may be,
++		// as a block of many outputs is. The node lets go of it at the
++		// first part that comes, which says how long it is, and nobody is
++		// struck: but the peer has by then read the block and sent as many
++		// parts of it as are asked for at first. So that the thing came
++		// whole and was no file is not all that is to be kept in mind of a
++		// hash that is voted for: one that is too long to be a file is not
++		// to be begun again every second either.
++		let name = "server_file_voted_by_the_id_of_a_long_block";
++		let (dir, mut node, _) = listening(name, false);
++		let (other, mut peer, _) = listening(&format!("{}_peer", name), false);
++		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
++		wire.set_read_timeout(Some(PATIENCE)).unwrap();
++		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
++		wire.set_read_timeout(Some(Duration::from_millis(20)))
++			.unwrap();
++		// A block of the peer's chain that makes a great many outputs.
++		let hash = {
++			let mut guard = chained(peer.chain.as_ref().unwrap());
++			let chain = &mut guard.chain;
++			let time = time::now() / 1000;
++			const OUTPUTS: u64 = 20_000;
++			let given = chain::subsidy(chain.height() + 1);
++			let output = |at: u64| Output {
++				key: [1; 32],
++				amount: given / OUTPUTS + if at == 0 { given % OUTPUTS } else { 0 },
++				memo: [0; MEMO],
++			};
++			let reward = Transaction {
++				outputs: (0..OUTPUTS).map(output).collect(),
++				..Transaction::default()
++			};
++			let mut block = chain.build(vec![reward], time, [0; 32]).unwrap();
++			assert!(chain.mine(&mut block.header, 0, 1 << 20));
++			let id = chain.take_header(&block.header, time).unwrap();
++			assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
++			let bytes = chain.block(&id).expect("the peer's block");
++			assert!(bytes.len() > consensus::MOST && bytes.len() <= body::BLOCK_MOST);
++			id
++		};
++		voted(node.chain.as_ref().unwrap(), hash);
++		const SECONDS: u64 = 20;
++		let (asked, answered, parts) = had_of_peer(&wire, (&mut node, &mut peer), cookies, SECONDS);
++		assert!(
++			4 * answered as u64 <= SECONDS,
++			"in {SECONDS} seconds the node asked a peer {asked} times for the file that a miner \
++			 voted for by the id of a block that is longer than any file, and the peer began to \
++			 send it {answered} times, {parts} parts in all"
++		);
++		let _ = fs::remove_dir_all(&dir);
++		let _ = fs::remove_dir_all(&other);
++	}
++
++	#[test]
++	fn server_file_voted_by_the_id_of_a_block_given_of_late_strikes_no_peer_that_gives_it() {
++		// A miner votes for a consensus file by the id of a block, and a
++		// node that counts the vote asks a peer for the file of that hash.
++		// The peer is a node as it runs, and has given that block of late
++		// to another that asked for it as a block, so that it keeps the
++		// bytes by that id, to be given again to whoever asks for parts of
++		// what is known by it. Whatever it gives to this node then, for
++		// what it has by that id or for what it kept of it, it did as
++		// every honest peer does: and is not to be struck for it.
++		let name = "server_file_voted_by_the_id_of_a_block_given_of_late";
++		let (dir, mut node, _) = listening(name, true);
++		let (other, mut peer, block) = listening(&format!("{}_peer", name), false);
++		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
++		wire.set_read_timeout(Some(PATIENCE)).unwrap();
++		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
++		wire.set_read_timeout(Some(Duration::from_millis(20)))
++			.unwrap();
++		let hash = block.header.id();
++		// Another asks the peer for the block, and is given it.
++		let ask = Message::GetParts {
++			echo: cookies[1],
++			id: hash,
++			tag: 1,
++			runs: vec![(0, 1)],
++		};
++		let mut request = Request::new(0, wire.local_addr().unwrap(), 0);
++		peer.take(&mut request, &ask.encode());
++		assert_eq!(request.sent[0].kind, Some("PART"));
++		while wire.recv_from(&mut [0u8; 1500]).is_ok() {}
++		voted(node.chain.as_ref().unwrap(), hash);
++		node.tick(time::now());
++		let went = passed(&wire, (&mut node, &mut peer), cookies);
++		let log = fs::read_to_string(dir.join("main.log")).unwrap();
++		assert!(
++			!log.contains("Strike against"),
++			"the peer was struck for giving the block that it has, and had given of late, by the \
++			 id that a miner voted for as a file ({went:?})"
++		);
++		let _ = fs::remove_dir_all(&dir);
++		let _ = fs::remove_dir_all(&other);
++	}
++
++	#[test]
++	fn server_file_voted_by_the_hash_of_an_announcement_strikes_no_relay_that_holds_it() {
++		// A miner votes for a consensus file by the hash of a wallet's
++		// announcement, which costs whoever made it nothing, and which the
++		// relays that the wallet said it to hold by that hash. A node that
++		// counts the vote asks a peer for the file of that hash: and the
++		// peer, a relay, gives what it holds by it, as it gives it to
++		// whoever would pay that wallet. The node cannot know of itself
++		// that it is no file, having neither a block nor a transaction of
++		// that id: and the relay, which did what every honest relay does,
++		// is not to be struck for it. Else one vote has every node strike
++		// the relays, each time it is their turn to be asked, and ban them.
++		use crate::relay::{Heard, Relay};
++		use crate::{mlkem, sealed, slhdsa};
++		let name = "server_file_voted_by_the_hash_of_an_announcement";
++		let (dir, mut node, _) = listening(name, true);
++		let (other, mut peer, _) = listening(&format!("{}_relay", name), false);
++		let now = time::now();
++		let wallet = slhdsa::keygen(&[3; 32]);
++		let sealing = mlkem::keygen(&[3; 64]);
++		let kyber = sealing.public_key().try_into().unwrap();
++		let bytes = sealed::announce(&wallet, kyber, (1, now / 1000 + 100), 0);
++		let hash = sealed::announce_hash(&bytes);
++		let at = SocketAddr::from(([10, 0, 0, 2], 1));
++		let none = |_: &Name| None;
++		let mut relay = Relay::new(10);
++		let said = (sealed::id_of(wallet.public_key()), 1, hash);
++		assert!(relay.said(at, said, now).1.is_some());
++		assert_eq!(relay.announced(at, &hash, bytes, &none, now), Heard::Held);
++		assert!(relay.object(&hash).is_some());
++		chained(peer.chain.as_ref().unwrap()).relay = Some(relay);
++		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
++		wire.set_read_timeout(Some(PATIENCE)).unwrap();
++		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
++		wire.set_read_timeout(Some(Duration::from_millis(20)))
++			.unwrap();
++		voted(node.chain.as_ref().unwrap(), hash);
++		node.tick(time::now());
++		let went = passed(&wire, (&mut node, &mut peer), cookies);
++		let log = fs::read_to_string(dir.join("main.log")).unwrap();
++		assert!(
++			!log.contains("Strike against"),
++			"the relay was struck for giving the announcement that it holds by the hash that a \
++			 miner voted for as a file ({went:?})"
++		);
++		let _ = fs::remove_dir_all(&dir);
++		let _ = fs::remove_dir_all(&other);
++	}
++
+ 	#[test]
+ 	fn server_tick_unbound() {
+ 		// A relay holds a session of a name under a name while the name

@@ -1,0 +1,98 @@
+diff --git a/src/server.rs b/src/server.rs
+index 49dba8b..1a0b016 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12402,6 +12402,93 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn server_sealed_by_ways_not_given_to_a_peer_that_asks() {
++		// Onion mode: a wallet answers a slate that came down its way,
++		// and its answer goes back along a way to the relay that the
++		// slate came by. It is offered to no node, and none has need to
++		// ask this node for it. But whoever the answer is sealed to has
++		// its id, and so has that relay: and a peer that asks this node
++		// for parts of it, by that id, is to be given nothing. Else
++		// whoever paid asks every node there is, and the one that gives
++		// it, and is no relay, is the node of the wallet that was paid.
++		use crate::online::{Asked, Online, Out};
++		use crate::routed::Ctx;
++		use crate::slate::Slate;
++		use crate::{mlkem, slhdsa};
++		let (dir, mut listener, _) =
++			listening("server_sealed_by_ways_not_given_to_a_peer_that_asks", false);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		// The relays of the file in force: the slate came by the first.
++		let relay = |host: u8| SocketAddr::from(([10, 0, 0, host], 3737));
++		let text: String = (2..5u8)
++			.map(|host| {
++				format!(
++					"relay {} {}\n",
++					crate::address::encode(&[host; 32]),
++					relay(host)
++				)
++			})
++			.collect();
++		let text = format!("mode onion\n{}", text);
++		let point = relay(2);
++		let mut random = crate::server::chance;
++		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
++		let asked = Asked {
++			slate: slate.clone(),
++			reply: mlkem::keygen(&[7; 64]).public_key().to_vec(),
++			id: [9; 32],
++			by: point,
++		};
++		let offer = online.answer(&asked, &slate, now, &mut random).unwrap();
++		let Out::Offer(to, _, id, _) = offer else {
++			panic!("not offered: {:?}", offer);
++		};
++		assert_eq!(to, point);
++		{
++			let mut guard = chained(&shared);
++			guard.consensus.force(text.as_bytes());
++			let relays = guard.onion_relays();
++			assert!(relays.iter().any(|listed| listed.1 == point));
++			// (As the node says what its wallet says: along a way, the
++			// node that it is for being a relay of the file, and so to no
++			// node as an offer, to be asked for.)
++			let onion = |addr: &SocketAddr| relays.iter().find(|listed| listed.1 == *addr).copied();
++			let listed = |addr: &SocketAddr| relays.iter().any(|listed| listed.1 == *addr);
++			let values = |_: &Name| None;
++			let mut ctx = Ctx {
++				handshakes: None,
++				listed: &listed,
++				chance: &mut random,
++			};
++			let said = vec![offer];
++			let (direct, _, _) =
++				guard
++					.routed
++					.wallet(&mut online, said, (&onion, &values), &mut ctx, now);
++			assert!(direct.is_empty(), "offered to a node: {:?}", direct);
++			guard.online = Some(online);
++		}
++		// A peer that is none of the relays asks for it, by its id.
++		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let from = asker.local_addr().unwrap();
++		let reachable = [(from, [5; 16])];
++		let runs = [(0, 1)];
++		let mut request = Request::new(0, from, 0);
++		listener.parts(&shared, &reachable, from, (&id, 1, &runs), &mut request);
++		assert_eq!(
++			request.sent[0].kind, None,
++			"the wallet's sealed answer, which goes by a way, was given to a peer that asked for it by its id: so its node is found"
++		);
++		assert!(
++			listener.served.get(&id).is_none(),
++			"and it is kept, to be given to whoever asks later"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_tick_unbound() {
+ 		// A relay holds a session of a name under a name while the name

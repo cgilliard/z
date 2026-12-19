@@ -1,0 +1,104 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index 467a708..713f6ec 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -7305,6 +7305,99 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn wallet_invoice_answered_again_proves_one_payment_for_one_note() {
++		// A payer whose wallet is changed, given an invoice: it is
++		// answered, and asks again by a slate of the same number, amount
++		// and tag, but of another note; then pays once. Were the second
++		// answered with a receipt of that note, the one output would be
++		// its proof of two payments, each for what its note says: of
++		// which the wallet paid was paid one. An invoice is answered again
++		// as it was, or not at all.
++		let mut chain = Chain::new(network());
++		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		payer.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut payer, Vec::new());
++			payer.follow(&chain);
++		}
++		paid.follow(&chain);
++		let none = |_: &Name| None;
++		let (number, _) = paid.invoice(700, b"", 1_000).unwrap();
++		let slate = payer.pay_invoice(number, 700, Fee::Total(5)).unwrap();
++		let secret = payer.begun[&number].secret;
++		let answer = paid.answer(&slate, &none, 10).unwrap();
++		// The same slate, but for the note: by hand, as no wallet makes it.
++		let noted = Slate {
++			note: b"order 2".to_vec(),
++			..slate.clone()
++		};
++		// Refused: then there is one receipt, and one proof.
++		let Ok(other) = paid.answer(&noted, &none, 10) else {
++			return;
++		};
++		// The one payment, in a block: proven by the payer's wallet, for
++		// the note that it was first answered for.
++		let payment = payer.finish(&answer, None).unwrap();
++		let row = payer.rows().last().unwrap().number;
++		grow(&mut chain, &[8; 32], 0, vec![payment]);
++		payer.follow(&chain);
++		paid.follow(&chain);
++		assert!(proven_on(&payer, row, &chain));
++		assert_eq!(paid.balance().spendable + paid.balance().pending, 700);
++		let (made, position) = payer.payments()[&row].landed.unwrap();
++		// The second proof, made by hand of the second answer: of the
++		// same output, and the other note.
++		let output = Output {
++			key: other.to.unwrap(),
++			amount: other.amount,
++			memo: other.memo,
++		};
++		let digest = crate::proofs::Paid {
++			output: &output,
++			slate: &number,
++			tag: &noted.tag,
++			note: &noted.note,
++			name: &other.name,
++		}
++		.digest();
++		let receipt = other.receipt.clone().unwrap();
++		// (A receipt that is not of that note is none for it.)
++		let Some(word) = receipt.answered(&payer.identity(), &digest) else {
++			return;
++		};
++		let height = chain.height();
++		let proof = crate::proofs::Proof {
++			made,
++			at: height,
++			position,
++			output,
++			path: chain.outputs().beside(position),
++			names: chain.names().root(),
++			next: chain.outputs().next(),
++			claim: crate::proofs::Claim::Payment {
++				secret,
++				slate: number,
++				note: noted.note.clone(),
++				name: other.name.clone(),
++				bundle: other.bundle.clone(),
++				receipt,
++				payer: word,
++			},
++		};
++		let header = chain.header(&chain.at(height).unwrap()).unwrap();
++		let first = &payer.payments()[&row].proof;
++		assert!(
++			proof.check(&header.before, &header.statement).is_err(),
++			"one payment of 700 is proven twice, of the same output ({}), \
++			 from the same payer to the same wallet ({}): for {:?} and for {:?}",
++			proof.output == first.output && proof.position == first.position,
++			proof.parties() == first.parties(),
++			String::from_utf8_lossy(&slate.note),
++			String::from_utf8_lossy(&noted.note)
++		);
++	}
++
+ 	#[test]
+ 	fn wallet_invoice_paid_again_proves_the_payment_that_landed() {
+ 		// A payer whose payment of an invoice the node did not take, and

@@ -1,0 +1,128 @@
+diff --git a/src/chain.rs b/src/chain.rs
+index 17e4777..ec6f1ba 100644
+--- a/src/chain.rs
++++ b/src/chain.rs
+@@ -6852,6 +6852,59 @@ pub(crate) mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn chain_first_state_of_another_network_not_begun_with() {
++		// A state that is after no block is the state that its network
++		// begins with: which may be outputs of that network's own, as
++		// those of a network of tests are, written to the state's file
++		// before any block. A node of another network, whose chain
++		// begins with none, is not begun with them: it is refused that
++		// state, or begins with what its own network begins with, and
++		// so takes the first block of its own network's chain.
++		use crate::fill::{self, Fill};
++		let dir = scratch("chain_first_state_of_another_network_not_begun_with");
++		let _ = fs::remove_dir_all(&dir);
++		fs::create_dir_all(&dir).unwrap();
++		let fill = Fill {
++			n: 300,
++			spacing: 5,
++			load: 0,
++		};
++		let filled = Network {
++			start: Some((fill::made(&fill), fill.next())),
++			..network()
++		};
++		let (theirs, first) = (filled.beginning().id(), network().beginning().id());
++		assert_ne!(theirs, first);
++		let backend = FileBackend::open(&dir.join(kept::STATE_FILE)).unwrap();
++		let (state, root) = fill::write(backend, &fill, &theirs, UNDO).unwrap();
++		// (The state says which first header it is after: the other's.)
++		assert_eq!((state.tip(), filled.outputs()), ((0, theirs), root));
++		drop(state);
++		let store = Store::open(&dir.join("store")).unwrap();
++		// The first block of this network's chain, as any node of it
++		// has it.
++		let block = mined(&Chain::new(network()), vec![reward(1500 * COIN, 1)]);
++		// As a node of this network opens what is there: the state,
++		// with its own first header, and then the chain. (Whichever of
++		// the two refuses, it is refused.)
++		let read = kept::open(&dir, first, UNDO).ok().and_then(|kept| {
++			let loaded = load(&store, kept.state(), network(), None).ok()?;
++			let mut chain = loaded.chain;
++			let begun = (chain.outputs().root(), chain.outputs().next());
++			Some((begun, taken(&mut chain, &block)))
++		});
++		assert!(
++			read.is_none_or(|read| read == ((network().outputs(), 0), Ok(true))),
++			"a chain was begun with the state of another network: outputs of the root {:?} and the next position {}, where this network begins with those of the root {:?} and none; and the first block of this network's chain was taken as {:?}",
++			read.map(|read| read.0.0),
++			read.map_or(0, |read| read.0.1),
++			network().outputs(),
++			read.map(|read| read.1)
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn chain_settled_left() {
+ 		// A node goes over to a chain of more work that left its own
+@@ -7228,6 +7281,63 @@ pub(crate) mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn chain_sunk_read_of_another_network_refused() {
++		// A node that has applied nothing, and stopped while it took
++		// the headers of its network's chain to begin from a block of
++		// it, leaves a store with headers settled and a state that is
++		// after no block. They are not read as headers of the chain of
++		// another network, whose first header is not theirs: a node of
++		// that other network is refused them, or has none of them. It
++		// is not left with another network's chain as the one of the
++		// most work that it knows, to begin from a block of it.
++		let (mut store, kept, dir) = store("chain_sunk_read_of_another_network_refused");
++		drop(kept);
++		let mut kept = reopened(&dir, 4);
++		let stamped = Stamped::new(true);
++		let (theirs, blocks, _) = proven_chain(&stamped, &[], 1..=80);
++		let all: Vec<&Block> = blocks.iter().map(|(block, _)| block).collect();
++		let (tip, none) = (theirs.best(), HashSet::new());
++		let mut ours = Chain::new(network()).proven_by(stamped.clone());
++		ours.keep_undo(4);
++		ours.live = 4;
++		sunk(&mut store, &mut kept, &mut ours, &[], &Default::default());
++		for block in &all {
++			ours.take_header(&block.header, due(250)).unwrap();
++		}
++		let settled = ours.sinks();
++		sunk(&mut store, &mut kept, &mut ours, &all, &settled);
++		// (What is settled at the beginning is the first header of the
++		// network whose chain it is: and the state is after no block.)
++		let stored = Stored::of(&store);
++		assert_eq!((ours.sunk, super::settled_to(&stored)), (44, 44));
++		let lowest = super::Blocks::settled(&*stored, 0).map(|(id, _)| id);
++		assert_eq!(lowest, Some(network().beginning().id()));
++		assert_eq!(kept.state().tip().0, 0);
++		let other = Network {
++			named: [9; 32],
++			..network()
++		};
++		assert_ne!(other.beginning().id(), network().beginning().id());
++		let proofs: Option<Arc<dyn Proofs>> = Some(stamped.clone());
++		let loaded = super::load_with(&store, kept.state(), other, proofs, 4);
++		let read = loaded.ok().map(|loaded| {
++			let chain = loaded.chain;
++			let known = all.iter().filter(|block| chain.knows(&block.header));
++			(known.count(), chain.heaviest(&none), chain.begins_at(&tip))
++		});
++		assert!(
++			read.is_none_or(|read| read == (0, None, false)),
++			"the headers of another network's chain were read as this one's: {} of its 80 are known, the header of the most work is {:?}, where the other chain's last is {:?} at the height 80, and whether the node would begin from that block is {}",
++			read.map_or(0, |read| read.0),
++			read.and_then(|read| read.1),
++			tip,
++			read.is_some_and(|read| read.2)
++		);
++		drop(kept);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn chain_pruned() {
+ 		// The blocks of settled headers are taken out of the store,

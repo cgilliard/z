@@ -1,0 +1,53 @@
+diff --git a/src/peers.rs b/src/peers.rs
+index a5e02cb..884616f 100644
+--- a/src/peers.rs
++++ b/src/peers.rs
+@@ -2432,6 +2432,48 @@ mod test {
+ 		assert!(told.len() > MAX_TABLE * 9 / 10, "{}", told.len());
+ 	}
+ 
++	#[test]
++	fn peers_asked_again_and_again_not_sent_many_times_the_bytes() {
++		// A node with more peers than a message holds: so that what it
++		// tells of them is as long as a PEERS can be.
++		let a = node(0);
++		for n in 0..MAX_PEERS + 6 {
++			let from: SocketAddr = format!("10.1.0.{}:3737", n + 1).parse().unwrap();
++			assert!(answer_at(&a, from, NOW).confirmed.is_some());
++		}
++		// One address asks for the peers a thousand times in a second,
++		// each time with the cookie that it was given: as a node does
++		// once, when it comes, and then every five minutes.
++		let from: SocketAddr = "10.2.0.1:3737".parse().unwrap();
++		let (mut came, mut sent, mut told) = (0, 0, 0);
++		for n in 0..1000 {
++			let now = NOW + n;
++			let get = Message::GetPeers {
++				id: id_of(from),
++				echo: cookie_at(&a, from, now),
++				cookie: [0; 16],
++			};
++			came += get.encode().len();
++			for (to, message) in a.handle(from, get, now).send {
++				assert_eq!(to, from);
++				told += usize::from(matches!(message, Message::Peers { .. }));
++				sent += message.encode().len();
++			}
++		}
++		// It is answered, and told of the peers.
++		assert!(told > 0, "the one that asked was not told of the peers");
++		// But the node is not had to send many times what it is sent:
++		// which is more than it sends of all else at its pace, and fills
++		// the way out of it.
++		assert!(
++			sent <= came,
++			"{} bytes of asking, from one address in a second, were answered with {} bytes: {} PEERS",
++			came,
++			sent,
++			told
++		);
++	}
++
+ 	#[test]
+ 	fn peers_tried() {
+ 		// An address that the node is told of is tried at the first

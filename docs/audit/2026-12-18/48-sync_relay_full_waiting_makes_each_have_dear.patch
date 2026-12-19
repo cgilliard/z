@@ -1,0 +1,80 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 081ea80..6da046d 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -9282,6 +9282,75 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn sync_relay_full_waiting_makes_each_have_dear() {
++		// Sixteen peers that tell of as many transactions as they may,
++		// and send none, fill all the room there is to wait in. Each
++		// HAVE that one of them sends after that adds nothing, its share
++		// being full, and asks for nothing: and yet the node goes
++		// through all that wait for it, with the chain held, so that it
++		// is many times as long about it as about the same HAVE of a
++		// peer that is alone in telling. Which is what a host is to be
++		// kept from: making the node's work on each datagram of its
++		// own as long as all the others together have made room for.
++		let peers: Vec<(SocketAddr, Cookie)> = (2..=17)
++			.map(|node| (addr(node), [node as u8; 16]))
++			.collect();
++		let tell = |net: &mut Net, from: SocketAddr, ids: Vec<Digest>| {
++			let node = &mut net.nodes[1];
++			let have = Message::Have { echo: [0; 16], ids };
++			let now = net.now;
++			(node.sync).handle(&mut node.chain, &mut node.pool, &peers, from, have, now)
++		};
++		// (Each tells of so many more again as were asked of it at once.)
++		let fill = |net: &mut Net, tellers: std::ops::RangeInclusive<usize>| {
++			for node in tellers.clone().chain(tellers) {
++				let ids = (0..(super::WAITING_EACH + LOOSE_EACH) as u16)
++					.map(|at| {
++						let mut id = [node as u8; 32];
++						id[..2].copy_from_slice(&at.to_le_bytes());
++						id
++					})
++					.collect();
++				tell(net, addr(node), ids);
++			}
++		};
++		// How long the node is about a thousand of them, each of one
++		// that was not told of: the least of some rounds, so that what
++		// else the machine does is not counted.
++		let mut fresh = 0u32;
++		let mut about = |net: &mut Net| {
++			let round = |net: &mut Net, fresh: &mut u32| {
++				let began = std::time::Instant::now();
++				for _ in 0..1000 {
++					*fresh += 1;
++					let mut id = [0xee; 32];
++					id[..4].copy_from_slice(&fresh.to_le_bytes());
++					let asked = tell(net, addr(2), vec![id]);
++					assert!(asked.send.is_empty());
++				}
++				began.elapsed()
++			};
++			(0..8).map(|_| round(net, &mut fresh)).min().unwrap()
++		};
++		let mut alone = Net::new(2);
++		fill(&mut alone, 2..=2);
++		assert_eq!(alone.nodes[1].sync.waiting.len(), super::WAITING_EACH);
++		let mut full = Net::new(2);
++		fill(&mut full, 2..=17);
++		assert_eq!(full.nodes[1].sync.waiting.len(), super::WAITING_MOST);
++		let (few, many) = (about(&mut alone), about(&mut full));
++		// (Nothing came of any of them.)
++		assert_eq!(alone.nodes[1].sync.waiting.len(), super::WAITING_EACH);
++		assert_eq!(full.nodes[1].sync.waiting.len(), super::WAITING_MOST);
++		assert!(
++			many <= 3 * few,
++			"a HAVE that adds nothing is {:?} a thousand with all the room taken, and {:?} with one peer's share of it",
++			many,
++			few
++		);
++	}
++
+ 	#[test]
+ 	fn sync_relay_one_host_takes_one_share() {
+ 		// One host that comes as two peers, by two ports, takes the

@@ -1,0 +1,214 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index 055b88e..f98979a 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -4098,6 +4098,209 @@ mod test {
+ 		assert!(revealed(&pool));
+ 	}
+ 
++	#[test]
++	fn pool_reveal_not_put_out_by_anothers_reveal_beside_a_shared_sweep() {
++		// As above, but the one that comes last is no bare sweep: it has
++		// the sweep that the copy has, and beside it a reveal of a name of
++		// the copier's own, which nothing of the pool has to do with. So it
++		// is a transaction of a name as any other, and counts for one: and
++		// all that it shares with the copy is the sweep still. Were only
++		// one that has no name at all kept from taking a place by a sweep,
++		// this one would take the copy's, and the maker's reveal with it.
++		let (junk, alice) = (named_record("junk", 8), named_record("alice", 1));
++		let mallory = named_record("mallory", 9);
++		// Committed in the blocks 2, 3 and 4, at 5, 7 and 9: the next
++		// block may sweep the first, and reveal the other two.
++		let (outputs, names) = rich_committed(4, &[(junk, 2), (alice, 1), (mallory, 3)]);
++		let height = 3 + crate::name::REVEAL_UNTIL;
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 7,
++		};
++		let own = Op::Reveal {
++			record: mallory,
++			salt: [3; 32],
++			position: 9,
++		};
++		let sweep = Op::Sweep { position: 5 };
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// One input, an output and a reveal: 8 units, at 10 a unit.
++		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
++		assert_eq!(pool.take(makers.clone(), state, height, 0), Ok(makers.id()));
++		// The copy, with the sweep beside the reveal: 9 units, at 12 a unit.
++		let copied = revealing(1..2, 12 * per * 9, vec![reveal.clone(), sweep.clone()], 2);
++		let _ = pool.take(copied, state, height, 0);
++		// And the copier's own reveal, with the same sweep: 9 units, at 14
++		// a unit.
++		let other = revealing(2..3, 14 * per * 9, vec![own, sweep], 3);
++		let _ = pool.take(other, state, height, 0);
++		let all = pool.all();
++		assert!(
++			all.iter()
++				.any(|entry| entry.transaction.operations.contains(&reveal)),
++			"the maker's reveal was put out of the pool by a reveal of another name, which shares only a sweep with the copy that held it"
++		);
++	}
++
++	#[test]
++	fn pool_update_not_put_out_by_one_that_shares_only_a_sweep() {
++		// An update is signed by the owner of the name, and not with the
++		// transaction that has it: so it is copied as a reveal is, and put
++		// beside a sweep as a reveal is. The copy takes the place of the
++		// owner's, paying a little more for its weight: and then one that
++		// has the sweep alone takes the place of the copy. No transaction
++		// of the pool should be left without the update for that: else the
++		// name is kept from being handed on, block after block, for a
++		// commitment that is past its time and a small fee each.
++		let owner = Secret::new(&[9; 32], 2);
++		let alice = Record {
++			owner: owner.public().hash(),
++			..named_record("alice", 1)
++		};
++		// Committed in the blocks 2 and 3, at 5 and 7: and the second
++		// revealed in the block 14, by the first of the coins.
++		let (mut outputs, mut names) =
++			rich_committed(4, &[(named_record("junk", 8), 2), (alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 7,
++		};
++		let revealed = [
++			revealing(0..1, 10, vec![reveal], 1),
++			Transaction {
++				outputs: vec![paid(10, 0)],
++				..Transaction::default()
++			},
++		];
++		outputs
++			.apply_with(&mut names, 14, 0, [0; 32], &revealed)
++			.unwrap();
++		assert_eq!(names.record(&alice.name), Some(alice));
++		// The owner hands the name on, to the tests' key.
++		let later = Record {
++			owner: key().public().hash(),
++			value: [5; 32],
++			..alice
++		}
++		.with_serial(1);
++		let update = Op::Update {
++			record: later,
++			was: alice.hash(),
++			key: owner.public(),
++			signature: owner.sign(1, &later.to_sign(&alice.hash())),
++		};
++		// The first block that may sweep the commitment of the block 2.
++		let sweep = Op::Sweep { position: 5 };
++		let height = 3 + crate::name::REVEAL_UNTIL;
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// One input, an output and an update: 5 units, at 10 a unit.
++		let owners = revealing(1..2, 10 * per * 5, vec![update.clone()], 1);
++		assert_eq!(pool.take(owners.clone(), state, height, 0), Ok(owners.id()));
++		// The copy, with the sweep beside the update: 6 units, at 12 a unit.
++		let copied = revealing(2..3, 12 * per * 6, vec![update.clone(), sweep.clone()], 2);
++		let _ = pool.take(copied, state, height, 0);
++		// And the sweep alone: 5 units, at 14 a unit.
++		let sweeping = revealing(3..4, 14 * per * 5, vec![sweep], 3);
++		let _ = pool.take(sweeping, state, height, 0);
++		let all = pool.all();
++		assert!(
++			all.iter()
++				.any(|entry| entry.transaction.operations.contains(&update)),
++			"the owner's update was put out of the pool by one that has only a sweep, which a copy had beside it"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_put_out_by_a_copy_comes_back_when_the_node_ran_again() {
++		// The maker's reveal is put out of the pool by a copy that pays
++		// more for its weight, and is kept aside. Then the node stops and
++		// runs again: the pool is had as it was kept, and the maker's
++		// wallet, which is of this node, gives its own to it again, as it
++		// does when the node starts. And then a block spends what the copy
++		// spends, without the reveal, as before. The maker's is to be had
++		// again here as it is in a node that never stopped: else what is
++		// kept aside is kept only until the node next stops, and the one
++		// node that is sure to have had the maker's has it no more.
++		let alice = named_record("alice", 1);
++		let (outputs, names) = rich_committed(4, &[(alice, 1)]);
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 5,
++		};
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
++		assert_eq!(pool.take(makers.clone(), state, 14, 0), Ok(makers.id()));
++		let copied = revealing(1..2, 20 * per * 8, vec![reveal.clone()], 2);
++		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
++		// The node runs again.
++		let kept = pool.kept();
++		let mut again = Pool::new();
++		again.load(&kept, state, 14, 0);
++		assert!(again.get(&copied.id()).is_some());
++		let _ = again.take(makers.clone(), state, 14, 0);
++		let (mut after, mut named) = (outputs.clone(), names.clone());
++		let spent = spending(&[(1, COIN)], vec![paid(COIN, 7)], 3);
++		after
++			.apply_with(&mut named, 14, 0, [0; 32], &[spent])
++			.unwrap();
++		again.settle((&after, &named), 15);
++		assert!(again.get(&copied.id()).is_none());
++		let all = again.all();
++		assert!(
++			all.iter()
++				.any(|entry| entry.transaction.operations.contains(&reveal)),
++			"the maker's reveal, put out by a copy, was not had again when the copy was let go: the node had run again meanwhile"
++		);
++	}
++
++	#[test]
++	fn pool_reveal_from_a_copy_of_its_commitment_keeps_out_its_maker() {
++		// A commitment is a hash that every block shows: whoever sees one
++		// may commit to the same in a block after, not knowing what it is
++		// of. When the maker reveals, the record and the salt are those of
++		// the copy as well. So the copier puts a reveal of that record, by
++		// that salt, from their own copy of the commitment, in one of their
++		// own of many inputs at the floor, and has it in a pool before the
++		// maker's comes there. A block that had either would give the name
++		// the same record: so the maker's, that pays four times as much for
++		// its weight, should take the place of the copy, as it does of one
++		// that reveals from the maker's own commitment. Were the two held
++		// to be the same only if the commitment lies at the same place, the
++		// maker's would be turned away as another's reveal of the name, and
++		// the reveal be held where no miner has it soon.
++		let alice = named_record("alice", 1);
++		// Committed to in the block 2, at 41: and the same again, by the
++		// copier, in the block 3, at 43.
++		let (outputs, names) = rich_committed(40, &[(alice, 1), (alice, 1)]);
++		let reveal = |position: u64| Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position,
++		};
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// Thirty inputs, an output and a reveal: 37 units, at the floor.
++		let copied = revealing(1..31, 37 * per, vec![reveal(43)], 2);
++		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
++		// One input, an output and a reveal: 8 units, at four times that.
++		let makers = revealing(0..1, 32 * per, vec![reveal(41)], 1);
++		let _ = pool.take(makers.clone(), state, 14, 0);
++		assert!(
++			pool.get(&makers.id()).is_some(),
++			"the maker's reveal, paying four times as much for its weight, is kept out by a reveal of the same record from a copy of its commitment"
++		);
++	}
++
+ 	#[test]
+ 	fn pool_ousted_kept_few_of_a_name() {
+ 		// What a name's contest put out is kept aside, but only the first

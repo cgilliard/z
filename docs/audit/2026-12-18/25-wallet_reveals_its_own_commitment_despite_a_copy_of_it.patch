@@ -1,0 +1,81 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index 467a708..7c021e9 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -9626,6 +9626,76 @@ mod test {
+ 		assert_eq!(read.records(), again.records());
+ 	}
+ 
++	#[test]
++	fn wallet_reveals_its_own_commitment_despite_a_copy_of_it() {
++		// A commitment's digest is for all to see once a block has it,
++		// and anyone may commit to the same digest again. The wallet's
++		// own commitment lies where it lay, and is as deep as it was:
++		// the name is revealed from there all the same, and is not put
++		// off until the copy is deep enough.
++		let mut chain = Chain::new(network());
++		let (mut wallet, mut other) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		wallet.follow(&chain);
++		other.follow(&chain);
++		grow_own(&mut chain, &mut wallet, Vec::new());
++		grow_own(&mut chain, &mut other, Vec::new());
++		wallet.follow(&chain);
++		other.follow(&chain);
++		let alice = Name::new("alice").unwrap();
++		let commit = wallet.commit(alice, None, Fee::Total(0)).unwrap();
++		let Op::Commit { commit: digest, .. } = commit.operations[0] else {
++			panic!("no commit");
++		};
++		// The block that has it, and as many after it as a name is to
++		// wait for: it may be revealed, from where it lies.
++		let next = chain.outputs().next();
++		grow(&mut chain, &[8; 32], 0, vec![commit]);
++		let made = chain.height();
++		for _ in 1..REVEAL_FROM {
++			grow(&mut chain, &[8; 32], 0, Vec::new());
++		}
++		wallet.follow(&chain);
++		other.follow(&chain);
++		let named = *wallet.names().next().unwrap();
++		assert_eq!(named.committed, Some((next + 1, made)));
++		let reveal = wallet.reveal(&alice, Fee::Total(0)).unwrap();
++		let Op::Reveal { position, .. } = &reveal.operations[0] else {
++			panic!("no reveal");
++		};
++		assert_eq!(*position, next + 1);
++		// (Not sent: the wallet's owner was not there to send it.)
++		wallet.release(&reveal.id());
++		// Another wallet, that knows the digest and nothing of the name,
++		// commits to it too: a block has that, as the chain allows.
++		let copy = Op::Commit {
++			commit: digest,
++			memo: [9; MEMO],
++		};
++		let signing = Signing::of(Kind::Commit, 0);
++		let copy = (other.spend(Vec::new(), vec![copy], Fee::Total(0), signing)).unwrap();
++		let copied = chain.outputs().next();
++		grow(&mut chain, &[8; 32], 0, vec![copy]);
++		assert!(wallet.follow(&chain));
++		let lies = |position: u64| chain.outputs().record(position).unwrap().commitment;
++		assert_eq!((lies(next + 1), lies(copied + 1)), (digest, digest));
++		// The wallet's own is in the chain still, a block deeper: and
++		// the name is revealed from it, as it was a block ago.
++		let reveal = wallet.reveal(&alice, Fee::Total(0));
++		assert_eq!(
++			reveal.as_ref().err(),
++			None,
++			"another's copy of the commitment's digest put the reveal off"
++		);
++		let reveal = reveal.unwrap();
++		let Op::Reveal { position, .. } = &reveal.operations[0] else {
++			panic!("no reveal");
++		};
++		assert_eq!(*position, next + 1);
++		// And it is in time by its own block, not by the copy's.
++		let named = *wallet.names().next().unwrap();
++		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
++	}
++
+ 	#[test]
+ 	fn wallet_signs() {
+ 		// The wallet signs under a policy with the keys of its own

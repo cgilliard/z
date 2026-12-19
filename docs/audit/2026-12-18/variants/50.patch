@@ -1,0 +1,320 @@
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..6385ce5 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -8258,6 +8258,266 @@ mod test {
+ 		std::process::exit(ended);
+ 	}
+ 
++	/// How a child that a test runs itself again as ends, where its
++	/// thread went on, and where it was held.
++	const WENT_ON: i32 = 7;
++	const WAS_HELD: i32 = 8;
++
++	/// Runs the test `name` again as a child, which knows itself by
++	/// `mark` in its environment, and whose standard output (or standard
++	/// error, where `error`) is a pipe that nobody reads: which stands
++	/// for a terminal that is stopped, both taking nothing of what is
++	/// written. Whether the child found its thread held
++	/// ([`child_ends`]).
++	fn held_where_nothing_is_read(name: &str, mark: &str, error: bool) -> bool {
++		use std::process::{Command, Stdio};
++		let pipe = |unread: bool| match unread {
++			true => Stdio::piped(),
++			false => Stdio::null(),
++		};
++		// (What the child writes to the standard error is written to
++		// it, and not kept back as what a test writes is.)
++		let mut child = Command::new(std::env::current_exe().unwrap())
++			.args([name, "--exact", "--nocapture"])
++			.env(mark, "1")
++			.stdin(Stdio::null())
++			.stdout(pipe(!error))
++			.stderr(pipe(error))
++			.spawn()
++			.unwrap();
++		// (Were the child never to end, the test would fail and not
++		// wait for ever.)
++		let until = Instant::now() + PATIENCE;
++		let ended = loop {
++			match child.try_wait().unwrap() {
++				Some(status) => break status.code(),
++				None if Instant::now() > until => {
++					child.kill().unwrap();
++					break Some(WAS_HELD);
++				}
++				None => sleep(Duration::from_millis(20)),
++			}
++		};
++		// The pipe was open to here, and nothing read from it.
++		drop((child.stdout.take(), child.stderr.take()));
++		match ended {
++			Some(WENT_ON) => false,
++			Some(WAS_HELD) => true,
++			other => panic!("the child did not come to tell: it ended with {:?}", other),
++		}
++	}
++
++	/// The end of such a child: by whether its thread says that it is
++	/// done, on `went_on`, in the five seconds that one that is not held
++	/// has much more than enough of.
++	fn child_ends(went_on: mpsc::Receiver<()>, dir: &Path) -> ! {
++		let ended = match went_on.recv_timeout(Duration::from_secs(5)) {
++			Ok(()) => WENT_ON,
++			Err(mpsc::RecvTimeoutError::Timeout) => WAS_HELD,
++			// (A thread that died was not held: the test is at fault.)
++			Err(mpsc::RecvTimeoutError::Disconnected) => 1,
++		};
++		let _ = fs::remove_dir_all(dir);
++		std::process::exit(ended);
++	}
++
++	#[test]
++	fn server_tell_not_held_while_a_line_is_typed() {
++		// At a terminal whose lines are edited here, which is every
++		// terminal of Linux and macOS, a line is being typed for as
++		// long as the prompt waits: and what is told is written above
++		// it, and the line drawn again, which is another way through
++		// the terminal than that of a line told while none is typed.
++		// It is the way that a node at its prompt tells by, nearly
++		// always: and a thread that tells by it is no more to be held
++		// by a terminal that takes nothing than one that tells by the
++		// other.
++		const CHILD: &str = "TABMINER_TEST_TELLS_ABOVE_UNREAD";
++		const NAME: &str = "server::test::server_tell_not_held_while_a_line_is_typed";
++		if std::env::var_os(CHILD).is_none() {
++			assert!(
++				!held_where_nothing_is_read(NAME, CHILD, false),
++				"the thread that told above the line being typed was held by what it \
++				 wrote to, which took nothing: a node whose terminal is stopped while \
++				 its prompt waits hears no more datagrams"
++			);
++			return;
++		}
++
++		// The child: a listener that tells aloud, and a line that is
++		// being typed at the prompt.
++		let dir = fresh("server_tell_not_held_while_a_line_is_typed");
++		let mut server = Server::new(local(), dir.clone(), dir.clone());
++		let opened = server.open().unwrap();
++		let (updates, _queue) = updates(100);
++		let (requests, _requests_queue) = request::channel(100);
++		let mut listener = Listener {
++			name: String::from("thread 0"),
++			thread: 0,
++			requests,
++			stats: Arc::new(Stats::default()),
++			peer_max_age: 0,
++			socket: Arc::new(opened.listener),
++			peers: Arc::new(opened.peers),
++			updates,
++			main_log: server.main_log.take().unwrap(),
++			chain: None,
++			debug: false,
++			wallet: None,
++			served: Arc::default(),
++			aloud: Arc::new(AtomicBool::new(true)),
++			serving: None,
++			quit: Arc::new(AtomicBool::new(false)),
++			timer: Arc::default(),
++		};
++		crate::terminal::test::typing(console::PROMPT);
++		// More than any pipe holds, in lines such as a payment that
++		// came is told of by.
++		let told = "Payment 0123456789abcdef received: 1.00000000 to this wallet, \
++		            unverified until a block has it";
++		let (done, went_on) = mpsc::channel();
++		thread::spawn(move || {
++			for _ in 0..4096 {
++				listener.tell(told);
++			}
++			let _ = done.send(());
++		});
++		child_ends(went_on, &dir);
++	}
++
++	#[test]
++	fn server_tell_not_held_behind_prompt_that_draws() {
++		// The prompt draws the line again for each key that is struck,
++		// on its own thread, and holds the line for as long as it
++		// draws. At a terminal that takes nothing it draws for ever:
++		// which is the prompt's affair, and that of whoever types at
++		// it. But a thread that listens, and has one line to tell,
++		// waits then for the line that the prompt holds, though it has
++		// not written a byte itself: so that a thread which wrote
++		// nothing to the terminal, and took the line still to see what
++		// is to be drawn, would be held as it is now.
++		const CHILD: &str = "TABMINER_TEST_TELLS_BEHIND_PROMPT";
++		const NAME: &str = "server::test::server_tell_not_held_behind_prompt_that_draws";
++		if std::env::var_os(CHILD).is_none() {
++			assert!(
++				!held_where_nothing_is_read(NAME, CHILD, false),
++				"the thread that had one line to tell was held behind the prompt, \
++				 which drew its line at a terminal that took nothing: a key struck at \
++				 a stopped terminal, and the node hears no more datagrams"
++			);
++			return;
++		}
++
++		// The child: a listener that tells aloud, and a prompt at which
++		// keys were struck, more than any pipe holds the drawing of.
++		let dir = fresh("server_tell_not_held_behind_prompt_that_draws");
++		let mut server = Server::new(local(), dir.clone(), dir.clone());
++		let opened = server.open().unwrap();
++		let (updates, _queue) = updates(100);
++		let (requests, _requests_queue) = request::channel(100);
++		let mut listener = Listener {
++			name: String::from("thread 0"),
++			thread: 0,
++			requests,
++			stats: Arc::new(Stats::default()),
++			peer_max_age: 0,
++			socket: Arc::new(opened.listener),
++			peers: Arc::new(opened.peers),
++			updates,
++			main_log: server.main_log.take().unwrap(),
++			chain: None,
++			debug: false,
++			wallet: None,
++			served: Arc::default(),
++			aloud: Arc::new(AtomicBool::new(true)),
++			serving: None,
++			quit: Arc::new(AtomicBool::new(false)),
++			timer: Arc::default(),
++		};
++		crate::terminal::test::typing_on(console::PROMPT, 4096);
++		// (Long enough for the prompt to have drawn as much as is
++		// taken, and to be held: it is not what the test goes by, which
++		// is whether the one line is ever told.)
++		sleep(Duration::from_secs(1));
++		let told = "Payment 0123456789abcdef received: 1.00000000 to this wallet, \
++		            unverified until a block has it";
++		let (done, went_on) = mpsc::channel();
++		thread::spawn(move || {
++			listener.tell(told);
++			let _ = done.send(());
++		});
++		child_ends(went_on, &dir);
++	}
++
++	#[test]
++	fn server_debug_not_held_by_standard_error_that_takes_nothing() {
++		// With --debug a line is written for each datagram, to the
++		// main log and to the standard error: by the thread that took
++		// the datagram, and with the main log held, which every thread
++		// of the node writes to. The standard error is not what the
++		// prompt tells by, and may be a terminal where the node has no
++		// prompt at all, or a pipe to what reads it a page at a time.
++		// One that takes nothing is not to hold the threads that
++		// listen: and here nothing of a wallet is needed, nor its
++		// address known, for any datagram at all, from anyone, is a
++		// line.
++		const CHILD: &str = "TABMINER_TEST_DEBUG_UNREAD";
++		const NAME: &str =
++			"server::test::server_debug_not_held_by_standard_error_that_takes_nothing";
++		if std::env::var_os(CHILD).is_none() {
++			assert!(
++				!held_where_nothing_is_read(NAME, CHILD, true),
++				"the thread that listened was held by the standard error, which took \
++				 nothing of the lines of --debug: a stranger's datagrams stop the node, \
++				 and each thread that writes to the main log waits behind it"
++			);
++			return;
++		}
++
++		// The child: a listener with `debug`, that nobody is told
++		// aloud by, and a stranger that sends it what is no message.
++		let dir = fresh("server_debug_not_held_by_standard_error_that_takes_nothing");
++		let mut server = Server::new(local(), dir.clone(), dir.clone());
++		let opened = server.open().unwrap();
++		let addr = opened.listener.local_addr().unwrap();
++		// Were a datagram lost, the thread would end and not wait for ever.
++		opened.listener.set_read_timeout(Some(PATIENCE)).unwrap();
++		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let (updates, _queue) = updates(100);
++		let (requests, _requests_queue) = request::channel(100);
++		let mut listener = Listener {
++			name: String::from("thread 0"),
++			thread: 0,
++			requests,
++			stats: Arc::new(Stats::default()),
++			peer_max_age: 0,
++			socket: Arc::new(opened.listener),
++			peers: Arc::new(opened.peers),
++			updates,
++			main_log: server.main_log.take().unwrap(),
++			chain: None,
++			debug: true,
++			wallet: None,
++			served: Arc::default(),
++			aloud: Arc::default(),
++			serving: None,
++			quit: Arc::new(AtomicBool::new(false)),
++			timer: Arc::default(),
++		};
++		// More than any pipe holds, in the lines that are written of
++		// them: a few hundred thousand bytes.
++		let (done, went_on) = mpsc::channel();
++		thread::spawn(move || {
++			let mut datagram = [0u8; 100];
++			for _ in 0..4096 {
++				sender.send_to(b"hello", addr).unwrap();
++				listener.receive_one(&mut datagram).unwrap();
++			}
++			let _ = done.send(());
++		});
++		child_ends(went_on, &dir);
++	}
++
+ 	#[test]
+ 	fn server_no_debug() {
+ 		let dir = fresh("server_no_debug");
+diff --git a/src/terminal.rs b/src/terminal.rs
+index 2628205..cc96a5a 100644
+--- a/src/terminal.rs
++++ b/src/terminal.rs
+@@ -781,8 +781,42 @@ impl Prompt {
+ }
+ 
+ #[cfg(test)]
+-mod test {
+-	use crate::terminal::{Came, Key, Line, keys};
++pub(crate) mod test {
++	use crate::terminal::{Came, Key, Line, Prompt, Shown, keys, shown};
++
++	/// A line being typed at the prompt, as one is from when it is asked
++	/// for until it is done ([`Prompt::read`]): for the tests of what is
++	/// told above it, which have no terminal to type at.
++	pub(crate) fn typing(prompt: &str) {
++		let mut line = Line::new(Box::new(|_| (0, Vec::new())));
++		for c in "pay 1.5 to".chars() {
++			line.key(Key::Char(c));
++		}
++		let (_, drawn) = line.draw(prompt, 80, (0, 0));
++		*shown() = Some(Shown {
++			prompt: prompt.to_string(),
++			line,
++			drawn,
++		});
++	}
++
++	/// The same, with `struck` keys typed at it, which the prompt takes
++	/// and draws the line for, each in its turn, as it does those of a
++	/// terminal ([`Prompt::keys`]): on a thread of its own, as the prompt
++	/// is. (When they are all taken it reads for more, and what the tests
++	/// read from has none.)
++	pub(crate) fn typing_on(prompt: &str, struck: usize) {
++		typing(prompt);
++		let mut prompt = Prompt {
++			line: None,
++			edited: true,
++			pending: vec![b'x'; struck],
++			hush: crate::terminal::Hush::default(),
++		};
++		std::thread::spawn(move || {
++			let _ = prompt.keys();
++		});
++	}
+ 
+ 	fn line(could: &'static [&'static str]) -> Line {
+ 		Line::new(Box::new(move |before: &str| {

@@ -1,0 +1,39 @@
+diff --git a/src/outputs.rs b/src/outputs.rs
+index 159b4e7..078ad07 100644
+--- a/src/outputs.rs
++++ b/src/outputs.rs
+@@ -2078,4 +2078,34 @@ mod test {
+ 		assert_eq!(outputs.record(position), None);
+ 		assert_eq!(outputs.next(), before + 1);
+ 	}
++
++	#[test]
++	fn outputs_tried_refuses_commitment_as_amount() {
++		// A commitment to a name is any bytes that its maker will: and
++		// so those of a payment to a key, of an amount. Its output is
++		// one of no amount all the same, and an input that names it as
++		// one of that amount spends what is not there.
++		let (mut outputs, mut names) = (Outputs::new(), Names::new());
++		let commit = commitment(&key().public().hash(), 500);
++		let memo = [6; 20];
++		let block = [naming(1000, vec![Op::Commit { commit, memo }])];
++		outputs
++			.apply_with(&mut names, 1, 1000, [0; 32], &block)
++			.unwrap();
++		assert_eq!(whole_record(&outputs, 1).amount, 0);
++		// No block has it: the leaf that it would take out is not in
++		// the tree.
++		let block = [spending(&[(1, 500)], vec![paid(500)], 0)];
++		let (mut applied_to, mut named) = (outputs.clone(), names.clone());
++		let applied = applied_to.apply_with(&mut named, 2, 0, [0; 32], &block);
++		assert_eq!(applied.err(), Some(Refused::NotThere));
++		// And what is tried without the tree, as a pool tries it, is
++		// to find the same: or the pool holds, and gives its miner,
++		// what no block can have.
++		let tried = outputs.tried(&names, 2, 0, &block, false);
++		assert!(
++			tried.is_err(),
++			"an input of 500 that spends a commitment's output of no amount was found to hold"
++		);
++	}
+ }

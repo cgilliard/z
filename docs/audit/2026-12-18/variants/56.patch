@@ -1,0 +1,664 @@
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..1efda15 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -13022,6 +13022,659 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	/// Puts a file of onion mode in force on the node of `shared`, of
++	/// three relays, none of them a peer of the test's: where the first
++	/// of them is.
++	fn onion_in_force(shared: &Shared) -> SocketAddr {
++		onion_of(shared, 2)
++	}
++
++	/// The same, of the three relays whose addresses end in `first` and
++	/// in the two numbers after it.
++	fn onion_of(shared: &Shared, first: u8) -> SocketAddr {
++		let relay = |host: u8| SocketAddr::from(([10, 0, 0, host], 3737));
++		let listed = |host: u8| {
++			format!(
++				"relay {} {}\n",
++				crate::address::encode(&[host; 32]),
++				relay(host)
++			)
++		};
++		let text: String = (first..first + 3).map(listed).collect();
++		let text = format!("mode onion\n{}", text);
++		let mut guard = chained(shared);
++		guard.consensus.force(text.as_bytes());
++		assert!(guard.by_ways());
++		relay(first)
++	}
++
++	/// Has the node of `shared` say what its wallet online, `online`,
++	/// says, `outs`, as the node says it ([`crate::routed::Routed::wallet`]):
++	/// what of it is said to a node as it is, from the node's own
++	/// address, and not along a way.
++	fn said_direct(
++		shared: &Shared,
++		online: &mut crate::online::Online,
++		outs: Vec<crate::online::Out>,
++		now: u64,
++	) -> Vec<crate::online::Out> {
++		let mut guard = chained(shared);
++		let relays = guard.onion_relays();
++		let onion = |addr: &SocketAddr| relays.iter().find(|listed| listed.1 == *addr).copied();
++		let listed = |addr: &SocketAddr| relays.iter().any(|listed| listed.1 == *addr);
++		let values = |_: &Name| None;
++		let mut random = crate::server::chance;
++		let mut ctx = crate::routed::Ctx {
++			handshakes: None,
++			listed: &listed,
++			chance: &mut random,
++		};
++		let (direct, _, _) = guard
++			.routed
++			.wallet(online, outs, (&onion, &values), &mut ctx, now);
++		direct
++	}
++
++	/// Two wallets online, of which the first pays the second through
++	/// the node at `point`, as far as its slate, sealed, is offered
++	/// there: both, and the offer.
++	fn paying_at(
++		point: SocketAddr,
++		now: u64,
++	) -> (
++		crate::online::Online,
++		crate::online::Online,
++		crate::online::Out,
++	) {
++		use crate::online::{Online, Out};
++		use crate::slate::Slate;
++		use crate::slhdsa;
++		let mut random = crate::server::chance;
++		let mut payer = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let mut paid = Online::new(slhdsa::keygen(&[4; 32]), now, &mut random).unwrap();
++		let to = paid.id();
++		// What the wallet paid announces, as the node that it is reached
++		// at gives it to whoever asks.
++		let (said, _) = paid.tick(&[(point, to)], now, &mut random);
++		let Some(Out::Session(_, _, _, hash, _)) = said.first() else {
++			panic!("not said: {:?}", said);
++		};
++		let announced = paid.object(hash).unwrap();
++		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
++		payer.pay((to, false), slate, vec![point], now).unwrap();
++		let (asks, _) = payer.tick(&[], now, &mut random);
++		assert_eq!(asks, [Out::GetAnnounce(point, to)]);
++		let (fetches, _) = payer.announced_is(point, &to, hash, now);
++		assert_eq!(fetches, [Out::Fetch(point, sync::Object::Announce, *hash)]);
++		let values = |_: &Name| None;
++		let (mut offers, _) =
++			payer.announcement(point, (hash, &announced), &values, now, &mut random);
++		let offer = offers.pop().expect("an offer");
++		assert!(matches!(offer, Out::Offer(at, whom, _, _) if (at, whom) == (point, to)));
++		(payer, paid, offer)
++	}
++
++	/// What the node gives the peer at `from` that asks it for the first
++	/// part of what is known by `id`: the name of it.
++	fn asked_of_v56(
++		listener: &mut Listener,
++		shared: &Shared,
++		from: SocketAddr,
++		id: &Digest,
++	) -> Option<&'static str> {
++		let reachable = [(from, [5; 16])];
++		let mut request = Request::new(0, from, 0);
++		let runs = [(0, 1)];
++		listener.parts(shared, &reachable, from, (id, 1, &runs), &mut request);
++		request.sent[0].kind
++	}
++
++	/// What the node sends the peer at the socket `peer`, which says
++	/// `message` to it, of what wallets say through a node: the names of
++	/// the messages that come of it in a little while.
++	fn answered_to(
++		listener: &mut Listener,
++		shared: &Shared,
++		peer: &UdpSocket,
++		message: Message,
++	) -> Vec<&'static str> {
++		let from = peer.local_addr().unwrap();
++		let reachable = [(from, [5; 16])];
++		let mut request = Request::new(0, from, 0);
++		listener.wallets(shared, &reachable, from, message, &mut request);
++		let little = Duration::from_millis(200);
++		peer.set_read_timeout(Some(little)).unwrap();
++		let mut names = Vec::new();
++		let mut datagram = [0u8; 1500];
++		while let Ok((len, _)) = peer.recv_from(&mut datagram) {
++			let message = Message::decode(&datagram[..len]);
++			names.push(message.map_or("no message", |message| message.name()));
++		}
++		names
++	}
++
++	#[test]
++	fn server_sealed_slate_by_ways_not_given_to_a_peer_that_asks() {
++		// Onion mode, and the other way about: a wallet pays, and its
++		// slate, sealed, goes along a way to the relay that the wallet
++		// paid is reached at. It is offered to no node, and none has need
++		// to ask this node for it. But the wallet that is paid has its
++		// id, and so has that relay: and a peer that asks this node for
++		// parts of it, by that id, is to be given nothing. Else whoever
++		// is paid asks every node there is, and the one that gives it,
++		// and is no relay, is the node of the wallet that pays.
++		use crate::online::Out;
++		let (dir, mut listener, _) = listening(
++			"server_sealed_slate_by_ways_not_given_to_a_peer_that_asks",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let (mut payer, _, offer) = paying_at(point, now);
++		let Out::Offer(_, _, id, _) = offer else {
++			panic!("not offered: {:?}", offer);
++		};
++		let direct = said_direct(&shared, &mut payer, vec![offer], now);
++		assert!(direct.is_empty(), "offered to a node: {:?}", direct);
++		chained(&shared).online = Some(payer);
++		// A peer that is none of the relays asks for it, by its id.
++		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let from = asker.local_addr().unwrap();
++		assert_eq!(
++			asked_of_v56(&mut listener, &shared, from, &id),
++			None,
++			"the wallet's sealed slate, which goes by a way, was given to a peer that asked for it by its id: so the node that pays is found"
++		);
++		assert!(
++			listener.served.get(&id).is_none(),
++			"and it is kept, to be given to whoever asks later"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_announcement_by_ways_not_given_to_a_peer_that_asks() {
++		// Onion mode. What a wallet announces along a way carries the
++		// way's number, and is another thing than what it would say from
++		// its own address: which, by ways, no node has need to ask this
++		// node for. But that has a hash too, which the seeds gave to
++		// whoever asked while the wallet was reached at them: in init
++		// mode, before the file came into force, or while the node took
++		// the network to be in it. A peer that asks this node for parts
++		// of it, by that hash, is to be given nothing. Else whoever has
++		// a wallet's address, and no more than that, asks every node
++		// there is, and the one that gives it is the node of that wallet.
++		use crate::online::{Online, Out};
++		use crate::slhdsa;
++		let (dir, mut listener, _) = listening(
++			"server_announcement_by_ways_not_given_to_a_peer_that_asks",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let mut random = crate::server::chance;
++		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let id = online.id();
++		let (said, _) = online.tick(&[(point, id)], now, &mut random);
++		let Some(Out::Session(_, _, _, hash, _)) = said.first().cloned() else {
++			panic!("not said: {:?}", said);
++		};
++		// (That it is there is said to the relay along a way, and to no
++		// node from the node's own address.)
++		let direct = said_direct(&shared, &mut online, said, now);
++		assert!(direct.is_empty(), "said to a node: {:?}", direct);
++		chained(&shared).online = Some(online);
++		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let from = asker.local_addr().unwrap();
++		assert_eq!(
++			asked_of_v56(&mut listener, &shared, from, &hash),
++			None,
++			"what the wallet announces was given to a peer that asked for it by its hash, though the wallet is reached by ways: so its node is found by its address"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_sealed_given_to_the_node_it_was_offered_to_and_no_other() {
++		// Init mode: a wallet answers a slate that came by a seed, and
++		// offers its answer to that seed, which asks for it and is given
++		// it. Whoever the answer is sealed to has its id as well: and
++		// asks this node for parts of it by that id, as a peer that was
++		// offered nothing. It is to be given nothing, though the seed had
++		// it a moment ago. Else whoever paid asks every node there is,
++		// and the one that gives it, and is no seed, is the node of the
++		// wallet that was paid: and it is no help that the wallet gives
++		// it to the seed alone, where the node keeps what the seed was
++		// given for whoever asks next.
++		use crate::online::{Asked, Online, Out};
++		use crate::slate::Slate;
++		use crate::{mlkem, slhdsa};
++		let (dir, mut listener, _) = listening(
++			"server_sealed_given_to_the_node_it_was_offered_to_and_no_other",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let seeded = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let seed = seeded.local_addr().unwrap();
++		{
++			let mut guard = chained(&shared);
++			guard.seeds = vec![Some(seed)];
++			assert!(!guard.by_ways());
++		}
++		let mut random = crate::server::chance;
++		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
++		let asked = Asked {
++			slate: slate.clone(),
++			reply: mlkem::keygen(&[7; 64]).public_key().to_vec(),
++			id: [9; 32],
++			by: seed,
++		};
++		let offer = online.answer(&asked, &slate, now, &mut random).unwrap();
++		let Out::Offer(to, _, id, _) = offer else {
++			panic!("not offered: {:?}", offer);
++		};
++		assert_eq!(to, seed);
++		// (Offered to the seed as it is, there being no ways.)
++		let direct = said_direct(&shared, &mut online, vec![offer.clone()], now);
++		assert_eq!(direct, [offer]);
++		chained(&shared).online = Some(online);
++		// The seed asks for it, and is given it.
++		assert_eq!(asked_of_v56(&mut listener, &shared, seed, &id), Some("PART"));
++		// And then a peer that is not the seed, by its id.
++		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let from = asker.local_addr().unwrap();
++		assert_eq!(
++			asked_of_v56(&mut listener, &shared, from, &id),
++			None,
++			"the wallet's sealed answer was given to a peer that it was not offered to, which asked for it by its id after the seed had it: so its node is found"
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_offer_of_a_peer_for_the_wallet_not_asked_for() {
++		// Onion mode: what is for the wallet comes down its way, and
++		// nothing for it is offered to its node by a peer. A peer that is
++		// no relay offers this node a message for the wallet's id, which
++		// is its address, and all that the peer need have of it: and the
++		// node is to ask it for nothing, as no other node would. Else
++		// whoever has an address offers as much to every node there is,
++		// and the one that asks for it is the node of that wallet.
++		use crate::online::Online;
++		use crate::slhdsa;
++		let (dir, mut listener, _) =
++			listening("server_offer_of_a_peer_for_the_wallet_not_asked_for", false);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let mut random = crate::server::chance;
++		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let id = online.id();
++		let (said, _) = online.tick(&[(point, id)], now, &mut random);
++		let direct = said_direct(&shared, &mut online, said, now);
++		assert!(direct.is_empty(), "said to a node: {:?}", direct);
++		chained(&shared).online = Some(online);
++		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let offer = Message::Offer {
++			echo: [5; 16],
++			to: id,
++			id: [8; 32],
++			length: 1000,
++		};
++		let sent = answered_to(&mut listener, &shared, &peer, offer);
++		assert!(
++			sent.is_empty(),
++			"a peer that is no relay offered a message for the wallet, which is reached by ways, and its node sent that peer {:?}: so the node is found by the wallet's address",
++			sent
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_offer_of_what_the_wallet_took_not_answered_to_a_peer() {
++		// Onion mode: a wallet took a slate that came down its way.
++		// Whoever sealed it has its id, and offers a thing of that id to
++		// this node, as a peer that is no relay. The node is to say
++		// nothing to it. Not that the message was taken: which only the
++		// node of the wallet that took it says, for as long as it keeps
++		// the id, two hours and more. Else whoever pays a wallet offers
++		// as much to every node there is, and the one that says so is
++		// the node of the wallet that was paid.
++		use crate::online::{Event, Out};
++		use crate::relay::Notice;
++		let (dir, mut listener, _) = listening(
++			"server_offer_of_what_the_wallet_took_not_answered_to_a_peer",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let (payer, mut paid, offer) = paying_at(point, now);
++		let Out::Offer(_, to, id, length) = offer else {
++			panic!("not offered: {:?}", offer);
++		};
++		let sealed = payer.object(&id).unwrap();
++		let (told, events) = paid.sealed(point, &id, &sealed, now);
++		assert_eq!(told, [Out::Notice(point, id, Notice::Taken)]);
++		assert!(matches!(events[..], [Event::Asked(_)]), "not taken");
++		chained(&shared).online = Some(paid);
++		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let again = Message::Offer {
++			echo: [5; 16],
++			to,
++			id,
++			length,
++		};
++		let sent = answered_to(&mut listener, &shared, &peer, again);
++		assert!(
++			sent.is_empty(),
++			"a peer that is no relay offered the id of a message that the wallet took down its way, and its node sent that peer {:?}: so the node that was paid is found",
++			sent
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_offer_in_answer_to_the_wallet_not_asked_for_of_a_peer() {
++		// Onion mode: a wallet pays, and its slate went along a way: the
++		// answer comes back by that way, and by no other. Whoever is paid
++		// has the id of the slate, and offers this node, as a peer that
++		// is no relay, a thing in answer to it. The node is to ask it for
++		// nothing: only the node of the wallet that pays would, for as
++		// long as it waits for the answer, which is for whoever is paid
++		// to give or to keep back. Else whoever is paid offers as much to
++		// every node there is, and the one that asks for it is the node
++		// of the wallet that pays.
++		use crate::online::Out;
++		let (dir, mut listener, _) = listening(
++			"server_offer_in_answer_to_the_wallet_not_asked_for_of_a_peer",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let (mut payer, _, offer) = paying_at(point, now);
++		let Out::Offer(_, _, id, _) = offer else {
++			panic!("not offered: {:?}", offer);
++		};
++		let direct = said_direct(&shared, &mut payer, vec![offer], now);
++		assert!(direct.is_empty(), "offered to a node: {:?}", direct);
++		chained(&shared).online = Some(payer);
++		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let answer = Message::Offer {
++			echo: [5; 16],
++			to: id,
++			id: [8; 32],
++			length: 1000,
++		};
++		let sent = answered_to(&mut listener, &shared, &peer, answer);
++		assert!(
++			sent.is_empty(),
++			"a peer that is no relay offered an answer to the slate that the wallet gave along a way, and its node sent that peer {:?}: so the node that pays is found",
++			sent
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_wallet_of_init_mode_found_by_no_peer_that_it_is_not_reached_at() {
++		// Init mode: a wallet is reached at a seed, which asks its node
++		// for what it announces, and offers it what is for it. No other
++		// node has need to: whoever pays asks the seed. A peer that is
++		// no seed has the wallet's address, and has of the seed, which
++		// gives it to whoever asks, the hash of what the wallet
++		// announces. It asks this node for parts of that, and offers it a
++		// message for the wallet: and is to be given nothing, and asked
++		// for nothing. Else whoever has an address finds the node of its
++		// wallet, which the seeds alone were to see.
++		use crate::online::{Online, Out};
++		use crate::slhdsa;
++		let (dir, mut listener, _) = listening(
++			"server_wallet_of_init_mode_found_by_no_peer_that_it_is_not_reached_at",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let seeded = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let seed = seeded.local_addr().unwrap();
++		{
++			let mut guard = chained(&shared);
++			guard.seeds = vec![Some(seed)];
++			assert!(!guard.by_ways());
++		}
++		let mut random = crate::server::chance;
++		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let id = online.id();
++		let (said, _) = online.tick(&[(seed, id)], now, &mut random);
++		let Some(Out::Session(_, _, _, hash, _)) = said.first().cloned() else {
++			panic!("not said: {:?}", said);
++		};
++		// (Said to the seed as it is, there being no ways.)
++		let direct = said_direct(&shared, &mut online, said.clone(), now);
++		assert_eq!(direct, said);
++		chained(&shared).online = Some(online);
++		// A peer that is not the seed asks for what the wallet announces,
++		// by its hash: and then the seed, which is given it.
++		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
++		let from = peer.local_addr().unwrap();
++		assert_eq!(
++			asked_of_v56(&mut listener, &shared, from, &hash),
++			None,
++			"what the wallet announces was given to a peer that the wallet is not reached at, which asked for it by its hash: so its node is found by its address"
++		);
++		assert_eq!(asked_of_v56(&mut listener, &shared, seed, &hash), Some("PART"));
++		// And the peer offers a message for the wallet.
++		let offer = Message::Offer {
++			echo: [5; 16],
++			to: id,
++			id: [8; 32],
++			length: 1000,
++		};
++		let sent = answered_to(&mut listener, &shared, &peer, offer);
++		assert!(
++			sent.is_empty(),
++			"a peer that the wallet is not reached at offered a message for it, and its node sent that peer {:?}: so the node is found by the wallet's address",
++			sent
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_state_from_the_address_of_a_relay_not_taken_for_what_its_way_says() {
++		// Onion mode: a wallet is reached at a relay by a way, and the
++		// relay says along that way what it holds of the wallet. It knows
++		// the wallet by its id, and not where its node is. So it says to
++		// a node, from its own address and by no way, that it holds
++		// nothing of that wallet: which is to be nothing to that node, as
++		// it is to every node whose wallet that is not. Else the wallet's
++		// node, and no other, says along its way a second later that it
++		// is there, with its announcement, which was not due for half a
++		// minute: and the relay, which says as much to half the nodes
++		// there are, and then to half of those, has the node of any
++		// wallet that is reached at it in a few seconds.
++		use crate::online::{Online, SAY_AGAIN};
++		use crate::slhdsa;
++		let (dir, mut listener, _) = listening(
++			"server_state_from_the_address_of_a_relay_not_taken_for_what_its_way_says",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let mut random = crate::server::chance;
++		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let (id, seq) = (online.id(), online.seq());
++		let nodes = [(point, id)];
++		let (said, _) = online.tick(&nodes, now, &mut random);
++		assert_eq!(said.len(), 1);
++		let direct = said_direct(&shared, &mut online, said, now);
++		assert!(direct.is_empty(), "said to a node: {:?}", direct);
++		// (The relay holds the wallet's last, as it said along the way.)
++		assert_eq!(online.state(point, &id, seq, false), None);
++		chained(&shared).online = Some(online);
++		// The relay says to this node, as a peer, that it holds nothing.
++		let nothing = Message::SessionState {
++			echo: [5; 16],
++			id,
++			seq: 0,
++		};
++		let mut request = Request::new(0, point, 0);
++		listener.wallets(&shared, &[], point, nothing, &mut request);
++		let mut guard = chained(&shared);
++		let online = guard.online.as_mut().unwrap();
++		let (said, _) = online.tick(&nodes, now + SAY_AGAIN, &mut random);
++		assert!(
++			said.is_empty(),
++			"a relay said from its own address that it holds nothing of the wallet, and the wallet's node took it for what the relay says along the wallet's way, and says there at once {:?}: so the relay finds the node",
++			said
++		);
++		drop(guard);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_notice_from_the_address_of_a_relay_not_taken_for_what_its_way_says() {
++		// Onion mode: a wallet pays, and gave its slate along a way to
++		// the relay that the wallet paid is reached at: which is to say
++		// along that way what became of it, and until it does the slate
++		// is given again every two seconds. The relay knows whom the
++		// slate is for, and its id, and not where the node is that pays.
++		// So it says nothing along the way, and says to a node, from its
++		// own address, that the slate was passed on: which is to be
++		// nothing to that node. Else the node of the wallet that pays,
++		// and no other, gives the slate no more: and the relay, which
++		// watches the way, learns of the nodes that it said so to whether
++		// one of them pays that wallet.
++		use crate::online::{Out, RESEND};
++		use crate::relay::Notice;
++		let (dir, mut listener, _) = listening(
++			"server_notice_from_the_address_of_a_relay_not_taken_for_what_its_way_says",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let (mut payer, _, offer) = paying_at(point, now);
++		let Out::Offer(_, _, id, _) = offer else {
++			panic!("not offered: {:?}", offer);
++		};
++		let direct = said_direct(&shared, &mut payer, vec![offer.clone()], now);
++		assert!(direct.is_empty(), "offered to a node: {:?}", direct);
++		chained(&shared).online = Some(payer);
++		// The relay says to this node, as a peer, that it was passed on.
++		let passed = Message::Notice {
++			echo: [5; 16],
++			id,
++			what: Notice::Passed.code(),
++		};
++		let mut request = Request::new(0, point, 0);
++		listener.wallets(&shared, &[], point, passed, &mut request);
++		let mut random = crate::server::chance;
++		let mut guard = chained(&shared);
++		let online = guard.online.as_mut().unwrap();
++		let (said, _) = online.tick(&[], now + RESEND, &mut random);
++		assert!(
++			said.contains(&offer),
++			"a relay said from its own address that the wallet's slate was passed on, and the node that pays took it for what the relay says along the way, and gives the slate no more (it says {:?}): so the relay finds the node that pays",
++			said
++		);
++		drop(guard);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
++	#[test]
++	fn server_answer_by_a_way_not_offered_from_the_node_when_its_relay_is_listed_no_longer() {
++		// Onion mode: a wallet answers a slate that came down its way,
++		// and its answer goes back along a way to the relay that the
++		// slate came by, and again every two seconds until that relay
++		// says what became of it: which it does not say. Then another
++		// file is in force, which does not list that relay. The answer is
++		// to be offered to it no more, there being no way to it: and not
++		// from the node's own address, as to a seed of init mode. Else a
++		// relay that knows it is to be listed no longer keeps back what
++		// it is to say, and has of each wallet that answered by it of
++		// late an offer from that wallet's node, of an answer that it
++		// knows the wallet by.
++		use crate::online::{Asked, Online, Out, RESEND};
++		use crate::slate::Slate;
++		use crate::{mlkem, slhdsa};
++		let (dir, listener, _) = listening(
++			"server_answer_by_a_way_not_offered_from_the_node_when_its_relay_is_listed_no_longer",
++			false,
++		);
++		let shared = listener.chain.clone().unwrap();
++		let now = time::now();
++		let point = onion_in_force(&shared);
++		let mut random = crate::server::chance;
++		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
++		let id = online.id();
++		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
++		let asked = Asked {
++			slate: slate.clone(),
++			reply: mlkem::keygen(&[7; 64]).public_key().to_vec(),
++			id: [9; 32],
++			by: point,
++		};
++		let offer = online.answer(&asked, &slate, now, &mut random).unwrap();
++		assert!(matches!(offer, Out::Offer(to, ..) if to == point));
++		chained(&shared).online = Some(online);
++		// What the node sends that relay, which is a peer of it, as it
++		// says what its wallet says, `outs` ([`super::said`]): the names
++		// of the messages.
++		let relayed = [(point, [7u8; 16])];
++		let says = |outs: Vec<Out>, at: u64| {
++			let mut guard = chained(&shared);
++			let relays = guard.onion_relays();
++			let Chained {
++				sync,
++				relay,
++				online,
++				routed,
++				handshakes,
++				aside,
++				..
++			} = &mut *guard;
++			let values = |_: &Name| None;
++			let through = super::Through {
++				sync,
++				relay,
++				online,
++				routed,
++				handshakes,
++				aside,
++				relays: &relays,
++				values: &values,
++			};
++			let (messages, _) = super::said(through, &relayed, (outs, Vec::new()), Vec::new(), at);
++			let of = |(to, message): &(SocketAddr, Message)| (*to == point).then(|| message.name());
++			messages.iter().filter_map(of).collect::<Vec<_>>()
++		};
++		let sent = says(vec![offer], now);
++		assert!(sent.is_empty(), "sent to the relay as a peer: {:?}", sent);
++		// Another file, of other relays, at one of which the wallet is
++		// reached now: and the answer is due again.
++		let other = onion_of(&shared, 3);
++		assert_ne!(other, point);
++		let nodes = [(other, id)];
++		let later = now + RESEND;
++		let (again, _) = chained(&shared)
++			.online
++			.as_mut()
++			.unwrap()
++			.tick(&nodes, later, &mut random);
++		let sent = says(again, later);
++		assert!(
++			sent.is_empty(),
++			"the wallet's answer, which went by a way, is offered from the node's own address to the relay that it went to, that relay being listed no longer: it is sent {:?}",
++			sent
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_tick_unbound() {
+ 		// A relay holds a session of a name under a name while the name

@@ -617,6 +617,188 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn log_pipe_not_put_aside() {
+		use std::os::fd::AsRawFd;
+		use std::os::unix::fs::FileTypeExt;
+		// A log may be given a name that is of no file: `/dev/stdout`,
+		// as where the node is run in a container, which is a link to
+		// the pipe that its output goes into; or `/dev/null`, for a log
+		// that is not wanted. Such a thing is not a file, to be put
+		// aside when enough is written to it: given another name, it is
+		// no longer where all else looks for it, and a file is made in
+		// its place, that what is written goes into from then on. Here
+		// the name is a link to a pipe, as `/dev/stdout` is.
+		let (dir, mut w) = writer("log_pipe_not_put_aside", "out", 0, 3);
+		let (mut reader, pipe) = std::io::pipe().unwrap();
+		let fd = format!("/proc/self/fd/{}", pipe.as_raw_fd());
+		std::os::unix::fs::symlink(&fd, dir.join("out")).unwrap();
+		// Lines enough for the log to be put aside twice, were it a
+		// file. (A line that the log refuses, if it will not write to
+		// such a thing at all, is not looked for in the pipe.)
+		let mut written = String::new();
+		for line in ["one\n", "two\n", "three\n"] {
+			if not_rotated(w.write(line, 1000)).is_ok() {
+				written.push_str(line);
+			}
+		}
+		let there = names(&dir);
+		let pipe_still = fs::metadata(dir.join("out")).map(|m| m.file_type().is_fifo());
+		// What went into the pipe: all of it, the pipe being closed.
+		drop(w);
+		drop(pipe);
+		let mut read = String::new();
+		reader.read_to_string(&mut read).unwrap();
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			there,
+			["out"],
+			"the pipe was put aside under another name, as a file is"
+		);
+		assert!(
+			pipe_still.unwrap_or(false),
+			"the name of the log is no longer that of the pipe"
+		);
+		assert_eq!(
+			read, written,
+			"lines that the log said were written did not go into the pipe"
+		);
+	}
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn log_pipe_keeps_its_mode() {
+		use std::os::fd::AsRawFd;
+		use std::os::unix::fs::PermissionsExt;
+		// A log is made for none but its owner to read, and one that is
+		// there is made so as it is opened: which is for a file. What
+		// the name leads to may be no file, and be for all to write to,
+		// as `/dev/null` is, which a log that is not wanted is given the
+		// name of: made its owner's alone, by a node that root runs, it
+		// is there for no other on the machine. And that is done as the
+		// log is opened, before a line is written, and with nothing put
+		// aside: this log is never old enough or large enough to be.
+		// (A pipe that all may write to is here in the place of the
+		// device, which is not a test's to touch.)
+		let (dir, mut w) = writer("log_pipe_keeps_its_mode", "null", 0, 0);
+		let (reader, pipe) = std::io::pipe().unwrap();
+		let fd = format!("/proc/self/fd/{}", pipe.as_raw_fd());
+		fs::set_permissions(&fd, fs::Permissions::from_mode(0o666)).unwrap();
+		std::os::unix::fs::symlink(&fd, dir.join("null")).unwrap();
+		// (Written or refused: the pipe is to be as it was either way.)
+		let _ = w.write("one\n", 1000);
+		let mode = fs::metadata(&fd).unwrap().permissions().mode() & 0o777;
+		drop(w);
+		drop((reader, pipe));
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			mode, 0o666,
+			"what is no file was given the mode {:o}, as a log that is a file is",
+			mode
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn log_link_not_put_aside() {
+		// A log may be given a name that is a link to a file elsewhere:
+		// as where the logs are kept on another disk than the node's
+		// own, which is small; and as `/dev/stdout` is, where what the
+		// node writes out is sent to a file. What is opened by the name
+		// is then a file like any other, and nothing of it says that the
+		// name is not its own: but it is the link that is given another
+		// name when the log is put aside, and a file is made where the
+		// link was, which all that is written from then on goes into,
+		// and none of it where the link led. (The wallet's file, where
+		// its name is a link, is made anew where the link leads, and the
+		// link stays.)
+		let (dir, mut w) = writer("log_link_not_put_aside", "main.log", 0, 3);
+		let far = dir.join("far");
+		fs::create_dir_all(&far).unwrap();
+		fs::write(far.join("main.log"), "").unwrap();
+		std::os::unix::fs::symlink(far.join("main.log"), dir.join("main.log")).unwrap();
+		// Lines enough for the log to be put aside twice. (A line that
+		// the log refuses, if it will not write by a link at all, is
+		// not looked for.)
+		let mut written = Vec::new();
+		for (line, now) in [("one", 1000), ("two", 2000), ("three", 3000)] {
+			if not_rotated(w.write(&format!("{}\n", line), now)).is_ok() {
+				written.push(String::from(line));
+			}
+		}
+		drop(w);
+		let there = names(&dir);
+		let link = fs::symlink_metadata(dir.join("main.log")).map(|m| m.file_type().is_symlink());
+		// All that is where the link leads, in whatever files.
+		let mut led = Vec::new();
+		for name in names(&far) {
+			let text = fs::read_to_string(far.join(name)).unwrap();
+			led.extend(text.lines().map(String::from));
+		}
+		led.sort();
+		written.sort();
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			there,
+			["far", "main.log"],
+			"the link was put aside under another name, as a file is, and a file made where it was"
+		);
+		assert!(
+			link.unwrap_or(false),
+			"the name of the log is no longer the link"
+		);
+		assert_eq!(
+			led, written,
+			"lines that the log said were written are not where the link leads"
+		);
+	}
+
+	#[cfg(unix)]
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn log_not_rotated_not_tried_with_each_line() {
+		// A log that could not be put aside is as one that was: it is
+		// not tried again until as long has gone by, or as much been
+		// written. But where it is the name that could not be changed,
+		// the file is there still, as large as it was: it is opened
+		// again, found too large with the next line, and tried again,
+		// and told of again, with that line and with each one after it.
+		// So it is wherever the file is the node's to write and its
+		// name is not the node's to change: a log in a directory that
+		// is another's, a file that is bound by itself into a
+		// container, and `/dev/stdout` where it is sent to a file and
+		// the node is not root. And each line of the log of requests,
+		// which are the peers' to bring about, is then a line of the
+		// main log as well. (Here the name cannot be changed because,
+		// with the time in it, it is longer than a name may be.)
+		let name = format!("{}.log", "n".repeat(240));
+		let (dir, mut w) = writer("log_not_rotated_not_tried_with_each_line", &name, 0, 100);
+		fs::write(dir.join(&name), "x".repeat(200)).unwrap();
+		// Ten lines, of fifty bytes in all: not as much as the log is
+		// put aside for.
+		let mut tried = 0;
+		let mut lost = 0;
+		for n in 0..10 {
+			match not_rotated(w.write("line\n", 1000 + n)) {
+				Ok(Some(_)) => tried += 1,
+				Ok(None) => {}
+				Err(_) => lost += 1,
+			}
+		}
+		drop(w);
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(lost, 0, "lines were not written");
+		assert!(
+			tried <= 1,
+			"a log that could not be put aside was tried again with {} of 10 lines",
+			tried
+		);
+	}
+
 	#[test]
 	fn log_kind_of() {
 		// The kind of thing that went wrong, whichever way the error

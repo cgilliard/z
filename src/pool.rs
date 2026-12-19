@@ -2508,6 +2508,234 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_suggests_no_rate_that_twenty_of_one_sender_set() {
+		// Forty payments went into blocks at the floor, each into the
+		// first block that came after it: twenty-five within ten minutes,
+		// and fifteen later, as blocks come. More than a block has room for
+		// waits, so that what was seen is gone by. With no fee said, a
+		// wallet pays what the pool says here: about the floor, as nothing
+		// waited behind anything.
+		let outputs = rich(121);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let high = 10_000 * per;
+		// Those of `positions`, each of one input at `rate`, as a pool that
+		// took them at `arrived` held them; and the outputs that they make.
+		let seen = |positions: std::ops::Range<u64>, rate: u64, arrived: u64| {
+			let mut seen = Pool::new();
+			for at in positions {
+				seen.take(paying(at..at + 1, rate), state, 2, arrived)
+					.unwrap();
+			}
+			let gone = seen.all();
+			let made: Vec<Output> = (gone.iter())
+				.flat_map(|entry| entry.transaction.outputs.clone())
+				.collect();
+			(gone, made)
+		};
+		let mut pool = Pool::new();
+		let (gone, made) = seen(0..25, per, 0);
+		pool.confirmed(&gone, &made, 300);
+		let (gone, made) = seen(25..40, per, 0);
+		pool.confirmed(&gone, &made, 900);
+		for at in 60..121 {
+			pool.take(paying(at..at + 1, per), state, 2, 950).unwrap();
+		}
+		assert!(pool.suggest(pool::TARGET_BLOCK, 1000) <= 100 * per);
+		// One sender has twenty of its own go into a block, each sent a
+		// little before it: at ten thousand times the floor. Nobody else
+		// paid so, and what the others paid was enough for the next block.
+		// What every wallet pays with no fee said is not what those twenty
+		// paid, nor near it.
+		let (gone, made) = seen(40..60, high, 800);
+		pool.confirmed(&gone, &made, 900);
+		let said = pool.suggest(pool::TARGET_BLOCK, 1000);
+		assert!(
+			said <= 100 * per,
+			"twenty transactions of one sender set what a wallet pays with no fee said: {} times \
+			 the floor, as they paid, where all the rest went into the next block at the floor",
+			said / per
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_suggests_no_rate_that_no_block_had() {
+		// A block's body says what it spent and what it made, and not of
+		// which transactions: the pool takes one that it held, and let go
+		// when the block came, to have been in the block if the block made
+		// its outputs. But a miner fills its block once, when the block
+		// before it comes, and seeks from then on: what takes the place of
+		// a transaction after that is in the pools, and what it took the
+		// place of is in the block. So a sender has twenty of its own in
+		// each of six blocks, each paying the floor and making two outputs:
+		// and once the miners have begun, has each give place in the pools
+		// to one that makes the first of those outputs alone and leaves the
+		// other as its fee, a thousand times the floor. That is never paid,
+		// as no block has it. The blocks are as they would be had the pools
+		// held nothing but what was in them: and so is what a payment is to
+		// pay, with no fee said.
+		let per = pool::MIN_FEE_PER_UNIT;
+		let weights = pool::Weights::DEFAULT;
+		let (low, high) = (per * weights.of(1, 2), 1000 * per * weights.of(1, 1));
+		let kept = |at: u64| paid(COIN - high, at as u8);
+		let mined =
+			|at: u64| spending(&[(at, COIN)], vec![kept(at), paid(high - low, at as u8)], 0);
+		let shown = |at: u64| spending(&[(at, COIN)], vec![kept(at)], 1);
+		// What the pool says after those six blocks, with more waiting than
+		// a block has room for: where each of the sender's gave place to
+		// one that no block had, if `replaced`, and else as they were sent.
+		let said = |replaced: bool| {
+			let mut outputs = rich(181);
+			let names = Names::new();
+			let mut pool = Pool::new();
+			for round in 0..6u64 {
+				let (height, began) = (2 + round as u32, 1000 * round);
+				let own = 20 * round..20 * (round + 1);
+				for at in own.clone() {
+					let state = (&outputs, &names);
+					pool.take(mined(at), state, height, began).unwrap();
+				}
+				// What a miner begins with: and all that its block pays it.
+				let mut block = pool.chosen(pool::MINER_BLOCK_INPUTS, body::MOST);
+				assert_eq!((block.len(), fees(&block)), (20, 20 * low));
+				for at in own.filter(|_| replaced) {
+					let state = (&outputs, &names);
+					pool.take(shown(at), state, height, began + 300).unwrap();
+				}
+				block.push(Transaction {
+					outputs: vec![paid(20 * low, 0)],
+					..Transaction::default()
+				});
+				outputs.apply(height, 0, [0; 32], &block).unwrap();
+				let gone = pool.settle((&outputs, &names), height + 1);
+				assert_eq!((gone.len(), pool.len()), (20, 0));
+				pool.confirmed(&gone, &Body::of(&block).made, began + 500);
+			}
+			for at in 120..181 {
+				let state = (&outputs, &names);
+				pool.take(paying(at..at + 1, per), state, 8, 5950).unwrap();
+			}
+			pool.suggest(pool::TARGET_BLOCK, 6000)
+		};
+		let (plain, replaced) = (said(false), said(true));
+		assert!(
+			replaced <= plain,
+			"transactions that were in no block set what a wallet pays with no fee said: {} times \
+			 the floor, where the same blocks say {} with nothing replaced, and each of them had \
+			 only what paid the floor",
+			replaced / per,
+			plain / per
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_suggests_no_rate_that_one_sender_set_where_all_others_were_in_time() {
+		// Forty payments went into blocks at the floor, every one of them
+		// within ten minutes, and more than a block has room for waits. One
+		// sender has twenty of its own go into a block in time, at ten
+		// thousand times the floor: and four more a little under that,
+		// which waited longer, as one sent just after a block does, that
+		// the block after the next is the first to have. The count of what
+		// was in time stops at those four, which are its own: nothing that
+		// the others paid, nor how soon they were in a block, is looked at.
+		// What every wallet pays with no fee said is not what that sender
+		// paid, nor near it.
+		let outputs = rich(125);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let high = 10_000 * per;
+		let seen = |positions: std::ops::Range<u64>, rate: u64, arrived: u64| {
+			let mut seen = Pool::new();
+			for at in positions {
+				seen.take(paying(at..at + 1, rate), state, 2, arrived)
+					.unwrap();
+			}
+			let gone = seen.all();
+			let made: Vec<Output> = (gone.iter())
+				.flat_map(|entry| entry.transaction.outputs.clone())
+				.collect();
+			(gone, made)
+		};
+		let mut pool = Pool::new();
+		let (gone, made) = seen(0..40, per, 0);
+		pool.confirmed(&gone, &made, 300);
+		for at in 64..125 {
+			pool.take(paying(at..at + 1, per), state, 2, 950).unwrap();
+		}
+		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 1000), per);
+		let (gone, made) = seen(40..60, high, 800);
+		pool.confirmed(&gone, &made, 900);
+		let (gone, made) = seen(60..64, high - per, 100);
+		pool.confirmed(&gone, &made, 900);
+		let said = pool.suggest(pool::TARGET_BLOCK, 1000);
+		assert!(
+			said <= 100 * per,
+			"twenty-four transactions of one sender set what a wallet pays with no fee said: {} \
+			 times the floor, where every other payment went into a block in time at the floor",
+			said / per
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_confirmed_of_a_full_block_is_quick() {
+		// A block of near as many bytes as a body may be, of eight
+		// transactions that the pool held, each of four thousand outputs:
+		// which is what a transaction that nodes pass on has room for, and
+		// what a miner that proves more than this node's has in a block.
+		// Which of what the pool let go the block had is said by looking
+		// for each of their outputs among all that the block made, one
+		// after another: and it is said with the chain held
+		// ([`crate::server`]), so that every other thread of the node waits
+		// for it, for blocks and all else. It is to be no longer for the
+		// block's being large than going through it once is: here, not a
+		// tenth of a second, at the best of three times.
+		let outputs = rich(8);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let each = 4000usize;
+		let fee = per * pool::Weights::DEFAULT.of(1, each);
+		let mut seen = Pool::new();
+		for at in 0..8u64 {
+			let made = (0..each as u32).map(|count| {
+				let mut output = paid((COIN - fee) / each as u64, at as u8);
+				output.memo[..4].copy_from_slice(&count.to_le_bytes());
+				output
+			});
+			let transaction = spending(&[(at, COIN)], made.collect(), at as u32);
+			seen.take(transaction, state, 2, 0).unwrap();
+		}
+		let gone = seen.all();
+		let block: Vec<Transaction> = (gone.iter())
+			.map(|entry| Transaction::clone(&entry.transaction))
+			.collect();
+		let body = Body::of(&block);
+		assert!(body.made.len() == 8 * each && body.len() <= body::MOST);
+		let within = std::time::Duration::from_millis(100);
+		let mut best = std::time::Duration::MAX;
+		for _ in 0..3 {
+			let mut pool = Pool::new();
+			let began = std::time::Instant::now();
+			pool.confirmed(&gone, &body.made, 300);
+			best = best.min(began.elapsed());
+			if best < within {
+				break;
+			}
+		}
+		assert!(
+			best < within,
+			"a block that made {} outputs, of {} transactions that the pool held, had the pool \
+			 say which of them it had for {:?}, with the chain held",
+			body.made.len(),
+			gone.len(),
+			best
+		);
+	}
+
+	#[test]
 	fn pool_refuses() {
 		// What is not taken, and why.
 		let outputs = outputs();
@@ -2897,6 +3125,184 @@ mod test {
 		let broad = spending(&[(63, COIN)], made, 7);
 		pool.take(broad.clone(), state, 2, 10).unwrap();
 		assert_eq!(pool.chosen(60, body::MOST), [broad, old, low]);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_oldest_is_had_while_firsts_fill_each_block() {
+		// A sender gives, block after block, one of as many inputs as a
+		// block of this node's miner has room for, at a unit over the
+		// floor: which is the most that anything pays while the pool is
+		// short, and so it is the first of each block. The oldest, at the
+		// floor, is what the reserve is for, whatever it pays: so it is in
+		// a block all the same, and does not wait for as long as the
+		// sender keeps on. (Six blocks here, an hour of them: it is the
+		// oldest of the pool from the first of them.)
+		let inputs = pool::MINER_BLOCK_INPUTS;
+		let blocks = 6;
+		let outputs = rich((1 + blocks * inputs) as u16);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let old = paying(0..1, per);
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		let mut had = None;
+		for block in 0..blocks {
+			let from = (1 + block * inputs) as u64;
+			let wide = paying(from..from + inputs as u64, per + 1);
+			pool.take(wide, state, 2, 10 + block as u64).unwrap();
+			let chosen = pool.chosen(inputs, body::MOST);
+			if chosen.contains(&old) {
+				had = Some(block);
+				break;
+			}
+			// (The block is made: what it has is gone from the pool.)
+			for transaction in &chosen {
+				pool.remove(&transaction.id());
+			}
+		}
+		assert!(
+			had.is_some(),
+			"a sender had {} blocks to itself, for a unit over the floor each, and the oldest, \
+			 at the floor, was in none of them: the reserve had no share of a block whose first \
+			 filled it",
+			blocks
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_oldest_of_two_inputs_is_had_while_firsts_one_short_of_a_block_come() {
+		// The sender's are each of one input fewer than a block of this
+		// node's miner has room for: so none of them fills the block by
+		// itself, and yet the reserve, whose share is six inputs besides
+		// the first, is left the one. The oldest is an ordinary payment
+		// of two inputs, at the floor: there is no room for it, in the
+		// reserve or after, for as long as the sender keeps on. It is what
+		// the reserve is for all the same, and is in a block within the
+		// hour.
+		let inputs = pool::MINER_BLOCK_INPUTS;
+		let (blocks, short) = (6, inputs - 1);
+		let outputs = rich((2 + blocks * short) as u16);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let old = paying(0..2, per);
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		let mut had = None;
+		for block in 0..blocks {
+			let from = (2 + block * short) as u64;
+			let wide = paying(from..from + short as u64, per + 1);
+			pool.take(wide, state, 2, 10 + block as u64).unwrap();
+			let chosen = pool.chosen(inputs, body::MOST);
+			if chosen.contains(&old) {
+				had = Some(block);
+				break;
+			}
+			// (The block is made: what it has is gone from the pool.)
+			for transaction in &chosen {
+				pool.remove(&transaction.id());
+			}
+		}
+		assert!(
+			had.is_some(),
+			"a sender had {} blocks, for a unit over the floor each, with one of {} inputs where a \
+			 block has room for {}: and the oldest, of two inputs at the floor, was in none of \
+			 them, the reserve being left one input of its share",
+			blocks,
+			short,
+			inputs
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_small_one_is_had_while_older_firsts_at_the_floor_fill_each_block() {
+		// The sender pays no more than anyone: the floor, which is what a
+		// wallet pays with no fee said while nothing waits long. It gave
+		// its own beforehand, each of as many inputs as a block of this
+		// node's miner has room for: so of those that pay as much, which
+		// is all of the pool, the first is the oldest, and that is the
+		// sender's, block after block. Which is to have whole blocks for
+		// the floor, by waiting. A payment of one input that came after
+		// them is the oldest that the reserve has room for, the sender's
+		// being more than its share: so it is in a block, and does not
+		// wait until the sender has no more.
+		let inputs = pool::MINER_BLOCK_INPUTS;
+		let blocks = 6;
+		let outputs = rich((1 + blocks * inputs) as u16);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		for block in 0..blocks {
+			let from = (1 + block * inputs) as u64;
+			let wide = paying(from..from + inputs as u64, per);
+			pool.take(wide, state, 2, block as u64).unwrap();
+		}
+		let small = paying(0..1, per);
+		pool.take(small.clone(), state, 2, 10).unwrap();
+		let mut had = None;
+		for block in 0..blocks {
+			let chosen = pool.chosen(inputs, body::MOST);
+			if chosen.contains(&small) {
+				had = Some(block);
+				break;
+			}
+			// (The block is made: what it has is gone from the pool.)
+			for transaction in &chosen {
+				pool.remove(&transaction.id());
+			}
+		}
+		assert!(
+			had.is_some(),
+			"a sender had {} blocks to itself at the floor, by giving its own first: a payment of \
+			 one input at the floor, the oldest that the reserve has room for, was in none of them",
+			blocks
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_oldest_is_had_while_firsts_at_thrice_the_floor_fill_each_block() {
+		// The reserve is for the oldest whatever they pay: and so whatever
+		// the first of the block pays. The sender's, of as many inputs as
+		// a block of this node's miner has room for, pay thrice the floor
+		// here, well over anything else: and each leaves less all the same
+		// than a block full of payments such as the oldest would, an input
+		// weighing a third of an output. So it is not a block's worth that
+		// keeps the oldest out; and the oldest is in a block within the
+		// hour, as it is when the first pays a unit over the floor.
+		let inputs = pool::MINER_BLOCK_INPUTS;
+		let blocks = 6;
+		let outputs = rich((1 + blocks * inputs) as u16);
+		let state = (&outputs, &Names::new());
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let old = paying(0..1, per);
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		let mut had = None;
+		for block in 0..blocks {
+			let from = (1 + block * inputs) as u64;
+			let wide = paying(from..from + inputs as u64, 3 * per);
+			assert!(wide.fee() < inputs as u64 * old.fee());
+			pool.take(wide, state, 2, 10 + block as u64).unwrap();
+			let chosen = pool.chosen(inputs, body::MOST);
+			if chosen.contains(&old) {
+				had = Some(block);
+				break;
+			}
+			// (The block is made: what it has is gone from the pool.)
+			for transaction in &chosen {
+				pool.remove(&transaction.id());
+			}
+		}
+		assert!(
+			had.is_some(),
+			"a sender had {} blocks to itself at thrice the floor, each for less than a block of \
+			 ordinary payments leaves at the floor: and the oldest, at the floor, was in none of \
+			 them",
+			blocks
+		);
 	}
 
 	#[test]
@@ -3540,6 +3946,438 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_copied_in_many_inputs_keeps_it_out_of_small_blocks() {
+		// The maker's reveal is in the pool first. The copier puts it in
+		// one of their own of more inputs than a block of this node's
+		// miner, as it is by default, has room for beside another: it
+		// pays the increment more for its weight, and is of no more bytes
+		// than a node passes on. And block after block the copier has one
+		// small one in the pool that pays a little more still. Where every
+		// miner is as this one, each block has the small one first and
+		// never the copy; and the maker's, which any of them has room for,
+		// is kept aside for as long as the copy holds the name. So the
+		// reveal is in no block until its commitment is past its time, and
+		// the copier, who committed to the name on seeing it, has it then:
+		// for a commit and a few small fees, and nothing of what the copy
+		// says that it pays. A block of such a miner should have the
+		// reveal, by the maker's or however else, while the copy waits.
+		let alice = named_record("alice", 1);
+		let (mut outputs, mut names) = rich_committed(70, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 71,
+		};
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and a reveal: 8 units, at the floor.
+		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
+		let taken = pool.take(makers.clone(), (&outputs, &names), 14, 0);
+		assert_eq!(taken, Ok(makers.id()));
+		// Sixty-one inputs, an output and the reveal: 68 units, at twice
+		// the floor.
+		let copied = revealing(1..62, 2 * per * 68, vec![reveal.clone()], 2);
+		assert!(pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let taken = pool.take(copied.clone(), (&outputs, &names), 14, 0);
+		assert_eq!(taken, Ok(copied.id()));
+		let mut had = false;
+		for block in 0..3u32 {
+			let (height, at) = (14 + block, 62 + u64::from(block));
+			// The copier's small one, at three times the floor.
+			let small = paying(at..at + 1, 3 * per);
+			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
+			assert_eq!(taken, Ok(small.id()));
+			let mut body = pool.chosen(pool::MINER_BLOCK_INPUTS, body::MOST);
+			assert!(body.contains(&small));
+			if body.iter().any(|one| one.operations.contains(&reveal)) {
+				had = true;
+				break;
+			}
+			// The block comes, with what its transactions leave paid out,
+			// and the pool is gone through again.
+			let spent = body.iter().map(|one| one.inputs.len()).sum();
+			body.push(Transaction {
+				outputs: vec![paid(fees(&body), 0)],
+				..Transaction::default()
+			});
+			outputs
+				.apply_with(&mut names, height, 0, [0; 32], &body)
+				.unwrap();
+			pool.block_came(spent);
+			pool.settle((&outputs, &names), height + 1);
+		}
+		assert!(
+			had,
+			"no block of this miner had the reveal in three: the copy is of more inputs than it has room for, and keeps the maker's out"
+		);
+	}
+
+	/// A block of this node's miner, as it is by default, comes at the
+	/// height `height`: of what the pool has for it, with what that leaves
+	/// paid out. The pool is told of it, and gone through again. What the
+	/// block had of the pool is given.
+	fn mined(
+		pool: &mut Pool,
+		(outputs, names): (&mut Outputs, &mut Names),
+		height: u32,
+	) -> Vec<Transaction> {
+		let chosen = pool.chosen(pool::MINER_BLOCK_INPUTS, body::MOST);
+		let mut body = chosen.clone();
+		body.push(Transaction {
+			outputs: vec![paid(fees(&chosen), 0)],
+			..Transaction::default()
+		});
+		outputs
+			.apply_with(names, height, 0, [0; 32], &body)
+			.unwrap();
+		pool.block_came(chosen.iter().map(|one| one.inputs.len()).sum());
+		pool.settle((&*outputs, &*names), height + 1);
+		chosen
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_copy_of_many_inputs_that_came_first_keeps_it_out_of_small_blocks() {
+		// A node has the copy before it has the maker's own: one that was
+		// started again, as what a name's contest put out is not kept from
+		// one run to the next; or one that came to the network after the
+		// copy; or one that the copier gave the copy to first. The copy is
+		// of more inputs than a block of this node's miner has room for
+		// beside another, and says that it pays twice the floor; and block
+		// after block the copier has one small one in the pool that pays
+		// more. The maker's own, which the maker sends again before each
+		// block, is turned away for the name: it was never put out, so it
+		// is not so much as kept aside, and whatever is done for one that a
+		// copy put out does nothing for it. A block of such a miner should
+		// have the reveal all the same, by the maker's or however else.
+		let alice = named_record("alice", 1);
+		let (mut outputs, mut names) = rich_committed(70, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 71,
+		};
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// Sixty-one inputs, an output and the reveal: 68 units, at twice
+		// the floor.
+		let copied = revealing(1..62, 2 * per * 68, vec![reveal.clone()], 2);
+		assert!(pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let taken = pool.take(copied.clone(), (&outputs, &names), 14, 0);
+		assert_eq!(taken, Ok(copied.id()));
+		// One input, an output and the reveal: 8 units, at the floor.
+		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
+		let mut had = false;
+		for block in 0..3u32 {
+			let (height, at) = (14 + block, 62 + u64::from(block));
+			let _ = pool.take(makers.clone(), (&outputs, &names), height, 0);
+			// The copier's small one, at three times the floor.
+			let small = paying(at..at + 1, 3 * per);
+			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
+			assert_eq!(taken, Ok(small.id()));
+			let body = mined(&mut pool, (&mut outputs, &mut names), height);
+			assert!(body.contains(&small));
+			if body.iter().any(|one| one.operations.contains(&reveal)) {
+				had = true;
+				break;
+			}
+		}
+		assert!(
+			had,
+			"no block of this miner had the reveal in three: the copy came first, and the maker's, sent again before each block, was turned away and not kept"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_copy_of_many_inputs_sent_again_each_block_keeps_it_out_of_small_blocks() {
+		// Were the maker's had again once a block had passed the copy
+		// over, the copier would send the copy again after each block: as
+		// another transaction of the same coins, which leaves a unit more
+		// than the last, and so pays the increment more for its weight
+		// than the maker's, as the first did. It takes the maker's place
+		// again, and is passed over again; and nothing of what the copies
+		// say that they pay is ever paid. So the maker's holds the name
+		// only between a block and the next copy, and when a block is made
+		// it is the copy that the pool has. A block of this node's miner
+		// should have the reveal while copies come so.
+		let alice = named_record("alice", 1);
+		let (mut outputs, mut names) = rich_committed(70, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 71,
+		};
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and the reveal: 8 units, at the floor.
+		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
+		let taken = pool.take(makers.clone(), (&outputs, &names), 14, 0);
+		assert_eq!(taken, Ok(makers.id()));
+		let mut had = false;
+		for block in 0..3u32 {
+			let (height, at) = (14 + block, 62 + u64::from(block));
+			// The copy, of sixty-one inputs, an output and the reveal: 68
+			// units, at twice the floor, and a unit more each time. (It is
+			// taken or not, as the pool has the one before it still, or
+			// has the maker's again, or has such a copy count for nothing:
+			// what is asked is only that a block has the reveal.)
+			let fee = 2 * per * 68 + u64::from(block);
+			let copied = revealing(1..62, fee, vec![reveal.clone()], 2);
+			assert!(pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
+			let _ = pool.take(copied, (&outputs, &names), height, 0);
+			// The copier's small one, at three times the floor.
+			let small = paying(at..at + 1, 3 * per);
+			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
+			assert_eq!(taken, Ok(small.id()));
+			let body = mined(&mut pool, (&mut outputs, &mut names), height);
+			assert!(body.contains(&small));
+			if body.iter().any(|one| one.operations.contains(&reveal)) {
+				had = true;
+				break;
+			}
+		}
+		assert!(
+			had,
+			"no block of this miner had the reveal in three: a copy of more inputs than it has room for, sent again before each block, keeps the maker's out"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_copied_in_fewer_inputs_than_a_block_has_keeps_it_out_of_small_blocks() {
+		// The copy need not be of more inputs than a block of this node's
+		// miner has: one of fifty-four, six fewer than the sixty of such a
+		// block, is passed over as well. The first of the block is the one
+		// that pays most, and the reserve has six of the oldest, whatever
+		// they pay (the copy is more than its share, so it has it never):
+		// that is seven inputs, and the copy would be the sixty-first. So
+		// the copier has in the pool, block after block, one small one that
+		// pays more than the copy and six at the floor (or the pool has as
+		// many of others, as a pool that is not empty does): they are had,
+		// and cost what seven small payments do. The maker's, of one input,
+		// which a block has room for beside all seven, is kept aside the
+		// while. A block of such a miner should have the reveal, by the
+		// maker's or however else, while the copy waits.
+		let alice = named_record("alice", 1);
+		let (mut outputs, mut names) = rich_committed(80, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 81,
+		};
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and the reveal: 8 units, at the floor.
+		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
+		let taken = pool.take(makers.clone(), (&outputs, &names), 14, 0);
+		assert_eq!(taken, Ok(makers.id()));
+		// Fifty-four inputs, an output and the reveal: 61 units, at twice
+		// the floor. (Taken or not: what is asked is only that a block has
+		// the reveal.)
+		let copied = revealing(1..55, 2 * per * 61, vec![reveal.clone()], 2);
+		assert!(copied.inputs.len() < pool::MINER_BLOCK_INPUTS);
+		let _ = pool.take(copied, (&outputs, &names), 14, 0);
+		let mut had = false;
+		for block in 0..3u32 {
+			let (height, at) = (14 + block, 55 + 7 * u64::from(block));
+			// The copier's small one, at three times the floor; and six
+			// at the floor, for the reserve.
+			let small = paying(at..at + 1, 3 * per);
+			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
+			assert_eq!(taken, Ok(small.id()));
+			for old in at + 1..at + 7 {
+				let old = paying(old..old + 1, per);
+				let taken = pool.take(old.clone(), (&outputs, &names), height, 0);
+				assert_eq!(taken, Ok(old.id()));
+			}
+			let body = mined(&mut pool, (&mut outputs, &mut names), height);
+			assert!(body.contains(&small));
+			if body.iter().any(|one| one.operations.contains(&reveal)) {
+				had = true;
+				break;
+			}
+		}
+		assert!(
+			had,
+			"no block of this miner had the reveal in three: a copy of fewer inputs than the block has room for was passed over each time, and keeps the maker's out"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_copy_widened_at_no_less_for_its_weight_keeps_it_out_of_small_blocks() {
+		// The copier need not send the wide copy against the maker's own.
+		// A copy of one input, paying the increment more for its weight,
+		// takes the maker's place, as a miner has it sooner; and then the
+		// copier takes the place of that copy by spending what it spends,
+		// with sixty more inputs of theirs besides, at no less for its
+		// weight and more in all: which is all that is asked of one that
+		// takes a place so. So were a copy of more inputs than a block of
+		// this node's miner has room for turned away where it vies for the
+		// name with the maker's, it would come by this way instead: and
+		// the pool has what it had before, the maker's kept aside, and a
+		// copy that such a miner passes over while one small one pays
+		// more. A block of such a miner should have the reveal all the
+		// same, by the maker's or however else.
+		let alice = named_record("alice", 1);
+		let (mut outputs, mut names) = rich_committed(70, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 71,
+		};
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and the reveal: 8 units, at the floor.
+		let makers = revealing(0..1, per * 8, vec![reveal.clone()], 1);
+		let taken = pool.take(makers.clone(), (&outputs, &names), 14, 0);
+		assert_eq!(taken, Ok(makers.id()));
+		// The copy, of as much weight, at twice the floor; and the one
+		// that takes its place, of sixty-one inputs, the first of them the
+		// copy's, an output and the reveal: 68 units, at twice the floor
+		// as well. (Each is taken or not: what is asked is only that a
+		// block has the reveal.)
+		let copied = revealing(1..2, 2 * per * 8, vec![reveal.clone()], 2);
+		let _ = pool.take(copied, (&outputs, &names), 14, 0);
+		let widened = revealing(1..62, 2 * per * 68, vec![reveal.clone()], 3);
+		assert!(pool::size_of(&widened) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let _ = pool.take(widened, (&outputs, &names), 14, 0);
+		let mut had = false;
+		for block in 0..3u32 {
+			let (height, at) = (14 + block, 62 + u64::from(block));
+			// The copier's small one, at three times the floor.
+			let small = paying(at..at + 1, 3 * per);
+			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
+			assert_eq!(taken, Ok(small.id()));
+			let body = mined(&mut pool, (&mut outputs, &mut names), height);
+			assert!(body.contains(&small));
+			if body.iter().any(|one| one.operations.contains(&reveal)) {
+				had = true;
+				break;
+			}
+		}
+		assert!(
+			had,
+			"no block of this miner had the reveal in three: a copy that took the maker's place was widened, at no less for its weight, to more inputs than the block has room for"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_put_out_by_a_copy_is_had_again_on_a_node_started_again() {
+		// The maker's reveal is put out of the pool by a copy that pays
+		// more for its weight, and is kept aside. The node is then started
+		// again: what it keeps of its pool from one run to the next is
+		// what the pool holds, which is the copy, and nothing of what is
+		// kept aside; and the maker's own, given again as a node that
+		// starts gives what its wallet sent, is turned away for the name,
+		// and kept nowhere. Whoever made the copy then has a block spend
+		// what the copy spends, without the reveal, and the copy is let
+		// go. The pool has nothing of the name now: so it takes another's
+		// reveal of it, of a commitment made after they saw the maker's,
+		// which a block of any miner then has, and the name with it. The
+		// pool should have the maker's reveal still, as one that was not
+		// started again has, and turn the other's away.
+		let (alice, taker) = (named_record("alice", 1), named_record("alice", 9));
+		let (outputs, names) = rich_committed(4, &[(alice, 1), (taker, 2)]);
+		let reveal = |record: Record, salt: u8, position: u64| Op::Reveal {
+			record,
+			salt: [salt; 32],
+			position,
+		};
+		let own = reveal(alice, 1, 5);
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and the reveal: 8 units, at 10 a unit; and
+		// the copy, of as much weight, at 20 a unit.
+		let makers = revealing(0..1, 10 * per * 8, vec![own.clone()], 1);
+		assert_eq!(pool.take(makers.clone(), state, 14, 0), Ok(makers.id()));
+		let copied = revealing(1..2, 20 * per * 8, vec![own.clone()], 2);
+		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
+		// The node is started again, and has the maker's given it again.
+		let kept = pool.kept();
+		let mut pool = Pool::new();
+		pool.load(&kept, state, 14, 0);
+		let _ = pool.take(makers, state, 14, 0);
+		// The block that spends what the copy spends.
+		let (mut after, mut named) = (outputs.clone(), names.clone());
+		let spent = spending(&[(1, COIN)], vec![paid(COIN, 7)], 3);
+		after
+			.apply_with(&mut named, 14, 0, [0; 32], &[spent])
+			.unwrap();
+		pool.settle((&after, &named), 15);
+		assert!(pool.get(&copied.id()).is_none());
+		// The other's reveal of the name, of the later commitment.
+		let taking = revealing(2..3, 20 * per * 8, vec![reveal(taker, 2, 7)], 4);
+		assert_eq!(
+			pool.take(taking, (&after, &named), 15, 0),
+			Err(Unwanted::Named),
+			"another's reveal of the name was taken once the copy was let go: the node had been started again, and kept nothing of the maker's"
+		);
+		let all = pool.all();
+		assert!(
+			all.iter()
+				.any(|entry| entry.transaction.operations.contains(&own))
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_update_copied_in_many_inputs_keeps_it_out_of_small_blocks() {
+		// An update of a name is signed by its owner, and not with the
+		// transaction that has it: so it is copied as a reveal is. The
+		// copier puts the owner's update in one of their own of more inputs
+		// than a block of this node's miner has room for beside another,
+		// paying more for its weight than the owner's; and has one small
+		// one in the pool, block after block, that pays more still. Each
+		// block of such a miner has the small one and never the copy, and
+		// the owner's is kept aside for as long as the copy holds the name:
+		// which, an update having no time that it is to be in a block by,
+		// is for as long as the copier goes on. So a name is not handed on,
+		// nor given another key when its own is no longer to be trusted,
+		// for a few small fees a block. A block of such a miner should have
+		// the update, by the owner's or however else, while the copy waits.
+		let (mut outputs, mut names, update) = handed_on(70);
+		let mut pool = Pool::with_policy(pool::Policy {
+			replacement_per_unit: 0,
+			..pool::Policy::NONE
+		});
+		// The owner's: one input, an output and the update, which weigh 5,
+		// leaving 10, or 2 a unit.
+		let owners = naming_from(&[1], 90, vec![update.clone()], 1);
+		let taken = pool.take(owners.clone(), (&outputs, &names), 16, 0);
+		assert_eq!(taken, Ok(owners.id()));
+		// The copier's: sixty-one inputs, an output and the update, which
+		// weigh 65, leaving 195, or 3 a unit. (Taken or not: what is asked
+		// is only that a block has the update.)
+		let positions: Vec<u64> = (8..69).collect();
+		let copy = naming_from(&positions, 6100 - 195, vec![update.clone()], 2);
+		let _ = pool.take(copy, (&outputs, &names), 16, 0);
+		let mut had = false;
+		for block in 0..3u32 {
+			let (height, at) = (16 + block, 69 + u64::from(block));
+			// The copier's small one: an input and an output, which weigh
+			// 4, leaving 16, or 4 a unit.
+			let small = naming_from(&[at], 84, Vec::new(), 3);
+			let taken = pool.take(small.clone(), (&outputs, &names), height, 0);
+			assert_eq!(taken, Ok(small.id()));
+			let body = mined(&mut pool, (&mut outputs, &mut names), height);
+			assert!(body.contains(&small));
+			if body.iter().any(|one| one.operations.contains(&update)) {
+				had = true;
+				break;
+			}
+		}
+		assert!(
+			had,
+			"no block of this miner had the update in three: the copy is of more inputs than it has room for, and keeps the owner's out"
+		);
+	}
+
+	#[test]
 	fn pool_update_not_dropped_by_copier() {
 		// An update is signed by the owner of the name, and not with the
 		// transaction that has it: anyone who sees it may put it in one
@@ -3873,6 +4711,277 @@ mod test {
 			"the maker's reveal, put out by a copy, was not had again when the copy was let go"
 		);
 		assert_eq!(pool.take_returned(), [makers.id()]);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_not_put_out_by_one_that_shares_only_a_sweep() {
+		// A sweep is signed by nobody, as a reveal is, and anyone may sweep
+		// a commitment that is past its time. So a copier puts the maker's
+		// reveal in one of their own beside such a sweep, paying a little
+		// more for its weight, and has it take the place of the maker's:
+		// and then sends one that has the sweep alone, paying a little
+		// more again. That one has nothing to do with the name. Were it to
+		// take the place of the copy for the sweep's sake, no transaction
+		// of the pool would have the reveal, for less than the maker paid:
+		// and the pool would know nothing of the name, so that another's
+		// reveal of it, of a commitment made after they saw the maker's,
+		// would be taken, and keep the maker's own out.
+		let (junk, alice) = (named_record("junk", 8), named_record("alice", 1));
+		let taker = named_record("alice", 9);
+		// Committed in the blocks 2, 3 and 4, at 5, 7 and 9: so that the
+		// next block is the last that may have the reveal of the second,
+		// and may sweep the first.
+		let (outputs, names) = rich_committed(4, &[(junk, 2), (alice, 1), (taker, 3)]);
+		let height = 3 + crate::name::REVEAL_UNTIL;
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 7,
+		};
+		let sweep = Op::Sweep { position: 5 };
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and a reveal: 8 units, at 10 a unit.
+		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
+		assert_eq!(pool.take(makers.clone(), state, height, 0), Ok(makers.id()));
+		// The copy, with the sweep beside the reveal: 9 units, at 12 a unit.
+		let copied = revealing(1..2, 12 * per * 9, vec![reveal.clone(), sweep.clone()], 2);
+		let _ = pool.take(copied, state, height, 0);
+		// And the sweep alone: 5 units, at 14 a unit, which is less in all
+		// than the maker's pays.
+		let sweeping = revealing(2..3, 14 * per * 5, vec![sweep], 3);
+		let _ = pool.take(sweeping, state, height, 0);
+		let revealed = |pool: &Pool| {
+			let all = pool.all();
+			all.iter()
+				.any(|entry| entry.transaction.operations.contains(&reveal))
+		};
+		assert!(
+			revealed(&pool),
+			"the maker's reveal was put out of the pool by one that has only a sweep, which a copy had beside it"
+		);
+		// The other's reveal of the name, of the later commitment.
+		let theirs = Op::Reveal {
+			record: taker,
+			salt: [3; 32],
+			position: 9,
+		};
+		let taking = revealing(3..4, 20 * per * 8, vec![theirs], 4);
+		assert_eq!(
+			pool.take(taking, state, height, 0),
+			Err(Unwanted::Named),
+			"another's reveal of the name was taken, the maker's having been put out"
+		);
+		assert!(revealed(&pool));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_not_put_out_by_anothers_reveal_beside_a_shared_sweep() {
+		// As above, but the one that comes last is no bare sweep: it has
+		// the sweep that the copy has, and beside it a reveal of a name of
+		// the copier's own, which nothing of the pool has to do with. So it
+		// is a transaction of a name as any other, and counts for one: and
+		// all that it shares with the copy is the sweep still. Were only
+		// one that has no name at all kept from taking a place by a sweep,
+		// this one would take the copy's, and the maker's reveal with it.
+		let (junk, alice) = (named_record("junk", 8), named_record("alice", 1));
+		let mallory = named_record("mallory", 9);
+		// Committed in the blocks 2, 3 and 4, at 5, 7 and 9: the next
+		// block may sweep the first, and reveal the other two.
+		let (outputs, names) = rich_committed(4, &[(junk, 2), (alice, 1), (mallory, 3)]);
+		let height = 3 + crate::name::REVEAL_UNTIL;
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 7,
+		};
+		let own = Op::Reveal {
+			record: mallory,
+			salt: [3; 32],
+			position: 9,
+		};
+		let sweep = Op::Sweep { position: 5 };
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and a reveal: 8 units, at 10 a unit.
+		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
+		assert_eq!(pool.take(makers.clone(), state, height, 0), Ok(makers.id()));
+		// The copy, with the sweep beside the reveal: 9 units, at 12 a unit.
+		let copied = revealing(1..2, 12 * per * 9, vec![reveal.clone(), sweep.clone()], 2);
+		let _ = pool.take(copied, state, height, 0);
+		// And the copier's own reveal, with the same sweep: 9 units, at 14
+		// a unit.
+		let other = revealing(2..3, 14 * per * 9, vec![own, sweep], 3);
+		let _ = pool.take(other, state, height, 0);
+		let all = pool.all();
+		assert!(
+			all.iter()
+				.any(|entry| entry.transaction.operations.contains(&reveal)),
+			"the maker's reveal was put out of the pool by a reveal of another name, which shares only a sweep with the copy that held it"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_update_not_put_out_by_one_that_shares_only_a_sweep() {
+		// An update is signed by the owner of the name, and not with the
+		// transaction that has it: so it is copied as a reveal is, and put
+		// beside a sweep as a reveal is. The copy takes the place of the
+		// owner's, paying a little more for its weight: and then one that
+		// has the sweep alone takes the place of the copy. No transaction
+		// of the pool should be left without the update for that: else the
+		// name is kept from being handed on, block after block, for a
+		// commitment that is past its time and a small fee each.
+		let owner = Secret::new(&[9; 32], 2);
+		let alice = Record {
+			owner: owner.public().hash(),
+			..named_record("alice", 1)
+		};
+		// Committed in the blocks 2 and 3, at 5 and 7: and the second
+		// revealed in the block 14, by the first of the coins.
+		let (mut outputs, mut names) =
+			rich_committed(4, &[(named_record("junk", 8), 2), (alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 7,
+		};
+		let revealed = [
+			revealing(0..1, 10, vec![reveal], 1),
+			Transaction {
+				outputs: vec![paid(10, 0)],
+				..Transaction::default()
+			},
+		];
+		outputs
+			.apply_with(&mut names, 14, 0, [0; 32], &revealed)
+			.unwrap();
+		assert_eq!(names.record(&alice.name), Some(alice));
+		// The owner hands the name on, to the tests' key.
+		let later = Record {
+			owner: key().public().hash(),
+			value: [5; 32],
+			..alice
+		}
+		.with_serial(1);
+		let update = Op::Update {
+			record: later,
+			was: alice.hash(),
+			key: owner.public(),
+			signature: owner.sign(1, &later.to_sign(&alice.hash())),
+		};
+		// The first block that may sweep the commitment of the block 2.
+		let sweep = Op::Sweep { position: 5 };
+		let height = 3 + crate::name::REVEAL_UNTIL;
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// One input, an output and an update: 5 units, at 10 a unit.
+		let owners = revealing(1..2, 10 * per * 5, vec![update.clone()], 1);
+		assert_eq!(pool.take(owners.clone(), state, height, 0), Ok(owners.id()));
+		// The copy, with the sweep beside the update: 6 units, at 12 a unit.
+		let copied = revealing(2..3, 12 * per * 6, vec![update.clone(), sweep.clone()], 2);
+		let _ = pool.take(copied, state, height, 0);
+		// And the sweep alone: 5 units, at 14 a unit.
+		let sweeping = revealing(3..4, 14 * per * 5, vec![sweep], 3);
+		let _ = pool.take(sweeping, state, height, 0);
+		let all = pool.all();
+		assert!(
+			all.iter()
+				.any(|entry| entry.transaction.operations.contains(&update)),
+			"the owner's update was put out of the pool by one that has only a sweep, which a copy had beside it"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_put_out_by_a_copy_comes_back_when_the_node_ran_again() {
+		// The maker's reveal is put out of the pool by a copy that pays
+		// more for its weight, and is kept aside. Then the node stops and
+		// runs again: the pool is had as it was kept, and the maker's
+		// wallet, which is of this node, gives its own to it again, as it
+		// does when the node starts. And then a block spends what the copy
+		// spends, without the reveal, as before. The maker's is to be had
+		// again here as it is in a node that never stopped: else what is
+		// kept aside is kept only until the node next stops, and the one
+		// node that is sure to have had the maker's has it no more.
+		let alice = named_record("alice", 1);
+		let (outputs, names) = rich_committed(4, &[(alice, 1)]);
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 5,
+		};
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
+		assert_eq!(pool.take(makers.clone(), state, 14, 0), Ok(makers.id()));
+		let copied = revealing(1..2, 20 * per * 8, vec![reveal.clone()], 2);
+		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
+		// The node runs again.
+		let kept = pool.kept();
+		let mut again = Pool::new();
+		again.load(&kept, state, 14, 0);
+		assert!(again.get(&copied.id()).is_some());
+		let _ = again.take(makers.clone(), state, 14, 0);
+		let (mut after, mut named) = (outputs.clone(), names.clone());
+		let spent = spending(&[(1, COIN)], vec![paid(COIN, 7)], 3);
+		after
+			.apply_with(&mut named, 14, 0, [0; 32], &[spent])
+			.unwrap();
+		again.settle((&after, &named), 15);
+		assert!(again.get(&copied.id()).is_none());
+		let all = again.all();
+		assert!(
+			all.iter()
+				.any(|entry| entry.transaction.operations.contains(&reveal)),
+			"the maker's reveal, put out by a copy, was not had again when the copy was let go: the node had run again meanwhile"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_reveal_from_a_copy_of_its_commitment_keeps_out_its_maker() {
+		// A commitment is a hash that every block shows: whoever sees one
+		// may commit to the same in a block after, not knowing what it is
+		// of. When the maker reveals, the record and the salt are those of
+		// the copy as well. So the copier puts a reveal of that record, by
+		// that salt, from their own copy of the commitment, in one of their
+		// own of many inputs at the floor, and has it in a pool before the
+		// maker's comes there. A block that had either would give the name
+		// the same record: so the maker's, that pays four times as much for
+		// its weight, should take the place of the copy, as it does of one
+		// that reveals from the maker's own commitment. Were the two held
+		// to be the same only if the commitment lies at the same place, the
+		// maker's would be turned away as another's reveal of the name, and
+		// the reveal be held where no miner has it soon.
+		let alice = named_record("alice", 1);
+		// Committed to in the block 2, at 41: and the same again, by the
+		// copier, in the block 3, at 43.
+		let (outputs, names) = rich_committed(40, &[(alice, 1), (alice, 1)]);
+		let reveal = |position: u64| Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position,
+		};
+		let state = (&outputs, &names);
+		let per = pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// Thirty inputs, an output and a reveal: 37 units, at the floor.
+		let copied = revealing(1..31, 37 * per, vec![reveal(43)], 2);
+		assert_eq!(pool.take(copied.clone(), state, 14, 0), Ok(copied.id()));
+		// One input, an output and a reveal: 8 units, at four times that.
+		let makers = revealing(0..1, 32 * per, vec![reveal(41)], 1);
+		let _ = pool.take(makers.clone(), state, 14, 0);
+		assert!(
+			pool.get(&makers.id()).is_some(),
+			"the maker's reveal, paying four times as much for its weight, is kept out by a reveal of the same record from a copy of its commitment"
+		);
 	}
 
 	#[test]
@@ -4257,5 +5366,92 @@ mod test {
 		after.apply(5, 0, [0; 32], &block).unwrap();
 		assert_eq!(pool.settle((&after, &names), 6).len(), 1);
 		assert_eq!(pool.chosen(8, body::MOST), [second]);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn pool_full_takes_one_more_no_longer_for_how_many_it_holds() {
+		// A pool is had with the chain: whoever asks whether it would take
+		// a transaction, or has it take one, holds the chain meanwhile, as
+		// the miner does that goes through it. And a pool that is full
+		// goes through all that it holds for each that comes, to say what
+		// counts for less and would be put out: and puts all of it in
+		// order, for each that it takes. Whether it would take one is
+		// asked before anything of the transaction is checked, of one that
+		// only says it pays well, and spends what is not there: so with a
+		// pool that is full, as whoever fills it with small ones has it,
+		// each that a peer gives has the node go through its pool with the
+		// chain held, and all who want the chain wait. What one more costs
+		// a full pool is to be no longer for how many it holds. Here a
+		// full pool of two hundred is given some, and one of forty
+		// thousand: a tenth of the small ones that the pool has room for.
+		use std::time::{Duration, Instant};
+		let per = pool::MIN_FEE_PER_UNIT;
+		// One of one input and one output, that leaves `rate` a unit of
+		// its weight: with a signature of nothing, which is not looked at
+		// where one is taken as checked, so that it is small, as one of an
+		// input under a policy is.
+		let one = |position: u64, rate: u64| Transaction {
+			inputs: vec![Input {
+				key: key().public(),
+				amount: COIN,
+				position,
+				signature: crate::signature::Signature {
+					leaf: 0,
+					randomizer: [0; 32],
+					chains: Vec::new(),
+					beside: Vec::new(),
+				},
+			}],
+			outputs: vec![paid(COIN - 4 * rate, position as u8)],
+			operations: Vec::new(),
+			..Transaction::default()
+		};
+		let size = pool::size_of(&one(0, per));
+		// A pool that is full of `count` of them, each paying a little
+		// over the floor: with the same few of the oldest kept from being
+		// put out, whatever it holds.
+		let full = |count: u64| {
+			let mut pool = Pool::with_policy(pool::Policy {
+				capacity: size * count as usize,
+				protect_bytes: size * 8,
+				..pool::Policy::MAIN
+			});
+			for at in 0..count {
+				let taken = pool.take_checked(one(at, per + 1 + at % 50), 0);
+				assert!(taken.is_ok());
+			}
+			pool
+		};
+		let (mut few, mut many) = (full(200), full(40_000));
+		// Each that comes pays well: whether the pool would take it is
+		// asked, as of one that a peer gave, and it is taken, the least
+		// being put out for it. The best of some rounds, each of some that
+		// come: what else the machine does is not counted against either.
+		let mut next = 1_000_000;
+		let mut took = |pool: &mut Pool| {
+			let mut round = || {
+				let coming: Vec<Transaction> =
+					(0..8).map(|at| one(next + at, 1000 * per)).collect();
+				next += 8;
+				let began = Instant::now();
+				for transaction in coming {
+					assert_eq!(pool.would_take(&transaction, 0), Ok(()));
+					assert!(pool.take_checked(transaction, 0).is_ok());
+				}
+				began.elapsed()
+			};
+			(0..5).map(|_| round()).min().unwrap_or(Duration::MAX)
+		};
+		let (with_few, with_many) = (took(&mut few), took(&mut many));
+		// (Many times as long is let pass: what is looked up among more
+		// is found a little later. Not hundreds of times.)
+		assert!(
+			with_many < with_few * 20,
+			"one more that came to a full pool took {:?} where the pool holds 200 and {:?} where it \
+			 holds 40,000: all that it holds is gone through, and put in order, for each that comes",
+			with_few / 8,
+			with_many / 8
+		);
 	}
 }

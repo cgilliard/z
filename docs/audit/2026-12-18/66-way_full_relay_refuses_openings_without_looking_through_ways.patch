@@ -1,0 +1,68 @@
+diff --git a/src/way.rs b/src/way.rs
+index 35b504a..e3689b0 100644
+--- a/src/way.rs
++++ b/src/way.rs
+@@ -2191,6 +2191,63 @@ mod test {
+ 		assert!(relay.is_empty() && relay.of_host.is_empty() && relay.onward.is_empty());
+ 	}
+ 
++	#[test]
++	fn way_full_relay_refuses_openings_without_looking_through_ways() {
++		// A relay that holds as many ways as it may, which came through
++		// ten relays of the list, as many through each: as whoever opens
++		// ways at many relays, all on to one, has it hold them. And a host
++		// that is not of the list, which has opened as many ways this
++		// second as it may. Each opening more of that host's is refused:
++		// and at no cost, for it may send as many as it likes. The relay
++		// does not go through the ways that it holds to say so, of which
++		// there are very many, and all of them one party's that would
++		// have it spend its time looking.
++		let key = relay_of(1, 0).1;
++		let limits = Limits::default();
++		let mut relay = Relayed::new(limits);
++		let each = limits.most as u64 / 10;
++		for host in 1..=10u8 {
++			for circuit in 0..each {
++				relay.hold_blank((at(host), circuit), 0);
++			}
++		}
++		assert_eq!(relay.len(), limits.most);
++		let hello = onion::Opening::new(&[1; 96], 0).hello().to_vec();
++		let open = |relay: &mut Relayed, circuit: u64| {
++			let from = (&key, &mut Bench::new());
++			let opened = relay.open(
++				from,
++				at(50),
++				(circuit, FARTHEST),
++				&hello,
++				&[0; 32],
++				false,
++				0,
++			);
++			opened.is_some()
++		};
++		// As many as it may open in a second, each made room for.
++		let opens = limits.opens as u64;
++		assert!((0..opens).all(|circuit| open(&mut relay, circuit)));
++		assert_eq!(relay.len(), limits.most);
++		// And five hundred more in that second, none of which is opened:
++		// what a peer sends in a second with no trouble. A refusal looks
++		// to the host and to the second, which is a few lookups: a tenth
++		// of a millisecond each is hundreds of times that.
++		let began = std::time::Instant::now();
++		let opened = (opens..opens + 500)
++			.filter(|circuit| open(&mut relay, *circuit))
++			.count();
++		let took = began.elapsed();
++		assert_eq!(opened, 0);
++		assert_eq!(relay.len(), limits.most);
++		assert!(
++			took < std::time::Duration::from_millis(50),
++			"500 openings over the limit of a second, each refused, took {:?} of a full relay",
++			took
++		);
++	}
++
+ 	#[test]
+ 	fn way_allowance() {
+ 		// No more passes along a way than may: so much at once, and so

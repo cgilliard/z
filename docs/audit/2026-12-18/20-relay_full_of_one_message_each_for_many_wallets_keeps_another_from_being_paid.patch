@@ -1,0 +1,65 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 8e350d4..2eae643 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -3131,6 +3131,60 @@ mod test {
+ 		assert!(relay.holding.is_empty());
+ 	}
+ 
++	#[test]
++	fn relay_full_of_one_message_each_for_many_wallets_keeps_another_from_being_paid() {
++		// One that has many ways, as ways cost little, holds a wallet at
++		// the end of each, and gives each of them one message, which none
++		// of them says that it took: as many as the relay keeps in all.
++		// Each is held for another wallet, so none holds more than one.
++		// Then one who would pay Bob, who has nothing waiting here, gives
++		// a true message for him: which ought to be passed down his way,
++		// and not refused for the room that the others hold, for as long
++		// as they are given anew.
++		let mut relay = Relay::with(super::Limits {
++			held: 4,
++			..super::Limits::default()
++		});
++		let here = |relay: &mut Relay, seed: u8, way: (SocketAddr, u64)| {
++			let w = wallet(seed);
++			let kyber = w.1.public_key().try_into().unwrap();
++			let bytes = sealed::announce(&w.0, kyber, (1, 10_000), 5);
++			relay.here(way, Some(5), &bytes, &none, 1000).unwrap();
++			assert_eq!(
++				relay.session(&w.2).map(|s| s.at),
++				Some(Where::Way(way.0, way.1))
++			);
++			w
++		};
++		let down = |acts: &[Act]| match acts {
++			[Act::Say(way, said)] if said[0] == way::TAKE => Some(*way),
++			_ => None,
++		};
++		// (Mallory's wallets, and what is given for each, down a way of
++		// its own.)
++		for n in 0..4u8 {
++			let (at, giver) = ((addr(9, 1), u64::from(n)), (addr(9, 2), u64::from(n)));
++			let mallorys = here(&mut relay, 11 + n, at);
++			let acts = relay.give(giver, sent_to(&mallorys), 1000 + u64::from(n));
++			assert_eq!(down(&acts), Some(at), "{}", n);
++		}
++		assert_eq!(relay.held(), 4);
++		assert_eq!(relay.holding.values().max(), Some(&1));
++		// Bob, and Alice who pays him: long after those were passed on,
++		// and before they are kept no more.
++		let (bob_way, alice) = ((addr(2, 1), 7), (addr(1, 1), 3));
++		let bob = here(&mut relay, 2, bob_way);
++		let now = 1000 + 2 * super::IN_FLIGHT;
++		assert!(now < 1000 + KEPT);
++		let acts = relay.give(alice, sent_to(&bob), now);
++		assert_eq!(
++			down(&acts),
++			Some(bob_way),
++			"a true payment refused for messages held one each for wallets that never take them: {:?}",
++			acts
++		);
++	}
++
+ 	#[test]
+ 	fn relay_short() {
+ 		// What is given along a way and is shorter than a sealed message

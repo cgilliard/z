@@ -1,0 +1,140 @@
+diff --git a/src/outputs.rs b/src/outputs.rs
+index 8224d16..b0cd6cd 100644
+--- a/src/outputs.rs
++++ b/src/outputs.rs
+@@ -2155,4 +2155,44 @@ mod test {
+ 			"an input of 500 that spends a commitment's output of no amount was found to hold"
+ 		);
+ 	}
++
++	#[test]
++	fn outputs_tried_refuses_commitment_as_amount_under_a_policy() {
++		// What is so of an input of a key is so of one under a policy:
++		// a commitment to a name may as well be the bytes of a payment
++		// to a policy's root, of an amount, and its output is one of no
++		// amount all the same. Here the policy is one that anyone spends
++		// by, from the first block on: so whoever does this signs
++		// nothing, and has no key at all.
++		let open = Policy(vec![vec![Condition::After(0)]]);
++		let (mut outputs, mut names) = (Outputs::new(), Names::new());
++		let commit = commitment(&open.root(), 500);
++		let memo = [6; 20];
++		let block = [naming(1000, vec![Op::Commit { commit, memo }])];
++		outputs
++			.apply_with(&mut names, 1, 1000, [0; 32], &block)
++			.unwrap();
++		assert_eq!(whole_record(&outputs, 1).amount, 0);
++		let mut spend = Spend::of(&open, 0, 500, 1).unwrap();
++		spend.shown = vec![Shown::Nothing];
++		let spent = Transaction {
++			outputs: vec![paid(500)],
++			policies: vec![spend],
++			..Transaction::default()
++		};
++		// No block has it: the leaf that it would take out is not in
++		// the tree.
++		let block = [spent];
++		let (mut applied_to, mut named) = (outputs.clone(), names.clone());
++		let applied = applied_to.apply_with(&mut named, 2, 0, [0; 32], &block);
++		assert_eq!(applied.err(), Some(Refused::NotThere));
++		// And what is tried without the tree is to find the same, of
++		// this kind of input as of the other.
++		let tried = outputs.tried(&names, 2, 0, &block, false);
++		assert!(
++			tried.is_err(),
++			"an input under a policy, of 500, that spends a commitment's output of no amount was \
++			 found to hold"
++		);
++	}
+ }
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..44467a1 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12035,6 +12035,86 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn server_miner_makes_a_block_though_a_commitment_is_spent_under_a_policy() {
++		// A commitment to a name is any bytes: here those of a payment
++		// of a great amount under a policy that anyone spends by. A block
++		// has it, for what a commit costs; and then a transaction is sent
++		// that spends its output as that amount, under the policy. No key
++		// signs for it, it says that it leaves more than any other, and
++		// no block has it: the output is one of no amount. The miner's
++		// round is gone through as the miner goes through it: what the
++		// pool gives, its own transaction after that, and the block; and
++		// where no block is made of them, the pool gone through, and the
++		// same again. That is to come to a block. Else every miner that
++		// hears of the transaction makes none for as long as its pool
++		// holds it, and whoever sent it has it held anew in another form
++		// for nothing more.
++		let began = time::now() / 1000 - 600 * 400;
++		let stamped = Stamped::new(true);
++		let mut chain = Chain::new(network(began)).proven_by(stamped.clone());
++		let to = Secret::new(&[5; 32], PLAIN).public().hash();
++		let open = Policy(vec![vec![Condition::After(0)]]);
++		let amount = 1000 * chain::subsidy(1);
++		// The first block: what it is given paid out, and the commitment
++		// after that, at the position 1.
++		let paid = Output {
++			key: to,
++			amount: chain::subsidy(1),
++			memo: [0; MEMO],
++		};
++		let made = Transaction {
++			outputs: vec![paid],
++			operations: vec![Op::Commit {
++				commit: commitment(&open.root(), amount),
++				memo: [0; MEMO],
++			}],
++			..Transaction::default()
++		};
++		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
++		assert!(chain.mine(&mut block.header, 0, 1 << 20));
++		let id = chain
++			.take_header(&block.header, time::now() / 1000)
++			.unwrap();
++		let before = *chain.header(&block.header.before).unwrap();
++		let (outputs, names) = (chain.outputs(), chain.names());
++		let proof = stamped.make(outputs, names, &before, &block.body, None);
++		assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
++		chain.changes();
++		let committed = chain.outputs().record(1);
++		assert_eq!(committed.map(|record| record.amount), Some(0));
++		// The transaction that spends it as the amount, and makes
++		// nothing: given to the pool, which takes it or does not.
++		let mut spend = Spend::of(&open, 0, amount, 1).unwrap();
++		spend.shown = vec![Shown::Nothing];
++		let spent = Transaction {
++			policies: vec![spend],
++			..Transaction::default()
++		};
++		let mut pool = Pool::new();
++		let height = chain.height() + 1;
++		let _ = pool.take(spent, (chain.outputs(), chain.names()), height, 0);
++		// The miner's round: whether a block is made of what the pool
++		// gives.
++		let tip = chain.tip();
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		let round = |pool: &Pool| {
++			let inputs = super::INPUTS_A_LEAF * leaves;
++			let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
++			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
++			tip.build_signed(body, began + 1200, [0; 32]).is_ok()
++		};
++		if !round(&pool) {
++			pool.settle((chain.outputs(), chain.names()), height);
++		}
++		assert!(
++			round(&pool),
++			"the pool holds {} that no block has, and gives it to its miner again once it has \
++			 been gone through: the miner makes no block",
++			pool.len()
++		);
++	}
++
+ 	#[test]
+ 	fn server_points_placed() {
+ 		// A wallet is reached at relays chosen by their places in the

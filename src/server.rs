@@ -7541,7 +7541,7 @@ mod test {
 		Update, Waiting, came, chained, coloured, filled, painted, points_of, purse, resolve_due,
 		start, store_full_line, updates, worked, write,
 	};
-	use crate::signature::{PLAIN, Secret};
+	use crate::signature::{PLAIN, Public, Secret};
 	use crate::stats::Stats;
 	use crate::store::Store;
 	use crate::sync::{self, Keep, Sync};
@@ -7766,6 +7766,437 @@ mod test {
 			"{} lines in the main log, of {} payments, more than were answered, that one sender sent",
 			told,
 			many
+		);
+	}
+
+	/// `slate` comes to the wallet of `listener`, sealed to what it
+	/// `announced`, of the node at `from` that the wallet is reached at,
+	/// as a payer's does: whether that node is told that the wallet took
+	/// it, which whoever gave it is then told as passed on.
+	fn slate_comes(
+		(listener, shared): (&mut Listener, &Shared),
+		announced: &[u8],
+		slate: &crate::slate::Slate,
+		from: SocketAddr,
+	) -> bool {
+		use crate::online::Out;
+		use crate::relay::Notice;
+		use crate::sealed;
+		let now = time::now();
+		let to = sealed::Announced::read(announced, now / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[5; 64]);
+		let (kind, body) = (sealed::KIND_SLATE, slate.to_bytes());
+		let chance = super::chance().unwrap();
+		let bytes = sealed::seal(&to, reply.public_key(), kind, &body, &chance).unwrap();
+		let id = sealed::sealed_id(&bytes);
+		let (outs, _, events) = {
+			let mut guard = chained(shared);
+			let Chained { relay, online, .. } = &mut *guard;
+			let came = (sync::Object::Sealed, id, bytes, from);
+			super::came_whole((relay, online), came, &|_: &Name| None, now)
+		};
+		listener.wallet_events(shared, &[], events);
+		outs.contains(&Out::Notice(from, id, Notice::Taken))
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_slates_of_one_sender_keep_wallet_from_being_paid() {
+		// Whoever knows a wallet's address seals slates to it, each of a
+		// new id and of no invoice, as many as are answered in a minute:
+		// and each is answered, as any payment asked of the wallet is.
+		// Then one who would pay the wallet seals a true slate to it,
+		// which comes while there is no room: and it ought to be answered,
+		// once there is room if not at once; or else not be taken, so that
+		// whoever sent it is not told that it was passed on, and may send
+		// it again. Taken and never answered, the payer waits for an
+		// answer for as long as a message is kept, and gives the payment
+		// up: and the room that comes is the first sender's to take, with
+		// the next slate that he seals, for as long as he cares to.
+		use crate::online::Online;
+		use crate::slate::Slate;
+		let (dir, mut listener, _) = listening("server_slates_of_one_sender", false);
+		let shared = listener.chain.clone().unwrap();
+		let wallet = Arc::new(Mutex::new(Wallet::new([1; 16])));
+		let mut random = super::chance;
+		let online = Online::new(super::signing_key(&wallet), time::now(), &mut random);
+		let mut online = online.unwrap();
+		let announced = online.bound(0).unwrap();
+		{
+			let mut guard = chained(&shared);
+			guard.online = Some(online);
+			// (One a minute, as a node may be told: each answer is signed,
+			// and the test is to be short.)
+			guard.asked_most = 1;
+		}
+		listener.wallet = Some(wallet.clone());
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let junk = |n: u8| Slate::begun([n; 16], (5, 1), [9; 32], b"", b"");
+		let payers = Slate::begun([7; 16], (3, 1), [2; 32], b"", b"");
+		// The first sender's slate comes, and is answered: and no more are
+		// in this minute.
+		slate_comes((&mut listener, &shared), &announced, &junk(1), from);
+		assert!(
+			purse(&wallet).answered_slate(&[1; 16]),
+			"the wallet answered no slate at all"
+		);
+		// (As if that had been all but a minute ago: so that room comes
+		// while the test waits, and not a minute on.)
+		let soon = 1_500;
+		for at in chained(&shared).asked.iter_mut() {
+			*at = time::now() - 60_000 + soon;
+		}
+		// The payer's slate comes while there is no room.
+		let taken = slate_comes((&mut listener, &shared), &announced, &payers, from);
+		// Room comes, and the node has its turn: and then the first
+		// sender's next slate comes, as one of his does every moment.
+		sleep(Duration::from_millis(soon + 100));
+		listener.tick(time::now());
+		listener.wallet_events(&shared, &[], Vec::new());
+		slate_comes((&mut listener, &shared), &announced, &junk(2), from);
+		listener.tick(time::now());
+		listener.wallet_events(&shared, &[], Vec::new());
+		let answered = purse(&wallet).answered_slate(&[7; 16]);
+		let next = purse(&wallet).answered_slate(&[2; 16]);
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			answered || !taken,
+			"a true payment was taken (its payer is told that it was passed on, and waits) and \
+			 was not answered, for the slates of one sender: whose next was answered ({}) when \
+			 room came",
+			next
+		);
+	}
+
+	/// A wallet that is reached, in a node that listens, which answers
+	/// `most` payments of no invoice in a minute, and none of them where
+	/// it is not `auto`: the directory of the node's logs, its thread,
+	/// the wallet, and what the wallet announced, which a payer seals to.
+	fn reached_wallet(
+		test: &str,
+		(most, auto): (usize, bool),
+	) -> (PathBuf, Listener, super::Purse, Arc<Vec<u8>>) {
+		use crate::online::Online;
+		let (dir, mut listener, _) = listening(test, false);
+		let wallet = Arc::new(Mutex::new(Wallet::new([1; 16])));
+		let mut random = super::chance;
+		let online = Online::new(super::signing_key(&wallet), time::now(), &mut random);
+		let mut online = online.unwrap();
+		let announced = online.bound(0).unwrap();
+		{
+			let mut guard = chained(listener.chain.as_ref().unwrap());
+			guard.online = Some(online);
+			(guard.asked_most, guard.auto_receive) = (most, auto);
+		}
+		listener.wallet = Some(wallet.clone());
+		(dir, listener, wallet, announced)
+	}
+
+	/// How many answers the wallet of the node gave, that the node they
+	/// are offered to has not said what became of: each answer that the
+	/// wallet gives is one more.
+	fn answers_given(shared: &Shared) -> usize {
+		let guard = chained(shared);
+		(guard.online.as_ref()).map_or(0, crate::online::Online::answering)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_payment_of_no_invoice_refused_is_not_taken() {
+		// A wallet answers only its invoices (--no-auto-receive), and one
+		// who knows no better pays its address: the slate is of no invoice,
+		// and is refused, as it is meant to be. But whoever sent it is to
+		// be told so. Where the wallet takes the message all the same, the
+		// node that it came by tells the payer that it was passed on: and
+		// the payer waits for an answer that never comes, for as long as a
+		// message is kept, at each node that the wallet is reached at, and
+		// is told at last that it did not come in time. (No limit of so
+		// many a minute has a part in this: nothing came before.)
+		use crate::slate::Slate;
+		let set = (crate::server::ASKED_A_MINUTE, false);
+		let (dir, mut listener, wallet, announced) =
+			reached_wallet("server_no_invoice_refused", set);
+		let shared = listener.chain.clone().unwrap();
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let payers = Slate::begun([7; 16], (3, 1), [2; 32], b"", b"");
+		let taken = slate_comes((&mut listener, &shared), &announced, &payers, from);
+		let answered = purse(&wallet).answered_slate(&[7; 16]);
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			answered || !taken,
+			"a payment of no invoice, which a wallet that answers only invoices refuses, was \
+			 taken: its payer is told that it was passed on, and waits for an answer that never \
+			 comes"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_payment_of_an_invoice_run_out_is_not_taken() {
+		// One who was given an invoice pays it a moment too late: by the
+		// wallet's clock its time is past, and the wallet does not answer
+		// it, as it answers none that is of another payer, or of another
+		// amount, or that it cannot keep. The limit of so many a minute let
+		// it through: it is the wallet that will not. And here too the
+		// message was taken before the wallet was asked: so the payer is
+		// told that it was passed on, and waits out an answer that never
+		// comes, where he might have been told at once.
+		use crate::slate::Slate;
+		let set = (crate::server::ASKED_A_MINUTE, true);
+		let (dir, mut listener, wallet, announced) = reached_wallet("server_invoice_run_out", set);
+		let shared = listener.chain.clone().unwrap();
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let past = time::now() / 1000 - 1;
+		let (number, _) = purse(&wallet).invoice(5, b"", past).unwrap();
+		let payers = Slate::begun(number, (5, 1), [2; 32], b"", b"");
+		let taken = slate_comes((&mut listener, &shared), &announced, &payers, from);
+		let answered = answers_given(&shared);
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			answered == 1 || !taken,
+			"a payment of an invoice whose time is past, which the wallet does not answer, was \
+			 taken: its payer is told that it was passed on, and waits for an answer that never \
+			 comes"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_slate_answered_before_is_not_taken_again_for_nothing() {
+		// A payer's slate comes and is answered: and the answer is lost on
+		// its way back, as when the node that it goes by lets go of it for
+		// room. The payer waits it out, and sends the slate by the next
+		// node that the wallet is reached at: a new message, of the same
+		// slate. The wallet may answer it again, as it does one of an
+		// invoice; or, if a slate of no invoice is answered once and no
+		// more, it is not to take the message either. Taken and not
+		// answered, the payer is told again that it was passed on, and
+		// waits as long again at that node, and at each after it: so that
+		// passing on to the next node, which is there for what is lost, is
+		// of no use once the wallet has answered.
+		use crate::slate::Slate;
+		let set = (crate::server::ASKED_A_MINUTE, true);
+		let (dir, mut listener, wallet, announced) = reached_wallet("server_answered_before", set);
+		let shared = listener.chain.clone().unwrap();
+		let first = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let next = SocketAddr::from(([10, 0, 0, 67], 3737));
+		let payers = Slate::begun([7; 16], (3, 1), [2; 32], b"", b"");
+		slate_comes((&mut listener, &shared), &announced, &payers, first);
+		assert!(
+			purse(&wallet).answered_slate(&[7; 16]),
+			"the wallet answered no slate at all"
+		);
+		let given = answers_given(&shared);
+		assert_eq!(given, 1);
+		// (Sealed anew, as the payer seals it for the next node: of
+		// another id.)
+		let taken = slate_comes((&mut listener, &shared), &announced, &payers, next);
+		let again = answers_given(&shared) > given;
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			again || !taken,
+			"a slate that the wallet answered before, sent again by its payer when no answer \
+			 came, was taken and not answered: the payer is told that it was passed on, and \
+			 waits for nothing"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_slates_taken_no_more_than_are_answered_while_payers_wait() {
+		// More payments come to a wallet in a minute than it answers in
+		// one: of many who pay a shop at once, or of one sender who would
+		// have it so. A payer that is told that his slate was passed on
+		// waits for its answer for as long as a message is kept
+		// ([`crate::online::KEPT`]), and then gives the payment up. So the
+		// wallet may put by, to answer when there is room, no more than it
+		// can answer in that time, at so many a minute: and any past that
+		// is not to be taken, so that its payer is told at once. A wallet
+		// that puts by all that comes, and answers in the order that they
+		// came, is no better than one that answers none of them: whoever
+		// sends many is before every payer, and each payer is told that
+		// his payment was passed on, and has given it up when its turn
+		// comes.
+		use crate::slate::Slate;
+		let most = 1;
+		let (dir, mut listener, wallet, announced) =
+			reached_wallet("server_no_more_taken", (most, true));
+		let shared = listener.chain.clone().unwrap();
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let slate = |n: u8| Slate::begun([n; 16], (5, 1), [9; 32], b"", b"");
+		slate_comes((&mut listener, &shared), &announced, &slate(1), from);
+		assert!(
+			purse(&wallet).answered_slate(&[1; 16]),
+			"the wallet answered no slate at all"
+		);
+		// As many more as are answered in an hour, within the minute: how
+		// many of them are taken, and not answered.
+		let many = 60;
+		let mut waiting = 0;
+		for n in 2..2 + many {
+			let taken = slate_comes((&mut listener, &shared), &announced, &slate(n), from);
+			if taken && !purse(&wallet).answered_slate(&[n; 16]) {
+				waiting += 1;
+			}
+		}
+		let _ = fs::remove_dir_all(&dir);
+		// (Those of each minute that a payer waits, and of one more, for
+		// what a minute begun leaves.)
+		let in_time = most * (crate::online::KEPT / 60_000 + 1) as usize;
+		assert!(
+			waiting <= in_time,
+			"{} payments were taken and not answered, of {} that came in a minute to a wallet \
+			 that answers {} a minute: their payers are told that they were passed on, and no \
+			 more than {} can be answered before a payer gives up",
+			waiting,
+			many,
+			most,
+			in_time
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_invoice_asked_again_answered_despite_slates_of_no_invoice() {
+		// A wallet gave an invoice, and its payer's slate came and was
+		// answered: of an open invoice, whatever else came. The answer is
+		// lost on its way back, and the payer asks again: the same slate,
+		// of the same payer, which the wallet answers again as it was.
+		// Meanwhile whoever knows the wallet's address seals slates of no
+		// invoice to it, as many as are answered in a minute. Those are to
+		// take nothing from the payer of the invoice: an invoice is what a
+		// wallet gives so as to be paid whoever else sends what, and none
+		// can ask again of it but the one payer that it was answered for.
+		// Counted with the slates of no invoice, the invoice is paid only
+		// if its first answer comes back: and one that has no invoice has
+		// it not come back for as long as he cares to send.
+		use crate::slate::Slate;
+		let (dir, mut listener, wallet, announced) =
+			reached_wallet("server_invoice_again_despite_none", (1, true));
+		let shared = listener.chain.clone().unwrap();
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let until = time::now() / 1000 + 600;
+		let (number, _) = purse(&wallet).invoice(5, b"", until).unwrap();
+		let payers = Slate::begun(number, (5, 1), [2; 32], b"", b"");
+		slate_comes((&mut listener, &shared), &announced, &payers, from);
+		assert_eq!(
+			answers_given(&shared),
+			1,
+			"the invoice was not answered at all"
+		);
+		// The slate of no invoice, which is answered: and no more are in
+		// this minute.
+		let junk = Slate::begun([1; 16], (5, 1), [9; 32], b"", b"");
+		slate_comes((&mut listener, &shared), &announced, &junk, from);
+		assert_eq!(answers_given(&shared), 2);
+		// The payer of the invoice asks again.
+		slate_comes((&mut listener, &shared), &announced, &payers, from);
+		let given = answers_given(&shared);
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			given, 3,
+			"the payer of an invoice, who asked again when its answer did not come, was not \
+			 answered: for a slate of no invoice, of whoever knows the wallet's address"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_invoice_asked_again_answered_despite_another_asked_again() {
+		// A wallet that answers only its invoices gave one to each of two
+		// payers, and answered each. The first asks again, and again, as
+		// often as are answered in a minute (which is once, here): each is
+		// answered as before, which is a signature, and is counted. Then
+		// the second, whose answer was lost on its way, asks again: once.
+		// It is to be answered. How often one invoice is asked of again is
+		// that invoice's to be counted by, which is of one payer: counted
+		// for all invoices together, whoever was given one invoice of a
+		// shop's keeps every other payer of the shop from being answered
+		// again, for as long as he cares to ask.
+		use crate::slate::Slate;
+		let (dir, mut listener, wallet, announced) =
+			reached_wallet("server_invoice_again_despite_another", (1, false));
+		let shared = listener.chain.clone().unwrap();
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let until = time::now() / 1000 + 600;
+		let (one, _) = purse(&wallet).invoice(5, b"", until).unwrap();
+		let (other, _) = purse(&wallet).invoice(5, b"", until).unwrap();
+		let first = Slate::begun(one, (5, 1), [9; 32], b"", b"");
+		let second = Slate::begun(other, (5, 1), [2; 32], b"", b"");
+		slate_comes((&mut listener, &shared), &announced, &first, from);
+		slate_comes((&mut listener, &shared), &announced, &second, from);
+		assert_eq!(
+			answers_given(&shared),
+			2,
+			"the invoices were not each answered"
+		);
+		// The first asks again, and is answered again: and no more are in
+		// this minute.
+		slate_comes((&mut listener, &shared), &announced, &first, from);
+		assert_eq!(answers_given(&shared), 3);
+		// The second asks again.
+		slate_comes((&mut listener, &shared), &announced, &second, from);
+		let given = answers_given(&shared);
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			given, 4,
+			"the payer of an invoice, who asked again when its answer did not come, was not \
+			 answered: for another invoice's payer, who asked again as often as are answered \
+			 in a minute"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_certificate_not_held_is_not_taken() {
+		// A certificate of a name under a name comes to the wallet that it
+		// names, sealed to it as a slate is: of a name that the wallet's
+		// chain has not, as that of a node that is behind has not the
+		// block yet that made the name. The wallet cannot hold it to the
+		// key that the name stands for, and does not hold it; as it holds
+		// none that it has no room for. Whoever gave it is to be told so,
+		// and gives it again later. Where the message is taken before the
+		// wallet is asked, the giver is told that it was passed on, takes
+		// the name as given, and gives it no more until it is signed anew:
+		// and what is paid to the name meanwhile finds no wallet.
+		use crate::online::Out;
+		use crate::relay::Notice;
+		use crate::sealed;
+		let set = (crate::server::ASKED_A_MINUTE, true);
+		let (dir, mut listener, wallet, announced) = reached_wallet("server_cert_not_held", set);
+		let shared = listener.chain.clone().unwrap();
+		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
+		let now = time::now();
+		let (label, name) = (Name::new("alice").unwrap(), Name::new("shop").unwrap());
+		let holder = purse(&wallet).online_id();
+		let expires = now / 1000 + crate::subname::HOLDS;
+		let signer = sealed::identity(&[8; 32]);
+		let cert = crate::subname::certify(&signer, (&label, &name), &holder, (1, expires));
+		let to = sealed::Announced::read(&announced, now / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[5; 64]);
+		let chance = super::chance().unwrap();
+		let kind = sealed::KIND_NAME;
+		let bytes = sealed::seal(&to, reply.public_key(), kind, &cert, &chance).unwrap();
+		let id = sealed::sealed_id(&bytes);
+		let (outs, _, events) = {
+			let mut guard = chained(&shared);
+			let Chained { relay, online, .. } = &mut *guard;
+			let came = (sync::Object::Sealed, id, bytes, from);
+			super::came_whole((relay, online), came, &|_: &Name| None, now)
+		};
+		assert!(
+			events.contains(&crate::online::Event::Named(cert)),
+			"the certificate did not come to the wallet"
+		);
+		listener.wallet_events(&shared, &[], events);
+		let taken = outs.contains(&Out::Notice(from, id, Notice::Taken));
+		let point = crate::subname::point(&label, &name);
+		let held = purse(&wallet).held_names().contains_key(&point);
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			held || !taken,
+			"a certificate of a name that the wallet does not hold was taken: whoever gave it \
+			 is told that it was passed on, and takes the name as given"
 		);
 	}
 
@@ -8059,6 +8490,369 @@ mod test {
 		sizes.sort();
 		assert_eq!(sizes, (1..=20).collect::<Vec<_>>());
 		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_tell_not_held_by_terminal_that_takes_nothing() {
+		// A thread that listens tells whoever is at the prompt of what
+		// came, and goes on to the next datagram: whether or not the
+		// terminal takes what is written to it. One that is stopped
+		// (Ctrl-S, a selection in a console window, a link that stalls)
+		// takes nothing, and a thread that waited for it would hear no
+		// more datagrams until someone let it go on.
+		//
+		// What is written to cannot be changed in a process that runs:
+		// so the test runs itself again, as a child whose output is a
+		// pipe that nobody reads, and which says how it ended by the
+		// code it ends with.
+		const CHILD: &str = "TABMINER_TEST_TELLS_UNREAD";
+		const NAME: &str = "server::test::server_tell_not_held_by_terminal_that_takes_nothing";
+		const TOLD: i32 = 7;
+		const HELD: i32 = 8;
+		if std::env::var_os(CHILD).is_none() {
+			let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+				.args([NAME, "--exact"])
+				.env(CHILD, "1")
+				.stdin(std::process::Stdio::null())
+				.stdout(std::process::Stdio::piped())
+				.spawn()
+				.unwrap();
+			// (Were the child never to end, the test would fail and not
+			// wait for ever.)
+			let until = Instant::now() + PATIENCE;
+			let ended = loop {
+				match child.try_wait().unwrap() {
+					Some(status) => break status.code(),
+					None if Instant::now() > until => {
+						child.kill().unwrap();
+						break Some(HELD);
+					}
+					None => sleep(Duration::from_millis(20)),
+				}
+			};
+			// The pipe was open to here, and nothing read from it.
+			drop(child.stdout.take());
+			let held = match ended {
+				Some(TOLD) => false,
+				Some(HELD) => true,
+				other => panic!("the child did not come to tell: it ended with {:?}", other),
+			};
+			assert!(
+				!held,
+				"the thread that told was held by what it wrote to, which took nothing: \
+				 a node whose terminal is stopped hears no more datagrams"
+			);
+			return;
+		}
+
+		// The child: a listener that tells aloud, as one does once the
+		// prompt runs.
+		let dir = fresh("server_tell_not_held_by_terminal_that_takes_nothing");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let (updates, _queue) = updates(100);
+		let (requests, _requests_queue) = request::channel(100);
+		let mut listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: server.main_log.take().unwrap(),
+			chain: None,
+			debug: false,
+			wallet: None,
+			served: Arc::default(),
+			aloud: Arc::new(AtomicBool::new(true)),
+			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
+		};
+		// More than any pipe holds, in lines such as a payment that
+		// came is told of by: a few hundred thousand bytes.
+		let told = "Payment 0123456789abcdef received: 1.00000000 to this wallet, \
+		            unverified until a block has it";
+		let (done, went_on) = mpsc::channel();
+		thread::spawn(move || {
+			for _ in 0..4096 {
+				listener.tell(told);
+			}
+			let _ = done.send(());
+		});
+		// A thread that is not held has told them all in much less.
+		let ended = match went_on.recv_timeout(Duration::from_secs(5)) {
+			Ok(()) => TOLD,
+			Err(_) => HELD,
+		};
+		let _ = fs::remove_dir_all(&dir);
+		std::process::exit(ended);
+	}
+
+	/// How a child that a test runs itself again as ends, where its
+	/// thread went on, and where it was held.
+	const WENT_ON: i32 = 7;
+	const WAS_HELD: i32 = 8;
+
+	/// Runs the test `name` again as a child, which knows itself by
+	/// `mark` in its environment, and whose standard output (or standard
+	/// error, where `error`) is a pipe that nobody reads: which stands
+	/// for a terminal that is stopped, both taking nothing of what is
+	/// written. Whether the child found its thread held
+	/// ([`child_ends`]).
+	fn held_where_nothing_is_read(name: &str, mark: &str, error: bool) -> bool {
+		use std::process::{Command, Stdio};
+		let pipe = |unread: bool| match unread {
+			true => Stdio::piped(),
+			false => Stdio::null(),
+		};
+		// (What the child writes to the standard error is written to
+		// it, and not kept back as what a test writes is.)
+		let mut child = Command::new(std::env::current_exe().unwrap())
+			.args([name, "--exact", "--nocapture"])
+			.env(mark, "1")
+			.stdin(Stdio::null())
+			.stdout(pipe(!error))
+			.stderr(pipe(error))
+			.spawn()
+			.unwrap();
+		// (Were the child never to end, the test would fail and not
+		// wait for ever.)
+		let until = Instant::now() + PATIENCE;
+		let ended = loop {
+			match child.try_wait().unwrap() {
+				Some(status) => break status.code(),
+				None if Instant::now() > until => {
+					child.kill().unwrap();
+					break Some(WAS_HELD);
+				}
+				None => sleep(Duration::from_millis(20)),
+			}
+		};
+		// The pipe was open to here, and nothing read from it.
+		drop((child.stdout.take(), child.stderr.take()));
+		match ended {
+			Some(WENT_ON) => false,
+			Some(WAS_HELD) => true,
+			other => panic!("the child did not come to tell: it ended with {:?}", other),
+		}
+	}
+
+	/// The end of such a child: by whether its thread says that it is
+	/// done, on `went_on`, in the five seconds that one that is not held
+	/// has much more than enough of.
+	fn child_ends(went_on: mpsc::Receiver<()>, dir: &Path) -> ! {
+		let ended = match went_on.recv_timeout(Duration::from_secs(5)) {
+			Ok(()) => WENT_ON,
+			Err(mpsc::RecvTimeoutError::Timeout) => WAS_HELD,
+			// (A thread that died was not held: the test is at fault.)
+			Err(mpsc::RecvTimeoutError::Disconnected) => 1,
+		};
+		let _ = fs::remove_dir_all(dir);
+		std::process::exit(ended);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_tell_not_held_while_a_line_is_typed() {
+		// At a terminal whose lines are edited here, which is every
+		// terminal of Linux and macOS, a line is being typed for as
+		// long as the prompt waits: and what is told is written above
+		// it, and the line drawn again, which is another way through
+		// the terminal than that of a line told while none is typed.
+		// It is the way that a node at its prompt tells by, nearly
+		// always: and a thread that tells by it is no more to be held
+		// by a terminal that takes nothing than one that tells by the
+		// other.
+		const CHILD: &str = "TABMINER_TEST_TELLS_ABOVE_UNREAD";
+		const NAME: &str = "server::test::server_tell_not_held_while_a_line_is_typed";
+		if std::env::var_os(CHILD).is_none() {
+			assert!(
+				!held_where_nothing_is_read(NAME, CHILD, false),
+				"the thread that told above the line being typed was held by what it \
+				 wrote to, which took nothing: a node whose terminal is stopped while \
+				 its prompt waits hears no more datagrams"
+			);
+			return;
+		}
+
+		// The child: a listener that tells aloud, and a line that is
+		// being typed at the prompt.
+		let dir = fresh("server_tell_not_held_while_a_line_is_typed");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let (updates, _queue) = updates(100);
+		let (requests, _requests_queue) = request::channel(100);
+		let mut listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: server.main_log.take().unwrap(),
+			chain: None,
+			debug: false,
+			wallet: None,
+			served: Arc::default(),
+			aloud: Arc::new(AtomicBool::new(true)),
+			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
+		};
+		crate::terminal::test::typing(console::PROMPT);
+		// More than any pipe holds, in lines such as a payment that
+		// came is told of by.
+		let told = "Payment 0123456789abcdef received: 1.00000000 to this wallet, \
+		            unverified until a block has it";
+		let (done, went_on) = mpsc::channel();
+		thread::spawn(move || {
+			for _ in 0..4096 {
+				listener.tell(told);
+			}
+			let _ = done.send(());
+		});
+		child_ends(went_on, &dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_tell_not_held_behind_prompt_that_draws() {
+		// The prompt draws the line again for each key that is struck,
+		// on its own thread, and holds the line for as long as it
+		// draws. At a terminal that takes nothing it draws for ever:
+		// which is the prompt's affair, and that of whoever types at
+		// it. But a thread that listens, and has one line to tell,
+		// waits then for the line that the prompt holds, though it has
+		// not written a byte itself: so that a thread which wrote
+		// nothing to the terminal, and took the line still to see what
+		// is to be drawn, would be held as it is now.
+		const CHILD: &str = "TABMINER_TEST_TELLS_BEHIND_PROMPT";
+		const NAME: &str = "server::test::server_tell_not_held_behind_prompt_that_draws";
+		if std::env::var_os(CHILD).is_none() {
+			assert!(
+				!held_where_nothing_is_read(NAME, CHILD, false),
+				"the thread that had one line to tell was held behind the prompt, \
+				 which drew its line at a terminal that took nothing: a key struck at \
+				 a stopped terminal, and the node hears no more datagrams"
+			);
+			return;
+		}
+
+		// The child: a listener that tells aloud, and a prompt at which
+		// keys were struck, more than any pipe holds the drawing of.
+		let dir = fresh("server_tell_not_held_behind_prompt_that_draws");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let (updates, _queue) = updates(100);
+		let (requests, _requests_queue) = request::channel(100);
+		let mut listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: server.main_log.take().unwrap(),
+			chain: None,
+			debug: false,
+			wallet: None,
+			served: Arc::default(),
+			aloud: Arc::new(AtomicBool::new(true)),
+			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
+		};
+		crate::terminal::test::typing_on(console::PROMPT, 4096);
+		// (Long enough for the prompt to have drawn as much as is
+		// taken, and to be held: it is not what the test goes by, which
+		// is whether the one line is ever told.)
+		sleep(Duration::from_secs(1));
+		let told = "Payment 0123456789abcdef received: 1.00000000 to this wallet, \
+		            unverified until a block has it";
+		let (done, went_on) = mpsc::channel();
+		thread::spawn(move || {
+			listener.tell(told);
+			let _ = done.send(());
+		});
+		child_ends(went_on, &dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_debug_not_held_by_standard_error_that_takes_nothing() {
+		// With --debug a line is written for each datagram, to the
+		// main log and to the standard error: by the thread that took
+		// the datagram, and with the main log held, which every thread
+		// of the node writes to. The standard error is not what the
+		// prompt tells by, and may be a terminal where the node has no
+		// prompt at all, or a pipe to what reads it a page at a time.
+		// One that takes nothing is not to hold the threads that
+		// listen: and here nothing of a wallet is needed, nor its
+		// address known, for any datagram at all, from anyone, is a
+		// line.
+		const CHILD: &str = "TABMINER_TEST_DEBUG_UNREAD";
+		const NAME: &str =
+			"server::test::server_debug_not_held_by_standard_error_that_takes_nothing";
+		if std::env::var_os(CHILD).is_none() {
+			assert!(
+				!held_where_nothing_is_read(NAME, CHILD, true),
+				"the thread that listened was held by the standard error, which took \
+				 nothing of the lines of --debug: a stranger's datagrams stop the node, \
+				 and each thread that writes to the main log waits behind it"
+			);
+			return;
+		}
+
+		// The child: a listener with `debug`, that nobody is told
+		// aloud by, and a stranger that sends it what is no message.
+		let dir = fresh("server_debug_not_held_by_standard_error_that_takes_nothing");
+		let mut server = Server::new(local(), dir.clone(), dir.clone());
+		let opened = server.open().unwrap();
+		let addr = opened.listener.local_addr().unwrap();
+		// Were a datagram lost, the thread would end and not wait for ever.
+		opened.listener.set_read_timeout(Some(PATIENCE)).unwrap();
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let (updates, _queue) = updates(100);
+		let (requests, _requests_queue) = request::channel(100);
+		let mut listener = Listener {
+			name: String::from("thread 0"),
+			thread: 0,
+			requests,
+			stats: Arc::new(Stats::default()),
+			peer_max_age: 0,
+			socket: Arc::new(opened.listener),
+			peers: Arc::new(opened.peers),
+			updates,
+			main_log: server.main_log.take().unwrap(),
+			chain: None,
+			debug: true,
+			wallet: None,
+			served: Arc::default(),
+			aloud: Arc::default(),
+			serving: None,
+			quit: Arc::new(AtomicBool::new(false)),
+			timer: Arc::default(),
+		};
+		// More than any pipe holds, in the lines that are written of
+		// them: a few hundred thousand bytes.
+		let (done, went_on) = mpsc::channel();
+		thread::spawn(move || {
+			let mut datagram = [0u8; 100];
+			for _ in 0..4096 {
+				sender.send_to(b"hello", addr).unwrap();
+				listener.receive_one(&mut datagram).unwrap();
+			}
+			let _ = done.send(());
+		});
+		child_ends(went_on, &dir);
 	}
 
 	#[test]
@@ -9194,6 +9988,116 @@ mod test {
 		}
 		let err = came(Err(ErrorKind::PermissionDenied.into())).unwrap_err();
 		assert_eq!(err.code(), Code::PermissionDenied);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_came_goes_on_when_a_sent_datagram_died_on_its_way() {
+		// A datagram that the node sent may die on its way, its time to
+		// live spent, and the host that let it die tells the node so.
+		// Windows hands that to the next wait on the socket as an error
+		// of its own (WSAENETRESET, 10052), which is of no kind that the
+		// standard library has a name for. It is no fault of the socket,
+		// and anybody that the node sends a datagram to can have it told:
+		// so the wait is begun again, and the thread does not stop, as
+		// the node stops with the first thread that does.
+		const WSAENETRESET: i32 = 10052;
+		let died = io::Error::from_raw_os_error(WSAENETRESET);
+		let waits_again = came(Err(died)).map_err(|err| err.code());
+		assert_eq!(
+			waits_again,
+			Ok(None),
+			"a datagram that died on its way stops the thread that waits on the socket"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_came_goes_on_when_a_sent_datagram_found_no_way_to_its_host() {
+		// A datagram that the node sent may find no way to the host that
+		// it is for, or to the network that the host is of: a peer is
+		// gone, and the last router before it says so, as routers do
+		// every day with no ill meant, and as anybody that the node sends
+		// a datagram to can have said. A system that hands such word to
+		// the next wait on the socket hands it as an error of one of
+		// these two kinds (on Windows WSAEHOSTUNREACH, 10065, and
+		// WSAENETUNREACH, 10051). It is no more a fault of the socket
+		// than a port that nobody listens at, or a time to live that was
+		// spent: so the wait is begun again, and the thread does not
+		// stop, as the node stops with the first thread that does.
+		for kind in [ErrorKind::HostUnreachable, ErrorKind::NetworkUnreachable] {
+			let waits_again = came(Err(kind.into())).map_err(|err| err.code());
+			assert_eq!(
+				waits_again,
+				Ok(None),
+				"a datagram that found no way ({:?}) stops the thread that waits on the socket",
+				kind
+			);
+		}
+		// (And as Windows itself gives them, by their numbers: which are
+		// of those kinds there, and of no kind elsewhere.)
+		#[cfg(windows)]
+		for number in [10065, 10051] {
+			let found_no_way = io::Error::from_raw_os_error(number);
+			let waits_again = came(Err(found_no_way)).map_err(|err| err.code());
+			assert_eq!(
+				waits_again,
+				Ok(None),
+				"a datagram that found no way ({}) stops the thread that waits on the socket",
+				number
+			);
+		}
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_came_goes_on_when_the_system_is_short_for_a_moment() {
+		// The system may fail a wait on the socket for what is its own
+		// state at that moment, and nothing of the socket's: the network
+		// is down (WSAENETDOWN on Windows, which its `recvfrom` is said
+		// to give), or there is no memory to hand a datagram over with
+		// (ENOMEM, which `recv` is said to give elsewhere). The socket is
+		// as it was, and datagrams come to it again when the moment is
+		// past: so the wait is begun again. A node that stopped here
+		// would be down until somebody started it, for what was over in
+		// a second.
+		for kind in [ErrorKind::NetworkDown, ErrorKind::OutOfMemory] {
+			let waits_again = came(Err(kind.into())).map_err(|err| err.code());
+			assert_eq!(
+				waits_again,
+				Ok(None),
+				"what the system lacked for a moment ({:?}) stops the thread that waits on the socket",
+				kind
+			);
+		}
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_came_goes_on_however_many_sent_datagrams_died_running() {
+		// Whoever can have the node told once that a datagram of its own
+		// died on its way, or found nobody there, can have it told as
+		// often as he will, one upon another, with no datagram come
+		// between: each costs him a packet. So such word is not counted
+		// against the socket, to stop the thread when there has been
+		// much of it running, any more than the first of it stops the
+		// thread: ten thousand running, of the two that Windows tells of
+		// this way, and the wait is begun again after every one.
+		const WSAENETRESET: i32 = 10052;
+		let told = 10_000;
+		let waited_again = (0..told)
+			.filter(|at| {
+				let died: io::Error = match at % 2 {
+					0 => io::Error::from_raw_os_error(WSAENETRESET),
+					_ => ErrorKind::ConnectionReset.into(),
+				};
+				matches!(came(Err(died)), Ok(None))
+			})
+			.count();
+		assert_eq!(
+			waited_again, told,
+			"the thread that waits on the socket stops when datagrams that it sent die one upon another"
+		);
 	}
 
 	/// The lines of the main log in `dir` that tell of a peer, each from
@@ -11738,6 +12642,1212 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_is_proven_within_a_block_time() {
+		// One transaction of no more bytes than a node passes on, of
+		// inputs under a policy that no key signs for: each is few bytes
+		// and weighs as one input, and a part of a proof holds eight of
+		// them at the most. It pays most of its pool, so it is the first
+		// of the miner's block. The block that a miner told to prove four
+		// leaves makes of that pool is to be one that it proves in the
+		// time that a block is waited for, at half a minute a leaf: and
+		// not hours of proving, which the miner then waits out while the
+		// chain goes on without it. Whoever proves is asked as the node's
+		// own prover is, of the chain's sizes of leaf.
+		let began = time::now() / 1000 - 600 * 400;
+		let work = network(began).work;
+		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
+		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
+		let mut chain = Chain::new(network(began));
+		let to = Secret::new(&[5; 32], PLAIN).public().hash();
+		// The first block makes the outputs under the policy, which
+		// anyone may pay to: at the positions from nothing on.
+		let open = Policy(vec![vec![Condition::After(0)]]);
+		let (count, amount) = (1691u64, chain::subsidy(1) / 2000);
+		let under = Output {
+			key: open.root(),
+			amount,
+			memo: [0; MEMO],
+		};
+		let rest = Output {
+			key: to,
+			amount: chain::subsidy(1) - count * amount,
+			memo: [0; MEMO],
+		};
+		let mut outputs = vec![under; count as usize];
+		outputs.push(rest);
+		let made = Transaction {
+			outputs,
+			..Transaction::default()
+		};
+		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain
+			.take_header(&block.header, time::now() / 1000)
+			.unwrap();
+		assert_eq!(chain.take_body(&id, block.body), Ok(true));
+		let chain = chain.proven_by(prover.clone());
+		// The transaction that spends them all, and makes nothing.
+		let spend = |position: u64| {
+			let mut spend = Spend::of(&open, 0, amount, position).unwrap();
+			spend.shown = vec![Shown::Nothing];
+			spend
+		};
+		let giant = Transaction {
+			policies: (0..count).map(spend).collect(),
+			..Transaction::default()
+		};
+		assert!(crate::pool::size_of(&giant) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let mut pool = Pool::new();
+		let state = (chain.outputs(), chain.names());
+		assert_eq!(pool.take(giant.clone(), state, 2, 0), Ok(giant.id()));
+		// The block of the miner as it is by default: of the pool, as far
+		// as its leaves have room, and of what whoever proves says.
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		let inputs = super::INPUTS_A_LEAF * leaves;
+		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
+		let tip = chain.tip();
+		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
+		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
+		let planned = planned.expect("a block that holds has leaves").len();
+		let within = (crate::pool::TARGET_BLOCK / 30) as usize;
+		assert!(
+			planned <= within,
+			"a miner told to prove {} leaves has a block of {} leaves, of one transaction that \
+			 nodes pass on: at half a minute a leaf, {} minutes of proving, where a block is \
+			 waited for {} minutes",
+			leaves,
+			planned,
+			planned / 2,
+			crate::pool::TARGET_BLOCK / 60
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_of_a_pool_that_holds_a_key_of_no_levels_is_laid_out() {
+		// A key of no levels: one one-time key, whose hash is the key's
+		// own root. Anyone can make one, have an output paid to it, and
+		// send what spends it, which leaves more than anything else of
+		// the pool and so is the first that a miner has. Should a pool
+		// take it, the miner that fills its block of that pool is to go
+		// on: and it is not enough that its thread does not stop. What
+		// it fills is to be a block that whoever proves can lay out,
+		// with the pool's other transactions in it. Else the miner
+		// makes block after block that is never proven, each with that
+		// transaction first, for as long as the pool has it: and
+		// nothing of the pool is mined. Whoever proves is asked as the
+		// node's own prover is.
+		let began = time::now() / 1000 - 600 * 400;
+		let work = network(began).work;
+		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
+		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
+		let mut chain = Chain::new(network(began));
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let (key, to) = (secret.public(), secret.public().hash());
+		let bare = Public {
+			root: secret.sign(0, &[0; 32]).one_time(&key.seed, &[0; 32]),
+			seed: key.seed,
+			height: 0,
+		};
+		// The first block pays that key, at the position nothing, and
+		// a key of four levels after it.
+		let half = chain::subsidy(1) / 2;
+		let paid = |key: Digest, amount: u64| Output {
+			key,
+			amount,
+			memo: [0; MEMO],
+		};
+		let made = Transaction {
+			outputs: vec![paid(bare.hash(), half), paid(to, half)],
+			..Transaction::default()
+		};
+		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain
+			.take_header(&block.header, time::now() / 1000)
+			.unwrap();
+		assert_eq!(chain.take_body(&id, block.body), Ok(true));
+		let chain = chain.proven_by(prover.clone());
+		// What spends the first, and leaves all of it: signed by the
+		// one-time key, with nothing beside the way. And what spends
+		// the other, as anyone's payment does, and leaves less.
+		let spending = |key: Public, position: u64, leaf: u32, outputs: Vec<Output>| {
+			let id = Transaction::id_of(&[(commitment(&key.hash(), half), position)], &outputs);
+			let mut signature = secret.sign(leaf, &id);
+			signature.beside.truncate(key.height);
+			Transaction {
+				inputs: vec![Input {
+					key,
+					amount: half,
+					position,
+					signature,
+				}],
+				outputs,
+				..Transaction::default()
+			}
+		};
+		let stuck = spending(bare, 0, 0, Vec::new());
+		let honest = spending(key, 1, 1, vec![paid(to, half - half / 4)]);
+		// As it comes from a peer: read, and taken by the pool.
+		// Refused there, it comes to no miner, and all is well.
+		let mut pool = Pool::new();
+		let state = (chain.outputs(), chain.names());
+		let read = body::decode(&body::encode(std::slice::from_ref(&stuck)));
+		let read = read.and_then(|mut all| all.pop());
+		if !read.is_some_and(|read| pool.take(read, state, 2, 0).is_ok()) {
+			return;
+		}
+		assert_eq!(pool.take(honest.clone(), state, 2, 0), Ok(honest.id()));
+		// The block of the miner as it is by default, of that pool.
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		let inputs = super::INPUTS_A_LEAF * leaves;
+		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
+		let tip = chain.tip();
+		let filling = || filled(&tip, chosen, (to, [0; MEMO]), leaves).0;
+		let body = std::panic::catch_unwind(std::panic::AssertUnwindSafe(filling));
+		let Ok(body) = body else {
+			panic!(
+				"a key of no levels was read and taken by the pool, and stopped the miner as it \
+				 filled its block"
+			);
+		};
+		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
+		assert!(
+			planned.is_some(),
+			"the miner's block of a pool that holds a key of no levels is one that no proof can \
+			 be laid out for: it is never proven, and is made again of the same pool"
+		);
+		assert!(
+			body.contains(&honest),
+			"the miner's block has not the payment that the pool held beside a key of no levels"
+		);
+	}
+
+	/// Whoever proves with fewer sizes of leaf than a chain has: none of
+	/// its parts has room for a signature. What it says of a block is what
+	/// the node's own prover says of one ([`crate::chained::Prover`]), by
+	/// those sizes: and it makes a proof of a block that has leaves of
+	/// them, and of no other.
+	struct Narrow {
+		circuits: crate::leaf::Circuits,
+		sizes: Vec<crate::leaf::Size>,
+	}
+
+	impl Narrow {
+		fn new(work: &Params) -> Arc<Self> {
+			let unsigned = |size: &&crate::leaf::Size| size.rooted || size.chains == 0;
+			Arc::new(Self {
+				circuits: crate::leaf::Circuits::new(work),
+				sizes: crate::leaf::SIZES
+					.iter()
+					.filter(unsigned)
+					.copied()
+					.collect(),
+			})
+		}
+	}
+
+	impl Proofs for Narrow {
+		fn make(
+			&self,
+			outputs: &Outputs,
+			names: &Names,
+			before: &Header,
+			body: &[Transaction],
+			_: Option<&[u8]>,
+		) -> Option<Vec<u8>> {
+			self.plan(outputs, names, before, body).map(|_| vec![1])
+		}
+
+		fn check(&self, _: &Outputs, _: &Header, _: &Header, _: &Body, proof: &[u8]) -> bool {
+			proof == [1]
+		}
+
+		fn room(
+			&self,
+			outputs: &Outputs,
+			names: &Names,
+			before: &Header,
+			pooled: &[Transaction],
+			last: Option<&Transaction>,
+			most: usize,
+		) -> Option<usize> {
+			let chain = (outputs, names, before);
+			crate::leaf::room(&self.circuits, &self.sizes, chain, pooled, last, most).ok()
+		}
+
+		fn plan(
+			&self,
+			outputs: &Outputs,
+			names: &Names,
+			before: &Header,
+			body: &[Transaction],
+		) -> Option<Vec<usize>> {
+			let chain = (outputs, names, before);
+			crate::leaf::planned(&self.circuits, &self.sizes, chain, body).ok()
+		}
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_passes_over_what_no_leaf_holds() {
+		// A block of this miner's is to be one that whoever proves has
+		// leaves for: or it is mined, cannot be proven, and is made again
+		// of the same pool, for as long as the pool holds what there was
+		// no leaf for, and nothing else of the pool is in a block the
+		// while. Here whoever proves has no part with room for a
+		// signature, so that an input under a policy that a key signs for
+		// lies in no leaf of its: in a transaction that holds by every
+		// rule. With that in what the pool gives, first (as what pays most
+		// is) or after another, the miner's block is to have leaves, and
+		// to be of the other: what has no leaf is passed over, and keeps
+		// nobody else's out.
+		let began = time::now() / 1000 - 600 * 400;
+		let narrow = Narrow::new(&network(began).work);
+		let mut chain = Chain::new(network(began));
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let (key, to) = (secret.public(), secret.public().hash());
+		// The first block makes an output under a policy that the key
+		// signs for, and one that is paid to the key.
+		let signed = Policy(vec![vec![Condition::Signed {
+			by: 1,
+			keys: vec![to],
+		}]]);
+		let half = chain::subsidy(1) / 2;
+		let amounts = [half, chain::subsidy(1) - half];
+		let paid = |key: Digest, amount: u64| Output {
+			key,
+			amount,
+			memo: [0; MEMO],
+		};
+		let made = Transaction {
+			outputs: vec![paid(signed.root(), amounts[0]), paid(to, amounts[1])],
+			..Transaction::default()
+		};
+		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain
+			.take_header(&block.header, time::now() / 1000)
+			.unwrap();
+		assert_eq!(chain.take_body(&id, block.body), Ok(true));
+		let chain = chain.proven_by(narrow.clone());
+		// A transaction that spends each, and makes nothing: so each pays
+		// all that it spends.
+		let mut unfit = Transaction {
+			policies: vec![Spend::of(&signed, 0, amounts[0], 0).unwrap()],
+			..Transaction::default()
+		};
+		let signer = Some((key, secret.sign(0, &unfit.id())));
+		unfit.policies[0].shown = vec![Shown::Signers(vec![signer])];
+		let named = [(commitment(&to, amounts[1]), 1)];
+		let fit = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: amounts[1],
+				position: 1,
+				signature: secret.sign(1, &Transaction::id_of(&named, &[])),
+			}],
+			..Transaction::default()
+		};
+		// Each is such as a pool takes. The block of the one, with what
+		// pays the miner, has leaves; and that of the other has none, of
+		// these sizes, though it has of a chain's own.
+		let tip = chain.tip();
+		let state = (tip.outputs(), tip.names());
+		let pays = |fees: u64| Transaction {
+			outputs: vec![paid(to, chain::subsidy(2) + fees)],
+			..Transaction::default()
+		};
+		let planned = |sizes: &[crate::leaf::Size], body: &[Transaction]| {
+			let chain = (state.0, state.1, tip.last());
+			crate::leaf::planned(&narrow.circuits, sizes, chain, body)
+		};
+		for transaction in [&unfit, &fit] {
+			assert!(crate::pool::holds(transaction, state, 2).is_ok());
+		}
+		assert!(planned(&narrow.sizes, &[fit.clone(), pays(amounts[1])]).is_ok());
+		let with = [unfit.clone(), pays(amounts[0])];
+		assert_eq!(
+			planned(&narrow.sizes, &with),
+			Err(crate::leaf::Unfit::TooLarge)
+		);
+		assert!(planned(&crate::leaf::SIZES, &with).is_ok());
+		// What the miner makes of the two, in either order.
+		let made = |pooled: Vec<Transaction>| {
+			let (body, _) = filled(&tip, pooled, (to, [0; MEMO]), 4);
+			let leaves = narrow.plan(state.0, state.1, tip.last(), &body);
+			(leaves.is_some(), body.contains(&fit))
+		};
+		let first = made(vec![unfit.clone(), fit.clone()]);
+		let after = made(vec![fit.clone(), unfit.clone()]);
+		assert!(
+			first == (true, true) && after == (true, true),
+			"a miner's block has a transaction that whoever proves has no leaf for: the block is \
+			 mined, has no proof, and is made again of the same pool. Whether the block has \
+			 leaves, and the pool's other transaction, with that one first: {:?}, and with it \
+			 after the other: {:?}",
+			first,
+			after
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_miner_makes_a_block_though_a_commitment_is_spent_under_a_policy() {
+		// A commitment to a name is any bytes: here those of a payment
+		// of a great amount under a policy that anyone spends by. A block
+		// has it, for what a commit costs; and then a transaction is sent
+		// that spends its output as that amount, under the policy. No key
+		// signs for it, it says that it leaves more than any other, and
+		// no block has it: the output is one of no amount. The miner's
+		// round is gone through as the miner goes through it: what the
+		// pool gives, its own transaction after that, and the block; and
+		// where no block is made of them, the pool gone through, and the
+		// same again. That is to come to a block. Else every miner that
+		// hears of the transaction makes none for as long as its pool
+		// holds it, and whoever sent it has it held anew in another form
+		// for nothing more.
+		let began = time::now() / 1000 - 600 * 400;
+		let stamped = Stamped::new(true);
+		let mut chain = Chain::new(network(began)).proven_by(stamped.clone());
+		let to = Secret::new(&[5; 32], PLAIN).public().hash();
+		let open = Policy(vec![vec![Condition::After(0)]]);
+		let amount = 1000 * chain::subsidy(1);
+		// The first block: what it is given paid out, and the commitment
+		// after that, at the position 1.
+		let paid = Output {
+			key: to,
+			amount: chain::subsidy(1),
+			memo: [0; MEMO],
+		};
+		let made = Transaction {
+			outputs: vec![paid],
+			operations: vec![Op::Commit {
+				commit: commitment(&open.root(), amount),
+				memo: [0; MEMO],
+			}],
+			..Transaction::default()
+		};
+		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain
+			.take_header(&block.header, time::now() / 1000)
+			.unwrap();
+		let before = *chain.header(&block.header.before).unwrap();
+		let (outputs, names) = (chain.outputs(), chain.names());
+		let proof = stamped.make(outputs, names, &before, &block.body, None);
+		assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
+		chain.changes();
+		let committed = chain.outputs().record(1);
+		assert_eq!(committed.map(|record| record.amount), Some(0));
+		// The transaction that spends it as the amount, and makes
+		// nothing: given to the pool, which takes it or does not.
+		let mut spend = Spend::of(&open, 0, amount, 1).unwrap();
+		spend.shown = vec![Shown::Nothing];
+		let spent = Transaction {
+			policies: vec![spend],
+			..Transaction::default()
+		};
+		let mut pool = Pool::new();
+		let height = chain.height() + 1;
+		let _ = pool.take(spent, (chain.outputs(), chain.names()), height, 0);
+		// The miner's round: whether a block is made of what the pool
+		// gives.
+		let tip = chain.tip();
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		let round = |pool: &Pool| {
+			let inputs = super::INPUTS_A_LEAF * leaves;
+			let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
+			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
+			tip.build_signed(body, began + 1200, [0; 32]).is_ok()
+		};
+		if !round(&pool) {
+			pool.settle((chain.outputs(), chain.names()), height);
+		}
+		assert!(
+			round(&pool),
+			"the pool holds {} that no block has, and gives it to its miner again once it has \
+			 been gone through: the miner makes no block",
+			pool.len()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_has_what_waits_beside_one_that_is_more_than_it_proves() {
+		// The same transaction, of inputs under a policy that no key signs
+		// for, and of more leaves than a miner proves in the time that a
+		// block is waited for: it pays most of its pool. Beside it waits a
+		// payment of one input, which pays less for its weight. A miner
+		// that has no room for the first is to pass it over, and no more
+		// than it: its block is to have the payment. Were the first only
+		// left out of the block once the pool had chosen it, alone, as one
+		// that fills a block, the block would be empty: and so would
+		// every block be for as long as it pays most, which costs its
+		// sender nothing, since no block has it.
+		let began = time::now() / 1000 - 600 * 400;
+		let work = network(began).work;
+		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
+		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
+		let mut chain = Chain::new(network(began));
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let to = key.hash();
+		// The first block makes the outputs under the policy, at the
+		// positions from nothing on, and one after them that the key of
+		// the payment has.
+		let open = Policy(vec![vec![Condition::After(0)]]);
+		let (count, amount) = (1691u64, chain::subsidy(1) / 2000);
+		let under = Output {
+			key: open.root(),
+			amount,
+			memo: [0; MEMO],
+		};
+		let rest = Output {
+			key: to,
+			amount: chain::subsidy(1) - count * amount,
+			memo: [0; MEMO],
+		};
+		let mut outputs = vec![under; count as usize];
+		outputs.push(rest);
+		let made = Transaction {
+			outputs,
+			..Transaction::default()
+		};
+		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain
+			.take_header(&block.header, time::now() / 1000)
+			.unwrap();
+		assert_eq!(chain.take_body(&id, block.body), Ok(true));
+		let chain = chain.proven_by(prover.clone());
+		let spend = |position: u64| {
+			let mut spend = Spend::of(&open, 0, amount, position).unwrap();
+			spend.shown = vec![Shown::Nothing];
+			spend
+		};
+		let giant = Transaction {
+			policies: (0..count).map(spend).collect(),
+			..Transaction::default()
+		};
+		// The payment: of one input and one output, and it leaves more
+		// than the pool asks of it. (Less for its weight than the other,
+		// which leaves all that it spends.)
+		let paid = vec![Output {
+			key: [3; 32],
+			amount: rest.amount - LEFT,
+			memo: [0; MEMO],
+		}];
+		let id = Transaction::id_of(&[(commitment(&to, rest.amount), count)], &paid);
+		let payment = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: rest.amount,
+				position: count,
+				signature: secret.sign(0, &id),
+			}],
+			outputs: paid,
+			..Transaction::default()
+		};
+		assert!(amount > LEFT);
+		let mut pool = Pool::new();
+		let state = (chain.outputs(), chain.names());
+		assert_eq!(pool.take(payment.clone(), state, 2, 0), Ok(payment.id()));
+		assert_eq!(pool.take(giant.clone(), state, 2, 10), Ok(giant.id()));
+		// The block of the miner as it is by default.
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		let inputs = super::INPUTS_A_LEAF * leaves;
+		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
+		let tip = chain.tip();
+		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
+		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
+		let planned = planned.expect("a block that holds has leaves").len();
+		assert!(
+			body.contains(&payment),
+			"a miner told to prove {} leaves has a block of {} leaves, {} the one transaction \
+			 that pays most: and the payment that waits beside it in the pool, which a block of \
+			 few leaves holds, is not in the block",
+			leaves,
+			planned,
+			if body.contains(&giant) {
+				"with"
+			} else {
+				"without"
+			}
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_of_no_more_leaves_than_told_whatever_is_first() {
+		// One transaction of no more bytes than a node passes on, with no
+		// input under a policy: one input by a key, and as many outputs as
+		// its bytes hold. The pool counts it as one input, so that it is
+		// not more than the pool takes a block to have room for: it is had
+		// beside others, wherever it comes by what it pays. It pays most,
+		// so it is the first: and whoever proves counts the first though
+		// it is of more leaves than the miner was told. A miner is told how
+		// many leaves it proves by whoever runs it, who knows what the
+		// machine does in the time that a block is waited for: its block is
+		// of no more, whatever is first in it.
+		let began = time::now() / 1000 - 600 * 400;
+		let work = network(began).work;
+		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
+		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
+		let mut chain = Chain::new(network(began));
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let to = key.hash();
+		// The first block pays the key what a block is given.
+		let given = chain::subsidy(1);
+		let made = Transaction {
+			outputs: vec![Output {
+				key: to,
+				amount: given,
+				memo: [0; MEMO],
+			}],
+			..Transaction::default()
+		};
+		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain
+			.take_header(&block.header, time::now() / 1000)
+			.unwrap();
+		assert_eq!(chain.take_body(&id, block.body), Ok(true));
+		let chain = chain.proven_by(prover.clone());
+		// The transaction that spends it, into so many outputs: and
+		// leaves a fifth of it, which is far more than the pool asks.
+		let count = 4200u64;
+		let paid = Output {
+			key: [3; 32],
+			amount: given / 5 * 4 / count,
+			memo: [0; MEMO],
+		};
+		let paid = vec![paid; count as usize];
+		let id = Transaction::id_of(&[(commitment(&to, given), 0)], &paid);
+		let broad = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position: 0,
+				signature: secret.sign(0, &id),
+			}],
+			outputs: paid,
+			..Transaction::default()
+		};
+		assert!(crate::pool::size_of(&broad) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let mut pool = Pool::new();
+		let state = (chain.outputs(), chain.names());
+		assert_eq!(pool.take(broad.clone(), state, 2, 0), Ok(broad.id()));
+		// The block of the miner as it is by default.
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		let inputs = super::INPUTS_A_LEAF * leaves;
+		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
+		let tip = chain.tip();
+		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
+		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
+		let planned = planned.expect("a block that holds has leaves").len();
+		assert!(
+			planned <= leaves,
+			"a miner told to prove {} leaves has a block of {} leaves: of one transaction of one \
+			 input, which its pool takes a block to have room for beside {} more",
+			leaves,
+			planned,
+			inputs - 1
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_of_sweeps_is_proven_within_a_block_time() {
+		// Commitments to names that were not revealed in their time,
+		// one of each block for a while: anyone may make them, and a
+		// miner sweeps none where its block would be of a leaf more
+		// for it, so in a quiet time they are left. Then one
+		// transaction of one input sweeps them all: anyone may. It is
+		// a few bytes for each, and its pool counts it as one input,
+		// since a sweep is none: but a part of a proof holds sixteen
+		// sweeps. It pays most, so it is the first of the miner's
+		// block: which is to be one that the miner proves in the time
+		// that a block is waited for, as with the inputs under
+		// policies.
+		let commits = 352u32;
+		let began = time::now() / 1000 - 600 * 700;
+		let work = network(began).work;
+		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
+		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
+		let mut chain = Chain::new(network(began));
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let to = key.hash();
+		let grow = |chain: &mut Chain, operations: Vec<Op>| {
+			let height = chain.height() + 1;
+			let made = Transaction {
+				outputs: vec![Output {
+					key: to,
+					amount: chain::subsidy(height),
+					memo: [0; MEMO],
+				}],
+				operations,
+				..Transaction::default()
+			};
+			let time = began + 600 * u64::from(height);
+			let mut block = chain.build(vec![made], time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain
+				.take_header(&block.header, time::now() / 1000)
+				.unwrap();
+			assert_eq!(chain.take_body(&id, block.body), Ok(true));
+			chain.changes();
+		};
+		// Each of the first blocks makes its output and, after it, a
+		// commitment: at the positions 1, 3, 5, and so on. Then blocks
+		// with none, until the last of them is past its time.
+		for height in 1..=commits {
+			let mut commit = [0; 32];
+			commit[..4].copy_from_slice(&height.to_le_bytes());
+			let commit = Op::Commit {
+				commit,
+				memo: [0; MEMO],
+			};
+			grow(&mut chain, vec![commit]);
+		}
+		while chain.height() < commits + crate::name::REVEAL_UNTIL + 1 {
+			grow(&mut chain, Vec::new());
+		}
+		let chain = chain.proven_by(prover.clone());
+		// The transaction that sweeps them all: it spends what the first
+		// block paid, and makes nothing.
+		let given = chain::subsidy(1);
+		let operations: Vec<Op> = (0..u64::from(commits))
+			.map(|at| Op::Sweep {
+				position: 2 * at + 1,
+			})
+			.collect();
+		let id = Transaction::id_with(&[(commitment(&to, given), 0)], &[], &operations);
+		let sweeper = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position: 0,
+				signature: secret.sign(0, &id),
+			}],
+			operations,
+			..Transaction::default()
+		};
+		assert!(crate::pool::size_of(&sweeper) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let mut pool = Pool::new();
+		let state = (chain.outputs(), chain.names());
+		let next = chain.height() + 1;
+		assert_eq!(pool.take(sweeper.clone(), state, next, 0), Ok(sweeper.id()));
+		// The block of the miner as it is by default.
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		let inputs = super::INPUTS_A_LEAF * leaves;
+		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
+		let tip = chain.tip();
+		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
+		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
+		let planned = planned.expect("a block that holds has leaves").len();
+		let within = (crate::pool::TARGET_BLOCK / 30) as usize;
+		assert!(
+			planned <= within,
+			"a miner told to prove {} leaves has a block of {} leaves, of one transaction of one \
+			 input and {} bytes that sweeps {} commitments: at half a minute a leaf, {} minutes \
+			 of proving, where a block is waited for {} minutes",
+			leaves,
+			planned,
+			crate::pool::size_of(&sweeper),
+			commits,
+			planned / 2,
+			crate::pool::TARGET_BLOCK / 60
+		);
+	}
+
+	/// Proofs that are waited for: made and checked as [`Stamped`] makes
+	/// and checks them, but one that is begun while it holds is not done
+	/// until it holds no more. Each that was begun is noted, by the
+	/// height of its block.
+	struct Waited {
+		stamped: Arc<Stamped>,
+		holds: AtomicBool,
+		begun: Mutex<Vec<u32>>,
+	}
+
+	impl Proofs for Waited {
+		fn make(
+			&self,
+			outputs: &Outputs,
+			names: &Names,
+			before: &Header,
+			body: &[Transaction],
+			was: Option<&[u8]>,
+		) -> Option<Vec<u8>> {
+			self.begun.lock().unwrap().push(before.height + 1);
+			while self.holds.load(Ordering::Relaxed) {
+				sleep(Duration::from_millis(5));
+			}
+			self.stamped.make(outputs, names, before, body, was)
+		}
+
+		fn check(
+			&self,
+			outputs: &Outputs,
+			before: &Header,
+			header: &Header,
+			body: &Body,
+			proof: &[u8],
+		) -> bool {
+			self.stamped.check(outputs, before, header, body, proof)
+		}
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_miner_goes_on_when_a_block_came_while_its_own_was_proven() {
+		// A miner has its block proven while it searches, and a proof
+		// takes half a minute a leaf: minutes, for a block as it is by
+		// default, and as long as its leaves are many. When another block
+		// comes at the height of its own, the proof that is being made is
+		// of a block that the chain will not have. The miner is to go on
+		// to a block after the one that came: and not wait out that proof
+		// first, with nothing of its own searched for the while. Whoever
+		// proves here holds each proof that is begun: the proof of the
+		// block after is to be begun while the first is held still.
+		let dir = fresh("server_miner_goes_on_when_a_block_came_while_its_own_was_proven");
+		let network = network(time::now() / 1000);
+		let proofs = Arc::new(Waited {
+			stamped: Stamped::new(true),
+			holds: AtomicBool::new(false),
+			begun: Mutex::new(Vec::new()),
+		});
+		let mut config = local();
+		config.no_mine = false;
+		config.mine_to = Some([5; 32]);
+		let mut server = Server::new(config, dir.clone(), dir.clone());
+		server.network = Some(network);
+		server.proofs = Some(proofs.clone());
+		let opened = server.open().unwrap();
+		let _running = server.run(opened).unwrap();
+		let shared = server.chain().unwrap();
+		// A few blocks, with nothing held: and the miner at rest.
+		assert!(wait_long(|| height(&server) >= 2));
+		chained(&shared).mining = false;
+		assert!(
+			wait_long(|| chained(&shared).idle),
+			"the miner did not stop"
+		);
+		let before = height(&server);
+		// It mines again, and the proof of its next block is begun, and
+		// held: the chain has not that block.
+		proofs.begun.lock().unwrap().clear();
+		proofs.holds.store(true, Ordering::Relaxed);
+		{
+			let mut guard = chained(&shared);
+			(guard.mining, guard.mine_until) = (true, None);
+		}
+		let begun = |height: u32| proofs.begun.lock().unwrap().contains(&height);
+		assert!(wait_long(|| begun(before + 1)));
+		// Another block of that height comes, from elsewhere, with its
+		// proof: the chain is at it.
+		{
+			let mut guard = chained(&shared);
+			let chain = &mut guard.chain;
+			assert_eq!(chain.height(), before);
+			let time = time::now() / 1000;
+			let reward = Transaction {
+				outputs: vec![Output {
+					key: [1; 32],
+					amount: chain::subsidy(before + 1),
+					memo: [0; MEMO],
+				}],
+				..Transaction::default()
+			};
+			let mut block = chain.build(vec![reward], time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let last = *chain.header(&block.header.before).unwrap();
+			let (outputs, names) = (chain.outputs(), chain.names());
+			let proof = (proofs.stamped).make(outputs, names, &last, &block.body, None);
+			let id = chain.take_header(&block.header, time).unwrap();
+			assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
+			assert_eq!((chain.height(), chain.best()), (before + 1, id));
+		}
+		// The miner goes on to the block after it: which is seen by its
+		// proof being begun. (Waited for, a while: it never is, where the
+		// miner waits for the proof that is held.)
+		let deadline = Instant::now() + Duration::from_secs(10);
+		while !begun(before + 2) && Instant::now() < deadline {
+			sleep(Duration::from_millis(10));
+		}
+		let went_on = begun(before + 2);
+		// (What is held is let go, whatever came of it: so that no thread
+		// is left waiting.)
+		chained(&shared).mining = false;
+		proofs.holds.store(false, Ordering::Relaxed);
+		assert!(
+			went_on,
+			"a block came at the height {} while the miner's own block of that height was being \
+			 proven, and the miner began no block after it: it waits for the proof of a block \
+			 that the chain will not have, for as long as that takes",
+			before + 1
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// Whoever proves, for a test of what a miner's block has by the
+	/// leaves of its proof, in which blocks come with no proof made: it
+	/// says of a block's room and of its leaves what the chain's own
+	/// prover says, and takes whatever it is given for a proof.
+	struct Planned(Arc<crate::chained::Prover>);
+
+	impl Proofs for Planned {
+		fn make(
+			&self,
+			_: &Outputs,
+			_: &Names,
+			_: &Header,
+			_: &[Transaction],
+			_: Option<&[u8]>,
+		) -> Option<Vec<u8>> {
+			Some(vec![1])
+		}
+
+		fn room(
+			&self,
+			outputs: &Outputs,
+			names: &Names,
+			before: &Header,
+			pooled: &[Transaction],
+			last: Option<&Transaction>,
+			most: usize,
+		) -> Option<usize> {
+			self.0.room(outputs, names, before, pooled, last, most)
+		}
+
+		fn plan(
+			&self,
+			outputs: &Outputs,
+			names: &Names,
+			before: &Header,
+			body: &[Transaction],
+		) -> Option<Vec<usize>> {
+			self.0.plan(outputs, names, before, body)
+		}
+
+		fn check(&self, _: &Outputs, _: &Header, _: &Header, _: &Body, _: &[u8]) -> bool {
+			true
+		}
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_has_a_reveal_whose_copy_is_of_too_many_outputs_for_its_leaves() {
+		// A copy of a reveal need not be of many inputs for a miner that
+		// is as the node is by default to pass it over. This one spends one
+		// coin and makes two thousand outputs to the copier's own key: it
+		// is about half of the bytes that a node passes on, and pays the
+		// increment more for its weight than the maker's, so it takes the
+		// maker's place in the pool. The pool counts its one input, and
+		// gives it for the block beside the copier's small one, which pays
+		// more and is first: and the miner, asking whoever proves, passes
+		// it over, as the proof would be of more leaves than the four that
+		// it is told to have. So each block has the small one and never
+		// the copy; and the maker's own, which is a leaf's worth with all
+		// the rest, is kept aside for as long as the copy holds the name.
+		// It is the miner that passes this copy over, after the pool chose
+		// it: so what the pool does for a copy of more inputs than a block
+		// has room for does nothing here. A block of such a miner should
+		// have the reveal, by the maker's or however else, while the copy
+		// waits.
+		let began = time::now() / 1000 - 600 * 400;
+		let work = network(began).work;
+		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
+		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
+		let planned = Arc::new(Planned(prover.clone()));
+		let mut chain = Chain::new(network(began)).proven_by(planned.clone());
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		let to = key.hash();
+		let paid = |amount: u64| Output {
+			key: to,
+			amount,
+			memo: [0; MEMO],
+		};
+		let grow = |chain: &mut Chain, body: Vec<Transaction>| {
+			let time = began + 600 * u64::from(chain.height() + 1);
+			let mut block = chain.build(body, time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain
+				.take_header(&block.header, time::now() / 1000)
+				.unwrap();
+			let before = *chain.header(&block.header.before).unwrap();
+			let (outputs, names) = (chain.outputs(), chain.names());
+			let proof = planned.make(outputs, names, &before, &block.body, None);
+			assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
+			chain.changes();
+		};
+		// The first block makes five coins, at the positions from nothing
+		// on, and the rest of what it is given. The second commits to the
+		// name: its commitment lies after the six and its own output, at
+		// the position 7.
+		let mut coins = vec![paid(COIN); 5];
+		coins.push(paid(chain::subsidy(1) - 5 * COIN));
+		let made = Transaction {
+			outputs: coins,
+			..Transaction::default()
+		};
+		grow(&mut chain, vec![made]);
+		let alice = Record {
+			name: Name::new("alice").unwrap(),
+			owner: [1; 32],
+			value: [3; 32],
+			memo: crate::name::unnumbered([4; 32]),
+		};
+		let committed = Transaction {
+			outputs: vec![paid(chain::subsidy(2))],
+			operations: vec![Op::Commit {
+				commit: alice.commit(&[1; 32]),
+				memo: [1; 20],
+			}],
+			..Transaction::default()
+		};
+		grow(&mut chain, vec![committed]);
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		while chain.height() < 1 + REVEAL_FROM {
+			let (body, _) = filled(&chain.tip(), Vec::new(), (to, [0; MEMO]), leaves);
+			grow(&mut chain, body);
+		}
+		let reveal = Op::Reveal {
+			record: alice,
+			salt: [1; 32],
+			position: 7,
+		};
+		// A transaction that spends the coin at `position`, makes `outputs`
+		// and has `operations`.
+		let spending = |position: u64, outputs: Vec<Output>, operations: Vec<Op>| {
+			let named = [(commitment(&to, COIN), position)];
+			let id = Transaction::id_with(&named, &outputs, &operations);
+			Transaction {
+				inputs: vec![Input {
+					key,
+					amount: COIN,
+					position,
+					signature: secret.sign(position as u32, &id),
+				}],
+				outputs,
+				operations,
+				..Transaction::default()
+			}
+		};
+		let per = crate::pool::MIN_FEE_PER_UNIT;
+		let mut pool = Pool::new();
+		// The maker's: an input, an output and the reveal, 8 units, at the
+		// floor.
+		let makers = spending(0, vec![paid(COIN - 8 * per)], vec![reveal.clone()]);
+		let state = (chain.outputs(), chain.names());
+		let height = chain.height() + 1;
+		assert_eq!(pool.take(makers.clone(), state, height, 0), Ok(makers.id()));
+		// The copy: an input, two thousand outputs and the reveal, 6,005
+		// units, at twice the floor. (Taken or not: what is asked is only
+		// that a block has the reveal.)
+		let weight = 1 + 3 * 2000 + 4;
+		let mut outputs = vec![paid(10 * crate::pool::DUST); 1999];
+		outputs.push(paid(
+			COIN - 1999 * 10 * crate::pool::DUST - 2 * per * weight,
+		));
+		let copied = spending(1, outputs, vec![reveal.clone()]);
+		assert!(crate::pool::size_of(&copied) <= crate::config::DEFAULT_MAX_TX_SIZE);
+		let _ = pool.take(copied.clone(), state, height, 0);
+		let mut had = false;
+		for block in 0..3u64 {
+			// The copier's small one, at three times the floor.
+			let small = spending(2 + block, vec![paid(COIN - 3 * per * 4)], Vec::new());
+			let state = (chain.outputs(), chain.names());
+			let height = chain.height() + 1;
+			assert_eq!(pool.take(small.clone(), state, height, 0), Ok(small.id()));
+			// (The copy beside the small one is more leaves than this
+			// miner is to prove: so it is the miner's to pass over.)
+			let tip = chain.tip();
+			if block == 0 {
+				let last = Transaction {
+					outputs: vec![paid(chain::subsidy(height) + small.fee() + copied.fee())],
+					..Transaction::default()
+				};
+				let with = [small.clone(), copied.clone(), last];
+				let with = prover.plan(tip.outputs(), tip.names(), tip.last(), &with);
+				assert!(with.expect("a block that holds has leaves").len() > leaves);
+			}
+			// The block of the miner as it is by default: of the pool, as
+			// far as its leaves have room, and of what whoever proves says.
+			let inputs = super::INPUTS_A_LEAF * leaves;
+			let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
+			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
+			assert!(body.contains(&small));
+			if body.iter().any(|one| one.operations.contains(&reveal)) {
+				had = true;
+				break;
+			}
+			let spent = body.iter().map(|one| one.inputs.len()).sum();
+			grow(&mut chain, body);
+			pool.block_came(spent);
+			pool.settle((chain.outputs(), chain.names()), chain.height() + 1);
+		}
+		assert!(
+			had,
+			"no block of a miner told to prove {} leaves had the reveal in three: the copy, of one \
+			 input and two thousand outputs, is more leaves than that beside another, and keeps \
+			 the maker's out",
+			leaves
+		);
+	}
+
+	/// Six blocks of the miner as it is by default, each of what the pool
+	/// chooses for it and as [`filled`] makes it, when block after block a
+	/// sender gives one of `inputs` inputs and `outputs` outputs that pays
+	/// a unit over the floor, and the oldest of the pool is a payment of
+	/// one input at the floor: which of the blocks had the oldest, if one
+	/// did; and for how many of those before it the pool chose the oldest,
+	/// and the block that was made of that left it out. Whoever proves is
+	/// asked as the node's own prover is, of the chain's sizes of leaf.
+	fn oldest_beside_firsts(inputs: u64, outputs: u64) -> (Option<u64>, usize) {
+		let began = time::now() / 1000 - 600 * 400;
+		let work = network(began).work;
+		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
+		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
+		let mut chain = Chain::new(network(began));
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let (key, to) = (secret.public(), secret.public().hash());
+		// The first block makes what they spend: at the positions from
+		// nothing on.
+		let blocks = 6;
+		let (count, amount) = (1 + blocks * inputs, chain::subsidy(1) / 2000);
+		let paid = |amount: u64| Output {
+			key: to,
+			amount,
+			memo: [0; MEMO],
+		};
+		let mut made = vec![paid(amount); count as usize];
+		made.push(paid(chain::subsidy(1) - count * amount));
+		let made = Transaction {
+			outputs: made,
+			..Transaction::default()
+		};
+		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
+		assert!(chain.mine(&mut block.header, 0, 1 << 20));
+		let id = chain
+			.take_header(&block.header, time::now() / 1000)
+			.unwrap();
+		assert_eq!(chain.take_body(&id, block.body), Ok(true));
+		let chain = chain.proven_by(prover.clone());
+		// One that spends those at `spent`, makes `outputs` outputs of what
+		// is left, and leaves `per` a unit of its weight.
+		let spending = |spent: std::ops::Range<u64>, outputs: u64, per: u64| {
+			let named: Vec<(Digest, u64)> = (spent.clone())
+				.map(|position| (commitment(&to, amount), position))
+				.collect();
+			let weight = crate::pool::Weights::DEFAULT.of(named.len(), outputs as usize);
+			let left = named.len() as u64 * amount - per * weight;
+			let mut made = vec![paid(left / outputs); outputs as usize];
+			made[0].amount += left % outputs;
+			let id = Transaction::id_of(&named, &made);
+			let signature = secret.sign(spent.start as u32 % 16, &id);
+			let input = |position: u64| Input {
+				key,
+				amount,
+				position,
+				signature: signature.clone(),
+			};
+			Transaction {
+				inputs: spent.map(input).collect(),
+				outputs: made,
+				..Transaction::default()
+			}
+		};
+		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
+		let room = super::INPUTS_A_LEAF * leaves;
+		let per = crate::pool::MIN_FEE_PER_UNIT;
+		let tip = chain.tip();
+		let state = (chain.outputs(), chain.names());
+		let mut pool = Pool::new();
+		let old = spending(0..1, 1, per);
+		pool.take(old.clone(), state, 2, 0).unwrap();
+		let mut chose = 0;
+		for block in 0..blocks {
+			let from = 1 + block * inputs;
+			let first = spending(from..from + inputs, outputs, per + 1);
+			// (Nodes pass it on; and by itself it is of no more leaves than
+			// this miner is told to prove.)
+			assert!(crate::pool::size_of(&first) <= crate::config::DEFAULT_MAX_TX_SIZE);
+			if block == 0 {
+				let (alone, _) = filled(&tip, vec![first.clone()], (to, [0; MEMO]), leaves);
+				let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &alone);
+				assert!(planned.is_some_and(|planned| planned.len() <= leaves));
+			}
+			pool.take(first, state, 2, 10 + block).unwrap();
+			let chosen = pool.chosen(room, body::MOST - super::REWARD_ROOM);
+			let pooled = chosen.contains(&old);
+			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
+			if body.contains(&old) {
+				return (Some(block), chose);
+			}
+			chose += usize::from(pooled);
+			// (The block is made: what it has is gone from the pool.)
+			for transaction in &body {
+				pool.remove(&transaction.id());
+			}
+		}
+		(None, chose)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_has_oldest_beside_firsts_that_fill_the_leaves_with_outputs() {
+		// A sender gives, block after block, one that pays a unit over
+		// the floor: of fewer inputs than a block of this miner has room
+		// for, by the reserve's share (fifty-four of sixty), and of as
+		// many outputs as fill what is left of the last leaf of the
+		// block's proof. The pool gives the reserve its share beside such
+		// a first, as that goes by inputs, and chooses the oldest; and
+		// the block that is made of what the pool chose leaves the oldest
+		// out, the first being kept whatever it leaves, and the proof
+		// having no leaf left. So the oldest, which the reserve is for
+		// whatever it pays, would wait for as long as the sender keeps
+		// on: at 147 units of weight a block, where a block of ordinary
+		// payments is 240. It is in a block of this miner within the hour
+		// all the same.
+		let (had, chose) = oldest_beside_firsts(54, 31);
+		assert!(
+			had.is_some(),
+			"a sender had six blocks of this miner, for a unit over the floor each, with one of 54 \
+			 inputs and 31 outputs: the pool chose the oldest, at the floor, for {} of them, and \
+			 no block that was made had it, the leaves of its proof being full of the first",
+			chose
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_filled_has_oldest_beside_firsts_of_a_block_s_inputs() {
+		// The same, when the sender's are each of as many inputs as a
+		// block of this miner has room for, and of one output: the leaves
+		// of the block's proof are full of the first, and one more input
+		// is one more leaf. So it is not enough that the pool choose the
+		// oldest beside such a first, as its reserve is said to be besides
+		// the first: the block that is made of that passes over all but
+		// the first, for the leaves that the miner is told. Whichever of
+		// the two leaves it out, the oldest is in a block of this miner
+		// within the hour.
+		let (had, chose) = oldest_beside_firsts(60, 1);
+		assert!(
+			had.is_some(),
+			"a sender had six blocks of this miner, for a unit over the floor each, with one of \
+			 as many inputs as its block has room for: the oldest, at the floor, was in none of \
+			 them (the pool chose it for {}, and the block that was made of that had it not)",
+			chose
+		);
+	}
+
+	#[test]
 	fn server_points_placed() {
 		// A wallet is reached at relays chosen by their places in the
 		// file: a node that does not know where one of them is chooses
@@ -11997,6 +14107,175 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	/// Grows the chain of `shared` by `count` blocks whose miner had
+	/// something to say, each something of its own: the node has the
+	/// leaves of each, as it has those of the blocks of its own making.
+	/// Their ids.
+	fn leafed(shared: &Shared, count: u32) -> Vec<Digest> {
+		let mut guard = chained(shared);
+		let Chained { chain, aux, .. } = &mut *guard;
+		let mut ids = Vec::new();
+		for n in 1..=count {
+			let mut leaves = auxiliary::NONE;
+			leaves[3][..4].copy_from_slice(&n.to_be_bytes());
+			// (Each at its time by the schedule, so that the work of a
+			// block is no more than that of the one before.)
+			let time = chain.header(&chain.best()).unwrap().time + 600;
+			let reward = Transaction {
+				inputs: Vec::new(),
+				outputs: vec![Output {
+					key: [1; 32],
+					amount: chain::subsidy(chain.height() + 1),
+					memo: [0; MEMO],
+				}],
+				operations: Vec::new(),
+				..Transaction::default()
+			};
+			let aux_of = auxiliary::root(&leaves);
+			let mut block = chain.build(vec![reward], time, aux_of).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain.take_header(&block.header, time).unwrap();
+			assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
+			assert!(aux.mined(&id, &leaves).is_some());
+			ids.push(id);
+		}
+		ids
+	}
+
+	/// A peer of the node of `listener`, at an address of this machine,
+	/// that asks it for the leaves of each of `ids` in turn, `asks` times
+	/// in all and as fast as the node takes them, each time with the
+	/// cookie that the node gave it. The node has its pace, as a node
+	/// that runs has. How many bytes came to the node of that asking,
+	/// how many bytes of LEAVES came to the peer for it, in how many
+	/// messages, and how many datagrams wait to be sent at the node's
+	/// pace.
+	fn asked_for_leaves(
+		listener: &mut Listener,
+		ids: &[Digest],
+		asks: usize,
+	) -> (usize, usize, usize, usize) {
+		use crate::serve::{self, Serve};
+		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+		peer.set_read_timeout(Some(PATIENCE)).unwrap();
+		let from = peer.local_addr().unwrap();
+		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [5; 16],
+		};
+		listener.take(&mut Request::new(0, from, 0), &ack.encode());
+		assert_eq!(listener.peers.len(), 1);
+		let mut datagram = [0u8; 1500];
+		let mut ours = None;
+		while ours.is_none() {
+			let (len, _) = peer.recv_from(&mut datagram).unwrap();
+			if let Ok(Message::GetPeers { cookie, .. }) = Message::decode(&datagram[..len]) {
+				ours = Some(cookie);
+			}
+		}
+		let ours = ours.expect("a GET_PEERS");
+		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
+		let serve = Mutex::new(serve);
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		// What has come to the peer is counted after each asking, so that
+		// none of it is lost for want of room where it waits to be read.
+		let (mut came, mut sent, mut told) = (0, 0, 0);
+		let mut gather = |peer: &UdpSocket| {
+			while let Ok((len, _)) = peer.recv_from(&mut datagram) {
+				if let Ok(Message::Leaves { .. }) = Message::decode(&datagram[..len]) {
+					sent += len;
+					told += 1;
+				}
+			}
+		};
+		peer.set_nonblocking(true).unwrap();
+		for n in 0..asks {
+			let get = Message::GetLeaves {
+				echo: ours,
+				id: ids[n % ids.len()],
+			};
+			let get = get.encode();
+			came += get.len();
+			listener.take(&mut Request::new(0, from, get.len()), &get);
+			gather(&peer);
+		}
+		// (And what is still on its way.)
+		peer.set_nonblocking(false).unwrap();
+		let a_moment = Duration::from_millis(100);
+		peer.set_read_timeout(Some(a_moment)).unwrap();
+		gather(&peer);
+		let serving = listener.serving.as_ref().unwrap();
+		let waits = serving.serve.lock().unwrap().waiting().0;
+		(came, sent, told, waits)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_leaves_asked_again_and_again_not_sent_many_times_the_bytes() {
+		// A peer asks for the leaves of the one block two thousand times,
+		// as fast as the node takes it: an honest peer asks once, and
+		// again after some seconds if they did not come. Each asking is
+		// 54 bytes, and the leaves are 566: they are not sent for each
+		// asking at once, beside the node's pace, which is what parts
+		// and headers are held to.
+		let test = "server_leaves_asked_again_and_again";
+		let (dir, mut listener, _) = listening(test, false);
+		let shared = listener.chain.clone().unwrap();
+		let ids = leafed(&shared, 1);
+		let (came, sent, told, waits) = asked_for_leaves(&mut listener, &ids, 2000);
+		// It is given them: they are sent, or wait their turn.
+		assert!(
+			told > 0 || waits > 0,
+			"the peer that asked was not given the leaves"
+		);
+		assert!(
+			sent <= came,
+			"{} bytes of asking for the leaves of one block, from one peer, were answered at \
+			 once with {} bytes: {} LEAVES",
+			came,
+			sent,
+			told
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_leaves_of_many_blocks_asked_not_sent_many_times_the_bytes() {
+		// The same, of a peer that asks for the leaves of two hundred
+		// blocks, one after another, five times round: so that it asks
+		// for those of no block more than a few times. Every block of a
+		// miner that votes has leaves, and the node keeps those of each
+		// block that it keeps: a node that is held to give the leaves of
+		// a block to a peer only once in a while is still had to send
+		// ten times what it is sent, by a peer that goes through the
+		// blocks. An honest peer asks for those of a few blocks at once.
+		let test = "server_leaves_of_many_blocks_asked";
+		let (dir, mut listener, _) = listening(test, false);
+		let shared = listener.chain.clone().unwrap();
+		let ids = leafed(&shared, 200);
+		let (came, sent, told, waits) = asked_for_leaves(&mut listener, &ids, 5 * ids.len());
+		assert!(
+			told > 0 || waits > 0,
+			"the peer that asked was not given the leaves"
+		);
+		assert!(
+			sent <= came,
+			"{} bytes of asking for the leaves of {} blocks, from one peer, were answered at \
+			 once with {} bytes: {} LEAVES",
+			came,
+			ids.len(),
+			sent,
+			told
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
 	#[test]
 	fn server_onion_relays_made_again_only_when_other() {
 		// The relays that ways go through are had for each message, under
@@ -12048,6 +14327,745 @@ mod test {
 		let three = SocketAddr::from(([10, 0, 0, 3], 3737));
 		assert_eq!(at(&guard.onion_relays()), [two, four, three]);
 		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_wallet_not_told_to_seeds_while_votes_are_not_had() {
+		// A network in onion mode: every block of the window that decided
+		// voted for a file of relays. A node that begins then has the
+		// chain, and not yet the leaves of its blocks, which it has only
+		// now asked its peers for: so it cannot know what the miners voted
+		// for. It is not to take that for nobody having voted, and the
+		// network for one in init mode: and so say where its wallet is to
+		// the seeds, as itself and from its own address, which is what
+		// onion mode keeps from them.
+		use crate::auxiliary::{Aux, NONE};
+		use crate::chain::test::{grown_with, network as quick};
+		let (dir, listener, _) = listening("server_wallet_not_told_to_seeds", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let relay = |at: u8| crate::address::encode(&[at; 32]);
+		let file = format!(
+			"mode onion\nrelay {} 10.0.0.1:3737\nrelay {} 10.0.0.2:3737\nrelay {} 10.0.0.3:3737\n",
+			relay(1),
+			relay(2),
+			relay(3)
+		)
+		.into_bytes();
+		let hash = consensus::file_hash(&file);
+		let mut leaves = NONE;
+		leaves[consensus::VOTE] = hash;
+		let root = auxiliary::root(&leaves);
+		// Well past the boundary, and past the grace of a change.
+		let mut chain = Chain::new(quick());
+		let mut told = Aux::new(NONE);
+		while chain.height() < consensus::EPOCH + 4 * consensus::GRACE {
+			let id = grown_with(&mut chain, root);
+			told.mined(&id, &leaves);
+		}
+		// The seeds, each of them a peer; and a wallet's id.
+		let seeds: Vec<SocketAddr> = (1..=3)
+			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
+			.collect();
+		let reachable: Vec<(SocketAddr, message::Cookie)> =
+			seeds.iter().map(|seed| (*seed, [7; 16])).collect();
+		let wallet = [9; 32];
+		let node = &mut *guard;
+		node.chain = chain;
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		// A node that has the leaves, and the file: it is onion mode, and
+		// the seeds are told nothing.
+		node.aux = told;
+		node.consensus = consensus::Consensus::new(Vec::new());
+		assert!(node.consensus.came(&hash, file));
+		node.consensus.look(&node.chain, &node.aux);
+		assert_eq!(node.consensus.current().0.mode, consensus::Mode::Onion);
+		assert_eq!(node.own_points(&wallet, &seeds).1, Vec::<SocketAddr>::new());
+		// The one that begins, as its first tick with peers has it: the
+		// leaves are asked for, a few of them, the votes are looked at,
+		// and where the wallet is to be said is made out.
+		node.aux = Aux::new(NONE);
+		node.consensus = consensus::Consensus::new(Vec::new());
+		let asked = node.aux.wanted(&node.chain, &reachable, time::now());
+		assert_eq!(asked.len(), auxiliary::AT_ONCE);
+		node.consensus.look(&node.chain, &node.aux);
+		let direct = node.own_points(&wallet, &seeds).1;
+		assert!(
+			direct.is_empty(),
+			"a node that has none of the votes yet, and has but now asked for them, takes the \
+			 network to be in init mode, and its wallet is said from its own address to the \
+			 seeds {:?}",
+			direct
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A consensus file of onion mode, of three relays at `10.net.0.1`
+	/// and the two after it, with `more` after them: and its hash.
+	fn relays_file(net: u8, more: &str) -> (Vec<u8>, Digest) {
+		let relay = |at: u8| {
+			let id = crate::address::encode(&[net.wrapping_mul(16) + at; 32]);
+			format!("relay {} 10.{}.0.{}:3737\n", id, net, at)
+		};
+		let file = format!("mode onion\n{}{}{}{}", relay(1), relay(2), relay(3), more).into_bytes();
+		let hash = consensus::file_hash(&file);
+		(file, hash)
+	}
+
+	/// Grows `chain` by a block that votes for the consensus file of the
+	/// hash `hash`, and has `aux` have its leaves.
+	fn grown_voting(chain: &mut Chain, aux: &mut auxiliary::Aux, hash: &Digest) {
+		let mut leaves = auxiliary::NONE;
+		leaves[consensus::VOTE] = *hash;
+		let id = crate::chain::test::grown_with(chain, auxiliary::root(&leaves));
+		aux.mined(&id, &leaves);
+	}
+
+	/// A chain as a node has it that is behind `whole`: it has every
+	/// header of `whole`, and has applied its blocks to the height
+	/// `applied` and no further.
+	fn behind_of(whole: &Chain, applied: u32) -> Chain {
+		let mut chain = Chain::new(crate::chain::test::network());
+		for height in 1..=whole.height() {
+			let header = whole.header_at(height).unwrap();
+			match height <= applied {
+				// (Made again as it was made: the same block.)
+				true => assert_eq!(
+					crate::chain::test::grown_with(&mut chain, header.aux),
+					header.id()
+				),
+				false => assert_eq!(chain.take_header(&header, header.time), Ok(header.id())),
+			}
+		}
+		assert_eq!(
+			(chain.height(), chain.known_height()),
+			(applied, whole.height())
+		);
+		chain
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_file_of_one_vote_not_gone_by_while_the_node_is_a_day_behind() {
+		// A node that begins from a proof begins a day of blocks under the
+		// best header, and applies that day's blocks itself. While it
+		// does, the last boundary under its own height is the one before
+		// the network's last, and the votes that it counts are those of
+		// the window before. The file most voted for then is one that
+		// nobody votes for now: every node that is where the chain is has
+		// let go of it, and however many peers are asked for it, it comes
+		// of none. A miner that votes in one block of each window for a
+		// file of its own relays has that file voted for still, and so
+		// held, and given, by every node. The node that is behind is not
+		// to go by that file of one vote, the only one of the old window
+		// that is to be had: by the headers that it has it knows itself a
+		// day behind, and what the network goes by it cannot know yet.
+		use crate::auxiliary::{Aux, NONE};
+		use crate::chain::test::network as quick;
+		let (dir, listener, _) = listening("server_file_of_one_vote_a_day_behind", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let (before, before_hash) = relays_file(0, "");
+		let (now, now_hash) = relays_file(0, "# another\n");
+		let (one, one_hash) = relays_file(9, "");
+		// The window before votes for the one file, the last window for the
+		// other, and a block of each for the file of the one miner: and on
+		// past the grace of the change.
+		let (first, second) = (consensus::EPOCH, 2 * consensus::EPOCH);
+		let tip = second + 2 * consensus::GRACE;
+		let mut whole = Chain::new(quick());
+		let mut told = Aux::new(NONE);
+		while whole.height() < tip {
+			let vote = match whole.height() {
+				height if height % consensus::EPOCH == 70 => one_hash,
+				height if height < first => before_hash,
+				_ => now_hash,
+			};
+			grown_voting(&mut whole, &mut told, &vote);
+		}
+		// A node that is where the chain is: it goes by the file of the
+		// last window, and holds the file of the one miner, which is voted
+		// for still. (The file of the window before, which nobody votes
+		// for now, such a node lets go of when the change is over.)
+		let mut along = consensus::Consensus::new(Vec::new());
+		for (hash, file) in [(before_hash, &before), (now_hash, &now), (one_hash, &one)] {
+			assert!(along.came(&hash, file.clone()));
+		}
+		along.look(&whole, &told);
+		let votes = consensus::EPOCH - 1;
+		assert_eq!(along.current().0.winner, Some((now_hash, votes)));
+		assert_eq!(along.file(&whole, &one_hash), Some(one.clone()));
+		// The node that begins: a day of blocks under that, past the wait
+		// of the boundary before, with every header, and the leaves of
+		// every block that it has applied.
+		let seeds: Vec<SocketAddr> = (1..=3)
+			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
+			.collect();
+		let wallet = [9; 32];
+		let node = &mut *guard;
+		node.chain = behind_of(&whole, tip - consensus::WINDOW);
+		assert!(node.chain.height() >= first + consensus::WAIT);
+		assert_eq!(
+			node.sync.behind(&node.chain, time::now()),
+			sync::Behind::Blocks {
+				best: whole.best(),
+				height: tip
+			}
+		);
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		node.aux = told;
+		node.consensus = consensus::Consensus::new(Vec::new());
+		// What its peers hold of what it wants, they give it. The file of
+		// the window before it asks for again and again, as the tick does,
+		// of every peer many times over: and it comes of none.
+		assert!(node.consensus.came(&one_hash, one));
+		assert!(node.consensus.came(&now_hash, now));
+		for _ in 0..64 {
+			let looked = node.consensus.look(&node.chain, &node.aux);
+			assert_eq!(looked.wanted, [before_hash]);
+			node.consensus.asked(&before_hash);
+		}
+		node.consensus.look(&node.chain, &node.aux);
+		// The relays that its ways go through, and that are made its peers;
+		// and where its wallet is said to be.
+		let relays = node.onion_relays();
+		let (by_ways, direct) = node.own_points(&wallet, &seeds);
+		let theirs =
+			|at: &SocketAddr| matches!(at.ip(), std::net::IpAddr::V4(ip) if ip.octets()[1] == 9);
+		let mut gone_by: Vec<SocketAddr> = (relays.iter().chain(&by_ways))
+			.map(|relay| relay.1)
+			.filter(theirs)
+			.collect();
+		gone_by.sort();
+		gone_by.dedup();
+		assert!(
+			gone_by.is_empty(),
+			"a node at block {}, that has the headers to block {}, goes by the file of 1 vote of \
+			 the window that ended at block {}, the file of {} votes being had of nobody now: \
+			 its ways go through, and its wallet is said at, the one miner's relays {:?}",
+			node.chain.height(),
+			tip,
+			first,
+			votes,
+			gone_by
+		);
+		// Nor is the network taken to be in init mode meanwhile.
+		assert!(
+			direct.is_empty(),
+			"the wallet is said from the node's own address to the seeds {:?}",
+			direct
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_wallet_not_told_to_seeds_while_the_node_is_behind() {
+		// A network in onion mode, whose file was another in the window
+		// before the last, as it is whenever the relays change. A node
+		// that begins has every header, and has applied none of the
+		// blocks yet, the outputs that it is to begin from being long in
+		// coming: it is at no height, under the first boundary, where
+		// nothing is decided. Or it has begun a day under the best header,
+		// with every vote of the window before, whose file every peer has
+		// let go of. Either way it knows by its headers that it is behind,
+		// and so that it knows not what the network goes by: it is not to
+		// take the network to be in init mode, and say where its wallet
+		// is to the seeds, as itself and from its own address.
+		use crate::auxiliary::{Aux, NONE};
+		use crate::chain::test::network as quick;
+		let (dir, listener, _) = listening("server_wallet_not_told_while_behind", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let (_, before_hash) = relays_file(0, "");
+		let (now, now_hash) = relays_file(0, "# another\n");
+		let tip = 2 * consensus::EPOCH + 2 * consensus::GRACE;
+		let mut whole = Chain::new(quick());
+		let mut told = Aux::new(NONE);
+		while whole.height() < tip {
+			let vote = match whole.height() < consensus::EPOCH {
+				true => before_hash,
+				false => now_hash,
+			};
+			grown_voting(&mut whole, &mut told, &vote);
+		}
+		let seeds: Vec<SocketAddr> = (1..=3)
+			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
+			.collect();
+		let wallet = [9; 32];
+		let node = &mut *guard;
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		for applied in [0, tip - consensus::WINDOW] {
+			node.chain = behind_of(&whole, applied);
+			assert_ne!(node.sync.behind(&node.chain, time::now()), sync::Behind::No);
+			node.aux = Aux::new(NONE);
+			for height in 1..=applied {
+				let mut leaves = NONE;
+				leaves[consensus::VOTE] = match height <= consensus::EPOCH {
+					true => before_hash,
+					false => now_hash,
+				};
+				node.aux.mined(&node.chain.at(height).unwrap(), &leaves);
+			}
+			node.consensus = consensus::Consensus::new(Vec::new());
+			// What it wants that its peers hold, they give it: the file of
+			// the window before is asked for many times, and comes of none.
+			for _ in 0..64 {
+				let looked = node.consensus.look(&node.chain, &node.aux);
+				for hash in looked.wanted {
+					match hash == now_hash {
+						true => assert!(node.consensus.came(&hash, now.clone())),
+						false => node.consensus.asked(&hash),
+					}
+				}
+			}
+			node.consensus.look(&node.chain, &node.aux);
+			let direct = node.own_points(&wallet, &seeds).1;
+			assert!(
+				direct.is_empty(),
+				"a node at block {}, that has the headers to block {}, takes the network to be \
+				 in init mode, and its wallet is said from its own address to the seeds {:?}",
+				applied,
+				tip,
+				direct
+			);
+		}
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_wallet_not_told_to_seeds_while_the_file_voted_for_is_coming() {
+		// A network in onion mode: every block of the window that decided
+		// voted for one file of relays, and nobody for any other. A node
+		// that begins has the chain, and the leaves of its blocks have
+		// come; the file it has asked of two peers, neither of which has
+		// answered yet. No lesser file is in force with it meanwhile, as
+		// there is none: but neither is the network to be taken for one in
+		// init mode, nothing being in force, and the wallet said to the
+		// seeds from the node's own address, which is what the file, when
+		// it comes, is there to keep from them.
+		use crate::auxiliary::{Aux, NONE};
+		use crate::chain::test::network as quick;
+		let (dir, listener, _) = listening("server_wallet_not_told_file_coming", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let (_, hash) = relays_file(0, "");
+		let mut chain = Chain::new(quick());
+		let mut told = Aux::new(NONE);
+		while chain.height() < consensus::EPOCH + 4 * consensus::GRACE {
+			grown_voting(&mut chain, &mut told, &hash);
+		}
+		let seeds: Vec<SocketAddr> = (1..=3)
+			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
+			.collect();
+		let wallet = [9; 32];
+		let node = &mut *guard;
+		node.chain = chain;
+		assert_eq!(node.sync.behind(&node.chain, time::now()), sync::Behind::No);
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		node.aux = told;
+		node.consensus = consensus::Consensus::new(Vec::new());
+		// Looked at, and the file asked for, as the tick does: twice, of a
+		// peer each time.
+		for _ in 0..2 {
+			let looked = node.consensus.look(&node.chain, &node.aux);
+			assert_eq!(looked.wanted, [hash]);
+			node.consensus.asked(&hash);
+		}
+		node.consensus.look(&node.chain, &node.aux);
+		let (_, decided, _) = node.consensus.votes();
+		assert_eq!(decided.counts, [(hash, consensus::EPOCH, consensus::EPOCH)]);
+		let direct = node.own_points(&wallet, &seeds).1;
+		assert!(
+			direct.is_empty(),
+			"a node that has every vote, all {} of them for one file, which it has asked for but \
+			 {} times, takes the network to be in init mode, and its wallet is said from its \
+			 own address to the seeds {:?}",
+			consensus::EPOCH,
+			node.consensus.times_asked(&hash),
+			direct
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A network in onion mode, as a node comes to it: a chain of `blocks`
+	/// blocks, every one of which votes for a file of three relays; with
+	/// that file, and the leaves that each of the blocks has.
+	fn voted_onion(blocks: u32) -> (Chain, Vec<u8>, auxiliary::Leaves) {
+		use crate::chain::test::{grown_with, network as quick};
+		let relay = |at: u8| crate::address::encode(&[at; 32]);
+		let file = format!(
+			"mode onion\nrelay {} 10.0.0.1:3737\nrelay {} 10.0.0.2:3737\nrelay {} 10.0.0.3:3737\n",
+			relay(1),
+			relay(2),
+			relay(3)
+		)
+		.into_bytes();
+		let mut leaves = auxiliary::NONE;
+		leaves[consensus::VOTE] = consensus::file_hash(&file);
+		let root = auxiliary::root(&leaves);
+		let mut chain = Chain::new(quick());
+		while chain.height() < blocks {
+			grown_with(&mut chain, root);
+		}
+		(chain, file, leaves)
+	}
+
+	/// Three seeds, and each of them as a peer that can be asked.
+	fn seeds_that_are_peers() -> (Vec<SocketAddr>, Vec<(SocketAddr, message::Cookie)>) {
+		let seeds: Vec<SocketAddr> = (1..=3)
+			.map(|at| SocketAddr::from(([10, 1, 0, at], 3737)))
+			.collect();
+		let reachable = seeds.iter().map(|seed| (*seed, [7; 16])).collect();
+		(seeds, reachable)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_wallet_not_told_to_seeds_while_the_chain_is_not_had() {
+		// Before the votes, the blocks: a node that is new has none of the
+		// chain yet. It has the headers, which its peers gave it first,
+		// and knows by them that there is a chain of a window and more
+		// that it has not: but its own is at its beginning, where nothing
+		// was ever voted, no vote is missing, and there are no leaves to
+		// ask for. It is not to take the network to be in init mode by
+		// that, and say where its wallet is to the seeds from its own
+		// address, all the while the chain is coming: the chain that it
+		// has not is one whose every block votes for a file of relays.
+		use crate::auxiliary::{Aux, NONE};
+		use crate::chain::test::network as quick;
+		let (dir, listener, _) = listening("server_wallet_not_told_chain_not_had", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let (ahead, _, _) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
+		let mut chain = Chain::new(quick());
+		for height in 1..=ahead.height() {
+			let header = ahead.header_at(height).unwrap();
+			chain.take_header(&header, header.time).unwrap();
+		}
+		let (seeds, reachable) = seeds_that_are_peers();
+		let wallet = [9; 32];
+		let node = &mut *guard;
+		node.chain = chain;
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		node.aux = Aux::new(NONE);
+		node.consensus = consensus::Consensus::new(Vec::new());
+		// It has no block, and knows itself to be behind.
+		let now = time::now();
+		assert_eq!(node.chain.height(), 0);
+		let behind = node.sync.behind(&node.chain, now);
+		assert!(
+			matches!(behind, sync::Behind::Blocks { height, .. } if height == ahead.height()),
+			"{:?}",
+			behind
+		);
+		// A tick of it, with the seeds for its peers.
+		let asked = node.aux.wanted(&node.chain, &reachable, now);
+		assert!(asked.is_empty(), "leaves asked for of no block");
+		node.consensus.look(&node.chain, &node.aux);
+		let direct = node.own_points(&wallet, &seeds).1;
+		assert!(
+			direct.is_empty(),
+			"a node that has no block yet of a chain of {} that it knows of takes the network to \
+			 be in init mode, and its wallet is said from its own address to the seeds {:?}",
+			ahead.height(),
+			direct
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_wallet_not_told_to_seeds_by_a_node_that_was_away() {
+		// Not a node that begins, but one that ran: it had the leaves and
+		// the file, and went by the relays, as it knew to. Then it was
+		// away for a day, stopped or cut off, and when it is back the
+		// blocks of a window and more come to it one after another, far
+		// quicker than their leaves, which are asked for a few at a tick.
+		// So it is past a boundary whose window it has next to none of
+		// the votes of, and has but now asked for them. What it knew is
+		// not to give way to init mode for that, nor its wallet to be
+		// said to the seeds: the blocks that came all vote as before.
+		use crate::auxiliary::{Aux, NONE};
+		use crate::chain::test::grown_with;
+		let (dir, listener, _) = listening("server_wallet_not_told_by_one_away", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let (chain, file, leaves) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
+		let hash = consensus::file_hash(&file);
+		let (seeds, reachable) = seeds_that_are_peers();
+		let wallet = [9; 32];
+		let node = &mut *guard;
+		node.chain = chain;
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		// As it ran: every block's leaves, and the file. Onion mode, and
+		// the seeds told nothing.
+		node.aux = Aux::new(NONE);
+		for height in 1..=node.chain.height() {
+			let id = node.chain.at(height).unwrap();
+			node.aux.mined(&id, &leaves);
+		}
+		node.consensus = consensus::Consensus::new(Vec::new());
+		assert!(node.consensus.came(&hash, file));
+		node.consensus.look(&node.chain, &node.aux);
+		assert_eq!(node.consensus.current().0.mode, consensus::Mode::Onion);
+		assert_eq!(node.own_points(&wallet, &seeds).1, Vec::<SocketAddr>::new());
+		// A window of blocks comes, and the tick after them: the leaves
+		// are asked for, a few of them, and the votes looked at.
+		let root = auxiliary::root(&leaves);
+		while node.chain.height() < 2 * consensus::EPOCH + 4 * consensus::GRACE {
+			grown_with(&mut node.chain, root);
+		}
+		let asked = node.aux.wanted(&node.chain, &reachable, time::now());
+		assert_eq!(asked.len(), auxiliary::AT_ONCE);
+		node.consensus.look(&node.chain, &node.aux);
+		let direct = node.own_points(&wallet, &seeds).1;
+		assert!(
+			direct.is_empty(),
+			"a node that knew the network to be in onion mode, and has but now asked for the \
+			 votes of the blocks that came while it was away, takes it to be in {} mode, and its \
+			 wallet is said from its own address to the seeds {:?}",
+			node.consensus.current().0.mode,
+			direct
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_wallet_not_told_to_seeds_once_the_votes_have_come() {
+		// The node that begins, a little later. Its peers answer all that
+		// it asks, and in some twenty ticks it has every block's leaves,
+		// and the file: it is onion mode, and it knows it. But what it
+		// took the network for meanwhile was no more than its own not
+		// knowing: no node ever went by init mode, and init mode is not to
+		// stand beside the file for blocks more as though the network had
+		// changed from it, the wallet said to the seeds all the while and
+		// whoever sends from here going to them.
+		use crate::auxiliary::{Aux, NONE};
+		let (dir, listener, _) = listening("server_wallet_not_told_once_votes_came", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let (chain, file, leaves) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
+		let hash = consensus::file_hash(&file);
+		let (seeds, reachable) = seeds_that_are_peers();
+		let (wallet, paid) = ([9; 32], [8; 32]);
+		let node = &mut *guard;
+		node.chain = chain;
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		node.aux = Aux::new(NONE);
+		node.consensus = consensus::Consensus::new(Vec::new());
+		// Its ticks, as the first has it: the leaves are asked for, a few
+		// of them, and the votes looked at, and the file asked for. What
+		// was asked for comes before the next.
+		let now = time::now();
+		let mut ticks = 0;
+		loop {
+			let asked = node.aux.wanted(&node.chain, &reachable, now);
+			let looked = node.consensus.look(&node.chain, &node.aux);
+			if asked.is_empty() && looked.wanted.is_empty() {
+				break;
+			}
+			for (peer, message) in asked {
+				let Message::GetLeaves { id, .. } = message else {
+					panic!("not GET_LEAVES");
+				};
+				assert_eq!(node.aux.came(&node.chain, &peer, &id, &leaves), Ok(()));
+			}
+			if looked.wanted.contains(&hash) {
+				assert!(node.consensus.came(&hash, file.clone()));
+			}
+			ticks += 1;
+			assert!(ticks < 100, "the leaves never all came");
+		}
+		// All is had, and the file is in force.
+		let (decided, lacking) = {
+			let (_, decided, lacking) = node.consensus.votes();
+			(decided.missing.len(), lacking.cloned())
+		};
+		assert_eq!((decided, lacking), (0, None));
+		let current = node.consensus.current().0;
+		assert_eq!(
+			(current.mode, current.winner.map(|(hash, _)| hash)),
+			(consensus::Mode::Onion, Some(hash))
+		);
+		let direct = node.own_points(&wallet, &seeds).1;
+		let sent: Vec<SocketAddr> = match node.by_ways() {
+			true => Vec::new(),
+			false => node.reached_at(&paid),
+		};
+		assert!(
+			direct.is_empty() && sent.is_empty(),
+			"every vote has come, after {} ticks, and the file is in force: but init mode, which \
+			 was never in force, stands beside it, so that the wallet is still said from its own \
+			 address to the seeds {:?}, and what is sent from here to another wallet goes to the \
+			 seeds {:?}",
+			ticks,
+			direct,
+			sent
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_payment_not_sent_by_seeds_while_votes_are_not_had() {
+		// The other way of it: not where the node's own wallet is said to
+		// be, but where it goes to pay another. In onion mode the wallet
+		// that is paid is asked after at relays, by ways. A node that has
+		// none of the votes yet, and has but now asked for them, is not to
+		// take the seeds for where that wallet is reached, and go to them
+		// as itself, from its own address: the seeds then learn who pays
+		// whom, which is what onion mode keeps from them.
+		use crate::auxiliary::{Aux, NONE};
+		let (dir, listener, _) = listening("server_payment_not_sent_by_seeds", false);
+		let shared = listener.chain.clone().unwrap();
+		let mut guard = chained(&shared);
+		let (chain, file, leaves) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
+		let hash = consensus::file_hash(&file);
+		let (seeds, reachable) = seeds_that_are_peers();
+		let paid = [8; 32];
+		let node = &mut *guard;
+		node.chain = chain;
+		node.seeds = seeds.iter().copied().map(Some).collect();
+		// A node that has the leaves, and the file: it goes by ways, to
+		// relays of the file, and to no seed.
+		node.aux = Aux::new(NONE);
+		for height in 1..=node.chain.height() {
+			let id = node.chain.at(height).unwrap();
+			node.aux.mined(&id, &leaves);
+		}
+		node.consensus = consensus::Consensus::new(Vec::new());
+		assert!(node.consensus.came(&hash, file));
+		node.consensus.look(&node.chain, &node.aux);
+		assert!(node.by_ways());
+		let relays = node.reached_at(&paid);
+		assert!(!relays.is_empty() && relays.iter().all(|relay| !seeds.contains(relay)));
+		// The one that begins, as its first tick with peers has it.
+		node.aux = Aux::new(NONE);
+		node.consensus = consensus::Consensus::new(Vec::new());
+		let asked = node.aux.wanted(&node.chain, &reachable, time::now());
+		assert_eq!(asked.len(), auxiliary::AT_ONCE);
+		node.consensus.look(&node.chain, &node.aux);
+		// (What is sent goes by ways; or, where the node does not go by
+		// ways, to those of the nodes that the wallet is reached at that
+		// are peers, as the seeds here all are.)
+		let sent: Vec<SocketAddr> = match node.by_ways() {
+			true => Vec::new(),
+			false => node.reached_at(&paid),
+		};
+		assert!(
+			sent.is_empty(),
+			"a node that has none of the votes yet, and has but now asked for them, takes the \
+			 network to be in init mode, and what it sends to another wallet goes from its own \
+			 address to the seeds {:?}",
+			sent
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_own_transaction_not_told_of_while_votes_are_not_had() {
+		// And the wallet's own transaction. In onion mode this node tells
+		// of it to none of its peers: a relay is given it along a way, and
+		// tells of it as its own, so that nobody learns from where it was
+		// first had whose it is. A node that has none of the votes yet,
+		// and has but now asked for them, is not to take the network to be
+		// in init mode and tell of it itself, to every peer and from its
+		// own address: that is not undone when the votes come.
+		use crate::auxiliary::{Aux, NONE};
+		let (dir, mut listener, _) = listening("server_own_transaction_not_told_of", false);
+		let shared = listener.chain.clone().unwrap();
+		// A peer of the node.
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		sender.set_read_timeout(Some(PATIENCE)).unwrap();
+		let from = sender.local_addr().unwrap();
+		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [5; 16],
+		};
+		listener.take(&mut Request::new(0, from, 0), &ack.encode());
+		let reachable = listener.peers.reachable();
+		assert_eq!(reachable.len(), 1);
+		// The chain, whose blocks all vote for the file, and each pay the
+		// key of the chain's tests: and the node as its first tick with
+		// peers has it.
+		let (chain, _, _) = voted_onion(consensus::EPOCH + 4 * consensus::GRACE);
+		let secret = Secret::new(&[6; 32], 2);
+		let key = secret.public();
+		let given = chain::subsidy(chain.height());
+		let position = u64::from(chain.height()) - 1;
+		let paid = chain.outputs().record(position).unwrap();
+		assert_eq!(paid.commitment, commitment(&key.hash(), given));
+		// The wallet's transaction, which spends what the last block paid:
+		// it holds, so that it is for nothing of its own if it is not told
+		// of.
+		let id = Transaction::id_of(&[(commitment(&key.hash(), given), position)], &[]);
+		let transaction = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position,
+				signature: secret.sign(0, &id),
+			}],
+			outputs: Vec::new(),
+			..Transaction::default()
+		};
+		let id = transaction.id();
+		{
+			let mut guard = chained(&shared);
+			let node = &mut *guard;
+			node.chain = chain;
+			node.aux = Aux::new(NONE);
+			node.consensus = consensus::Consensus::new(Vec::new());
+			let asked = node.aux.wanted(&node.chain, &reachable, time::now());
+			assert_eq!(asked.len(), auxiliary::AT_ONCE);
+			node.consensus.look(&node.chain, &node.aux);
+			let state = (node.chain.outputs(), node.chain.names());
+			let next = node.chain.height() + 1;
+			assert_eq!(crate::pool::holds(&transaction, state, next), Ok(()));
+		}
+		let _ = listener.submit(transaction);
+		// What the peer was sent, up to a mark that is sent after: it is
+		// not to have been told of the transaction.
+		let mark = [0xee; 32];
+		let marked = Message::Have {
+			echo: [5; 16],
+			ids: vec![mark],
+		};
+		listener.send(from, &marked);
+		let mut told = false;
+		loop {
+			let mut datagram = [0u8; 1500];
+			let (len, _) = sender.recv_from(&mut datagram).unwrap();
+			match Message::decode(&datagram[..len]) {
+				Ok(Message::Have { ids, .. }) if ids.contains(&mark) => break,
+				Ok(Message::Have { ids, .. }) => told |= ids.contains(&id),
+				_ => {}
+			}
+		}
+		assert!(
+			!told,
+			"a node that has none of the votes yet, and has but now asked for them, takes the \
+			 network to be in init mode, and tells its peers of its wallet's own transaction \
+			 itself, from its own address"
+		);
 		let _ = fs::remove_dir_all(&dir);
 	}
 
@@ -12291,6 +15309,493 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_reads_for_nothing_not_set_by_hosts() {
+		// As many hosts as may come to a node, each of which had nearly
+		// all read for it of late that one host may, and was sent none of
+		// it: each asks for a part past the end of a block that is not
+		// kept. Such an asking is sent nothing, so nothing waits for it,
+		// and the node's pace holds none of them, however little it is
+		// let send. What the node reads for nothing is not to be set by
+		// how many hosts ask: it reads for a few of them at the most, and
+		// not for every one, some eleven gigabytes having been read of
+		// late with nothing sent.
+		use crate::serve::{self, Serve};
+		const HOSTS: u8 = 240;
+		let (dir, mut listener, block) =
+			listening("server_reads_for_nothing_not_set_by_hosts", false);
+		let shared = listener.chain.clone().unwrap();
+		let id = block.header.id();
+		// The node has its pace, as a node that runs has: nothing is sent
+		// here but waits, and none of it goes.
+		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
+		let serve = Mutex::new(serve);
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		let waiting = |listener: &Listener| {
+			let serving = listener.serving.as_ref().unwrap();
+			serving.serve.lock().unwrap().waiting().0
+		};
+		let forget = |listener: &Listener| {
+			// (Each as though it were another block, not kept.)
+			let mut wholes = listener.served.wholes.lock().unwrap();
+			wholes[super::Kind::Block as usize].clear();
+		};
+		// (Addresses that are no host's: nothing is sent to them.)
+		let at = |host: u8| SocketAddr::from(([192, 0, 2, host], 3737));
+		let honest = at(250);
+		let mut reachable = vec![(honest, [5; 16])];
+		reachable.extend((1..=HOSTS).map(|host| (at(host), [6; 16])));
+		// The block can be read, for a host that asks for a part that it
+		// has: and the part waits to be sent.
+		let mut request = Request::new(0, honest, 0);
+		let first = [(0, 1)];
+		listener.parts(&shared, &reachable, honest, (&id, 1, &first), &mut request);
+		assert_eq!(request.sent[0].kind, Some("PART"));
+		assert!(listener.served.get(&id).is_some(), "not read at all");
+		assert_eq!(waiting(&listener), 1);
+		forget(&listener);
+		// The hosts, each short of what one may have read by a byte.
+		let now = time::now();
+		for host in 1..=HOSTS {
+			listener
+				.served
+				.read(&at(host), READ_BURST as usize - 1, now);
+		}
+		let past = [(60_000, 1)];
+		let mut read = 0;
+		for host in 1..=HOSTS {
+			let mut request = Request::new(0, at(host), 0);
+			let asked = (&id, u64::from(host) << 16, &past[..]);
+			listener.parts(&shared, &reachable, at(host), asked, &mut request);
+			// Nothing is sent of it, and nothing waits.
+			assert_eq!(request.sent[0].kind, None);
+			read += usize::from(listener.served.get(&id).is_some());
+			forget(&listener);
+		}
+		assert_eq!(waiting(&listener), 1);
+		assert!(
+			read <= serve::DEFAULT_AT_ONCE,
+			"the block was read for {} of {} hosts that were sent nothing, \
+			 each of which had {} bytes read for it of late",
+			read,
+			HOSTS,
+			READ_BURST - 1
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_reads_for_one_part_of_each_not_set_by_hosts() {
+		// As many hosts again, and no asking past the end of anything:
+		// each asks for one part, the first, of a block of many parts that
+		// is not kept. The part is there and waits to be sent, so each
+		// asking is answered: and the node's pace holds none of them, to
+		// which a part each is nothing. Yet the whole block is read and
+		// hashed for each, to give it one part in a score. They are of
+		// thirty networks, eight of each, as a node lets them come: so
+		// nothing that is counted by the host, or by the network, holds
+		// them. What the node reads and does not send is not to be set by
+		// how many hosts ask, whether or not there is such a part as they
+		// ask for.
+		use crate::serve::{self, Serve};
+		const HOSTS: u8 = 240;
+		let (dir, mut listener, _) =
+			listening("server_reads_for_one_part_of_each_not_set_by_hosts", false);
+		let shared = listener.chain.clone().unwrap();
+		// A block that pays its miner in many outputs: of many parts.
+		let id = {
+			let mut guard = chained(&shared);
+			let chain = &mut guard.chain;
+			let began = time::now() / 1000;
+			let given = chain::subsidy(chain.height() + 1);
+			let output = |amount: u64| Output {
+				key: [1; 32],
+				amount,
+				memo: [0; MEMO],
+			};
+			let mut outputs: Vec<Output> = (0..399).map(|_| output(1)).collect();
+			outputs.push(output(given - 399));
+			let reward = Transaction {
+				inputs: Vec::new(),
+				outputs,
+				operations: Vec::new(),
+				..Transaction::default()
+			};
+			let mut block = chain.build(vec![reward], began, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain.take_header(&block.header, began).unwrap();
+			assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
+			id
+		};
+		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
+		let serve = Mutex::new(serve);
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		let forget = |listener: &Listener| {
+			// (Each as though it were another block, not kept.)
+			let mut wholes = listener.served.wholes.lock().unwrap();
+			wholes[super::Kind::Block as usize].clear();
+		};
+		// (Addresses that nothing is sent to: all that is sent waits.)
+		let at = |host: u8| SocketAddr::from(([20 + host / 8, 1, 0, 1 + host % 8], 3737));
+		let honest = SocketAddr::from(([192, 0, 2, 250], 3737));
+		let mut reachable = vec![(honest, [5; 16])];
+		reachable.extend((0..HOSTS).map(|host| (at(host), [6; 16])));
+		// The block is read for a host that had nothing read for it, and
+		// is of many parts.
+		let first = [(0, 1)];
+		let mut request = Request::new(0, honest, 0);
+		listener.parts(&shared, &reachable, honest, (&id, 1, &first), &mut request);
+		assert_eq!(request.sent[0].kind, Some("PART"));
+		let (_, bytes) = listener.served.get(&id).expect("not read at all");
+		let parts = message::parts(bytes.len() as u32);
+		assert!(parts >= 16, "a block of {} parts", parts);
+		forget(&listener);
+		// The hosts, each short of what one may have read by a byte.
+		let now = time::now();
+		for host in 0..HOSTS {
+			listener
+				.served
+				.read(&at(host), READ_BURST as usize - 1, now);
+		}
+		let mut read = 0;
+		for host in 0..HOSTS {
+			let mut request = Request::new(0, at(host), 0);
+			let asked = (&id, u64::from(host + 1) << 16, &first[..]);
+			listener.parts(&shared, &reachable, at(host), asked, &mut request);
+			read += usize::from(listener.served.get(&id).is_some());
+			forget(&listener);
+		}
+		assert!(
+			read <= serve::DEFAULT_AT_ONCE,
+			"a block of {} parts was read for {} of {} hosts of {} networks, to send each \
+			 one part of it, each of which had {} bytes read for it of late",
+			parts,
+			read,
+			HOSTS,
+			HOSTS / 8,
+			READ_BURST - 1
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_state_made_for_nothing_not_set_by_hosts() {
+		// Nor is it of blocks alone. As many hosts ask for a part past the
+		// end of the roots of the state as it was after a block, which are
+		// not kept: and how long those are, or any piece of the state, is
+		// known of nothing before they are made, so that no such asking is
+		// found out by the length of what it asks of. Each is sent nothing,
+		// nothing waits, and the node's pace holds none of them. What is
+		// made for nothing is not to be set by how many hosts ask.
+		use crate::serve::{self, Serve};
+		const HOSTS: u8 = 240;
+		let (dir, mut listener, _) =
+			listening("server_state_made_for_nothing_not_set_by_hosts", false);
+		let shared = listener.chain.clone().unwrap();
+		let first = chained(&shared).chain.at(0).unwrap();
+		let store = Store::open(&dir.join("other")).unwrap();
+		fs::create_dir_all(dir.join("kept")).unwrap();
+		let kept = state_in(&dir.join("kept"), first);
+		let (updates, written) = updates(100);
+		written.wrote(
+			(crate::chain::Stored::of(&store), kept.snapshot(), 0),
+			kept.coming(),
+		);
+		listener.updates = updates;
+		let queue = (serve::DEFAULT_QUEUE, serve::DEFAULT_QUEUE_EACH);
+		let serve = Serve::new(serve::DEFAULT_RATE, queue, serve::DEFAULT_AT_ONCE);
+		let serve = Mutex::new(serve);
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		let waiting = |listener: &Listener| {
+			let serving = listener.serving.as_ref().unwrap();
+			serving.serve.lock().unwrap().waiting().0
+		};
+		let forget = |listener: &Listener| {
+			// (Each as though it were another piece, not kept.)
+			let mut wholes = listener.served.wholes.lock().unwrap();
+			wholes[super::Kind::Other as usize].clear();
+		};
+		let at = |host: u8| SocketAddr::from(([20 + host / 8, 1, 0, 1 + host % 8], 3737));
+		let honest = SocketAddr::from(([192, 0, 2, 250], 3737));
+		let mut reachable = vec![(honest, [5; 16])];
+		reachable.extend((0..HOSTS).map(|host| (at(host), [6; 16])));
+		let id = sync::state_id(&first);
+		// The roots are made, for a host that asks for a part that they
+		// have: and the part waits to be sent.
+		let runs = [(0, 1)];
+		let mut request = Request::new(0, honest, 0);
+		let asks = (&first, crate::message::ROOTS, 1, &runs[..]);
+		listener.state(&shared, &reachable, honest, asks, &mut request);
+		assert!(listener.served.get(&id).is_some(), "not made at all");
+		assert_eq!(waiting(&listener), 1);
+		forget(&listener);
+		// The hosts, each short of what one may have read by a byte.
+		let now = time::now();
+		for host in 0..HOSTS {
+			listener
+				.served
+				.read(&at(host), READ_BURST as usize - 1, now);
+		}
+		let past = [(60_000, 1)];
+		let mut made = 0;
+		for host in 0..HOSTS {
+			let mut request = Request::new(0, at(host), 0);
+			let tag = u64::from(host + 1) << 16;
+			let asks = (&first, crate::message::ROOTS, tag, &past[..]);
+			listener.state(&shared, &reachable, at(host), asks, &mut request);
+			// Nothing is sent of it, and nothing waits.
+			assert_eq!(request.sent[0].kind, None);
+			made += usize::from(listener.served.get(&id).is_some());
+			forget(&listener);
+		}
+		assert_eq!(waiting(&listener), 1);
+		assert!(
+			made <= serve::DEFAULT_AT_ONCE,
+			"the roots of the state were made for {} of {} hosts that were sent nothing, \
+			 each of which had {} bytes read for it of late",
+			made,
+			HOSTS,
+			READ_BURST - 1
+		);
+		drop((store, kept));
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_store_not_looked_in_for_every_asking_of_what_is_not_had() {
+		// A peer asks for parts of what the node has not, an id that is of
+		// nothing, and of another each time. The node cannot know that it
+		// has none without looking: in what it has in mind, and then in
+		// the store, where the blocks are that it keeps, and that with the
+		// chain held, which every other thread then waits for. Nothing is
+		// found, nothing is sent, and so nothing waits and the node's pace
+		// does not hold the peer: nor is anything counted against its
+		// host as read, there being no bytes to count. So one host has the
+		// store looked in as often as it sends a datagram, without end.
+		// It is not to: of many such askings, one after another, by a host
+		// that has room for a few pieces' worth of reading and no more,
+		// not one in two is looked for.
+		use std::sync::Weak;
+		use std::sync::atomic::AtomicUsize;
+		/// A store that has nothing: and counts how often it is looked
+		/// in for a block, and how often of those the chain was held.
+		struct Looked {
+			chain: Weak<Mutex<Chained>>,
+			looks: AtomicUsize,
+			held: AtomicUsize,
+		}
+		impl chain::Blocks for Looked {
+			fn block(&self, _: &Digest) -> Option<Vec<u8>> {
+				None
+			}
+			fn has(&self, _: &Digest) -> bool {
+				self.looks.fetch_add(1, Ordering::SeqCst);
+				if let Some(chain) = self.chain.upgrade() {
+					let held = chain.try_lock().is_err();
+					self.held.fetch_add(usize::from(held), Ordering::SeqCst);
+				}
+				false
+			}
+			fn leaves(&self, _: &Digest) -> Option<auxiliary::Leaves> {
+				None
+			}
+			fn consensus_file(&self, _: &Digest) -> Option<Vec<u8>> {
+				None
+			}
+			fn has_consensus_file(&self, _: &Digest) -> bool {
+				false
+			}
+		}
+		const ASKS: usize = 20_000;
+		let (dir, mut listener, _) =
+			listening("server_store_not_looked_in_for_every_asking", false);
+		let shared = listener.chain.clone().unwrap();
+		let store = Arc::new(Looked {
+			chain: Arc::downgrade(&shared),
+			looks: AtomicUsize::new(0),
+			held: AtomicUsize::new(0),
+		});
+		chained(&shared).chain.reread(store.clone());
+		store.looks.store(0, Ordering::SeqCst);
+		store.held.store(0, Ordering::SeqCst);
+		let from = SocketAddr::from(([192, 0, 2, 1], 3737));
+		let reachable = [(from, [5; 16])];
+		// The host had nearly all read for it that one may: so that what
+		// it is let have is not lost in what a host may have at once.
+		let room = 8 * super::PIECE_LEAST as u64;
+		listener
+			.served
+			.read(&from, (READ_BURST - room) as usize, time::now());
+		let runs = [(0, 1)];
+		for n in 0..ASKS {
+			let mut id = [0xab; 32];
+			id[..8].copy_from_slice(&(n as u64).to_le_bytes());
+			let mut request = Request::new(0, from, 0);
+			listener.parts(&shared, &reachable, from, (&id, 1, &runs), &mut request);
+			assert_eq!(request.sent[0].kind, None);
+		}
+		let (looks, held) = (
+			store.looks.load(Ordering::SeqCst),
+			store.held.load(Ordering::SeqCst),
+		);
+		assert!(
+			2 * looks <= ASKS,
+			"one host asked {} times for what the node has not, and the store was looked in \
+			 {} times, {} of them with the chain held: nothing was sent, and the host may \
+			 still have read for it: {}",
+			ASKS,
+			looks,
+			held,
+			listener.served.may_read(&from, time::now())
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_small_block_read_for_nothing_counted_as_no_less_than_a_piece() {
+		// A block is found with the chain held, read, and hashed, however
+		// few bytes it has: as a piece of the state is made, which is
+		// counted as so many bytes at the least for that. A small block,
+		// as every block of a chain with few payments is, is counted as
+		// its few bytes and no more. So one host that asks for a part past
+		// the end of block after block, and is sent nothing, has a score
+		// of them read where it would have one piece made: and that many
+		// times a second, of one address, with nothing waiting to be sent.
+		// It is to have no more blocks read for nothing than pieces made.
+		let (dir, mut listener, block) = listening("server_small_block_read_for_nothing", false);
+		let shared = listener.chain.clone().unwrap();
+		let from = SocketAddr::from(([192, 0, 2, 1], 3737));
+		let reachable = [(from, [5; 16])];
+		let id = block.header.id();
+		// The host had nearly all read for it that one may, but for a few
+		// pieces' worth: so that what it is let have is not lost in how
+		// long this takes.
+		let room = 8 * super::PIECE_LEAST as u64;
+		let began = (Instant::now(), time::now());
+		listener
+			.served
+			.read(&from, (READ_BURST - room) as usize, began.1);
+		let past = [(60_000, 1)];
+		let asks = 20_000;
+		let (mut read, mut length) = (0u64, 0);
+		for _ in 0..asks {
+			// (Each as though it were another block, not kept.)
+			let mut wholes = listener.served.wholes.lock().unwrap();
+			wholes[super::Kind::Block as usize].clear();
+			drop(wholes);
+			let mut request = Request::new(0, from, 0);
+			listener.parts(&shared, &reachable, from, (&id, 1, &past), &mut request);
+			assert_eq!(request.sent[0].kind, None);
+			if let Some((_, bytes)) = listener.served.get(&id) {
+				(read, length) = (read + 1, bytes.len());
+			}
+		}
+		// As many as it would have pieces made, each sent nothing of: the
+		// room it had, and what the rate made up while it asked.
+		let ms = began.0.elapsed().as_millis() as u64 + 1;
+		let pieces = (room + super::READ_RATE * ms / 1000) / super::PIECE_LEAST as u64 + 1;
+		assert!(
+			read <= pieces,
+			"a block of {} bytes was read {} times in {} ms for one host that was sent nothing, \
+			 which would have had {} pieces of the state made",
+			length,
+			read,
+			ms,
+			pieces
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_parts_let_go_of_unsent_make_up_for_no_reading() {
+		// What waits to be sent to a host makes up for what was read for
+		// it, as what is sent does: it will be sent. But where as many
+		// jobs wait as may, the last job of the host with the most is let
+		// go of for a host that has fewer, and is never sent: and what it
+		// made up for stays made up for. So a host that may have no more
+		// read, with another that asks for a part time after time, has its
+		// parts wait, be let go of, and wait again, and each time they make
+		// up for as much again. Here it had sixty-four megabytes more read
+		// for it than a host may, with nothing sent: it is sent a part each
+		// time, a hundred and some in all, and never has more waiting than
+		// three askings' worth. It is not to be let have more read for
+		// that: else what a host has read is held by nothing, nor is what
+		// the node reads in all, where that is made up for in the same way.
+		use crate::serve::{self, Serve};
+		let (dir, mut listener, _) = listening("server_parts_let_go_of_unsent", false);
+		let shared = listener.chain.clone().unwrap();
+		let much = SocketAddr::from(([192, 0, 2, 1], 3737));
+		let other = SocketAddr::from(([192, 0, 2, 2], 3737));
+		let reachable = [(much, [5; 16]), (other, [6; 16])];
+		// Something that is kept, of as many parts as are asked for at
+		// once: so nothing is read for any asking here.
+		let id = [7; 32];
+		let parts = message::MAX_ASKED_PARTS;
+		let length = usize::from(parts) * message::PART_LEN;
+		listener
+			.served
+			.put(id, vec![3; length], listener.served.forgotten());
+		// The node's pace, with room for three jobs in all: two hosts are
+		// served at once, a part of each in turn.
+		let serve = Mutex::new(Serve::new(serve::DEFAULT_RATE, (3, 3), 2));
+		listener.serving = Some(Arc::new(super::Serving { serve }));
+		let over = 64 << 20;
+		listener
+			.served
+			.read(&much, READ_BURST as usize + over, time::now());
+		assert!(!listener.served.may_read(&much, time::now()));
+		// (Each asking a fetch of its own, as its tag says.)
+		let mut tag = 0u64;
+		let mut asks = |listener: &mut Listener, from: SocketAddr, runs: &[message::Run]| {
+			tag += 1 << 16;
+			let mut request = Request::new(0, from, 0);
+			listener.parts(&shared, &reachable, from, (&id, tag, runs), &mut request);
+		};
+		let all = [(0, parts)];
+		for _ in 0..3 {
+			asks(&mut listener, much, &all);
+		}
+		let (mut sent, mut waited, mut now) = (0, 0, 1_000_000);
+		for _ in 0..120 {
+			// The other asks for a part: the last job of the first is let
+			// go of for it. Then a part goes to each, as the pace has it:
+			// and there is room for the first to ask for as much again.
+			asks(&mut listener, other, &[(0, 1)]);
+			{
+				let serving = listener.serving.as_ref().unwrap();
+				let mut serve = serving.serve.lock().unwrap();
+				for _ in 0..2 {
+					now += 1000;
+					if let Some((to, _)) = serve.next(now) {
+						sent += usize::from(to == much);
+					}
+				}
+			}
+			asks(&mut listener, much, &all);
+			let serving = listener.serving.as_ref().unwrap();
+			waited = waited.max(serving.serve.lock().unwrap().waiting().0);
+		}
+		assert!(
+			!listener.served.may_read(&much, time::now()),
+			"a host that had {} bytes more read for it than one may, and none of them sent, \
+			 was then sent {} parts, and had {} waiting at the most ({} bytes in all): and it \
+			 may have more read, for the parts that were let go of unsent",
+			over,
+			sent,
+			waited,
+			(sent + waited) * message::PART_LEN
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
 	fn server_state_spares_blocks() {
 		// A block that was read for a peer is kept, to be given to the
 		// next that asks, however many pieces of the state another peer
@@ -12398,6 +15903,1589 @@ mod test {
 		assert!(
 			listener.served.get(&id).is_some(),
 			"block pushed out by the pool's"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_withheld_not_given_by_id() {
+		// In onion mode the wallet's own transaction is told of to none of
+		// the node's peers: it is given along a way to a relay, which tells
+		// of it as its own, so that nobody learns from where it was first
+		// had whose it is. Nor is it given to a peer that asks for it by
+		// its id meanwhile: the relay that was given it knows the id, and
+		// so does whoever the relay says it to, and the one node that
+		// answers with its bytes is the node of whoever pays.
+		let (dir, mut listener, block) = listening("server_withheld_not_given_by_id", false);
+		let shared = listener.chain.clone().unwrap();
+		let secret = Secret::new(&[5; 32], PLAIN);
+		let key = secret.public();
+		// The relays of onion mode are in force, and a block pays the key.
+		let (given, position) = {
+			let mut guard = chained(&shared);
+			let relay = |at: u8| crate::address::encode(&[at; 32]);
+			let text = format!(
+				"mode onion\nrelay {} 10.0.0.2:3737\nrelay {} 10.0.0.3:3737\n\
+				 relay {} 10.0.0.4:3737\n",
+				relay(2),
+				relay(3),
+				relay(4)
+			);
+			guard.consensus.force(text.as_bytes());
+			assert!(guard.by_ways());
+			let chain = &mut guard.chain;
+			let time = time::now() / 1000;
+			let given = chain::subsidy(chain.height() + 1);
+			let reward = Transaction {
+				inputs: Vec::new(),
+				outputs: vec![Output {
+					key: key.hash(),
+					amount: given,
+					memo: [0; MEMO],
+				}],
+				operations: Vec::new(),
+				..Transaction::default()
+			};
+			let mut paying = chain.build(vec![reward], time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut paying.header, 0, 1 << 20));
+			let id = chain.take_header(&paying.header, time).unwrap();
+			assert_eq!(chain.take_body(&id, paying.body.clone()), Ok(true));
+			let position = u64::from(chain.height()) - 1;
+			let paid = chain.outputs().record(position).unwrap();
+			assert_eq!(paid.commitment, commitment(&key.hash(), given));
+			(given, position)
+		};
+		// The wallet's transaction, which spends it: taken, and given to a
+		// relay to tell of.
+		let id = Transaction::id_of(&[(commitment(&key.hash(), given), position)], &[]);
+		let transaction = Transaction {
+			inputs: vec![Input {
+				key,
+				amount: given,
+				position,
+				signature: secret.sign(0, &id),
+			}],
+			outputs: Vec::new(),
+			..Transaction::default()
+		};
+		let id = transaction.id();
+		assert_eq!(listener.submit(transaction), Ok(id));
+		assert!(
+			chained(&shared).publishing.contains_key(&id),
+			"given to no relay"
+		);
+		// A peer asks for parts: of a block, which it is given, and then of
+		// that transaction, by its id.
+		let sender = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = sender.local_addr().unwrap();
+		let reachable = [(from, [5; 16])];
+		let asked = |listener: &mut Listener, id: &Digest| {
+			let mut request = Request::new(0, from, 0);
+			let runs = [(0, 1)];
+			listener.parts(&shared, &reachable, from, (id, 1, &runs), &mut request);
+			request.sent[0].kind
+		};
+		assert_eq!(asked(&mut listener, &block.header.id()), Some("PART"));
+		assert_eq!(
+			asked(&mut listener, &id),
+			None,
+			"a transaction that is withheld for a relay to tell of was given to a peer that asked for it by its id"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// A node in onion mode whose wallet's transaction was given to a
+	/// relay to tell of, and which no relay has yet said that it took:
+	/// its directory, its listener, that transaction, and another, of
+	/// another key, which holds as well and which the node has not.
+	fn withholding(test: &str) -> (PathBuf, Listener, [Transaction; 2]) {
+		withholding_named(test, None)
+	}
+
+	/// The same, where `named` is a name's record: the block that pays
+	/// the two keys commits to it, the wallet's transaction reveals it,
+	/// and the other, which pays less, is a copy of that reveal in a
+	/// transaction of someone else's.
+	fn withholding_named(
+		test: &str,
+		named: Option<Record>,
+	) -> (PathBuf, Listener, [Transaction; 2]) {
+		let salt = [8; 32];
+		let (dir, mut listener, _) = listening(test, false);
+		let shared = listener.chain.clone().unwrap();
+		let secrets = [5u8, 6].map(|seed| Secret::new(&[seed; 32], PLAIN));
+		let keys = [secrets[0].public(), secrets[1].public()];
+		// The relays of onion mode are in force, and a block pays the two
+		// keys.
+		let (amounts, position) = {
+			let mut guard = chained(&shared);
+			let relay = |at: u8| crate::address::encode(&[at; 32]);
+			let text = format!(
+				"mode onion\nrelay {} 10.0.0.2:3737\nrelay {} 10.0.0.3:3737\n\
+				 relay {} 10.0.0.4:3737\n",
+				relay(2),
+				relay(3),
+				relay(4)
+			);
+			guard.consensus.force(text.as_bytes());
+			assert!(guard.by_ways());
+			let chain = &mut guard.chain;
+			let time = time::now() / 1000;
+			let given = chain::subsidy(chain.height() + 1);
+			let amounts = [given / 2, given - given / 2];
+			let paid = |at: usize| Output {
+				key: keys[at].hash(),
+				amount: amounts[at],
+				memo: [0; MEMO],
+			};
+			let commit = |record: &Record| Op::Commit {
+				commit: record.commit(&salt),
+				memo: [0; MEMO],
+			};
+			let reward = Transaction {
+				inputs: Vec::new(),
+				outputs: vec![paid(0), paid(1)],
+				operations: named.iter().map(commit).collect(),
+				..Transaction::default()
+			};
+			let mut paying = chain.build(vec![reward], time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut paying.header, 0, 1 << 20));
+			let id = chain.take_header(&paying.header, time).unwrap();
+			assert_eq!(chain.take_body(&id, paying.body.clone()), Ok(true));
+			let position = u64::from(chain.height()) - 1;
+			for at in 0..2 {
+				let paid = chain.outputs().record(position + at as u64).unwrap();
+				assert_eq!(paid.commitment, commitment(&keys[at].hash(), amounts[at]));
+			}
+			// (And as many blocks on as a name may be revealed after its
+			// commitment, which is the output after the two.)
+			if let Some(record) = &named {
+				let made = chain.outputs().record(position + 2).unwrap();
+				assert_eq!((made.commitment, made.amount), (record.commit(&salt), 0));
+				for later in 1..REVEAL_FROM {
+					grown(chain, time + u64::from(later));
+				}
+			}
+			(amounts, position)
+		};
+		// Each key's is spent whole by a transaction of its own: which
+		// reveals the name, if there is one, the second making an output
+		// of half of what it spends, and so paying less.
+		let spend = |at: usize| {
+			let (key, amount, position) = (keys[at], amounts[at], position + at as u64);
+			let reveal = |record: &Record| Op::Reveal {
+				record: *record,
+				salt,
+				position: position + 2 - at as u64,
+			};
+			let operations: Vec<Op> = named.iter().map(reveal).collect();
+			let outputs = match (&named, at) {
+				(Some(_), 1) => vec![Output {
+					key: key.hash(),
+					amount: amount / 2,
+					memo: [0; MEMO],
+				}],
+				_ => Vec::new(),
+			};
+			let spent = [(commitment(&key.hash(), amount), position)];
+			let id = Transaction::id_with(&spent, &outputs, &operations);
+			Transaction {
+				inputs: vec![Input {
+					key,
+					amount,
+					position,
+					signature: secrets[at].sign(0, &id),
+				}],
+				outputs,
+				operations,
+				..Transaction::default()
+			}
+		};
+		// The wallet's: taken, and given to a relay to tell of.
+		let (withheld, other) = (spend(0), spend(1));
+		let id = withheld.id();
+		assert_eq!(listener.submit(withheld.clone()), Ok(id));
+		assert!(
+			chained(&shared).publishing.contains_key(&id),
+			"given to no relay"
+		);
+		(dir, listener, [withheld, other])
+	}
+
+	/// What has come to `socket` and was not read: all of it.
+	fn heard(socket: &UdpSocket) -> Vec<Message> {
+		let mut datagram = [0u8; 1500];
+		let mut all = Vec::new();
+		while let Ok((len, _)) = socket.recv_from(&mut datagram) {
+			all.extend(Message::decode(&datagram[..len]));
+		}
+		all
+	}
+
+	/// A peer of `listener`'s that has just come to be one, and that
+	/// `id` tells from another: its socket, where it is, the cookie that
+	/// it echoes to the node, and what the node told it as it came.
+	fn peered(
+		listener: &mut Listener,
+		id: u8,
+	) -> (UdpSocket, SocketAddr, message::Cookie, Vec<Message>) {
+		let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+		socket
+			.set_read_timeout(Some(Duration::from_millis(250)))
+			.unwrap();
+		let from = socket.local_addr().unwrap();
+		let Message::Hello { cookie, .. } = listener.peers.hello(&from, time::now()) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: [id; 32],
+			echo: cookie,
+			cookie: [id; 16],
+		};
+		listener.take(&mut Request::new(0, from, 0), &ack.encode());
+		let told = heard(&socket);
+		let ours = told.iter().find_map(|message| match message {
+			Message::GetPeers { cookie, .. } => Some(*cookie),
+			_ => None,
+		});
+		(socket, from, ours.expect("a GET_PEERS"), told)
+	}
+
+	/// The peer at `from` tells `listener` of `transaction`, and gives it
+	/// every part of it that the node then asks for: whether it was
+	/// asked for any.
+	fn told_and_given(
+		listener: &mut Listener,
+		(socket, from, ours): (&UdpSocket, SocketAddr, message::Cookie),
+		transaction: &Transaction,
+	) -> bool {
+		let id = transaction.id();
+		let bytes = body::encode(std::slice::from_ref(transaction));
+		let have = Message::Have {
+			echo: ours,
+			ids: vec![id],
+		};
+		listener.take(&mut Request::new(0, from, 0), &have.encode());
+		let mut asked = false;
+		for _ in 0..8 {
+			let mut given = sync::Outcome::default();
+			for message in heard(socket) {
+				if let Message::GetParts {
+					id: of, tag, runs, ..
+				} = message
+					&& of == id
+				{
+					let of = (tag, sync::check_of(&bytes));
+					sync::parts_of(&mut given, (from, ours), of, &bytes, &runs);
+				}
+			}
+			if given.send.is_empty() {
+				break;
+			}
+			asked = true;
+			for (_, part) in &given.send {
+				listener.take(&mut Request::new(0, from, 0), &part.encode());
+			}
+		}
+		asked
+	}
+
+	/// Whether any of `told` tells of the transaction `id`.
+	fn tells_of(told: &[Message], id: &Digest) -> bool {
+		let has =
+			|message: &Message| matches!(message, Message::Have { ids, .. } if ids.contains(id));
+		told.iter().any(has)
+	}
+
+	/// What the peer at `from` is sent when it asks `listener` for the
+	/// first part of what is known by `id`.
+	fn asked_of(listener: &mut Listener, from: SocketAddr, id: &Digest) -> Option<&'static str> {
+		let shared = listener.chain.clone().unwrap();
+		let reachable = listener.peers.reachable();
+		let mut request = Request::new(0, from, 0);
+		let runs = [(0, 1)];
+		listener.parts(&shared, &reachable, from, (id, 1, &runs), &mut request);
+		request.sent[0].kind
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_withheld_not_had_of_this_node_when_relay_took_it_and_told_none() {
+		// The relay that was given the wallet's transaction says that it
+		// took it, and tells nobody of it: which costs it nothing. This
+		// node is then no more to be the first that anyone has it from
+		// than it was before the relay answered: until a peer has told
+		// of it, nobody but that relay and this node has it. So a peer
+		// that comes is not told of it, and one that asks for it by its
+		// id is given nothing: else the relay need only say that it took
+		// it, and ask.
+		let name = "server_withheld_not_had_of_this_node_when_relay_took_it_and_told_none";
+		let (dir, mut listener, [withheld, _]) = withholding(name);
+		let shared = listener.chain.clone().unwrap();
+		let id = withheld.id();
+		listener.published(&shared, &id, true);
+		listener.tick(time::now());
+		let (_socket, from, _, greeted) = peered(&mut listener, 9);
+		let block = chained(&shared).chain.best();
+		assert_eq!(asked_of(&mut listener, from, &block), Some("PART"));
+		assert!(
+			!tells_of(&greeted, &id),
+			"a relay said that it took the wallet's transaction, and no peer has told of it: this node tells a peer that comes of it, the first to"
+		);
+		assert_eq!(
+			asked_of(&mut listener, from, &id),
+			None,
+			"a relay said that it took the wallet's transaction, and no peer has told of it: this node gives it to a peer that asks for it by its id"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_withheld_not_had_of_this_node_when_no_relay_took_it() {
+		// No relay says that it took the wallet's transaction: each that
+		// is given it is waited for, and then it is given up, and the
+		// log says that it is told of by nobody. So it is to be: a peer
+		// that comes after is not told of it by this node, which alone
+		// has it, and one that asks for it by its id is given nothing.
+		// (Relays that will not take it, or that keep quiet, are all
+		// that it takes.)
+		let name = "server_withheld_not_had_of_this_node_when_no_relay_took_it";
+		let (dir, mut listener, [withheld, _]) = withholding(name);
+		let shared = listener.chain.clone().unwrap();
+		let id = withheld.id();
+		let now = time::now();
+		for waited in 1..=u64::from(super::PUBLISH_TRIES) + 1 {
+			listener.tick(now + waited * (super::PUBLISH_WAIT + 1000));
+		}
+		let (_socket, from, _, greeted) = peered(&mut listener, 9);
+		let block = chained(&shared).chain.best();
+		assert_eq!(asked_of(&mut listener, from, &block), Some("PART"));
+		assert!(
+			!tells_of(&greeted, &id),
+			"no relay took the wallet's transaction, which is said to be told of by nobody: this node tells a peer that comes of it, the first to"
+		);
+		assert_eq!(
+			asked_of(&mut listener, from, &id),
+			None,
+			"no relay took the wallet's transaction, which is said to be told of by nobody: this node gives it to a peer that asks for it by its id"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_withheld_asked_for_of_a_peer_that_tells_of_it() {
+		// A node that is told of a transaction that it has not asks
+		// whoever told it for it. The node whose wallet gave one to a
+		// relay to tell of has it: but is to ask as the others do, while
+		// it is withheld. Else whoever knows its id, as that relay does,
+		// tells each node of it, and the one that asks for nothing is
+		// the node of whoever pays.
+		let name = "server_withheld_asked_for_of_a_peer_that_tells_of_it";
+		let (dir, mut listener, [withheld, other]) = withholding(name);
+		let (socket, from, ours, _) = peered(&mut listener, 9);
+		let peer = (&socket, from, ours);
+		assert!(
+			told_and_given(&mut listener, peer, &other),
+			"what the node has not was not asked for"
+		);
+		assert!(
+			told_and_given(&mut listener, peer, &withheld),
+			"a peer told of the transaction that is withheld for a relay to tell of, and this node did not ask for it, as every node that has it not does"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_withheld_that_came_of_a_peer_is_told_of_as_any_other() {
+		// A peer tells the node of the transaction that it withholds, and
+		// gives it what it asks for. A node that had it not has it now,
+		// and tells its other peers of it at once, as it does of the
+		// other transaction here: and so is this node to, which has it
+		// of a peer now as any node might. Were it to ask and then keep
+		// quiet, one who is two peers of each node would tell by the one
+		// and listen by the other: and the node that says nothing on is
+		// the node of whoever pays.
+		let name = "server_withheld_that_came_of_a_peer_is_told_of_as_any_other";
+		let (dir, mut listener, [withheld, other]) = withholding(name);
+		let (socket, from, ours, _) = peered(&mut listener, 9);
+		let (listens, _, _, _) = peered(&mut listener, 10);
+		let peer = (&socket, from, ours);
+		told_and_given(&mut listener, peer, &other);
+		assert!(
+			tells_of(&heard(&listens), &other.id()),
+			"what came of one peer was not told to the other"
+		);
+		told_and_given(&mut listener, peer, &withheld);
+		assert!(
+			tells_of(&heard(&listens), &withheld.id()),
+			"the transaction that is withheld for a relay to tell of came of a peer, as it comes to every node, and this node alone did not tell its other peer of it"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_withheld_not_told_of_when_it_comes_back_to_the_pool() {
+		// What the pool let go of, as the block that made what it spends
+		// was taken back, comes back to it when that is there again: and
+		// the peers are told of it again, as nobody else may have it
+		// whole. But not of what is withheld for a relay to tell of, which
+		// comes back as the other does: no peer has had it of anyone yet,
+		// and this node would be the first to tell of it.
+		let name = "server_withheld_not_told_of_when_it_comes_back_to_the_pool";
+		let (dir, mut listener, [withheld, other]) = withholding(name);
+		let shared = listener.chain.clone().unwrap();
+		let (socket, _, _, _) = peered(&mut listener, 9);
+		{
+			// (The pool is gone through as when nothing of that block is
+			// there: it lets go of both, and keeps them aside.)
+			let mut guard = chained(&shared);
+			let seconds = time::now() / 1000;
+			let taken = guard.pool.take_checked(other.clone(), seconds);
+			assert_eq!(taken, Ok(other.id()));
+			let height = guard.chain.height();
+			let gone = guard.pool.settle((&Outputs::new(), &Names::new()), height);
+			assert!(gone.iter().any(|entry| entry.id == other.id()));
+			assert!(guard.pool.is_empty() && guard.pool.shelved() > 0);
+		}
+		// The chain is where it was: and what was let go is in the pool
+		// again.
+		let reachable = listener.peers.reachable();
+		listener.moved(&reachable, time::now());
+		assert!(chained(&shared).pool.get(&other.id()).is_some());
+		let told = heard(&socket);
+		assert!(
+			tells_of(&told, &other.id()),
+			"what came back to the pool was not told of"
+		);
+		assert!(
+			!tells_of(&told, &withheld.id()),
+			"the transaction that is withheld for a relay to tell of came back to the pool, and this node told its peers of it, the first to"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_withheld_reveal_not_found_by_a_copy_of_it() {
+		// The wallet's transaction reveals a name, and is given to a
+		// relay to tell of. Whoever has it, as that relay has, may put
+		// the reveal in a transaction of their own, which pays no more:
+		// a pool that has not the wallet's takes the copy, and a pool
+		// that has the wallet's refuses it for that one's sake. So the
+		// copy is told of to every node, and each is then asked for it by
+		// its id: the one that has it not is the node of whoever has the
+		// name. While its own is withheld, the node is to take what a
+		// peer gives it, tell of it and give it, as a node that has not
+		// the wallet's does.
+		let name = "server_withheld_reveal_not_found_by_a_copy_of_it";
+		let record = Record {
+			name: Name::new("alice").unwrap(),
+			owner: [9; 32],
+			value: [3; 32],
+			memo: crate::name::unnumbered([4; 32]),
+		};
+		let (dir, mut listener, [_, copy]) = withholding_named(name, Some(record));
+		let shared = listener.chain.clone().unwrap();
+		// (A pool that has nothing takes the copy.)
+		{
+			let guard = chained(&shared);
+			let chain = &guard.chain;
+			let state = (chain.outputs(), chain.names());
+			let seconds = time::now() / 1000;
+			let taken = Pool::new().take(copy.clone(), state, chain.height() + 1, seconds);
+			assert_eq!(taken, Ok(copy.id()));
+		}
+		let (socket, from, ours, _) = peered(&mut listener, 9);
+		let (listens, other, _, _) = peered(&mut listener, 10);
+		assert!(
+			told_and_given(&mut listener, (&socket, from, ours), &copy),
+			"the copy was not asked for"
+		);
+		assert!(
+			tells_of(&heard(&listens), &copy.id()),
+			"a copy of the reveal that this node withholds came of a peer: every node that has not the wallet's takes it and tells of it, and this node alone did not"
+		);
+		assert_eq!(
+			asked_of(&mut listener, other, &copy.id()),
+			Some("PART"),
+			"a copy of the reveal that this node withholds is given by every node that has not the wallet's, and this node alone gave nothing"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_sealed_by_ways_not_given_to_a_peer_that_asks() {
+		// Onion mode: a wallet answers a slate that came down its way,
+		// and its answer goes back along a way to the relay that the
+		// slate came by. It is offered to no node, and none has need to
+		// ask this node for it. But whoever the answer is sealed to has
+		// its id, and so has that relay: and a peer that asks this node
+		// for parts of it, by that id, is to be given nothing. Else
+		// whoever paid asks every node there is, and the one that gives
+		// it, and is no relay, is the node of the wallet that was paid.
+		use crate::online::{Asked, Online, Out};
+		use crate::routed::Ctx;
+		use crate::slate::Slate;
+		use crate::{mlkem, slhdsa};
+		let (dir, mut listener, _) =
+			listening("server_sealed_by_ways_not_given_to_a_peer_that_asks", false);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		// The relays of the file in force: the slate came by the first.
+		let relay = |host: u8| SocketAddr::from(([10, 0, 0, host], 3737));
+		let text: String = (2..5u8)
+			.map(|host| {
+				format!(
+					"relay {} {}\n",
+					crate::address::encode(&[host; 32]),
+					relay(host)
+				)
+			})
+			.collect();
+		let text = format!("mode onion\n{}", text);
+		let point = relay(2);
+		let mut random = crate::server::chance;
+		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
+		let asked = Asked {
+			slate: slate.clone(),
+			reply: mlkem::keygen(&[7; 64]).public_key().to_vec(),
+			id: [9; 32],
+			by: point,
+		};
+		let offer = online.answer(&asked, &slate, now, &mut random).unwrap();
+		let Out::Offer(to, _, id, _) = offer else {
+			panic!("not offered: {:?}", offer);
+		};
+		assert_eq!(to, point);
+		{
+			let mut guard = chained(&shared);
+			guard.consensus.force(text.as_bytes());
+			let relays = guard.onion_relays();
+			assert!(relays.iter().any(|listed| listed.1 == point));
+			// (As the node says what its wallet says: along a way, the
+			// node that it is for being a relay of the file, and so to no
+			// node as an offer, to be asked for.)
+			let onion = |addr: &SocketAddr| relays.iter().find(|listed| listed.1 == *addr).copied();
+			let listed = |addr: &SocketAddr| relays.iter().any(|listed| listed.1 == *addr);
+			let values = |_: &Name| None;
+			let mut ctx = Ctx {
+				handshakes: None,
+				listed: &listed,
+				chance: &mut random,
+			};
+			let said = vec![offer];
+			let (direct, _, _) =
+				guard
+					.routed
+					.wallet(&mut online, said, (&onion, &values), &mut ctx, now);
+			assert!(direct.is_empty(), "offered to a node: {:?}", direct);
+			guard.online = Some(online);
+		}
+		// A peer that is none of the relays asks for it, by its id.
+		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = asker.local_addr().unwrap();
+		let reachable = [(from, [5; 16])];
+		let runs = [(0, 1)];
+		let mut request = Request::new(0, from, 0);
+		listener.parts(&shared, &reachable, from, (&id, 1, &runs), &mut request);
+		assert_eq!(
+			request.sent[0].kind, None,
+			"the wallet's sealed answer, which goes by a way, was given to a peer that asked for it by its id: so its node is found"
+		);
+		assert!(
+			listener.served.get(&id).is_none(),
+			"and it is kept, to be given to whoever asks later"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	/// Makes the socket `wire` a peer of the node that `listener` is a
+	/// thread of, as one that the node was told of when it started, which
+	/// is banned for nothing: the cookie that the node hears it by.
+	fn peered_v38(listener: &mut Listener, wire: &UdpSocket) -> message::Cookie {
+		let (at, own) = (
+			wire.local_addr().unwrap(),
+			listener.socket.local_addr().unwrap(),
+		);
+		listener.peers.seed(&[at]);
+		let Message::Hello { cookie, .. } = listener.peers.hello(&at, time::now()) else {
+			panic!("not a HELLO");
+		};
+		let ack = Message::HelloAck {
+			id: [9; 32],
+			echo: cookie,
+			cookie: [5; 16],
+		};
+		listener.take(&mut Request::new(0, at, 0), &ack.encode());
+		assert_eq!(listener.peers.len(), 1);
+		let mut datagram = [0u8; 1500];
+		loop {
+			let (len, from) = wire.recv_from(&mut datagram).unwrap();
+			if let Ok(Message::GetPeers { cookie, .. }) = Message::decode(&datagram[..len])
+				&& from == own
+			{
+				return cookie;
+			}
+		}
+	}
+
+	/// Passes on what two nodes sent to the socket `wire`, which is a peer
+	/// of both and stands for the way between them: each GET_PARTS and
+	/// each PART, as it was sent, to the other, with the cookie of
+	/// `cookies` that the other hears the socket by, until neither sends
+	/// more. Which of the two sent each that was passed on, and what kind
+	/// of message it was.
+	fn passed(
+		wire: &UdpSocket,
+		nodes: (&mut Listener, &mut Listener),
+		cookies: [message::Cookie; 2],
+	) -> Vec<(usize, &'static str)> {
+		let at = wire.local_addr().unwrap();
+		let (first, second) = nodes;
+		let of = [
+			first.socket.local_addr().unwrap(),
+			second.socket.local_addr().unwrap(),
+		];
+		let (mut went, mut datagram) = (Vec::new(), [0u8; 1500]);
+		while let Ok((len, from)) = wire.recv_from(&mut datagram) {
+			let Some(sender) = of.iter().position(|addr| *addr == from) else {
+				continue;
+			};
+			let name = match Message::decode(&datagram[..len]) {
+				Ok(message @ (Message::GetParts { .. } | Message::Part { .. })) => message.name(),
+				_ => continue,
+			};
+			went.push((sender, name));
+			// (The cookie is at the same place in every message of the
+			// chain.)
+			datagram[6..22].copy_from_slice(&cookies[1 - sender]);
+			let to = match sender {
+				0 => &mut *second,
+				_ => &mut *first,
+			};
+			to.take(&mut Request::new(0, at, 0), &datagram[..len]);
+		}
+		went
+	}
+
+	/// A block more on the chain of the node of `shared`, whose miner
+	/// votes in it for the consensus file of the hash `hash`: the node has
+	/// its leaves, and so counts the vote.
+	fn voted(shared: &Shared, hash: Digest) {
+		let mut guard = chained(shared);
+		let node = &mut *guard;
+		let mut leaves = auxiliary::NONE;
+		leaves[consensus::VOTE] = hash;
+		let time = time::now() / 1000;
+		let reward = Transaction {
+			outputs: vec![Output {
+				key: [1; 32],
+				amount: chain::subsidy(node.chain.height() + 1),
+				memo: [0; MEMO],
+			}],
+			..Transaction::default()
+		};
+		let root = auxiliary::root(&leaves);
+		let mut block = node.chain.build(vec![reward], time, root).unwrap();
+		assert!(node.chain.mine(&mut block.header, 0, 1 << 20));
+		let id = node.chain.take_header(&block.header, time).unwrap();
+		assert_eq!(node.chain.take_body(&id, block.body.clone()), Ok(true));
+		node.aux.mined(&id, &leaves);
+	}
+
+	/// What goes between a node and its one peer in `seconds` seconds,
+	/// the node doing each second what it does then, and the socket `wire`
+	/// passing on what each sends of parts ([`passed`]): how many times the
+	/// node asked the peer for parts, how many of those times the peer
+	/// sent some, and how many parts it sent in all.
+	fn had_of_peer(
+		wire: &UdpSocket,
+		(node, peer): (&mut Listener, &mut Listener),
+		cookies: [message::Cookie; 2],
+		seconds: u64,
+	) -> (usize, usize, usize) {
+		let start = time::now();
+		let (mut asked, mut answered, mut parts) = (0, 0, 0);
+		for second in 0..seconds {
+			node.tick(start + second * 1000);
+			let mut unanswered = false;
+			for went in passed(wire, (&mut *node, &mut *peer), cookies) {
+				match went {
+					(0, "GET_PARTS") => (asked, unanswered) = (asked + 1, true),
+					(1, "PART") => {
+						answered += usize::from(std::mem::take(&mut unanswered));
+						parts += 1;
+					}
+					_ => {}
+				}
+			}
+		}
+		(asked, answered, parts)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_file_voted_by_the_id_of_a_block_not_had_of_a_peer_every_second() {
+		// A miner votes for a consensus file by the id of a block of the
+		// chain. A node that counts the vote asks a peer for the file of
+		// that hash, and the peer, which is honest, sends the block that it
+		// has by that id: which is no file of that hash, and is not held.
+		// So the node wants it still: and it is not to ask for it again the
+		// next second, and the next, and have a block sent it whole each
+		// time, for as long as the vote is counted. Else one vote has every
+		// node take a block a second of its peers for a day, and four
+		// votes four, whether or not the peers are struck for it: and
+		// their blocks wait behind those.
+		let name = "server_file_voted_by_the_id_of_a_block";
+		let (dir, mut node, _) = listening(name, false);
+		let (other, mut peer, block) = listening(&format!("{}_peer", name), false);
+		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
+		wire.set_read_timeout(Some(PATIENCE)).unwrap();
+		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
+		wire.set_read_timeout(Some(Duration::from_millis(20)))
+			.unwrap();
+		let hash = block.header.id();
+		let long = {
+			let guard = chained(peer.chain.as_ref().unwrap());
+			let bytes = guard.chain.block(&hash).expect("the peer's block");
+			assert!(bytes.len() <= consensus::MOST);
+			bytes.len().div_ceil(message::PART_LEN)
+		};
+		voted(node.chain.as_ref().unwrap(), hash);
+		const SECONDS: u64 = 20;
+		let (asked, _, parts) = had_of_peer(&wire, (&mut node, &mut peer), cookies, SECONDS);
+		let times = parts / long;
+		assert!(
+			4 * times as u64 <= SECONDS,
+			"in {SECONDS} seconds the node asked a peer {asked} times for the file that a miner \
+			 voted for by the id of a block, and was sent the block whole {times} times"
+		);
+		let _ = fs::remove_dir_all(&dir);
+		let _ = fs::remove_dir_all(&other);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_file_voted_by_the_id_of_a_long_block_not_begun_of_a_peer_every_second() {
+		// The same, the block being longer than a consensus file may be,
+		// as a block of many outputs is. The node lets go of it at the
+		// first part that comes, which says how long it is, and nobody is
+		// struck: but the peer has by then read the block and sent as many
+		// parts of it as are asked for at first. So that the thing came
+		// whole and was no file is not all that is to be kept in mind of a
+		// hash that is voted for: one that is too long to be a file is not
+		// to be begun again every second either.
+		let name = "server_file_voted_by_the_id_of_a_long_block";
+		let (dir, mut node, _) = listening(name, false);
+		let (other, mut peer, _) = listening(&format!("{}_peer", name), false);
+		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
+		wire.set_read_timeout(Some(PATIENCE)).unwrap();
+		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
+		wire.set_read_timeout(Some(Duration::from_millis(20)))
+			.unwrap();
+		// A block of the peer's chain that makes a great many outputs.
+		let hash = {
+			let mut guard = chained(peer.chain.as_ref().unwrap());
+			let chain = &mut guard.chain;
+			let time = time::now() / 1000;
+			const OUTPUTS: u64 = 20_000;
+			let given = chain::subsidy(chain.height() + 1);
+			let output = |at: u64| Output {
+				key: [1; 32],
+				amount: given / OUTPUTS + if at == 0 { given % OUTPUTS } else { 0 },
+				memo: [0; MEMO],
+			};
+			let reward = Transaction {
+				outputs: (0..OUTPUTS).map(output).collect(),
+				..Transaction::default()
+			};
+			let mut block = chain.build(vec![reward], time, [0; 32]).unwrap();
+			assert!(chain.mine(&mut block.header, 0, 1 << 20));
+			let id = chain.take_header(&block.header, time).unwrap();
+			assert_eq!(chain.take_body(&id, block.body.clone()), Ok(true));
+			let bytes = chain.block(&id).expect("the peer's block");
+			assert!(bytes.len() > consensus::MOST && bytes.len() <= body::BLOCK_MOST);
+			id
+		};
+		voted(node.chain.as_ref().unwrap(), hash);
+		const SECONDS: u64 = 20;
+		let (asked, answered, parts) = had_of_peer(&wire, (&mut node, &mut peer), cookies, SECONDS);
+		assert!(
+			4 * answered as u64 <= SECONDS,
+			"in {SECONDS} seconds the node asked a peer {asked} times for the file that a miner \
+			 voted for by the id of a block that is longer than any file, and the peer began to \
+			 send it {answered} times, {parts} parts in all"
+		);
+		let _ = fs::remove_dir_all(&dir);
+		let _ = fs::remove_dir_all(&other);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_file_voted_by_the_id_of_a_block_given_of_late_strikes_no_peer_that_gives_it() {
+		// A miner votes for a consensus file by the id of a block, and a
+		// node that counts the vote asks a peer for the file of that hash.
+		// The peer is a node as it runs, and has given that block of late
+		// to another that asked for it as a block, so that it keeps the
+		// bytes by that id, to be given again to whoever asks for parts of
+		// what is known by it. Whatever it gives to this node then, for
+		// what it has by that id or for what it kept of it, it did as
+		// every honest peer does: and is not to be struck for it.
+		let name = "server_file_voted_by_the_id_of_a_block_given_of_late";
+		let (dir, mut node, _) = listening(name, true);
+		let (other, mut peer, block) = listening(&format!("{}_peer", name), false);
+		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
+		wire.set_read_timeout(Some(PATIENCE)).unwrap();
+		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
+		wire.set_read_timeout(Some(Duration::from_millis(20)))
+			.unwrap();
+		let hash = block.header.id();
+		// Another asks the peer for the block, and is given it.
+		let ask = Message::GetParts {
+			echo: cookies[1],
+			id: hash,
+			tag: 1,
+			runs: vec![(0, 1)],
+		};
+		let mut request = Request::new(0, wire.local_addr().unwrap(), 0);
+		peer.take(&mut request, &ask.encode());
+		assert_eq!(request.sent[0].kind, Some("PART"));
+		while wire.recv_from(&mut [0u8; 1500]).is_ok() {}
+		voted(node.chain.as_ref().unwrap(), hash);
+		node.tick(time::now());
+		let went = passed(&wire, (&mut node, &mut peer), cookies);
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(
+			!log.contains("Strike against"),
+			"the peer was struck for giving the block that it has, and had given of late, by the \
+			 id that a miner voted for as a file ({went:?})"
+		);
+		let _ = fs::remove_dir_all(&dir);
+		let _ = fs::remove_dir_all(&other);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_file_voted_by_the_hash_of_an_announcement_strikes_no_relay_that_holds_it() {
+		// A miner votes for a consensus file by the hash of a wallet's
+		// announcement, which costs whoever made it nothing, and which the
+		// relays that the wallet said it to hold by that hash. A node that
+		// counts the vote asks a peer for the file of that hash: and the
+		// peer, a relay, gives what it holds by it, as it gives it to
+		// whoever would pay that wallet. The node cannot know of itself
+		// that it is no file, having neither a block nor a transaction of
+		// that id: and the relay, which did what every honest relay does,
+		// is not to be struck for it. Else one vote has every node strike
+		// the relays, each time it is their turn to be asked, and ban them.
+		use crate::relay::{Heard, Relay};
+		use crate::{mlkem, sealed, slhdsa};
+		let name = "server_file_voted_by_the_hash_of_an_announcement";
+		let (dir, mut node, _) = listening(name, true);
+		let (other, mut peer, _) = listening(&format!("{}_relay", name), false);
+		let now = time::now();
+		let wallet = slhdsa::keygen(&[3; 32]);
+		let sealing = mlkem::keygen(&[3; 64]);
+		let kyber = sealing.public_key().try_into().unwrap();
+		let bytes = sealed::announce(&wallet, kyber, (1, now / 1000 + 100), 0);
+		let hash = sealed::announce_hash(&bytes);
+		let at = SocketAddr::from(([10, 0, 0, 2], 1));
+		let none = |_: &Name| None;
+		let mut relay = Relay::new(10);
+		let said = (sealed::id_of(wallet.public_key()), 1, hash);
+		assert!(relay.said(at, said, now).1.is_some());
+		assert_eq!(relay.announced(at, &hash, bytes, &none, now), Heard::Held);
+		assert!(relay.object(&hash).is_some());
+		chained(peer.chain.as_ref().unwrap()).relay = Some(relay);
+		let wire = UdpSocket::bind("127.0.0.1:0").unwrap();
+		wire.set_read_timeout(Some(PATIENCE)).unwrap();
+		let cookies = [peered_v38(&mut node, &wire), peered_v38(&mut peer, &wire)];
+		wire.set_read_timeout(Some(Duration::from_millis(20)))
+			.unwrap();
+		voted(node.chain.as_ref().unwrap(), hash);
+		node.tick(time::now());
+		let went = passed(&wire, (&mut node, &mut peer), cookies);
+		let log = fs::read_to_string(dir.join("main.log")).unwrap();
+		assert!(
+			!log.contains("Strike against"),
+			"the relay was struck for giving the announcement that it holds by the hash that a \
+			 miner voted for as a file ({went:?})"
+		);
+		let _ = fs::remove_dir_all(&dir);
+		let _ = fs::remove_dir_all(&other);
+	}
+
+	/// Puts a file of onion mode in force on the node of `shared`, of
+	/// three relays, none of them a peer of the test's: where the first
+	/// of them is.
+	fn onion_in_force(shared: &Shared) -> SocketAddr {
+		onion_of(shared, 2)
+	}
+
+	/// The same, of the three relays whose addresses end in `first` and
+	/// in the two numbers after it.
+	fn onion_of(shared: &Shared, first: u8) -> SocketAddr {
+		let relay = |host: u8| SocketAddr::from(([10, 0, 0, host], 3737));
+		let listed = |host: u8| {
+			format!(
+				"relay {} {}\n",
+				crate::address::encode(&[host; 32]),
+				relay(host)
+			)
+		};
+		let text: String = (first..first + 3).map(listed).collect();
+		let text = format!("mode onion\n{}", text);
+		let mut guard = chained(shared);
+		guard.consensus.force(text.as_bytes());
+		assert!(guard.by_ways());
+		relay(first)
+	}
+
+	/// Has the node of `shared` say what its wallet online, `online`,
+	/// says, `outs`, as the node says it ([`crate::routed::Routed::wallet`]):
+	/// what of it is said to a node as it is, from the node's own
+	/// address, and not along a way.
+	fn said_direct(
+		shared: &Shared,
+		online: &mut crate::online::Online,
+		outs: Vec<crate::online::Out>,
+		now: u64,
+	) -> Vec<crate::online::Out> {
+		let mut guard = chained(shared);
+		let relays = guard.onion_relays();
+		let onion = |addr: &SocketAddr| relays.iter().find(|listed| listed.1 == *addr).copied();
+		let listed = |addr: &SocketAddr| relays.iter().any(|listed| listed.1 == *addr);
+		let values = |_: &Name| None;
+		let mut random = crate::server::chance;
+		let mut ctx = crate::routed::Ctx {
+			handshakes: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		let (direct, _, _) = guard
+			.routed
+			.wallet(online, outs, (&onion, &values), &mut ctx, now);
+		direct
+	}
+
+	/// Two wallets online, of which the first pays the second through
+	/// the node at `point`, as far as its slate, sealed, is offered
+	/// there: both, and the offer.
+	fn paying_at(
+		point: SocketAddr,
+		now: u64,
+	) -> (
+		crate::online::Online,
+		crate::online::Online,
+		crate::online::Out,
+	) {
+		use crate::online::{Online, Out};
+		use crate::slate::Slate;
+		use crate::slhdsa;
+		let mut random = crate::server::chance;
+		let mut payer = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let mut paid = Online::new(slhdsa::keygen(&[4; 32]), now, &mut random).unwrap();
+		let to = paid.id();
+		// What the wallet paid announces, as the node that it is reached
+		// at gives it to whoever asks.
+		let (said, _) = paid.tick(&[(point, to)], now, &mut random);
+		let Some(Out::Session(_, _, _, hash, _)) = said.first() else {
+			panic!("not said: {:?}", said);
+		};
+		let announced = paid.object(hash).unwrap();
+		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
+		payer.pay((to, false), slate, vec![point], now).unwrap();
+		let (asks, _) = payer.tick(&[], now, &mut random);
+		assert_eq!(asks, [Out::GetAnnounce(point, to)]);
+		let (fetches, _) = payer.announced_is(point, &to, hash, now);
+		assert_eq!(fetches, [Out::Fetch(point, sync::Object::Announce, *hash)]);
+		let values = |_: &Name| None;
+		let (mut offers, _) =
+			payer.announcement(point, (hash, &announced), &values, now, &mut random);
+		let offer = offers.pop().expect("an offer");
+		assert!(matches!(offer, Out::Offer(at, whom, _, _) if (at, whom) == (point, to)));
+		(payer, paid, offer)
+	}
+
+	/// What the node gives the peer at `from` that asks it for the first
+	/// part of what is known by `id`: the name of it.
+	fn asked_of_v56(
+		listener: &mut Listener,
+		shared: &Shared,
+		from: SocketAddr,
+		id: &Digest,
+	) -> Option<&'static str> {
+		let reachable = [(from, [5; 16])];
+		let mut request = Request::new(0, from, 0);
+		let runs = [(0, 1)];
+		listener.parts(shared, &reachable, from, (id, 1, &runs), &mut request);
+		request.sent[0].kind
+	}
+
+	/// What the node sends the peer at the socket `peer`, which says
+	/// `message` to it, of what wallets say through a node: the names of
+	/// the messages that come of it in a little while.
+	fn answered_to(
+		listener: &mut Listener,
+		shared: &Shared,
+		peer: &UdpSocket,
+		message: Message,
+	) -> Vec<&'static str> {
+		let from = peer.local_addr().unwrap();
+		let reachable = [(from, [5; 16])];
+		let mut request = Request::new(0, from, 0);
+		listener.wallets(shared, &reachable, from, message, &mut request);
+		let little = Duration::from_millis(200);
+		peer.set_read_timeout(Some(little)).unwrap();
+		let mut names = Vec::new();
+		let mut datagram = [0u8; 1500];
+		while let Ok((len, _)) = peer.recv_from(&mut datagram) {
+			let message = Message::decode(&datagram[..len]);
+			names.push(message.map_or("no message", |message| message.name()));
+		}
+		names
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_sealed_slate_by_ways_not_given_to_a_peer_that_asks() {
+		// Onion mode, and the other way about: a wallet pays, and its
+		// slate, sealed, goes along a way to the relay that the wallet
+		// paid is reached at. It is offered to no node, and none has need
+		// to ask this node for it. But the wallet that is paid has its
+		// id, and so has that relay: and a peer that asks this node for
+		// parts of it, by that id, is to be given nothing. Else whoever
+		// is paid asks every node there is, and the one that gives it,
+		// and is no relay, is the node of the wallet that pays.
+		use crate::online::Out;
+		let (dir, mut listener, _) = listening(
+			"server_sealed_slate_by_ways_not_given_to_a_peer_that_asks",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let (mut payer, _, offer) = paying_at(point, now);
+		let Out::Offer(_, _, id, _) = offer else {
+			panic!("not offered: {:?}", offer);
+		};
+		let direct = said_direct(&shared, &mut payer, vec![offer], now);
+		assert!(direct.is_empty(), "offered to a node: {:?}", direct);
+		chained(&shared).online = Some(payer);
+		// A peer that is none of the relays asks for it, by its id.
+		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = asker.local_addr().unwrap();
+		assert_eq!(
+			asked_of_v56(&mut listener, &shared, from, &id),
+			None,
+			"the wallet's sealed slate, which goes by a way, was given to a peer that asked for it by its id: so the node that pays is found"
+		);
+		assert!(
+			listener.served.get(&id).is_none(),
+			"and it is kept, to be given to whoever asks later"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_announcement_by_ways_not_given_to_a_peer_that_asks() {
+		// Onion mode. What a wallet announces along a way carries the
+		// way's number, and is another thing than what it would say from
+		// its own address: which, by ways, no node has need to ask this
+		// node for. But that has a hash too, which the seeds gave to
+		// whoever asked while the wallet was reached at them: in init
+		// mode, before the file came into force, or while the node took
+		// the network to be in it. A peer that asks this node for parts
+		// of it, by that hash, is to be given nothing. Else whoever has
+		// a wallet's address, and no more than that, asks every node
+		// there is, and the one that gives it is the node of that wallet.
+		use crate::online::{Online, Out};
+		use crate::slhdsa;
+		let (dir, mut listener, _) = listening(
+			"server_announcement_by_ways_not_given_to_a_peer_that_asks",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let mut random = crate::server::chance;
+		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let id = online.id();
+		let (said, _) = online.tick(&[(point, id)], now, &mut random);
+		let Some(Out::Session(_, _, _, hash, _)) = said.first().cloned() else {
+			panic!("not said: {:?}", said);
+		};
+		// (That it is there is said to the relay along a way, and to no
+		// node from the node's own address.)
+		let direct = said_direct(&shared, &mut online, said, now);
+		assert!(direct.is_empty(), "said to a node: {:?}", direct);
+		chained(&shared).online = Some(online);
+		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = asker.local_addr().unwrap();
+		assert_eq!(
+			asked_of_v56(&mut listener, &shared, from, &hash),
+			None,
+			"what the wallet announces was given to a peer that asked for it by its hash, though the wallet is reached by ways: so its node is found by its address"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_sealed_given_to_the_node_it_was_offered_to_and_no_other() {
+		// Init mode: a wallet answers a slate that came by a seed, and
+		// offers its answer to that seed, which asks for it and is given
+		// it. Whoever the answer is sealed to has its id as well: and
+		// asks this node for parts of it by that id, as a peer that was
+		// offered nothing. It is to be given nothing, though the seed had
+		// it a moment ago. Else whoever paid asks every node there is,
+		// and the one that gives it, and is no seed, is the node of the
+		// wallet that was paid: and it is no help that the wallet gives
+		// it to the seed alone, where the node keeps what the seed was
+		// given for whoever asks next.
+		use crate::online::{Asked, Online, Out};
+		use crate::slate::Slate;
+		use crate::{mlkem, slhdsa};
+		let (dir, mut listener, _) = listening(
+			"server_sealed_given_to_the_node_it_was_offered_to_and_no_other",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let seeded = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let seed = seeded.local_addr().unwrap();
+		{
+			let mut guard = chained(&shared);
+			guard.seeds = vec![Some(seed)];
+			assert!(!guard.by_ways());
+		}
+		let mut random = crate::server::chance;
+		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
+		let asked = Asked {
+			slate: slate.clone(),
+			reply: mlkem::keygen(&[7; 64]).public_key().to_vec(),
+			id: [9; 32],
+			by: seed,
+		};
+		let offer = online.answer(&asked, &slate, now, &mut random).unwrap();
+		let Out::Offer(to, _, id, _) = offer else {
+			panic!("not offered: {:?}", offer);
+		};
+		assert_eq!(to, seed);
+		// (Offered to the seed as it is, there being no ways.)
+		let direct = said_direct(&shared, &mut online, vec![offer.clone()], now);
+		assert_eq!(direct, [offer]);
+		chained(&shared).online = Some(online);
+		// The seed asks for it, and is given it.
+		assert_eq!(
+			asked_of_v56(&mut listener, &shared, seed, &id),
+			Some("PART")
+		);
+		// And then a peer that is not the seed, by its id.
+		let asker = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = asker.local_addr().unwrap();
+		assert_eq!(
+			asked_of_v56(&mut listener, &shared, from, &id),
+			None,
+			"the wallet's sealed answer was given to a peer that it was not offered to, which asked for it by its id after the seed had it: so its node is found"
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_offer_of_a_peer_for_the_wallet_not_asked_for() {
+		// Onion mode: what is for the wallet comes down its way, and
+		// nothing for it is offered to its node by a peer. A peer that is
+		// no relay offers this node a message for the wallet's id, which
+		// is its address, and all that the peer need have of it: and the
+		// node is to ask it for nothing, as no other node would. Else
+		// whoever has an address offers as much to every node there is,
+		// and the one that asks for it is the node of that wallet.
+		use crate::online::Online;
+		use crate::slhdsa;
+		let (dir, mut listener, _) =
+			listening("server_offer_of_a_peer_for_the_wallet_not_asked_for", false);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let mut random = crate::server::chance;
+		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let id = online.id();
+		let (said, _) = online.tick(&[(point, id)], now, &mut random);
+		let direct = said_direct(&shared, &mut online, said, now);
+		assert!(direct.is_empty(), "said to a node: {:?}", direct);
+		chained(&shared).online = Some(online);
+		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let offer = Message::Offer {
+			echo: [5; 16],
+			to: id,
+			id: [8; 32],
+			length: 1000,
+		};
+		let sent = answered_to(&mut listener, &shared, &peer, offer);
+		assert!(
+			sent.is_empty(),
+			"a peer that is no relay offered a message for the wallet, which is reached by ways, and its node sent that peer {:?}: so the node is found by the wallet's address",
+			sent
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_offer_of_what_the_wallet_took_not_answered_to_a_peer() {
+		// Onion mode: a wallet took a slate that came down its way.
+		// Whoever sealed it has its id, and offers a thing of that id to
+		// this node, as a peer that is no relay. The node is to say
+		// nothing to it. Not that the message was taken: which only the
+		// node of the wallet that took it says, for as long as it keeps
+		// the id, two hours and more. Else whoever pays a wallet offers
+		// as much to every node there is, and the one that says so is
+		// the node of the wallet that was paid.
+		use crate::online::{Event, Out};
+		use crate::relay::Notice;
+		let (dir, mut listener, _) = listening(
+			"server_offer_of_what_the_wallet_took_not_answered_to_a_peer",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let (payer, mut paid, offer) = paying_at(point, now);
+		let Out::Offer(_, to, id, length) = offer else {
+			panic!("not offered: {:?}", offer);
+		};
+		let sealed = payer.object(&id).unwrap();
+		let (told, events) = paid.sealed(point, &id, &sealed, now);
+		assert_eq!(told, [Out::Notice(point, id, Notice::Taken)]);
+		assert!(matches!(events[..], [Event::Asked(_)]), "not taken");
+		chained(&shared).online = Some(paid);
+		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let again = Message::Offer {
+			echo: [5; 16],
+			to,
+			id,
+			length,
+		};
+		let sent = answered_to(&mut listener, &shared, &peer, again);
+		assert!(
+			sent.is_empty(),
+			"a peer that is no relay offered the id of a message that the wallet took down its way, and its node sent that peer {:?}: so the node that was paid is found",
+			sent
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_offer_in_answer_to_the_wallet_not_asked_for_of_a_peer() {
+		// Onion mode: a wallet pays, and its slate went along a way: the
+		// answer comes back by that way, and by no other. Whoever is paid
+		// has the id of the slate, and offers this node, as a peer that
+		// is no relay, a thing in answer to it. The node is to ask it for
+		// nothing: only the node of the wallet that pays would, for as
+		// long as it waits for the answer, which is for whoever is paid
+		// to give or to keep back. Else whoever is paid offers as much to
+		// every node there is, and the one that asks for it is the node
+		// of the wallet that pays.
+		use crate::online::Out;
+		let (dir, mut listener, _) = listening(
+			"server_offer_in_answer_to_the_wallet_not_asked_for_of_a_peer",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let (mut payer, _, offer) = paying_at(point, now);
+		let Out::Offer(_, _, id, _) = offer else {
+			panic!("not offered: {:?}", offer);
+		};
+		let direct = said_direct(&shared, &mut payer, vec![offer], now);
+		assert!(direct.is_empty(), "offered to a node: {:?}", direct);
+		chained(&shared).online = Some(payer);
+		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let answer = Message::Offer {
+			echo: [5; 16],
+			to: id,
+			id: [8; 32],
+			length: 1000,
+		};
+		let sent = answered_to(&mut listener, &shared, &peer, answer);
+		assert!(
+			sent.is_empty(),
+			"a peer that is no relay offered an answer to the slate that the wallet gave along a way, and its node sent that peer {:?}: so the node that pays is found",
+			sent
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_wallet_of_init_mode_found_by_no_peer_that_it_is_not_reached_at() {
+		// Init mode: a wallet is reached at a seed, which asks its node
+		// for what it announces, and offers it what is for it. No other
+		// node has need to: whoever pays asks the seed. A peer that is
+		// no seed has the wallet's address, and has of the seed, which
+		// gives it to whoever asks, the hash of what the wallet
+		// announces. It asks this node for parts of that, and offers it a
+		// message for the wallet: and is to be given nothing, and asked
+		// for nothing. Else whoever has an address finds the node of its
+		// wallet, which the seeds alone were to see.
+		use crate::online::{Online, Out};
+		use crate::slhdsa;
+		let (dir, mut listener, _) = listening(
+			"server_wallet_of_init_mode_found_by_no_peer_that_it_is_not_reached_at",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let seeded = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let seed = seeded.local_addr().unwrap();
+		{
+			let mut guard = chained(&shared);
+			guard.seeds = vec![Some(seed)];
+			assert!(!guard.by_ways());
+		}
+		let mut random = crate::server::chance;
+		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let id = online.id();
+		let (said, _) = online.tick(&[(seed, id)], now, &mut random);
+		let Some(Out::Session(_, _, _, hash, _)) = said.first().cloned() else {
+			panic!("not said: {:?}", said);
+		};
+		// (Said to the seed as it is, there being no ways.)
+		let direct = said_direct(&shared, &mut online, said.clone(), now);
+		assert_eq!(direct, said);
+		chained(&shared).online = Some(online);
+		// A peer that is not the seed asks for what the wallet announces,
+		// by its hash: and then the seed, which is given it.
+		let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+		let from = peer.local_addr().unwrap();
+		assert_eq!(
+			asked_of_v56(&mut listener, &shared, from, &hash),
+			None,
+			"what the wallet announces was given to a peer that the wallet is not reached at, which asked for it by its hash: so its node is found by its address"
+		);
+		assert_eq!(
+			asked_of_v56(&mut listener, &shared, seed, &hash),
+			Some("PART")
+		);
+		// And the peer offers a message for the wallet.
+		let offer = Message::Offer {
+			echo: [5; 16],
+			to: id,
+			id: [8; 32],
+			length: 1000,
+		};
+		let sent = answered_to(&mut listener, &shared, &peer, offer);
+		assert!(
+			sent.is_empty(),
+			"a peer that the wallet is not reached at offered a message for it, and its node sent that peer {:?}: so the node is found by the wallet's address",
+			sent
+		);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_state_from_the_address_of_a_relay_not_taken_for_what_its_way_says() {
+		// Onion mode: a wallet is reached at a relay by a way, and the
+		// relay says along that way what it holds of the wallet. It knows
+		// the wallet by its id, and not where its node is. So it says to
+		// a node, from its own address and by no way, that it holds
+		// nothing of that wallet: which is to be nothing to that node, as
+		// it is to every node whose wallet that is not. Else the wallet's
+		// node, and no other, says along its way a second later that it
+		// is there, with its announcement, which was not due for half a
+		// minute: and the relay, which says as much to half the nodes
+		// there are, and then to half of those, has the node of any
+		// wallet that is reached at it in a few seconds.
+		use crate::online::{Online, SAY_AGAIN};
+		use crate::slhdsa;
+		let (dir, mut listener, _) = listening(
+			"server_state_from_the_address_of_a_relay_not_taken_for_what_its_way_says",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let mut random = crate::server::chance;
+		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let (id, seq) = (online.id(), online.seq());
+		let nodes = [(point, id)];
+		let (said, _) = online.tick(&nodes, now, &mut random);
+		assert_eq!(said.len(), 1);
+		let direct = said_direct(&shared, &mut online, said, now);
+		assert!(direct.is_empty(), "said to a node: {:?}", direct);
+		// (The relay holds the wallet's last, as it said along the way.)
+		assert_eq!(online.state(point, &id, seq, false), None);
+		chained(&shared).online = Some(online);
+		// The relay says to this node, as a peer, that it holds nothing.
+		let nothing = Message::SessionState {
+			echo: [5; 16],
+			id,
+			seq: 0,
+		};
+		let mut request = Request::new(0, point, 0);
+		listener.wallets(&shared, &[], point, nothing, &mut request);
+		let mut guard = chained(&shared);
+		let online = guard.online.as_mut().unwrap();
+		let (said, _) = online.tick(&nodes, now + SAY_AGAIN, &mut random);
+		assert!(
+			said.is_empty(),
+			"a relay said from its own address that it holds nothing of the wallet, and the wallet's node took it for what the relay says along the wallet's way, and says there at once {:?}: so the relay finds the node",
+			said
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_notice_from_the_address_of_a_relay_not_taken_for_what_its_way_says() {
+		// Onion mode: a wallet pays, and gave its slate along a way to
+		// the relay that the wallet paid is reached at: which is to say
+		// along that way what became of it, and until it does the slate
+		// is given again every two seconds. The relay knows whom the
+		// slate is for, and its id, and not where the node is that pays.
+		// So it says nothing along the way, and says to a node, from its
+		// own address, that the slate was passed on: which is to be
+		// nothing to that node. Else the node of the wallet that pays,
+		// and no other, gives the slate no more: and the relay, which
+		// watches the way, learns of the nodes that it said so to whether
+		// one of them pays that wallet.
+		use crate::online::{Out, RESEND};
+		use crate::relay::Notice;
+		let (dir, mut listener, _) = listening(
+			"server_notice_from_the_address_of_a_relay_not_taken_for_what_its_way_says",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let (mut payer, _, offer) = paying_at(point, now);
+		let Out::Offer(_, _, id, _) = offer else {
+			panic!("not offered: {:?}", offer);
+		};
+		let direct = said_direct(&shared, &mut payer, vec![offer.clone()], now);
+		assert!(direct.is_empty(), "offered to a node: {:?}", direct);
+		chained(&shared).online = Some(payer);
+		// The relay says to this node, as a peer, that it was passed on.
+		let passed = Message::Notice {
+			echo: [5; 16],
+			id,
+			what: Notice::Passed.code(),
+		};
+		let mut request = Request::new(0, point, 0);
+		listener.wallets(&shared, &[], point, passed, &mut request);
+		let mut random = crate::server::chance;
+		let mut guard = chained(&shared);
+		let online = guard.online.as_mut().unwrap();
+		let (said, _) = online.tick(&[], now + RESEND, &mut random);
+		assert!(
+			said.contains(&offer),
+			"a relay said from its own address that the wallet's slate was passed on, and the node that pays took it for what the relay says along the way, and gives the slate no more (it says {:?}): so the relay finds the node that pays",
+			said
+		);
+		drop(guard);
+		let _ = fs::remove_dir_all(&dir);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn server_answer_by_a_way_not_offered_from_the_node_when_its_relay_is_listed_no_longer() {
+		// Onion mode: a wallet answers a slate that came down its way,
+		// and its answer goes back along a way to the relay that the
+		// slate came by, and again every two seconds until that relay
+		// says what became of it: which it does not say. Then another
+		// file is in force, which does not list that relay. The answer is
+		// to be offered to it no more, there being no way to it: and not
+		// from the node's own address, as to a seed of init mode. Else a
+		// relay that knows it is to be listed no longer keeps back what
+		// it is to say, and has of each wallet that answered by it of
+		// late an offer from that wallet's node, of an answer that it
+		// knows the wallet by.
+		use crate::online::{Asked, Online, Out, RESEND};
+		use crate::slate::Slate;
+		use crate::{mlkem, slhdsa};
+		let (dir, listener, _) = listening(
+			"server_answer_by_a_way_not_offered_from_the_node_when_its_relay_is_listed_no_longer",
+			false,
+		);
+		let shared = listener.chain.clone().unwrap();
+		let now = time::now();
+		let point = onion_in_force(&shared);
+		let mut random = crate::server::chance;
+		let mut online = Online::new(slhdsa::keygen(&[3; 32]), now, &mut random).unwrap();
+		let id = online.id();
+		let slate = Slate::begun([1; 16], (5, 1), [2; 32], b"", b"");
+		let asked = Asked {
+			slate: slate.clone(),
+			reply: mlkem::keygen(&[7; 64]).public_key().to_vec(),
+			id: [9; 32],
+			by: point,
+		};
+		let offer = online.answer(&asked, &slate, now, &mut random).unwrap();
+		assert!(matches!(offer, Out::Offer(to, ..) if to == point));
+		chained(&shared).online = Some(online);
+		// What the node sends that relay, which is a peer of it, as it
+		// says what its wallet says, `outs` ([`super::said`]): the names
+		// of the messages.
+		let relayed = [(point, [7u8; 16])];
+		let says = |outs: Vec<Out>, at: u64| {
+			let mut guard = chained(&shared);
+			let relays = guard.onion_relays();
+			let Chained {
+				sync,
+				relay,
+				online,
+				routed,
+				handshakes,
+				aside,
+				..
+			} = &mut *guard;
+			let values = |_: &Name| None;
+			let through = super::Through {
+				sync,
+				relay,
+				online,
+				routed,
+				handshakes,
+				aside,
+				relays: &relays,
+				values: &values,
+			};
+			let (messages, _) = super::said(through, &relayed, (outs, Vec::new()), Vec::new(), at);
+			let of = |(to, message): &(SocketAddr, Message)| (*to == point).then(|| message.name());
+			messages.iter().filter_map(of).collect::<Vec<_>>()
+		};
+		let sent = says(vec![offer], now);
+		assert!(sent.is_empty(), "sent to the relay as a peer: {:?}", sent);
+		// Another file, of other relays, at one of which the wallet is
+		// reached now: and the answer is due again.
+		let other = onion_of(&shared, 3);
+		assert_ne!(other, point);
+		let nodes = [(other, id)];
+		let later = now + RESEND;
+		let (again, _) = chained(&shared)
+			.online
+			.as_mut()
+			.unwrap()
+			.tick(&nodes, later, &mut random);
+		let sent = says(again, later);
+		assert!(
+			sent.is_empty(),
+			"the wallet's answer, which went by a way, is offered from the node's own address to the relay that it went to, that relay being listed no longer: it is sent {:?}",
+			sent
 		);
 		let _ = fs::remove_dir_all(&dir);
 	}

@@ -1,0 +1,87 @@
+diff --git a/src/leaf.rs b/src/leaf.rs
+index ea4cb4a..e753c6a 100644
+--- a/src/leaf.rs
++++ b/src/leaf.rs
+@@ -2087,6 +2087,82 @@ mod test {
+ 		assert_eq!(of(large), Ok(vec![0, 4]));
+ 	}
+ 
++	#[test]
++	fn leaf_policy_tall_keys_proven() {
++		// What the pool takes is to be such as a block is proven
++		// with: or a miner that has it mines blocks that have no
++		// proof, for as long as the pool holds it. An input under a
++		// policy is one item, and lies in one part, with the way up
++		// the key of each signer in it: so with as many keys signing
++		// as may, each of the height 13, which is less than a key may
++		// have. Either the pool does not take it, or the sizes that a
++		// chain's leaves are of have room for it.
++		use crate::pool::{self, Pool};
++		let circuits = circuits();
++		let tall = Secret::new(&[8; 32], 13);
++		assert!(tall.public().height <= crate::signature::HEIGHT_MOST);
++		let by = SIGNERS as usize;
++		let policy_of = |secret: &Secret| {
++			Policy(vec![vec![Condition::Signed {
++				by: SIGNERS,
++				keys: vec![secret.public().hash(); by],
++			}]])
++		};
++		let (short, long) = (policy_of(key()), policy_of(&tall));
++		assert!(short.sound() && long.sound());
++		let amounts = [1000, subsidy(1) - 1000];
++		let to = |policy: &Policy, amount: u64| Output {
++			key: policy.root(),
++			amount,
++			memo: [1; 20],
++		};
++		let first = Transaction {
++			outputs: vec![to(&short, amounts[0]), to(&long, amounts[1])],
++			..Transaction::default()
++		};
++		let (mut outputs, names) = (Outputs::new(), Names::new());
++		outputs.apply(1, subsidy(1), [0; 32], &[first]).unwrap();
++		let before = header(&outputs, &names, 1);
++		// A transaction that spends the output at `position` under
++		// `policy`, with the key `secret` signing for each of its
++		// keys, each time with another of its one-time keys while it
++		// has them: and each a signature of that key.
++		let spent = |secret: &Secret, policy: &Policy, position: usize| {
++			let signed = |_: usize, id: &[u8; 32], _: &[u8; 32]| {
++				let public = secret.public();
++				let signer = |at: usize| {
++					let signature = secret.sign(at as u32 % (1 << public.height), id);
++					assert!(signature.verify(&public, id));
++					Some((public, signature))
++				};
++				vec![Shown::Signers((0..by).map(signer).collect())]
++			};
++			let amount = amounts[position];
++			let spend = Spend::of(policy, 0, amount, position as u64).unwrap();
++			under(vec![spend], vec![paid(amount, 2)], 0, &signed)
++		};
++		// Whether a pool takes it, for the next block: and whether
++		// the block of it, with what pays the miner after it, has
++		// leaves.
++		let fate = |spending: Transaction| {
++			let mut pool = Pool::with_policy(pool::Policy::NONE);
++			let took = pool.take(spending.clone(), (&outputs, &names), 2, 0);
++			let block = [spending, reward(2)];
++			let fit = planned(circuits, &SIZES, (&outputs, &names, &before), &block);
++			(took.is_ok(), fit)
++		};
++		// With keys of the height 2, it is taken, and has them.
++		let (took, fit) = fate(spent(key(), &short, 0));
++		assert!(took && fit.is_ok(), "{:?}", (took, fit));
++		// With keys of the height 13: not taken, or it has them.
++		let (took, fit) = fate(spent(&tall, &long, 1));
++		assert!(
++			!took || fit.is_ok(),
++			"the pool took a transaction that no block is proven with: {:?}",
++			fit
++		);
++	}
++
+ 	/// Proves the block of `transactions` after a chain of two blocks
+ 	/// as a leaf of the size `size`, wraps it, and checks both: with
+ 	/// what each took told of.

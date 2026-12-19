@@ -1,0 +1,330 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 738162d..3f7783a 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -3185,6 +3185,325 @@ mod test {
+ 		);
+ 	}
+ 
++	/// Has the relay hold the wallet of the seed `seed` at the end of the
++	/// way `way`, as one that says along it that it is here: the wallet.
++	fn here_down(
++		relay: &mut Relay,
++		seed: u8,
++		way: (SocketAddr, u64),
++	) -> (slhdsa::SecretKey, mlkem::SecretKey, Digest) {
++		let w = wallet(seed);
++		let kyber = w.1.public_key().try_into().unwrap();
++		let bytes = sealed::announce(&w.0, kyber, (1, 10_000), 5);
++		relay.here(way, Some(5), &bytes, &none, 1000).unwrap();
++		assert_eq!(
++			relay.session(&w.2).map(|held| held.at),
++			Some(Where::Way(way.0, way.1))
++		);
++		w
++	}
++
++	/// The way that `acts` pass a message down, to be taken: where that
++	/// is all that they do.
++	fn passed_down(acts: &[Act]) -> Option<(SocketAddr, u64)> {
++		match acts {
++			[Act::Say(way, said)] if said[0] == way::TAKE => Some(*way),
++			_ => None,
++		}
++	}
++
++	/// A sealed message for `w`, as another that pays it sends: sealed
++	/// by the chance `chance`, so that each is another message.
++	fn sent_by(w: &(slhdsa::SecretKey, mlkem::SecretKey, Digest), chance: u8) -> Vec<u8> {
++		let bytes = announced(w, 1);
++		let said = sealed::Announced::read(&bytes, 1).unwrap();
++		let reply = mlkem::keygen(&[7; 64]);
++		sealed::seal(
++			&said,
++			reply.public_key(),
++			KIND_SLATE,
++			b"slate",
++			&[chance; 32],
++		)
++		.unwrap()
++	}
++
++	#[test]
++	fn relay_full_of_messages_for_wallets_whose_ways_are_gone_keeps_another_from_being_paid() {
++		// The same, of one that holds but one wallet at a time. Mallory
++		// holds a wallet at the end of a way, has it given a message, which
++		// it does not say that it took, and lets the way go: and then
++		// another wallet, at the end of another way. What was passed down a
++		// way that is gone is kept all the same, and held for that way: so
++		// the relay is as full of messages held one apiece, by one that
++		// never holds more than one session, nor more than a way or two.
++		// To hold the sessions or the ways of one party to a number, or to
++		// keep as many messages as sessions are held, does not keep it from
++		// that. Bob, who was held all the while and has nothing waiting,
++		// ought to be paid.
++		let mut relay = Relay::with(super::Limits {
++			sessions: 2,
++			held: 4,
++			..super::Limits::default()
++		});
++		let (bob_way, alice) = ((addr(2, 1), 7), (addr(1, 1), 3));
++		let bob = here_down(&mut relay, 2, bob_way);
++		for n in 0..relay.limits.held as u8 {
++			let (at, giver) = ((addr(9, 1), u64::from(n)), (addr(9, 2), u64::from(n)));
++			let mallorys = here_down(&mut relay, 11 + n, at);
++			let acts = relay.give(giver, sent_to(&mallorys), 1000 + u64::from(n));
++			assert_eq!(passed_down(&acts), Some(at), "{}", n);
++			// (Its way is gone, and its session with it: no more than
++			// Bob's is held.)
++			relay.ways_gone(|way| *way == at);
++			assert_eq!(relay.sessions(), 1, "{}", n);
++		}
++		let now = 1000 + 2 * super::IN_FLIGHT;
++		assert!(now < 1000 + KEPT);
++		let acts = relay.give(alice, sent_to(&bob), now);
++		assert_eq!(
++			passed_down(&acts),
++			Some(bob_way),
++			"a true payment refused for messages held one each for wallets that are gone, \
++			 of one that held but one session at a time: {:?}",
++			acts
++		);
++	}
++
++	#[test]
++	fn relay_full_of_one_message_each_keeps_no_answer_from_going_back_down_a_way() {
++		// The other way. Bob took what Alice gave for him, while there was
++		// room for it: and then the relay is full, of Mallory's, one for
++		// each of her wallets, as before. Bob's answer goes back down
++		// Alice's way there and then, and nothing is kept of it: yet room
++		// is asked for it as for what is kept, and there is none, so Bob
++		// is told that it was refused, and Alice waits on an answer that
++		// does not come. A wallet that is paid along ways only is so kept
++		// from answering, by what is held for others.
++		let mut relay = Relay::with(super::Limits {
++			held: 4,
++			..super::Limits::default()
++		});
++		let (bob_way, alice) = ((addr(2, 1), 7), (addr(1, 1), 3));
++		let bob = here_down(&mut relay, 2, bob_way);
++		let junk = |relay: &mut Relay, n: u8, now: u64| {
++			let (at, giver) = ((addr(9, 1), u64::from(n)), (addr(9, 2), u64::from(n)));
++			let mallorys = here_down(relay, 11 + n, at);
++			let acts = relay.give(giver, sent_to(&mallorys), now);
++			assert_eq!(passed_down(&acts), Some(at), "{}", n);
++		};
++		for n in 0..3u8 {
++			junk(&mut relay, n, 1000 + u64::from(n));
++		}
++		// (Long after: Alice's is the fourth, and Bob says that he took
++		// it. Mallory gives one more, for the room that it leaves.)
++		let now = 1000 + 2 * super::IN_FLIGHT;
++		assert!(now + 1000 < 1000 + KEPT);
++		let sent = sent_to(&bob);
++		let id = sealed::sealed_id(&sent);
++		let acts = relay.give(alice, sent.clone(), now);
++		assert_eq!(passed_down(&acts), Some(bob_way));
++		assert!(relay.came_down(bob_way, &id, Notice::Taken).is_some());
++		junk(&mut relay, 3, now + 100);
++		// Bob answers at once.
++		let acts = answered(&mut relay, &bob, &sent, bob_way, now + 500);
++		assert!(
++			answer_to(&acts, alice),
++			"an answer that goes back down a way, of which nothing is kept, refused for \
++			 want of room in what is kept: {:?}",
++			acts
++		);
++	}
++
++	#[test]
++	fn relay_full_of_offers_never_sent_one_of_each_host_keeps_another_from_being_paid() {
++		// As many hosts as the relay keeps messages offer one each, for a
++		// wallet that is held, and none sends its own when it is asked for.
++		// Each is held for whoever offered it, while it is coming: one
++		// apiece, as before, and none of them was passed on. So to let go
++		// of the oldest that was passed on and not said to be taken, where
++		// all is full and none holds more than one, is to let go of none
++		// of these. Long after they were asked for (RESEND), and before
++		// they are kept no more, one who would pay Bob gives a true
++		// message for him: which ought to be passed down his way.
++		let mut relay = Relay::with(super::Limits {
++			sessions: 4,
++			held: 4,
++			..super::Limits::default()
++		});
++		let (bob_way, alice) = ((addr(2, 1), 7), (addr(1, 1), 3));
++		let bob = here_down(&mut relay, 2, bob_way);
++		let mallorys = here_down(&mut relay, 11, (addr(9, 1), 1));
++		let len = sent_to(&mallorys).len() as u32;
++		for n in 0..relay.limits.held as u8 {
++			let (from, id) = (addr(20 + n, 1), [100 + n; 32]);
++			assert_eq!(
++				relay.offered(from, (mallorys.2, id, len), 1000),
++				Some(Act::Fetch(from, Object::Sealed, id)),
++				"{}",
++				n
++			);
++		}
++		let now = 1000 + 2 * super::IN_FLIGHT;
++		assert!(now >= 1000 + RESEND && now < 1000 + KEPT);
++		let acts = relay.give(alice, sent_to(&bob), now);
++		assert_eq!(
++			passed_down(&acts),
++			Some(bob_way),
++			"a true payment refused for offers that were never sent, held one each for \
++			 the hosts that made them: {:?}",
++			acts
++		);
++	}
++
++	#[test]
++	fn relay_full_of_two_messages_each_keeps_wallet_that_awaits_one_from_being_paid_again() {
++		// Not only a wallet that has nothing waiting. Mallory's wallets
++		// are given two messages each, long since, and say of none that
++		// they took it. Bob is given one by Alice, which is on its way to
++		// him: and the relay is full. Carol, who would pay him too, gives
++		// hers a moment after. Bob would then have two, as many as each of
++		// Mallory's and no more: so no room is made, and Carol is refused,
++		// though Bob takes what he is given as soon as it comes, and what
++		// is held for the others has waited twenty seconds for nothing.
++		// So a wallet that is paid by two at once is kept from it by half
++		// as many ways as keep out one that is paid by one: and one paid
++		// by many, by fewer yet.
++		let mut relay = Relay::with(super::Limits {
++			held: 5,
++			..super::Limits::default()
++		});
++		for n in 0..2u8 {
++			let at = (addr(9, 1), u64::from(n));
++			let mallorys = here_down(&mut relay, 11 + n, at);
++			for count in 0..2u8 {
++				let giver = (addr(9, 2), u64::from(2 * n + count));
++				let acts = relay.give(giver, sent_by(&mallorys, count), 1000);
++				assert_eq!(passed_down(&acts), Some(at), "{} {}", n, count);
++			}
++		}
++		let (bob_way, alice, carol) = ((addr(2, 1), 7), (addr(1, 1), 3), (addr(3, 1), 4));
++		let bob = here_down(&mut relay, 2, bob_way);
++		let now = 1000 + 2 * super::IN_FLIGHT;
++		assert!(now < 1000 + KEPT);
++		let acts = relay.give(alice, sent_by(&bob, 1), now);
++		assert_eq!(passed_down(&acts), Some(bob_way));
++		let acts = relay.give(carol, sent_by(&bob, 2), now + 100);
++		assert_eq!(
++			passed_down(&acts),
++			Some(bob_way),
++			"a second payment refused, the first being on its way, for messages held two \
++			 each for wallets that never take them: {:?}",
++			acts
++		);
++	}
++
++	#[test]
++	fn relay_answers_that_one_payer_never_takes_keep_wallet_from_answering_no_other() {
++		// A share of the same store, kept the same way: what is kept of
++		// one giver. An answer that goes back to an address is kept until
++		// whoever it is for says that it took it, and is counted to the
++		// wallet that gave it all the while. Mallory, a node at an address,
++		// offers Bob as many messages as are kept of one giver, each of
++		// which he takes and answers, as he answers whoever pays him: and
++		// she takes none of the answers. Then Alice pays Bob along a way,
++		// and his answer to her, of which nothing is kept, is refused as
++		// of a giver whose share is full; and so is every answer of his,
++		// for as long as Mallory's are kept, and she has them given anew.
++		// Bob chose not whom he was paid by: what one payer will not take
++		// ought not to keep his answers from the others.
++		let mut relay = Relay::with(super::Limits {
++			held_each_giver: 4,
++			..super::Limits::default()
++		});
++		let (bob_way, alice, mallory_at) = ((addr(2, 1), 7), (addr(1, 1), 3), addr(9, 1));
++		let bob = here_down(&mut relay, 2, bob_way);
++		for n in 0..relay.limits.held_each_giver as u8 {
++			let sent = sent_by(&bob, 10 + n);
++			let (id, len) = (sealed::sealed_id(&sent), sent.len() as u32);
++			let now = 1000 + u64::from(n);
++			assert_eq!(
++				relay.offered(mallory_at, (bob.2, id, len), now),
++				Some(Act::Fetch(mallory_at, Object::Sealed, id))
++			);
++			let acts = relay.came(mallory_at, &id, sent.clone(), now);
++			assert_eq!(passed_down(&acts), Some(bob_way), "{}", n);
++			assert_eq!(
++				relay.came_down(bob_way, &id, Notice::Taken),
++				Some(Act::Notice(mallory_at, id, Notice::Passed))
++			);
++			// (His answer is offered to her: and she never asks for it.)
++			let acts = answered(&mut relay, &bob, &sent, bob_way, now);
++			assert!(
++				matches!(acts[..], [Act::Offer(at, ..)] if at == mallory_at),
++				"{}",
++				n
++			);
++		}
++		let now = 1000 + 2 * super::IN_FLIGHT;
++		assert!(now < 1000 + KEPT);
++		let sent = sent_by(&bob, 1);
++		let id = sealed::sealed_id(&sent);
++		let acts = relay.give(alice, sent.clone(), now);
++		assert_eq!(passed_down(&acts), Some(bob_way));
++		assert!(relay.came_down(bob_way, &id, Notice::Taken).is_some());
++		let acts = answered(&mut relay, &bob, &sent, bob_way, now + 500);
++		assert!(
++			answer_to(&acts, alice),
++			"a wallet's answer to one payer refused for its answers that another never \
++			 took: {:?}",
++			acts
++		);
++	}
++
++	#[test]
++	fn relay_asking_for_what_never_comes_of_a_few_hosts_asks_all_the_same_of_one_that_has_none() {
++		// And of what is asked for: the announcements of wallets said to
++		// be at an address. As many are asked for in all as so many hosts
++		// may have asked of them, a share each: and where that many are
++		// being asked for, no room is made at all, of whoever has the
++		// most or of any. A few hosts say that wallets are there, as many
++		// as their shares, and never send what they announced: each is
++		// kept a long while (KEPT), and said anew. Alice's node, of which
++		// nothing is asked, then says that she is there: long after those
++		// ought to have come (ASK_LATE). Her announcement ought to be
++		// asked for, and she held; else no wallet at an address is held
++		// here, or held of a later announcement, for as long as those few
++		// go on.
++		let mut relay = Relay::with(super::Limits {
++			asked: 4,
++			asked_each: 2,
++			..super::Limits::default()
++		});
++		for n in 0..4u8 {
++			let from = addr(20 + n / 2, 1);
++			let (id, hash) = ([100 + n; 32], [200 + n; 32]);
++			let (_, asked) = relay.said(from, (id, 1, hash), 1000);
++			assert_eq!(
++				asked,
++				Some(Act::Fetch(from, Object::Announce, hash)),
++				"{}",
++				n
++			);
++		}
++		let (alice, at) = (wallet(1), addr(1, 1));
++		let bytes = announced(&alice, 1);
++		let hash = sealed::announce_hash(&bytes);
++		let now = 1000 + 2 * super::ASK_LATE;
++		assert!(now < 1000 + KEPT);
++		// (Nothing came meanwhile.)
++		relay.tick(now);
++		let (_, asked) = relay.said(at, (alice.2, 1, hash), now);
++		assert_eq!(
++			asked,
++			Some(Act::Fetch(at, Object::Announce, hash)),
++			"a wallet's announcement not asked for, for those that two hosts said they had \
++			 and never sent"
++		);
++		assert_eq!(relay.announced(at, &hash, bytes, &none, now), Heard::Held);
++		assert!(relay.session(&alice.2).is_some());
++	}
++
+ 	#[test]
+ 	fn relay_short() {
+ 		// What is given along a way and is shorter than a sealed message

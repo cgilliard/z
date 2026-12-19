@@ -616,13 +616,18 @@ impl Block {
 
 #[cfg(test)]
 mod test {
+	use crate::hash::Digest;
 	use crate::items::SIGNED;
 	use crate::logic::{Refused, Registers};
+	use crate::name::{Name, Op, Record};
 	use crate::names::Names;
 	use crate::outputs::{HEIGHT, Outputs};
 	use crate::payment::{Input, Output, Transaction, commitment};
 	use crate::payments::{Block, Ends, Going, Rows};
-	use crate::signature::Secret;
+	use crate::policy::{self, Condition, Policy, Shown, Spend};
+	use crate::signature::{Public, Secret, Signature};
+	use crate::{body, pool};
+	use std::panic::{AssertUnwindSafe, catch_unwind};
 	use std::sync::OnceLock;
 
 	/// A key for the tests, made once.
@@ -835,5 +840,229 @@ mod test {
 		let nothing = gather(&mut outputs, 2, 0, &[]).unwrap();
 		assert_eq!(nothing.ends.logic[0], nothing.ends.logic[1]);
 		assert_eq!(nothing.signed(), None);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn payments_key_of_no_levels_stops_no_gatherer() {
+		// A key of no levels: one one-time key, whose hash is the
+		// key's own root, there being no way up from it. Anyone can
+		// make one, and have an output paid to it.
+		let seed = key().public().seed;
+		let root = key().sign(0, &[0; 32]).one_time(&seed, &[0; 32]);
+		let bare = Public {
+			root,
+			seed,
+			height: 0,
+		};
+		let mut outputs = Outputs::new();
+		let to = Output {
+			key: bare.hash(),
+			amount: 1000,
+			memo: [0; 20],
+		};
+		let reward = Transaction {
+			outputs: vec![to],
+			..Transaction::default()
+		};
+		gather(&mut outputs, 1, 1000, &[reward]).unwrap();
+		// And one that spends it: signed by that one-time key, with
+		// nothing beside the way, as the key has no levels.
+		let made = vec![paid(1000)];
+		let id = Transaction::id_of(&[(commitment(&bare.hash(), 1000), 0)], &made);
+		let mut signature = key().sign(0, &id);
+		signature.beside.clear();
+		let input = Input {
+			key: bare,
+			amount: 1000,
+			position: 0,
+			signature,
+		};
+		let spend = Transaction {
+			inputs: vec![input],
+			outputs: made,
+			..Transaction::default()
+		};
+		// As it comes from a peer: read, and held to what a pool holds
+		// a transaction to. Refused there, it comes to no miner, and
+		// all is well.
+		let names = Names::new();
+		let held = |read: &Vec<Transaction>| {
+			let holds = |transaction| pool::holds(transaction, (&outputs, &names), 2).is_ok();
+			read.iter().all(holds)
+		};
+		let Some(read) = body::decode(&body::encode(&[spend])).filter(held) else {
+			return;
+		};
+		// But what a pool holds, a miner gathers to see what room it
+		// takes: and whatever that comes to, a block or a refusal, the
+		// thread that gathers it is to go on.
+		let gathered = catch_unwind(AssertUnwindSafe(|| {
+			let going = Going::begin(&outputs, &names, 2, 0, &read);
+			going.and_then(|going| going.taken()).is_ok()
+		}));
+		assert!(
+			gathered.is_ok(),
+			"a key of no levels was read and held by the pool, and stopped the thread that gathered it"
+		);
+	}
+
+	/// The key of no levels that the first one-time key of the tests'
+	/// key is by itself: its hash is the root, and there is no way up.
+	fn bare() -> Public {
+		let seed = key().public().seed;
+		Public {
+			root: key().sign(0, &[0; 32]).one_time(&seed, &[0; 32]),
+			seed,
+			height: 0,
+		}
+	}
+
+	/// That key's signature of `message`: the one-time key's, with
+	/// nothing beside the way.
+	fn bare_signed(message: &Digest) -> Signature {
+		let mut signature = key().sign(0, message);
+		signature.beside.clear();
+		signature
+	}
+
+	/// Whether the thread that gathers `spend` goes on, for a block of
+	/// the height two after `outputs` and `names`: when the
+	/// transaction is as it comes from a peer, read, and held to what
+	/// a pool holds one to. One that is refused there comes to no
+	/// miner, and all is well. What a pool holds, a miner gathers to
+	/// see what room it takes: and whatever that comes to, a block or
+	/// a refusal, the thread is to go on.
+	fn gatherer_goes_on(outputs: &Outputs, names: &Names, spend: Transaction) -> bool {
+		let held = |read: &Vec<Transaction>| {
+			let holds = |transaction| pool::holds(transaction, (outputs, names), 2).is_ok();
+			read.iter().all(holds)
+		};
+		let Some(read) = body::decode(&body::encode(&[spend])).filter(held) else {
+			return true;
+		};
+		catch_unwind(AssertUnwindSafe(|| {
+			let going = Going::begin(outputs, names, 2, 0, &read);
+			going.and_then(|going| going.taken()).is_ok()
+		}))
+		.is_ok()
+	}
+
+	/// The outputs after a first block that makes one output of a
+	/// thousand under `policy`, at the position nothing.
+	fn under(policy: &Policy) -> Outputs {
+		let mut outputs = Outputs::new();
+		let to = Output {
+			key: policy.root(),
+			amount: 1000,
+			memo: [0; 20],
+		};
+		let reward = Transaction {
+			outputs: vec![to],
+			..Transaction::default()
+		};
+		gather(&mut outputs, 1, 1000, &[reward]).unwrap();
+		outputs
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn payments_policy_signer_of_no_levels_stops_no_gatherer() {
+		// As the key that an output is paid to, so a key that signs for
+		// an output under a policy: a policy names its keys by their
+		// hashes, and anyone can make one that names the hash of a key
+		// of no levels, and have an output paid to it. It is not the
+		// input's key that is of no levels here, but a signer's: which
+		// is read apart, and found signed apart.
+		let bare = bare();
+		let one = Condition::Signed {
+			by: 1,
+			keys: vec![bare.hash()],
+		};
+		let policy = Policy(vec![vec![one]]);
+		let outputs = under(&policy);
+		// And the transaction that spends it, with that key for its
+		// one signer.
+		let mut spend = Transaction {
+			outputs: vec![paid(1000)],
+			policies: vec![Spend::of(&policy, 0, 1000, 0).unwrap()],
+			..Transaction::default()
+		};
+		let signer = Some((bare, bare_signed(&spend.id())));
+		spend.policies[0].shown = vec![Shown::Signers(vec![signer])];
+		assert!(
+			gatherer_goes_on(&outputs, &Names::new(), spend),
+			"a signer of no levels under a policy was read and held by the pool, and stopped the thread that gathered it"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn payments_channel_signer_of_no_levels_stops_no_gatherer() {
+		// A channel's keys sign no transaction, but the channel, its
+		// state and the covered outputs: each with the one-time key of
+		// the state's number. A key of no levels has the one, so it
+		// signs the state of the number nothing: and that is a spend
+		// that a pool holds, of an output that anyone can have made.
+		let (bare, channel) = (bare(), [7; 32]);
+		let keys = Condition::Rebind {
+			by: 1,
+			keys: vec![bare.hash()],
+			channel,
+		};
+		let policy = Policy(vec![vec![keys]]);
+		let outputs = under(&policy);
+		let mut spend = Transaction {
+			outputs: vec![paid(1000)],
+			policies: vec![Spend::of(&policy, 0, 1000, 0).unwrap()],
+			covered: 1,
+			..Transaction::default()
+		};
+		let message = policy::rebind(&channel, &spend.cover(), 0);
+		let signer = Some((bare, bare_signed(&message)));
+		spend.policies[0].shown = vec![Shown::Signers(vec![signer])];
+		assert!(
+			gatherer_goes_on(&outputs, &Names::new(), spend),
+			"a channel's signer of no levels was read and held by the pool, and stopped the thread that gathered it"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn payments_name_owner_of_no_levels_stops_no_gatherer() {
+		// A name is owned by the hash of a key, which whoever reveals
+		// the name says: so anyone can have a name that a key of no
+		// levels owns. Its update spends nothing: it is that key's
+		// signature of what the record is to become, and no input's.
+		let bare = bare();
+		let was = Record {
+			name: Name::new("carol").unwrap(),
+			owner: bare.hash(),
+			value: [3; 32],
+			memo: [0; 32],
+		};
+		let mut names = Names::new();
+		names.put(was);
+		let outputs = Outputs::new();
+		// The update, to another owner: as a name is given away.
+		let record = Record {
+			owner: key().public().hash(),
+			..was
+		}
+		.with_serial(1);
+		let update = Op::Update {
+			record,
+			was: was.hash(),
+			key: bare,
+			signature: bare_signed(&record.to_sign(&was.hash())),
+		};
+		let named = Transaction {
+			operations: vec![update],
+			..Transaction::default()
+		};
+		assert!(
+			gatherer_goes_on(&outputs, &names, named),
+			"an update by a key of no levels was read and held by the pool, and stopped the thread that gathered it"
+		);
 	}
 }

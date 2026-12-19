@@ -1,0 +1,84 @@
+diff --git a/src/payments.rs b/src/payments.rs
+index d82a123..4ff2e94 100644
+--- a/src/payments.rs
++++ b/src/payments.rs
+@@ -622,7 +622,9 @@ mod test {
+ 	use crate::outputs::{HEIGHT, Outputs};
+ 	use crate::payment::{Input, Output, Transaction, commitment};
+ 	use crate::payments::{Block, Ends, Going, Rows};
+-	use crate::signature::Secret;
++	use crate::signature::{Public, Secret};
++	use crate::{body, pool};
++	use std::panic::{AssertUnwindSafe, catch_unwind};
+ 	use std::sync::OnceLock;
+ 
+ 	/// A key for the tests, made once.
+@@ -836,4 +838,68 @@ mod test {
+ 		assert_eq!(nothing.ends.logic[0], nothing.ends.logic[1]);
+ 		assert_eq!(nothing.signed(), None);
+ 	}
++
++	#[test]
++	fn payments_key_of_no_levels_stops_no_gatherer() {
++		// A key of no levels: one one-time key, whose hash is the
++		// key's own root, there being no way up from it. Anyone can
++		// make one, and have an output paid to it.
++		let seed = key().public().seed;
++		let root = key().sign(0, &[0; 32]).one_time(&seed, &[0; 32]);
++		let bare = Public {
++			root,
++			seed,
++			height: 0,
++		};
++		let mut outputs = Outputs::new();
++		let to = Output {
++			key: bare.hash(),
++			amount: 1000,
++			memo: [0; 20],
++		};
++		let reward = Transaction {
++			outputs: vec![to],
++			..Transaction::default()
++		};
++		gather(&mut outputs, 1, 1000, &[reward]).unwrap();
++		// And one that spends it: signed by that one-time key, with
++		// nothing beside the way, as the key has no levels.
++		let made = vec![paid(1000)];
++		let id = Transaction::id_of(&[(commitment(&bare.hash(), 1000), 0)], &made);
++		let mut signature = key().sign(0, &id);
++		signature.beside.clear();
++		let input = Input {
++			key: bare,
++			amount: 1000,
++			position: 0,
++			signature,
++		};
++		let spend = Transaction {
++			inputs: vec![input],
++			outputs: made,
++			..Transaction::default()
++		};
++		// As it comes from a peer: read, and held to what a pool holds
++		// a transaction to. Refused there, it comes to no miner, and
++		// all is well.
++		let names = Names::new();
++		let held = |read: &Vec<Transaction>| {
++			let holds = |transaction| pool::holds(transaction, (&outputs, &names), 2).is_ok();
++			read.iter().all(holds)
++		};
++		let Some(read) = body::decode(&body::encode(&[spend])).filter(held) else {
++			return;
++		};
++		// But what a pool holds, a miner gathers to see what room it
++		// takes: and whatever that comes to, a block or a refusal, the
++		// thread that gathers it is to go on.
++		let gathered = catch_unwind(AssertUnwindSafe(|| {
++			let going = Going::begin(&outputs, &names, 2, 0, &read);
++			going.and_then(|going| going.taken()).is_ok()
++		}));
++		assert!(
++			gathered.is_ok(),
++			"a key of no levels was read and held by the pool, and stopped the thread that gathered it"
++		);
++	}
+ }

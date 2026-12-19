@@ -1,0 +1,72 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index 467a708..e756a8c 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -8087,6 +8087,67 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn wallet_spends_a_key_that_another_paid_many_small_outputs() {
++		// A wallet that was paid, by a slate that it answered: whoever
++		// reads the block knows the key and its memo. Another then pays
++		// that key, in one transaction, as many outputs of the least
++		// amount as one transaction has room for inputs: which the pool
++		// takes, and which costs little. The key then holds one output
++		// more than one transaction spends. The wallet is still to spend
++		// what it was paid: it is not for another to keep it from that, by
++		// paying it more.
++		let mut chain = Chain::new(network());
++		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		payer.follow(&chain);
++		paid.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut payer, Vec::new());
++			payer.follow(&chain);
++		}
++		let amount = subsidy(1) / 2;
++		let slate = payer.begin(amount, Fee::Total(10), b"", b"").unwrap();
++		let answer = paid.answer(&slate, &|_: &Name| None, 0).unwrap();
++		let payment = payer.finish(&answer, None).unwrap();
++		let to = *(payment.outputs.iter())
++			.find(|output| Some(output.key) == answer.to)
++			.unwrap();
++		grow(&mut chain, &[8; 32], 0, vec![payment]);
++		payer.follow(&chain);
++		paid.follow(&chain);
++		assert_eq!(paid.balance().spendable, amount);
++		// The small ones: to the same key, under the same memo, as the
++		// block has them.
++		let small = DUST * most_inputs() as u64;
++		let outputs = vec![Output { amount: DUST, ..to }; most_inputs()];
++		let fee = Fee::PerUnit(crate::pool::MIN_FEE_PER_UNIT);
++		let crowd = payer
++			.spend(outputs, Vec::new(), fee, Signing::of(Kind::Sent, small))
++			.unwrap();
++		assert!(pooled(&chain, &crowd));
++		let cost = small + crowd.fee();
++		assert!(cost < COIN / 100);
++		grow(&mut chain, &[8; 32], 1, vec![crowd]);
++		paid.follow(&chain);
++		// What it was paid at first is the wallet's to spend still, as it
++		// says: and half of it is paid on, in a transaction that the nodes
++		// pass on.
++		assert!(paid.balance().spendable >= amount);
++		let made = paid.pay(&[9; 32], amount / 2, fee);
++		assert!(
++			made.is_ok(),
++			"a wallet whose key another paid {} small outputs, for {} base units in all, spends \
++			 nothing of what it holds: {:?} (and of all that it holds: {:?})",
++			most_inputs(),
++			cost,
++			made.as_ref().err(),
++			paid.all(fee).err()
++		);
++		let made = made.unwrap();
++		assert!(crate::body::encode(std::slice::from_ref(&made)).len() <= MOST_BYTES);
++		assert!(pooled(&chain, &made));
++	}
++
+ 	/// A pool that takes `transaction`, as the next block of `chain`
+ 	/// would hold it: whether it does.
+ 	fn pooled(chain: &Chain, transaction: &Transaction) -> bool {

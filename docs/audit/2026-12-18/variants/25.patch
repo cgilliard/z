@@ -1,0 +1,219 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index b6b3e5b..2ad169d 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -9904,6 +9904,214 @@ mod test {
+ 		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
+ 	}
+ 
++	/// A chain in which a wallet has committed to the name "alice", as
++	/// many blocks ago as a name is to wait for, and no more: with that
++	/// wallet, which has gone through them all, and another that has
++	/// something to spend. And the commitment's digest and memo, as its
++	/// transaction showed them; where it lies; and the height of its
++	/// block.
++	struct Committed {
++		chain: Chain,
++		wallet: Wallet,
++		other: Wallet,
++		digest: Digest,
++		memo: [u8; MEMO],
++		own: u64,
++		made: u32,
++	}
++
++	/// Such a chain, made anew.
++	fn committed_to_alice() -> Committed {
++		let mut chain = Chain::new(network());
++		let (mut wallet, mut other) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		wallet.follow(&chain);
++		other.follow(&chain);
++		grow_own(&mut chain, &mut wallet, Vec::new());
++		grow_own(&mut chain, &mut other, Vec::new());
++		wallet.follow(&chain);
++		other.follow(&chain);
++		let alice = Name::new("alice").unwrap();
++		let commit = wallet.commit(alice, None, Fee::Total(0)).unwrap();
++		let Op::Commit {
++			commit: digest,
++			memo,
++		} = commit.operations[0]
++		else {
++			panic!("no commit");
++		};
++		let next = chain.outputs().next();
++		grow(&mut chain, &[8; 32], 0, vec![commit]);
++		let made = chain.height();
++		for _ in 1..REVEAL_FROM {
++			grow(&mut chain, &[8; 32], 0, Vec::new());
++		}
++		wallet.follow(&chain);
++		other.follow(&chain);
++		let named = *wallet.names().next().unwrap();
++		assert_eq!(named.committed, Some((next + 1, made)));
++		assert!(wallet.confirmations(made) >= REVEAL_FROM);
++		Committed {
++			chain,
++			wallet,
++			other,
++			digest,
++			memo,
++			own: next + 1,
++			made,
++		}
++	}
++
++	/// `chain` takes a block in which `other` commits to `digest` with
++	/// `memo`, knowing nothing of what it is a commitment to: where that
++	/// output lies is given.
++	fn copied(chain: &mut Chain, other: &mut Wallet, digest: Digest, memo: [u8; MEMO]) -> u64 {
++		let copy = Op::Commit {
++			commit: digest,
++			memo,
++		};
++		let signing = Signing::of(Kind::Commit, 0);
++		let copy = (other.spend(Vec::new(), vec![copy], Fee::Total(0), signing)).unwrap();
++		let next = chain.outputs().next();
++		grow(chain, &[8; 32], 0, vec![copy]);
++		let record = chain.outputs().record(next + 1).unwrap();
++		assert_eq!(
++			(record.commitment, record.memo, record.amount),
++			(digest, memo, 0)
++		);
++		next + 1
++	}
++
++	#[test]
++	fn wallet_reveals_its_own_commitment_despite_a_copy_of_its_memo_too() {
++		// The memo of a commitment is for all to see as its digest is,
++		// and a copy may have both: it is then the same output as the
++		// wallet's own, but for where it lies and when it was made. The
++		// wallet's own is not to be told from another's by its memo,
++		// then: and the name is revealed all the same, from the one that
++		// is deep enough, and is not put off until the copy is.
++		let Committed {
++			mut chain,
++			mut wallet,
++			mut other,
++			digest,
++			memo,
++			own,
++			made,
++		} = committed_to_alice();
++		let alice = Name::new("alice").unwrap();
++		let copy = copied(&mut chain, &mut other, digest, memo);
++		assert!(wallet.follow(&chain));
++		let lies = |position: u64| {
++			let record = chain.outputs().record(position).unwrap();
++			(record.commitment, record.memo)
++		};
++		assert_eq!((lies(own), lies(copy)), ((digest, memo), (digest, memo)));
++		let reveal = wallet.reveal(&alice, Fee::Total(0));
++		assert_eq!(
++			reveal.as_ref().err(),
++			None,
++			"a copy of the commitment, memo and all, put the reveal off"
++		);
++		let reveal = reveal.unwrap();
++		let Op::Reveal { position, .. } = &reveal.operations[0] else {
++			panic!("no reveal");
++		};
++		assert_eq!(*position, own);
++		// And it is in time by its own block, not by the copy's.
++		let named = *wallet.names().next().unwrap();
++		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
++	}
++
++	#[test]
++	fn wallet_read_again_reveals_its_own_commitment_despite_a_copy_of_it() {
++		// A wallet that reads every output of the chain again, as one
++		// does that cannot go through the blocks it has not seen, finds
++		// where its commitment lies: which is where it lay, though a copy
++		// of the digest lies after it. The name is revealed from there,
++		// and is not put off until the copy is deep enough. (The wallet
++		// never went through the copy's block: it is the reading alone
++		// that is shown.)
++		let Committed {
++			mut chain,
++			mut wallet,
++			mut other,
++			digest,
++			own,
++			made,
++			..
++		} = committed_to_alice();
++		let alice = Name::new("alice").unwrap();
++		let copy = copied(&mut chain, &mut other, digest, [9; MEMO]);
++		wallet.scan(&chain);
++		assert_eq!(wallet.at(), Some((chain.height(), chain.best())));
++		let lies = |position: u64| chain.outputs().record(position).unwrap().commitment;
++		assert_eq!((lies(own), lies(copy)), (digest, digest));
++		let reveal = wallet.reveal(&alice, Fee::Total(0));
++		assert_eq!(
++			reveal.as_ref().err(),
++			None,
++			"read again, the wallet took another's copy for its commitment"
++		);
++		let reveal = reveal.unwrap();
++		let Op::Reveal { position, .. } = &reveal.operations[0] else {
++			panic!("no reveal");
++		};
++		assert_eq!(*position, own);
++		let named = *wallet.names().next().unwrap();
++		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
++	}
++
++	#[test]
++	fn wallet_holds_its_commitment_when_the_block_of_a_copy_is_taken_back() {
++		// A block has a copy of the commitment's digest, and the chain
++		// goes over to a branch that has not that block: the copy is in
++		// no block now. The wallet's own commitment is in both branches,
++		// where it lay, and was never taken back: the wallet has
++		// committed to the name still, and reveals it from there. It
++		// does not say that it has committed to nothing, and leave its
++		// owner to commit again and pay again.
++		let Committed {
++			mut chain,
++			mut wallet,
++			mut other,
++			digest,
++			own,
++			made,
++			..
++		} = committed_to_alice();
++		let alice = Name::new("alice").unwrap();
++		let mut side = branch(&chain, chain.height());
++		copied(&mut chain, &mut other, digest, [9; MEMO]);
++		assert!(wallet.follow(&chain));
++		// The other branch, longer by a block, with nothing in it.
++		for tag in 1..=2 {
++			grow(&mut side, &[8; 32], tag, Vec::new());
++		}
++		assert!(wallet.follow(&side));
++		assert_eq!(wallet.at(), Some((side.height(), side.best())));
++		let record = side.outputs().record(own).unwrap();
++		assert_eq!((record.commitment, record.made), (digest, made));
++		let reveal = wallet.reveal(&alice, Fee::Total(0));
++		assert_eq!(
++			reveal.as_ref().err(),
++			None,
++			"a copy's block taken back took the wallet's own commitment with it"
++		);
++		let reveal = reveal.unwrap();
++		let Op::Reveal { position, .. } = &reveal.operations[0] else {
++			panic!("no reveal");
++		};
++		assert_eq!(*position, own);
++		let named = *wallet.names().next().unwrap();
++		assert_eq!(named.until(), Some(made + REVEAL_UNTIL));
++		// And the name is not to be committed to again meanwhile.
++		wallet.release(&reveal.id());
++		assert_eq!(
++			wallet.commit(alice, None, Fee::Total(0)).err(),
++			Some(Unable::Committed)
++		);
++	}
++
+ 	#[test]
+ 	fn wallet_signs() {
+ 		// The wallet signs under a policy with the keys of its own

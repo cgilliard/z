@@ -1,0 +1,92 @@
+diff --git a/src/server.rs b/src/server.rs
+index 49dba8b..a1422df 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -11737,6 +11737,87 @@ mod test {
+ 		assert_eq!(body[0], wide);
+ 	}
+ 
++	#[test]
++	fn server_filled_is_proven_within_a_block_time() {
++		// One transaction of no more bytes than a node passes on, of
++		// inputs under a policy that no key signs for: each is few bytes
++		// and weighs as one input, and a part of a proof holds eight of
++		// them at the most. It pays most of its pool, so it is the first
++		// of the miner's block. The block that a miner told to prove four
++		// leaves makes of that pool is to be one that it proves in the
++		// time that a block is waited for, at half a minute a leaf: and
++		// not hours of proving, which the miner then waits out while the
++		// chain goes on without it. Whoever proves is asked as the node's
++		// own prover is, of the chain's sizes of leaf.
++		let began = time::now() / 1000 - 600 * 400;
++		let work = network(began).work;
++		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
++		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
++		let mut chain = Chain::new(network(began));
++		let to = Secret::new(&[5; 32], PLAIN).public().hash();
++		// The first block makes the outputs under the policy, which
++		// anyone may pay to: at the positions from nothing on.
++		let open = Policy(vec![vec![Condition::After(0)]]);
++		let (count, amount) = (1691u64, chain::subsidy(1) / 2000);
++		let under = Output {
++			key: open.root(),
++			amount,
++			memo: [0; MEMO],
++		};
++		let rest = Output {
++			key: to,
++			amount: chain::subsidy(1) - count * amount,
++			memo: [0; MEMO],
++		};
++		let mut outputs = vec![under; count as usize];
++		outputs.push(rest);
++		let made = Transaction {
++			outputs,
++			..Transaction::default()
++		};
++		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
++		assert!(chain.mine(&mut block.header, 0, 1 << 20));
++		let id = chain
++			.take_header(&block.header, time::now() / 1000)
++			.unwrap();
++		assert_eq!(chain.take_body(&id, block.body), Ok(true));
++		let chain = chain.proven_by(prover.clone());
++		// The transaction that spends them all, and makes nothing.
++		let spend = |position: u64| {
++			let mut spend = Spend::of(&open, 0, amount, position).unwrap();
++			spend.shown = vec![Shown::Nothing];
++			spend
++		};
++		let giant = Transaction {
++			policies: (0..count).map(spend).collect(),
++			..Transaction::default()
++		};
++		assert!(crate::pool::size_of(&giant) <= crate::config::DEFAULT_MAX_TX_SIZE);
++		let mut pool = Pool::new();
++		let state = (chain.outputs(), chain.names());
++		assert_eq!(pool.take(giant.clone(), state, 2, 0), Ok(giant.id()));
++		// The block of the miner as it is by default: of the pool, as far
++		// as its leaves have room, and of what whoever proves says.
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		let inputs = super::INPUTS_A_LEAF * leaves;
++		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
++		let tip = chain.tip();
++		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
++		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
++		let planned = planned.expect("a block that holds has leaves").len();
++		let within = (crate::pool::TARGET_BLOCK / 30) as usize;
++		assert!(
++			planned <= within,
++			"a miner told to prove {} leaves has a block of {} leaves, of one transaction that \
++			 nodes pass on: at half a minute a leaf, {} minutes of proving, where a block is \
++			 waited for {} minutes",
++			leaves,
++			planned,
++			planned / 2,
++			crate::pool::TARGET_BLOCK / 60
++		);
++	}
++
+ 	#[test]
+ 	fn server_points_placed() {
+ 		// A wallet is reached at relays chosen by their places in the

@@ -1,0 +1,87 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index 75ddb6e..c51847f 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -3224,6 +3224,82 @@ mod test {
+ 		assert!(told(&mut routed, 1, each + 2));
+ 	}
+ 
++	#[test]
++	fn routed_gathering_and_coming_a_few_neighbours_do_not_shut_another() {
++		// A few neighbours that send first parts and no more, and tell of
++		// what they never give, each within its share, do not keep the
++		// step of another from coming. An opening is longer than a
++		// datagram, and of no way yet: it is put together of its parts;
++		// and one that lost a part is asked for when it is told of.
++		let (mut here, mut there) = (Routed::new(1), Routed::new(2));
++		let listed = |_: &SocketAddr| false;
++		let mut random = chance();
++		let mut ctx = Ctx {
++			handshakes: None,
++			listed: &listed,
++			chance: &mut random,
++		};
++		// The first part, of two, of an opening of the count `count`.
++		let part = |count: u64| {
++			let mut bytes = vec![0; super::PART_HEAD + super::PART_LEN];
++			bytes[1] = 2;
++			bytes[2..super::PART_HEAD].copy_from_slice(&count.to_le_bytes());
++			bytes
++		};
++		// As few neighbours as have the whole between them, each at a host
++		// of its own: eight, which one network may be.
++		let few = (super::GATHERING / super::GATHERING_EACH) as u8;
++		for host in 1..=few {
++			for count in 0..super::GATHERING_EACH as u64 {
++				let step = (7, way::OPEN | super::PART, count);
++				there.step(&mut ctx, at(host), step, part(count), T);
++			}
++		}
++		// Another neighbour sends an opening, as it is sent: in parts.
++		let other = at(100);
++		let opening = |count: u64| Step {
++			to: at(200),
++			circuit: 7,
++			kind: way::OPEN,
++			count,
++			bytes: (0..crate::onion::HELLO_LEN)
++				.map(|at| (at as u64 * 31 + count) as u8)
++				.collect(),
++		};
++		let whole = opening(1);
++		let mut came = Vec::new();
++		for sent in here.carry(whole.clone(), T) {
++			let part = match sent {
++				Sent::Whole(part) if part.kind == way::OPEN | super::PART => part,
++				other => panic!("{:?}", other),
++			};
++			came.extend(there.gathered(other, (7, way::OPEN, 1), &part.bytes, T + 1));
++		}
++		let together = came == std::slice::from_ref(&whole.bytes);
++		// And as few hosts as have the whole between them tell of openings
++		// that they never give: sixteen.
++		let hash = |host: u8, count: u64| {
++			crate::blake3::hash(&[&[host][..], &count.to_le_bytes()].concat())
++		};
++		let length = crate::onion::HELLO_LEN as u32;
++		let few = (super::COMING / super::COMING_EACH) as u8;
++		for host in 11..11 + few {
++			for count in 0..super::COMING_EACH as u64 {
++				let step = (7, way::OPEN, count);
++				there.told(at(host), step, (hash(host, count), length), T);
++			}
++		}
++		// The other tells of an opening that a part of was lost.
++		let lost = crate::blake3::hash(&opening(2).bytes);
++		let asked = there.told(other, (7, way::OPEN, 2), (lost, length), T + 1);
++		assert!(
++			together && asked,
++			"an opening of another neighbour, put together of its parts: {}; asked for, told of: {}",
++			together,
++			asked
++		);
++	}
++
+ 	#[test]
+ 	fn routed_leaving_each() {
+ 		// No more is told of and kept for one neighbour, nor along one

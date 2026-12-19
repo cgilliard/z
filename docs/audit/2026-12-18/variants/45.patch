@@ -1,0 +1,352 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 738162d..b776720 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -3810,6 +3810,347 @@ mod test {
+ 		);
+ 	}
+ 
++	/// The `count`th of the ids, or hashes, of the kind `of`: made up.
++	fn made_up(count: u32, of: u8) -> Digest {
++		let mut digest = [of; 32];
++		digest[..4].copy_from_slice(&count.to_le_bytes());
++		digest
++	}
++
++	/// A relay that holds as many sessions as it may, as it is unless it is
++	/// set, at the ends of the ways of three hosts, as many at each as may
++	/// be: as in `relay_full_takes_sessions_said_of_wallets_not_held_quickly`.
++	/// (They are put there, and not said: so many take too long to sign.)
++	fn full_of_ways() -> Relay {
++		let mut relay = Relay::new(super::DEFAULT_MOST);
++		for count in 0..super::DEFAULT_MOST as u32 {
++			let way = u64::from(count) / EACH_WAY as u64;
++			let host = 1 + (way % 3) as u8;
++			let session = super::Session {
++				at: Where::Way(addr(host, 1), way),
++				seq: 1,
++				announce: Default::default(),
++				hash: made_up(count, 2),
++				seen: 1000,
++				cert: None,
++				signer: None,
++				contested: None,
++			};
++			relay.sessions.insert(made_up(count, 1), session);
++		}
++		assert_eq!(relay.sessions(), super::DEFAULT_MOST);
++		relay
++	}
++
++	/// The least that `round` took, of three times.
++	fn best_of_three(mut round: impl FnMut(u32)) -> std::time::Duration {
++		let mut best = std::time::Duration::MAX;
++		for count in 0..3 {
++			let began = std::time::Instant::now();
++			round(count);
++			best = best.min(began.elapsed());
++		}
++		best
++	}
++
++	/// The least that `few` took, and the least that `many` took, of five
++	/// times each, taken in turn: so that what else the machine does bears
++	/// on both alike.
++	fn best_of_each(
++		mut few: impl FnMut(u32),
++		mut many: impl FnMut(u32),
++	) -> (std::time::Duration, std::time::Duration) {
++		let timed = |round: &mut dyn FnMut(u32), count: u32| {
++			let began = std::time::Instant::now();
++			round(count);
++			began.elapsed()
++		};
++		let mut best = (std::time::Duration::MAX, std::time::Duration::MAX);
++		for count in 0..5 {
++			best.0 = best.0.min(timed(&mut few, count));
++			best.1 = best.1.min(timed(&mut many, count));
++		}
++		best
++	}
++
++	#[test]
++	fn relay_full_takes_one_session_said_again_and_again_quickly() {
++		// The same, of a peer that says one wallet is there, which is not
++		// held, by the one hash, again and again. Its announcement is asked
++		// for of it the first time, and is being asked for from then on: so
++		// the peer has one thing asked of it and no more, however often it
++		// says so, and is never held to how many are asked of one host
++		// ([`ASKED_EACH`]). Were that looked at before room is looked for,
++		// and nothing else done, room would be looked for each time all the
++		// same: at the cost to the peer of the same datagram, sent again.
++		// It is to be no more for the sessions being many: here, not a
++		// tenth of the second that two thousand of them come in, at the
++		// best of three times.
++		let mut relay = full_of_ways();
++		let (from, each) = (addr(9, 1), 2000u32);
++		let (id, hash) = (made_up(1, 3), made_up(1, 4));
++		let best = best_of_three(|_| {
++			for _ in 0..each {
++				let (held, _) = relay.said(from, (id, 1, hash), 2000);
++				assert_eq!(held, 0);
++			}
++		});
++		// (No more than the one is asked for: and none that was held is let
++		// go.)
++		assert!(relay.asked.len() <= 1);
++		assert_eq!(
++			(relay.sessions(), relay.evicted()),
++			(super::DEFAULT_MOST, 0)
++		);
++		assert!(
++			best < std::time::Duration::from_millis(100),
++			"one session said {} times of a wallet not held, by one peer, held a relay of {} sessions for {:?}",
++			each,
++			relay.sessions(),
++			best
++		);
++	}
++
++	#[test]
++	fn relay_full_takes_sessions_said_by_what_ran_out_and_is_given_quickly() {
++		// And of a peer that gives what it is asked for. It says that a
++		// wallet is there, by the hash of an announcement that ran out:
++		// anybody's, that it once saw, so it signs nothing. That is asked
++		// for, and the peer sends it. What ran out is not held, and is no
++		// forgery either, for which the peer would be struck: it is asked
++		// for no more, and the peer says the next wallet, by the same hash.
++		// So nothing is being asked of the peer when it says so, whatever
++		// is looked at before room is looked for: and room is looked for
++		// each time. It costs the peer the announcement, sent each time,
++		// and the relay is to take it in no more time for the sessions
++		// being many: here, not four times what a relay that holds none
++		// takes, at the best of five times each.
++		let w = wallet(1);
++		let kyber = w.1.public_key().try_into().unwrap();
++		// (It held until the first second, and is said in the third.)
++		let bytes = sealed::announce(&w.0, kyber, (1, 1), 0);
++		let hash = sealed::announce_hash(&bytes);
++		let (from, each) = (addr(9, 1), 200u32);
++		let said = |relay: &mut Relay, round: u32| {
++			for count in 0..each {
++				let id = made_up(round * each + count, 3);
++				let (held, _) = relay.said(from, (id, 1, hash), 2000);
++				assert_eq!(held, 0);
++				let heard = relay.announced(from, &hash, bytes.clone(), &none, 2000);
++				assert_eq!(heard, Heard::Ignored);
++			}
++		};
++		let (mut empty, mut full) = (Relay::new(super::DEFAULT_MOST), full_of_ways());
++		let (few, many) = best_of_each(
++			|round| said(&mut empty, round),
++			|round| said(&mut full, round),
++		);
++		// (Nothing is being asked for after: and none that was held is let
++		// go.)
++		assert!(full.asked.is_empty());
++		assert_eq!((full.sessions(), full.evicted()), (super::DEFAULT_MOST, 0));
++		assert!(
++			many < few * 4,
++			"{} sessions said by an announcement that ran out, and given, held a relay of {} sessions for {:?}: and one of none for {:?}",
++			each,
++			full.sessions(),
++			many,
++			few
++		);
++	}
++
++	#[test]
++	fn relay_full_takes_what_is_said_at_the_end_of_a_way_and_not_held_quickly() {
++		// The same along a way, where nothing is asked for, and nothing is
++		// counted of a host. Whoever is at the end of a way says that a
++		// wallet is there, with what it announced: which is not of this
++		// way, and so is never held. Any wallet's announcement does, that
++		// holds yet, as a relay gives it to whoever asks: nothing is
++		// signed. Its signature is checked the first time and known after
++		// ([`slhdsa::verify`]): so said again, what it costs the relay is
++		// to know it again, and to look for room, which is looked for
++		// before it is seen that there is nothing to hold. A way passes
++		// some five of them a second, and a host has hundreds of ways
++		// ([`way::DEFAULT_RATE`], [`way::DEFAULT_EACH_HOST`]): and each is
++		// taken with the chain held, as what a peer says is. It is to take
++		// no more time for the sessions being many: here, not four times
++		// what a relay that holds none takes, at the best of five times
++		// each.
++		let alice = wallet(1);
++		let bytes = announced(&alice, 1);
++		let (way, each) = ((addr(9, 1), 7), 200u32);
++		let said = |relay: &mut Relay| {
++			for _ in 0..each {
++				// (The number of this way is another than it was said along.)
++				let back = relay.here(way, Some(5), &bytes, &none, 2000);
++				assert!(back.is_some());
++			}
++			assert!(relay.session(&alice.2).is_none());
++		};
++		let (mut empty, mut full) = (Relay::new(super::DEFAULT_MOST), full_of_ways());
++		let (few, many) = best_of_each(|_| said(&mut empty), |_| said(&mut full));
++		assert_eq!((full.sessions(), full.evicted()), (super::DEFAULT_MOST, 0));
++		assert!(
++			many < few * 4,
++			"an announcement said {} times at the end of a way, and not held, held a relay of {} sessions for {:?}: and one of none for {:?}",
++			each,
++			full.sessions(),
++			many,
++			few
++		);
++	}
++
++	#[test]
++	fn relay_full_is_asked_for_what_it_has_not_quickly() {
++		// What a peer asks for the parts of, by an id that nothing is known
++		// by, is looked for among the announcements that the relay holds,
++		// by their hashes ([`Relay::object`]): with the chain held, and
++		// with nothing counted against the peer, since nothing was read
++		// for it ([`crate::server`]). Twenty thousand of them are what
++		// comes in a second at some two million bytes. It is to be no
++		// more for the sessions being many: here, not a tenth of the
++		// second that they come in, at the best of three times.
++		let relay = full_of_ways();
++		let each = 20_000u32;
++		let best = best_of_three(|round| {
++			for count in 0..each {
++				let id = made_up(round * each + count, 7);
++				assert!(relay.object(&id).is_none());
++			}
++		});
++		assert!(
++			best < std::time::Duration::from_millis(100),
++			"{} things asked for that are not held, held a relay of {} sessions for {:?}",
++			each,
++			relay.sessions(),
++			best
++		);
++	}
++
++	#[test]
++	fn relay_full_of_orders_takes_names_said_in_turn_quickly() {
++		// The orders of names under names are kept as the sessions are: as
++		// many as the relay holds sessions, each outlasting its session
++		// ([`super::Order`]). Where as many are kept as may be, a name under
++		// a name that is held anew, and has no order, has all of them looked
++		// through for the one that is to be let go ([`Relay::unordered`]):
++		// with the chain held. Whoever has a name gives as many names under
++		// it as they like. So Carol fills the orders with those of her
++		// name, once: and then two of them are said in turn, down a way.
++		// Each has the other's order let go for its own, that being the
++		// first to run out: and so has none when it is said next. Nothing
++		// is signed again, and each signature is known after the first
++		// time. It is to take no more time for the orders being many: here,
++		// of a relay set to hold a hundred thousand sessions, not four
++		// times what one that holds few takes, at the best of five times
++		// each.
++		let (bob, carol) = (wallet(2), wallet(3));
++		let shop = Name::new("shop").unwrap();
++		let values = |name: &Name| (*name == shop).then_some(carol.2);
++		let way = (addr(9, 1), 7);
++		let said: Vec<(Digest, Vec<u8>)> = (["pay", "till"].iter())
++			.map(|label| {
++				let label = Name::new(label).unwrap();
++				let cert = subname::certify(&carol.0, (&label, &shop), &bob.2, (1, 9_000));
++				let bytes = [announced(&bob, 1), cert].concat();
++				(subname::point(&label, &shop), bytes)
++			})
++			.collect();
++		// (A relay that holds no more than `most`, with the orders of
++		// Carol's name: all that it may keep but one, which run out later
++		// than any that is kept after.)
++		let ordered = |most: usize| {
++			let mut relay = Relay::new(most);
++			for count in 0..most as u32 - 1 {
++				let order = super::Order {
++					name: shop,
++					by: carol.2,
++					seq: 1,
++					until: u64::MAX,
++				};
++				relay.orders.insert(made_up(count, 20), order);
++			}
++			relay
++		};
++		let each = 100u32;
++		let in_turn = |relay: &mut Relay| {
++			for count in 0..each {
++				let (point, bytes) = &said[count as usize % 2];
++				let back = relay.here(way, Some(0), bytes, &values, 1_000_000);
++				assert!(back.is_some() && relay.session(point).is_some());
++			}
++		};
++		let (mut small, mut large) = (ordered(EACH_WAY), ordered(100_000));
++		let (few, many) = best_of_each(|_| in_turn(&mut small), |_| in_turn(&mut large));
++		assert!(
++			many < few * 4,
++			"two names under a name said {} times in turn held a relay of {} orders for {:?}: and one of {} for {:?}",
++			each,
++			large.orders.len(),
++			many,
++			small.orders.len(),
++			few
++		);
++	}
++
++	#[test]
++	fn relay_share_of_routes_on_their_way_refuses_more_quickly() {
++		// Bob's share of routes is full of messages that are on their way
++		// to him: given of late, each down a way of its own, and not yet
++		// said to be taken. One more is refused, as it is to be
++		// ([`Relay::let_go_of`]): but for each that is refused, the whole
++		// share is looked through for one that is not on its way, with the
++		// chain held. So whoever gives as many for a wallet of their own as
++		// its share holds, every so often ([`super::IN_FLIGHT`]), has every
++		// message given for it besides cost the relay that: theirs, or
++		// another's. It is to take no more time for the share being large:
++		// here, not four times what it takes of a share of sixteen, at the
++		// best of five times each.
++		let bob = wallet(2);
++		let bob_at = addr(2, 1);
++		let for_bob = sent_to(&bob);
++		let filled = |routes_each: usize| {
++			let mut relay = Relay::with(super::Limits {
++				routes_each,
++				..super::Limits::default()
++			});
++			hold(&mut relay, &bob, bob_at, 1);
++			for circuit in 0..routes_each as u32 {
++				let way = (addr(9, 1), u64::from(circuit));
++				let acts = relay.give(way, nth(&for_bob, circuit), 1000);
++				assert!(matches!(acts[..], [Act::Offer(..)]), "{}", circuit);
++			}
++			relay
++		};
++		let each = 1000u32;
++		let more = |relay: &mut Relay, round: u32| {
++			for count in 0..each {
++				let count = 1_000_000 + round * each + count;
++				let way = (addr(8, 1), u64::from(count));
++				relay.give(way, nth(&for_bob, count), 2000);
++			}
++		};
++		let (mut small, mut large) = (filled(16), filled(super::ROUTES_EACH));
++		let (few, many) = best_of_each(
++			|round| more(&mut small, round),
++			|round| more(&mut large, round),
++		);
++		// (No more are remembered than were: each was refused.)
++		assert_eq!(
++			(small.routes.len(), large.routes.len()),
++			(16, super::ROUTES_EACH)
++		);
++		assert!(
++			many < few * 4,
++			"{} messages given for a wallet whose {} routes are on their way held a relay for {:?}: and one of {} routes for {:?}",
++			each,
++			large.routes.len(),
++			many,
++			small.routes.len(),
++			few
++		);
++	}
++
+ 	/// Bob's answer to the message `sent`, given back down the way `back`:
+ 	/// what is done of it.
+ 	fn answered(

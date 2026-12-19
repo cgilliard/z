@@ -1,0 +1,365 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 4e6da96..1827ccc 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -10676,6 +10676,360 @@ mod test {
+ 		);
+ 	}
+ 
++	/// How the peers that tell of a block first send it, in the tests
++	/// of what such peers keep a node from.
++	#[derive(Clone, Copy, PartialEq, Eq)]
++	enum Sent {
++		/// As it is, as the others do.
++		Whole,
++		/// For each asking, a second and a half after it, the first
++		/// part that it was for, and no more: of a thing that is said
++		/// to be as long as a block may be, and that is no block.
++		Dripped,
++		/// Of such a thing, a part each four tenths of a second from
++		/// the first asking on, in their order, whatever is asked
++		/// after: as a peer sends by a way that bears little.
++		Steadily,
++		/// Nothing at all.
++		Nothing,
++	}
++
++	/// A node at the tip of a chain of three blocks is told of the
++	/// fourth by the first `first` of its peers, one after another at
++	/// the same moment, and `after` milliseconds later by `others`
++	/// more, which have it and send what they are asked for of it,
++	/// thirty milliseconds after. The first send it as `sent` says.
++	/// With `trips`, the node has been answered by every one of them
++	/// before: by each of the first within so many milliseconds as the
++	/// first of the two, and by each of the others within the second.
++	/// How long the node is in having the block, in milliseconds, if
++	/// it has it within `most`: and the peers that it asked for it, in
++	/// the order that each was first asked.
++	fn told_first(
++		(first, others, after): (usize, usize, u64),
++		sent: Sent,
++		trips: Option<(u64, u64)>,
++		most: u64,
++	) -> (Option<u64>, Vec<SocketAddr>) {
++		let mut net = Net::new(1);
++		let ids: Vec<Digest> = (1..=4u8)
++			.map(|memo| net.grow(0, vec![reward(memo)]))
++			.collect();
++		let theirs = &net.nodes[0].chain;
++		let mut chain = Chain::new(network());
++		for id in &ids[..3] {
++			let header = *theirs.header(id).unwrap();
++			chain.take_header(&header, NOW / 1000).unwrap();
++			assert_eq!(chain.take_body(id, theirs.body(id).unwrap()), Ok(true));
++		}
++		chain.changes();
++		let new = ids[3];
++		let header = *theirs.header(&new).unwrap();
++		let bytes = theirs.block(&new).unwrap();
++		let check = check_of(&bytes);
++		let mut pool = Pool::with_policy(crate::pool::Policy::NONE);
++		let mut sync = Sync::new();
++		let all = first + others;
++		let peers: Vec<(SocketAddr, Cookie)> = (0..all)
++			.map(|node| (addr(node), [node as u8; 16]))
++			.collect();
++		if let Some((firsts, rest)) = trips {
++			for node in 0..all {
++				let link = sync.links.entry(addr(node)).or_default();
++				link.timed(if node < first { firsts } else { rest });
++			}
++		}
++		// What is on its way to the node, by when it comes.
++		let mut coming: BTreeMap<(u64, usize), (SocketAddr, Message)> = BTreeMap::new();
++		for node in 0..all {
++			let at = NOW + if node < first { 0 } else { after };
++			let tip = Message::Tip {
++				echo: [0; 16],
++				header,
++			};
++			coming.insert((at, node), (addr(node), tip));
++		}
++		// A part of what is no block, and is said to be as long as one
++		// may be.
++		let junk = |tag: u64, index: u16| Message::Part {
++			echo: [0; 16],
++			tag,
++			check: [1; 8],
++			length: crate::body::BLOCK_MOST as u32,
++			index,
++			bytes: vec![0; crate::message::PART_LEN],
++		};
++		let (mut count, mut asked, mut now) = (all, Vec::new(), NOW);
++		while now - NOW <= most {
++			let mut outcomes = Vec::new();
++			while let Some(entry) = coming.first_entry() {
++				if entry.key().0 > now {
++					break;
++				}
++				let (from, message) = entry.remove();
++				outcomes.push(sync.handle(&mut chain, &mut pool, &peers, from, message, now));
++			}
++			if chain.best() == new {
++				return (Some(now - NOW), asked);
++			}
++			now += PACE;
++			outcomes.push(sync.pace(&mut chain, &peers, now));
++			if (now - NOW).is_multiple_of(1000) {
++				outcomes.push(sync.tick(&mut chain, &pool, &peers, now));
++			}
++			for (to, message) in outcomes.into_iter().flat_map(|outcome| outcome.send) {
++				let Message::GetParts { id, tag, runs, .. } = message else {
++					continue;
++				};
++				let Some((from, _)) = runs.first().filter(|_| id == new) else {
++					continue;
++				};
++				let begun = asked.contains(&to);
++				if !begun {
++					asked.push(to);
++				}
++				let mut given = Vec::new();
++				match (node_of(&to) < first, sent) {
++					(false, _) | (true, Sent::Whole) => {
++						let mut whole = Outcome::default();
++						parts_of(&mut whole, (to, [0; 16]), (tag, check), &bytes, &runs);
++						given.extend(whole.send.into_iter().map(|(_, part)| (30, part)));
++					}
++					(true, Sent::Dripped) => given.push((1_500, junk(tag, *from))),
++					// (All that it is to send within the time, from
++					// its first asking: by that asking's tag, which
++					// says what it is a part of.)
++					(true, Sent::Steadily) if !begun => {
++						let parts = (most - (now - NOW)) / 400;
++						given.extend((0..parts).map(|at| (400 * (at + 1), junk(tag, at as u16))));
++					}
++					(true, Sent::Steadily | Sent::Nothing) => {}
++				}
++				for (lag, part) in given {
++					coming.insert((now + lag, count), (to, part));
++					count += 1;
++				}
++			}
++		}
++		(None, asked)
++	}
++
++	#[test]
++	fn sync_block_dripped_by_three_comes_of_another_of_the_crew() {
++		// At the chain's tip, three peers tell of a new block before
++		// any other does, and five more a moment after: all eight are
++		// of the crew of blocks, and it is not full. The three answer
++		// sooner than the five, as those do that are nearer. And each
++		// sends the block a part at a time, one for each asking, of a
++		// thing as long as a block may be: so that something of it is
++		// always coming and nothing ever comes whole. The block is
++		// asked of the first that told of it, and of the second with
++		// it; and when both have run out of time, of the one that
++		// answers the soonest, which is the third. With three askings
++		// out, none of which ever ends, it is asked of no other: though
++		// five of the crew have it, and are asked for nothing. It is to
++		// be had of one of those, and the node is not to stand a block
++		// behind for as long as the three care to go on: within ten
++		// minutes, which is as long as a block is in being made.
++		//
++		// (With the three sending the block as it is, it comes at
++		// once.)
++		let (plan, trips) = ((3, 5, 10), Some((5, 60)));
++		let (clean, _) = told_first(plan, Sent::Whole, trips, 60_000);
++		assert!(clean.is_some_and(|took| took <= 1_000), "{clean:?}");
++		let (took, asked) = told_first(plan, Sent::Dripped, trips, 600_000);
++		assert!(
++			took.is_some(),
++			"the block did not come in ten minutes, though five peers of the crew told of it \
++			 and have it: it was asked of {asked:?} alone"
++		);
++	}
++
++	#[test]
++	fn sync_block_sent_steadily_by_first_tellers_comes_of_another() {
++		// The eight that tell of each new block first send it steadily,
++		// and slowly: a part each four tenths of a second, of a thing
++		// as long as a block may be, as a peer sends a full block by a
++		// way that bears little. It is more than a quarter of an hour
++		// in coming so, and is no block when it has all come. So much
++		// comes of each asking, and so evenly, that whatever time an
++		// asking is given by what has come of it, as an asking for a
++		// transaction is, these are given: an asking that ends only
++		// when nothing comes of it, or when it has not earned its time,
++		// ends none of these. A ninth peer tells of the block a second
++		// later, and has it. What is long in coming of some, however
++		// steadily, is to be asked of another that has it meanwhile:
++		// the block is to be had of the ninth within ten minutes, which
++		// is as long as a block is in being made.
++		//
++		// (With the eight sending the block as it is, it comes at
++		// once.)
++		let plan = (8, 1, 1_000);
++		let (clean, _) = told_first(plan, Sent::Whole, None, 60_000);
++		assert!(clean.is_some_and(|took| took <= 1_000), "{clean:?}");
++		let (took, asked) = told_first(plan, Sent::Steadily, None, 600_000);
++		assert!(
++			took.is_some(),
++			"the block did not come in ten minutes, though the ninth peer ({}) told of it \
++			 and has it: it was asked of {asked:?} alone",
++			addr(8)
++		);
++	}
++
++	#[test]
++	fn sync_block_unsent_by_first_tellers_comes_of_another() {
++		// The eight that tell of each new block first send nothing of
++		// it at all. Each has answered the node before, in six tenths
++		// of a second: so an asking of one of them is given some two
++		// seconds and a half, and twice as long each time that one of
++		// its askings has run out of time. But an asking that nothing
++		// comes of is asked again three times, each after two seconds,
++		// and is then over: after eight seconds, which is before the
++		// third asking of a peer has run out of the ten that it is
++		// given. So no peer of the eight runs out of time a third time,
++		// none is let go, the crew stays full of them, and the block is
++		// asked of them in turn without end. A ninth peer tells of the
++		// block a second later, and has it. An asking that came to
++		// nothing is as much against its peer as one that ran out of
++		// time, and a crew that is full of such is not closed to one
++		// that has the block: it is to be had of the ninth within ten
++		// minutes, which is as long as a block is in being made.
++		//
++		// (With the eight sending the block as it is, it comes at
++		// once.)
++		let (plan, trips) = ((8, 1, 1_000), Some((600, 60)));
++		let (clean, _) = told_first(plan, Sent::Whole, trips, 60_000);
++		assert!(clean.is_some_and(|took| took <= 1_000), "{clean:?}");
++		let (took, asked) = told_first(plan, Sent::Nothing, trips, 600_000);
++		assert!(
++			took.is_some(),
++			"the block did not come in ten minutes, though the ninth peer ({}) told of it \
++			 and has it: it was asked of {asked:?} alone",
++			addr(8)
++		);
++	}
++
++	/// A node with nothing begins from a proof, the state being of two
++	/// pieces, among `others` peers that have the chain: and the first
++	/// node, which has it too, is a peer of it only from a second after
++	/// it has asked the others for the state, and sends what it is
++	/// asked for of it. If the others `drip`, each sends, of whatever
++	/// it is asked for of the state, one part for each asking, a second
++	/// and a half after: the first that the asking was for, and no
++	/// more. (And the blocks as they are.) If `long`, what each of them
++	/// sends as the roots of the state is a thing of a thousand parts,
++	/// which is no roots. How long after the first node came the second
++	/// has begun, in milliseconds, if it has within `most`: and the net.
++	fn begun_with_one_come_after(
++		others: usize,
++		(drip, long): (bool, bool),
++		most: u64,
++	) -> (Option<u64>, Net) {
++		let nodes = others + 2;
++		let mut net = held_by(nodes, 1_100, 5);
++		net.lag = vec![20; nodes];
++		let height = net.nodes[0].chain.height();
++		let target = net.nodes[0].chain.at(height - 2).unwrap();
++		if long {
++			let bytes = vec![0; 1000 * PART_LEN];
++			for node in net.nodes.iter_mut().skip(2) {
++				let served = (state_id(&target), check_of(&bytes), bytes.clone());
++				node.served.push_back(served);
++			}
++		}
++		// (The first part that each asking for the state was for, by
++		// the asking's tag: the parts of anything else are let by.)
++		let mut firsts: HashMap<u64, u16> = HashMap::new();
++		net.meddle = Some(Box::new(move |from, to, message, _| match message {
++			Message::GetState { tag, runs, .. } if drip && to >= 2 => {
++				firsts.insert(*tag, runs.first().map_or(0, |run| run.0));
++				Some(0)
++			}
++			Message::Part { tag, index, .. } if from >= 2 => match firsts.get(tag) {
++				Some(first) => (index == first).then_some(1_500),
++				None => Some(0),
++			},
++			_ => Some(0),
++		}));
++		net.away[0] = true;
++		(2..nodes).for_each(|at| net.announce(at));
++		// The roots, where they never come: and else the pieces.
++		let asked = |net: &Net| match long {
++			true => !asked_of(net, "GET_STATE").is_empty(),
++			false => !pieces_asked(net).is_empty(),
++		};
++		assert!(net.run(60_000, asked).is_some());
++		net.run(1_000, |_| false);
++		net.away[0] = false;
++		net.announce(0);
++		let took = net.run(most, caught);
++		(took, net)
++	}
++
++	#[test]
++	fn sync_state_roots_dripped_by_the_crew_come_of_one_that_came_after() {
++		// A node with nothing is to begin from a proof. The eight peers
++		// that it has fill the crew of the state: and each sends, as
++		// the roots of the state, a part for each asking, a second and
++		// a half after, of a thing far longer than the roots are. (What
++		// is sent as the roots may be said to be of sixty-four million
++		// bytes, and is held to nothing until all of it has come.) A
++		// ninth peer comes a moment after, which has the state, and
++		// sends what it is asked for. The roots are asked of each of
++		// the eight in turn, as the asking of the one before runs out
++		// of time: once, for an asking that never ends. So none of them
++		// runs out of time again, none is let go, the ninth is never
++		// taken on, and the node never begins. The roots, and the state
++		// after them, are to be had of the ninth: within ten minutes,
++		// where they come within seconds of peers that send them.
++		let (clean, _) = begun_with_one_come_after(8, (false, false), 60_000);
++		assert!(clean.is_some_and(|took| took <= 10_000), "{clean:?}");
++		let (took, net) = begun_with_one_come_after(8, (true, true), 600_000);
++		let quick = net.nodes[1].sync.quick_to.as_ref();
++		let asked: Vec<SocketAddr> = asked_of(&net, "GET_STATE").into_iter().map(addr).collect();
++		assert!(
++			took.is_some(),
++			"the node has not begun in ten minutes, though a peer ({}) that has the state \
++			 came: the state was asked of {asked:?} alone, the crew of the state being {:?}",
++			addr(0),
++			quick.map(|quick| quick.crew.peers())
++		);
++	}
++
++	#[test]
++	fn sync_state_piece_dripped_by_three_comes_of_another_of_the_crew() {
++		// A node with nothing is to begin from a proof, and has three
++		// peers: each sends what it is asked for of the state as it
++		// is, but a part for each asking, a second and a half after.
++		// A fourth peer comes a moment after the pieces were first
++		// asked for, which has the state and sends what it is asked
++		// for: the crew of the state is not full, and it is of it. A
++		// piece is asked of one of the three, and of the next when
++		// that one has run out of time, and of the third: and with
++		// three askings out it is asked of no other, so that the
++		// fourth, of which both pieces would come in a round trip, is
++		// never asked for either. The node then begins when the three
++		// have sent the greater piece a part at a time, which is some
++		// minutes: and none of them is let go for it, as the piece
++		// came of it in the end. A piece that three are long in
++		// sending is to be asked of another of the crew that has it:
++		// and the node begins within a minute of that one's coming.
++		let (clean, _) = begun_with_one_come_after(3, (false, false), 60_000);
++		assert!(clean.is_some_and(|took| took <= 10_000), "{clean:?}");
++		let (took, net) = begun_with_one_come_after(3, (true, false), 60_000);
++		let quick = net.nodes[1].sync.quick_to.as_ref();
++		let asked: BTreeMap<SocketAddr, BTreeSet<u32>> = (pieces_asked(&net).into_iter())
++			.map(|(node, pieces)| (addr(node), pieces))
++			.collect();
++		assert!(
++			took.is_some(),
++			"the node has not begun a minute after a peer ({}) that has the state came: the \
++			 pieces were asked of {asked:?} alone, the crew of the state being {:?}",
++			addr(0),
++			quick.map(|quick| quick.crew.peers())
++		);
++	}
++
+ 	#[test]
+ 	fn sync_one_part_of_each_asking() {
+ 		// A peer that sends, of each asking for the parts of a block, the

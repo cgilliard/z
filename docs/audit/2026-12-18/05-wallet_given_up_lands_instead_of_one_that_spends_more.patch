@@ -1,0 +1,65 @@
+diff --git a/src/wallet.rs b/src/wallet.rs
+index 467a708..d48bc15 100644
+--- a/src/wallet.rs
++++ b/src/wallet.rs
+@@ -7497,6 +7497,60 @@ mod test {
+ 		assert!(payer.sent().is_empty());
+ 	}
+ 
++	#[test]
++	fn wallet_given_up_lands_instead_of_one_that_spends_more() {
++		// A payment by slate of one coin, given up; and another made of
++		// that coin and one more, which is sent. A miner that had the
++		// first puts that in a block instead. The other is in no block,
++		// nor ever to be, its first coin being spent: and so the coin
++		// that it alone spent is the wallet's to spend again, not held
++		// for a transaction that the wallet sends no longer.
++		let mut chain = Chain::new(network());
++		let (mut payer, mut paid) = (Wallet::new([1; 16]), Wallet::new([2; 16]));
++		payer.follow(&chain);
++		for _ in 0..2 {
++			grow_own(&mut chain, &mut payer, Vec::new());
++			payer.follow(&chain);
++		}
++		paid.follow(&chain);
++		let none = |_: &Name| None;
++		let slate = payer.begin(700, Fee::Total(5), b"", b"").unwrap();
++		let answer = paid.answer(&slate, &none, 0).unwrap();
++		let first = payer.finish(&answer, None).unwrap();
++		let row = payer.rows().last().unwrap().number;
++		payer.release(&first.id());
++		let next = payer.pay(&[9; 32], subsidy(1) + 5, Fee::Total(0)).unwrap();
++		let row_next = payer.rows().last().unwrap().number;
++		let (of_first, of_next): (Vec<u64>, Vec<u64>) =
++			(first.spends().collect(), next.spends().collect());
++		assert_eq!((of_first.len(), of_next.len()), (1, 2));
++		assert!(of_next.contains(&of_first[0]));
++		let other = *of_next.iter().find(|at| **at != of_first[0]).unwrap();
++		let _ = payer.take_settled();
++		grow(&mut chain, &[8; 32], 0, vec![first.clone()]);
++		payer.follow(&chain);
++		// It is the first that landed, and the other is given up.
++		let stages = (
++			payer.row_of(row).unwrap().stage,
++			payer.row_of(row_next).unwrap().stage,
++		);
++		assert_eq!(stages, (Stage::Confirmed(3), Stage::Cancelled));
++		// And blocks after it, which change nothing of this.
++		for tag in 1..=2 {
++			grow(&mut chain, &[8; 32], tag, Vec::new());
++			payer.follow(&chain);
++		}
++		let held = (payer.outputs())
++			.find(|(position, _)| *position == other)
++			.map(|(_, owned)| owned.state);
++		assert_eq!(
++			(held, payer.sent(), payer.balance().locked),
++			(Some(State::Unspent), Vec::new(), 0),
++			"the coin that only the payment that did not land spent is held as \
++			 sent still, by a transaction that no block is ever to have"
++		);
++	}
++
+ 	#[test]
+ 	fn wallet_given_up_kept_in_the_file() {
+ 		// What was given up is kept with the wallet: read again from its

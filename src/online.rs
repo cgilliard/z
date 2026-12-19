@@ -1578,6 +1578,314 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn online_paid_though_its_announcement_was_said_again_from_elsewhere() {
+		// Bob is reached at a relay, at his address. Mallory asks the relay
+		// what Bob announced, as anyone may, and has it. The relay is
+		// started anew, and holds nothing: and Mallory says that Bob is
+		// there, of the same number, from her own address, before Bob says
+		// so again, and gives the announcement when it is asked for. Bob
+		// goes on saying that he is there, as he did, and Mallory too. Some
+		// minutes after, long before Bob would make a new key of himself
+		// ([`RENEW`]), Alice pays Bob: and Bob is to be asked, for he never
+		// left. (He is not: he is told that he is held, of his own number,
+		// and so says no more than that; and what is for him is offered to
+		// Mallory, who cannot open it, and is kept for her to take while
+		// Alice waits.)
+		let now = 1_000_000;
+		let (mut alice, mut bob, mut mallory) = (online(1, now), online(2, now), online(3, now));
+		let (relay_at, alice_at, bob_at, mallory_at) = (addr(9), addr(1), addr(2), addr(3));
+		let mut relay = Relay::new(10);
+		let bob_id = bob.id();
+		let nodes = [(relay_at, bob_id)];
+		let (out, _) = bob.tick(&nodes, now, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+		let mut wallets = [
+			(&mut alice, alice_at),
+			(&mut bob, bob_at),
+			(&mut mallory, mallory_at),
+		];
+		carry(&mut relay, relay_at, &mut wallets, out, now);
+		assert_eq!(relay.sessions(), 1);
+		// What Mallory has of Bob: all of it asked of the relay.
+		let seq = relay.session(&bob_id).unwrap().seq;
+		let (hash, _) = relay.announcement(&bob_id).unwrap();
+		let bobs = relay.object(&hash).unwrap().to_vec();
+		// The relay anew: and for five minutes each says that Bob is there,
+		// every so often, Mallory first.
+		let mut relay = Relay::new(10);
+		let minutes = 5 * 60;
+		assert!(minutes * 1000 < RENEW);
+		for second in 1..=minutes {
+			let at = now + second * 1000;
+			relay.tick(at);
+			if second % (SAY_EVERY / 1000) == 1 {
+				let (_, asked) = relay.said(mallory_at, (bob_id, seq, hash), at);
+				if asked.is_some() {
+					relay.announced(mallory_at, &hash, bobs.clone(), &none, at);
+				}
+			}
+			let (out, _) = wallets[1].0.tick(&nodes, at, &mut chance());
+			let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+			carry(&mut relay, relay_at, &mut wallets, out, at);
+		}
+		// Alice pays Bob.
+		let then = now + minutes * 1000;
+		let paid = wallets[0]
+			.0
+			.pay((bob_id, false), slate(50), vec![relay_at], then);
+		assert_eq!(paid, Ok(()));
+		let (first, _) = wallets[0].0.tick(&[], then, &mut chance());
+		let first = first.into_iter().map(|out| (alice_at, out)).collect();
+		let events = carry(&mut relay, relay_at, &mut wallets, first, then);
+		let asked = events
+			.iter()
+			.any(|(w, event)| *w == 1 && matches!(event, Event::Asked(_)));
+		assert!(
+			asked,
+			"Bob, at {}, said that he was there for {} minutes and is not asked for what Alice \
+			 pays him: the relay holds him at {:?}, and he takes it to hold number {} of his {}; \
+			 it keeps {} message to be taken there",
+			bob_at,
+			minutes / 60,
+			relay.session(&bob_id).map(|session| session.at),
+			wallets[1].0.point(&relay_at, &bob_id).map_or(0, |p| p.held),
+			wallets[1].0.seq(),
+			relay.held()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn online_signing_beside_paid_though_its_announcement_was_said_again_from_elsewhere() {
+		// The same, of Bob's wallet as a node runs it: what it signs is
+		// signed beside ([`Online::beside`]). It makes no key of itself as
+		// it looks about ([`Online::tick`]): it says when one is due
+		// ([`Online::renews`]), is given one, and what it has to be signed
+		// is signed and given back ([`Online::jobs`], [`Online::done`]), as
+		// the node does twice a second. Mallory says what Bob announced
+		// again from her address, at a relay begun anew, before Bob says
+		// that he is there, and goes on saying so: and Bob, who never left,
+		// is to be asked for what Alice pays him some minutes after. (He is
+		// not: he is told that he is held, of his own number, so that no key
+		// is due and nothing is to be signed; and what is for him is offered
+		// to Mallory.)
+		let now = 1_000_000;
+		let (mut alice, mut bob, mut mallory) = (online(1, now), online(2, now), online(3, now));
+		let (relay_at, alice_at, bob_at, mallory_at) = (addr(9), addr(1), addr(2), addr(3));
+		bob.beside();
+		let identity = bob.identity().clone();
+		let mut relay = Relay::new(10);
+		let bob_id = bob.id();
+		let nodes = [(relay_at, bob_id)];
+		let (out, _) = bob.tick(&nodes, now, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+		let mut wallets = [
+			(&mut alice, alice_at),
+			(&mut bob, bob_at),
+			(&mut mallory, mallory_at),
+		];
+		carry(&mut relay, relay_at, &mut wallets, out, now);
+		assert_eq!(relay.sessions(), 1);
+		let seq = relay.session(&bob_id).unwrap().seq;
+		let (hash, _) = relay.announcement(&bob_id).unwrap();
+		let bobs = relay.object(&hash).unwrap().to_vec();
+		let mut relay = Relay::new(10);
+		let minutes = 5 * 60;
+		assert!(minutes * 1000 < RENEW);
+		let mut signed = 0;
+		for second in 1..=minutes {
+			let at = now + second * 1000;
+			relay.tick(at);
+			if second % (SAY_EVERY / 1000) == 1 {
+				let (_, asked) = relay.said(mallory_at, (bob_id, seq, hash), at);
+				if asked.is_some() {
+					relay.announced(mallory_at, &hash, bobs.clone(), &none, at);
+				}
+			}
+			// (What the node does beside: a key, where one is due, and what
+			// is to be signed, signed.)
+			let key = (wallets[1].0.renews(at)).then(|| crate::mlkem::keygen(&[second as u8; 64]));
+			for job in wallets[1].0.jobs(at, key) {
+				let announce = job.signed(&identity);
+				wallets[1].0.done(job, announce);
+				signed += 1;
+			}
+			let (out, _) = wallets[1].0.tick(&nodes, at, &mut chance());
+			let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+			carry(&mut relay, relay_at, &mut wallets, out, at);
+		}
+		let then = now + minutes * 1000;
+		let paid = wallets[0]
+			.0
+			.pay((bob_id, false), slate(50), vec![relay_at], then);
+		assert_eq!(paid, Ok(()));
+		let (first, _) = wallets[0].0.tick(&[], then, &mut chance());
+		let first = first.into_iter().map(|out| (alice_at, out)).collect();
+		let events = carry(&mut relay, relay_at, &mut wallets, first, then);
+		let asked = events
+			.iter()
+			.any(|(w, event)| *w == 1 && matches!(event, Event::Asked(_)));
+		assert!(
+			asked,
+			"Bob, whose node signs beside, said that he was there for {} minutes and is not \
+			 asked for what Alice pays him: the relay holds him at {:?}, and he takes it to hold \
+			 number {} of his {}; {} announcements were to be signed meanwhile",
+			minutes / 60,
+			relay.session(&bob_id).map(|session| session.at),
+			wallets[1].0.point(&relay_at, &bob_id).map_or(0, |p| p.held),
+			wallets[1].0.seq(),
+			signed
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn online_named_paid_though_the_names_announcement_was_said_again_from_elsewhere() {
+		// Bob is reached by `pay@shop` as well as by his id, at a relay:
+		// which holds for the name what he announced, with the certificate
+		// after it, and gives it to whoever asks, as it gives his own.
+		// Mallory has it. The relay is begun anew, and Mallory says that
+		// the name is there, of the same number, from her address, before
+		// Bob does, and goes on saying so: of Bob's own id she says
+		// nothing, and he is held for that where he is. Some minutes after,
+		// Alice pays `pay@shop`: and Bob is to be asked, who never left.
+		// (He is not: of the name too he is told his own number, and takes
+		// it to be held; and what is for the name is offered to Mallory.)
+		let now = 1_000_000;
+		let (mut alice, mut bob, mut mallory) = (online(1, now), online(2, now), online(3, now));
+		let (relay_at, alice_at, bob_at, mallory_at) = (addr(9), addr(1), addr(2), addr(3));
+		let shopkeeper = slhdsa::keygen(&[4; 32]);
+		let shop_id = sealed::id_of(shopkeeper.public_key());
+		let (label, shop) = (Name::new("pay").unwrap(), Name::new("shop").unwrap());
+		let values = |name: &Name| (*name == shop).then_some(shop_id);
+		let point = subname::point(&label, &shop);
+		let bob_id = bob.id();
+		let expires = now / 1000 + subname::HOLDS;
+		let cert = subname::certify(&shopkeeper, (&label, &shop), &bob_id, (1, expires));
+		bob.hold(point, cert);
+		let mut relay = Relay::new(10);
+		let nodes = [(relay_at, bob_id), (relay_at, point)];
+		let (out, _) = bob.tick(&nodes, now, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+		let mut wallets = [
+			(&mut alice, alice_at),
+			(&mut bob, bob_at),
+			(&mut mallory, mallory_at),
+		];
+		carry_named(&mut relay, relay_at, &mut wallets, out, &values, now);
+		assert_eq!(relay.sessions(), 2);
+		// What Mallory has of the name: all of it asked of the relay.
+		let seq = relay.session(&point).unwrap().seq;
+		let (hash, _) = relay.announcement(&point).unwrap();
+		let names = relay.object(&hash).unwrap().to_vec();
+		let mut relay = Relay::new(10);
+		let minutes = 5 * 60;
+		assert!(minutes * 1000 < RENEW);
+		for second in 1..=minutes {
+			let at = now + second * 1000;
+			relay.tick(at);
+			if second % (SAY_EVERY / 1000) == 1 {
+				let (_, asked) = relay.said(mallory_at, (point, seq, hash), at);
+				if asked.is_some() {
+					relay.announced(mallory_at, &hash, names.clone(), &values, at);
+				}
+			}
+			let (out, _) = wallets[1].0.tick(&nodes, at, &mut chance());
+			let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+			carry_named(&mut relay, relay_at, &mut wallets, out, &values, at);
+		}
+		// Alice pays the name.
+		let then = now + minutes * 1000;
+		let paid = wallets[0]
+			.0
+			.pay((point, true), slate(50), vec![relay_at], then);
+		assert_eq!(paid, Ok(()));
+		let (first, _) = wallets[0].0.tick(&[], then, &mut chance());
+		let first = first.into_iter().map(|out| (alice_at, out)).collect();
+		let events = carry_named(&mut relay, relay_at, &mut wallets, first, &values, then);
+		let asked = events
+			.iter()
+			.any(|(w, event)| *w == 1 && matches!(event, Event::Asked(_)));
+		assert!(
+			asked,
+			"Bob, at {}, said that he was there by the name for {} minutes and is not asked for \
+			 what Alice pays it: the relay holds the name at {:?} and Bob himself at {:?}, and \
+			 he takes it to hold number {} of his {} for the name",
+			bob_at,
+			minutes / 60,
+			relay.session(&point).map(|session| session.at),
+			relay.session(&bob_id).map(|session| session.at),
+			wallets[1].0.point(&relay_at, &point).map_or(0, |p| p.held),
+			wallets[1].0.seq()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn online_paid_soon_after_its_own_address_changed() {
+		// Nobody says anything again here but Bob. He is reached at a
+		// relay, and what he is behind gives him another address, as such
+		// do of one that was quiet a while. He says that he is there, every
+		// so often, as he did: from the new one. A minute and a half after,
+		// Alice pays him: and Bob is to be asked. (He is not: the relay
+		// holds him where he was, of the same number, and says that number
+		// back to him where he is, so that he takes himself to be held and
+		// announces nothing new; what is for him is offered where he is no
+		// more, until the relay has forgotten him there and he next says
+		// that he is there.)
+		let now = 1_000_000;
+		let (mut alice, mut bob, mut other) = (online(1, now), online(2, now), online(3, now));
+		let (relay_at, alice_at, was_at, bob_at) = (addr(9), addr(1), addr(2), addr(4));
+		let mut relay = Relay::new(10);
+		let bob_id = bob.id();
+		let nodes = [(relay_at, bob_id)];
+		let (out, _) = bob.tick(&nodes, now, &mut chance());
+		let out: Vec<_> = out.into_iter().map(|out| (was_at, out)).collect();
+		let mut wallets = [
+			(&mut alice, alice_at),
+			(&mut bob, was_at),
+			(&mut other, addr(5)),
+		];
+		carry(&mut relay, relay_at, &mut wallets, out, now);
+		assert_eq!(relay.sessions(), 1);
+		// Bob is at another address from now: and whoever has his old one
+		// is none of his.
+		(wallets[1].1, wallets[2].1) = (bob_at, was_at);
+		let seconds = 90;
+		assert!(seconds * 1000 < crate::relay::IDLE);
+		for second in 1..=seconds {
+			let at = now + second * 1000;
+			relay.tick(at);
+			let (out, _) = wallets[1].0.tick(&nodes, at, &mut chance());
+			let out: Vec<_> = out.into_iter().map(|out| (bob_at, out)).collect();
+			carry(&mut relay, relay_at, &mut wallets, out, at);
+		}
+		let then = now + seconds * 1000;
+		let paid = wallets[0]
+			.0
+			.pay((bob_id, false), slate(50), vec![relay_at], then);
+		assert_eq!(paid, Ok(()));
+		let (first, _) = wallets[0].0.tick(&[], then, &mut chance());
+		let first = first.into_iter().map(|out| (alice_at, out)).collect();
+		let events = carry(&mut relay, relay_at, &mut wallets, first, then);
+		let asked = events
+			.iter()
+			.any(|(w, event)| *w == 1 && matches!(event, Event::Asked(_)));
+		assert!(
+			asked,
+			"Bob, at {} for {} seconds, said that he was there from it and is not asked for \
+			 what Alice pays him: the relay holds him at {:?}, and he takes it to hold number \
+			 {} of his {}",
+			bob_at,
+			seconds,
+			relay.session(&bob_id).map(|session| session.at),
+			wallets[1].0.point(&relay_at, &bob_id).map_or(0, |p| p.held),
+			wallets[1].0.seq()
+		);
+	}
+
+	#[test]
 	fn online_taken_is_bounded() {
 		// Whoever knows a wallet's id may seal to it as many slates as he
 		// will, each sealed anew and so of a new id: each that comes is

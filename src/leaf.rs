@@ -934,7 +934,7 @@ mod test {
 	use crate::outputs::Outputs;
 	use crate::payment::{Input, Output, Transaction, commitment};
 	use crate::payments::{Filled, Going, Rows};
-	use crate::policy::{self, Condition, KEYS, Policy, SIGNERS, Shown, Spend};
+	use crate::policy::{self, CONDITIONS, Condition, KEYS, Policy, SIGNERS, Shown, Spend};
 	use crate::reach::{Reach, Within};
 	use crate::signature::Secret;
 	use crate::target::{Schedule, Target};
@@ -2085,6 +2085,245 @@ mod test {
 		);
 		assert!(taken[1].within(&SIZES[4].room()));
 		assert_eq!(of(large), Ok(vec![0, 4]));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn leaf_policy_tall_keys_proven() {
+		// What the pool takes is to be such as a block is proven
+		// with: or a miner that has it mines blocks that have no
+		// proof, for as long as the pool holds it. An input under a
+		// policy is one item, and lies in one part, with the way up
+		// the key of each signer in it: so with as many keys signing
+		// as may, each of the height 13, which is less than a key may
+		// have. Either the pool does not take it, or the sizes that a
+		// chain's leaves are of have room for it.
+		use crate::pool::{self, Pool};
+		let circuits = circuits();
+		let tall = Secret::new(&[8; 32], 13);
+		assert!(tall.public().height <= crate::signature::HEIGHT_MOST);
+		let by = SIGNERS as usize;
+		let policy_of = |secret: &Secret| {
+			Policy(vec![vec![Condition::Signed {
+				by: SIGNERS,
+				keys: vec![secret.public().hash(); by],
+			}]])
+		};
+		let (short, long) = (policy_of(key()), policy_of(&tall));
+		assert!(short.sound() && long.sound());
+		let amounts = [1000, subsidy(1) - 1000];
+		let to = |policy: &Policy, amount: u64| Output {
+			key: policy.root(),
+			amount,
+			memo: [1; 20],
+		};
+		let first = Transaction {
+			outputs: vec![to(&short, amounts[0]), to(&long, amounts[1])],
+			..Transaction::default()
+		};
+		let (mut outputs, names) = (Outputs::new(), Names::new());
+		outputs.apply(1, subsidy(1), [0; 32], &[first]).unwrap();
+		let before = header(&outputs, &names, 1);
+		// A transaction that spends the output at `position` under
+		// `policy`, with the key `secret` signing for each of its
+		// keys, each time with another of its one-time keys while it
+		// has them: and each a signature of that key.
+		let spent = |secret: &Secret, policy: &Policy, position: usize| {
+			let signed = |_: usize, id: &[u8; 32], _: &[u8; 32]| {
+				let public = secret.public();
+				let signer = |at: usize| {
+					let signature = secret.sign(at as u32 % (1 << public.height), id);
+					assert!(signature.verify(&public, id));
+					Some((public, signature))
+				};
+				vec![Shown::Signers((0..by).map(signer).collect())]
+			};
+			let amount = amounts[position];
+			let spend = Spend::of(policy, 0, amount, position as u64).unwrap();
+			under(vec![spend], vec![paid(amount, 2)], 0, &signed)
+		};
+		// Whether a pool takes it, for the next block: and whether
+		// the block of it, with what pays the miner after it, has
+		// leaves.
+		let fate = |spending: Transaction| {
+			let mut pool = Pool::with_policy(pool::Policy::NONE);
+			let took = pool.take(spending.clone(), (&outputs, &names), 2, 0);
+			let block = [spending, reward(2)];
+			let fit = planned(circuits, &SIZES, (&outputs, &names, &before), &block);
+			(took.is_ok(), fit)
+		};
+		// With keys of the height 2, it is taken, and has them.
+		let (took, fit) = fate(spent(key(), &short, 0));
+		assert!(took && fit.is_ok(), "{:?}", (took, fit));
+		// With keys of the height 13: not taken, or it has them.
+		let (took, fit) = fate(spent(&tall, &long, 1));
+		assert!(
+			!took || fit.is_ok(),
+			"the pool took a transaction that no block is proven with: {:?}",
+			fit
+		);
+	}
+
+	/// A key of `height` levels, and what signs for it with a leaf of
+	/// its own: the tests' key is the lowest of its tree, at the left,
+	/// and the hashes beside the way above that are of nothing that
+	/// anyone holds. So it is made at no cost, where to make a key of
+	/// twenty levels is to make a million one-time keys: and to a pool
+	/// and to a proof it is a key as any other, each signature of
+	/// which is the tests' key's with those hashes after its own.
+	fn tall(
+		height: usize,
+	) -> (
+		crate::signature::Public,
+		impl Fn(u32, &[u8; 32]) -> crate::signature::Signature,
+	) {
+		let low = key().public();
+		let above: Vec<[u8; 32]> = (low.height..height)
+			.map(|level| [level as u8; 32])
+			.collect();
+		let root = crate::tree::climb(crate::hash::Domain::Key, &low.root, 0, &above);
+		let public = crate::signature::Public {
+			root,
+			seed: low.seed,
+			height,
+		};
+		let sign = move |leaf: u32, message: &[u8; 32]| {
+			let mut signature = key().sign(leaf, message);
+			signature.beside.extend(&above);
+			signature
+		};
+		(public, sign)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn leaf_policy_tallest_keys_most_signers_proven() {
+		// The most that the rules let one input under a policy be, in
+		// every way at once: as many conditions as a leaf may have,
+		// each with as many keys as a condition may, as many of them
+		// signing as may sign for a leaf, and each key as tall as a key
+		// may be. It is one item, and lies in one part of a proof: so
+		// either the pool does not take it, or the sizes that a chain's
+		// leaves are of have room for it, in every table, and its
+		// leaves are made. (Held to keys of the height 13 alone, the
+		// rule could be mended to let fourteen sign: and with the
+		// tallest keys there would still be no part for it.) And so
+		// where the first condition is a channel's, whose keys sign as
+		// the others do, and take the same rows.
+		use crate::pool::{self, Pool};
+		use crate::signature::HEIGHT_MOST;
+		let circuits = circuits();
+		let channel = [5; 32];
+		// How many sign for each condition: all that may sign for a
+		// leaf, shared out among them.
+		let (leaf, most) = (CONDITIONS as u32, SIGNERS);
+		let signing: Vec<u32> = (0..leaf)
+			.map(|at| most / leaf + u32::from(at < most % leaf))
+			.collect();
+		assert_eq!(signing.iter().sum::<u32>(), SIGNERS);
+		// The policy of one such leaf, whose keys are all the key of
+		// the hash `key`: its first condition a channel's, if `bound`.
+		let policy_of = |key: [u8; 32], bound: bool| {
+			let keys = vec![key; KEYS];
+			let condition = |(at, by): (usize, &u32)| match bound && at == 0 {
+				true => Condition::Rebind {
+					by: *by,
+					keys: keys.clone(),
+					channel,
+				},
+				false => Condition::Signed {
+					by: *by,
+					keys: keys.clone(),
+				},
+			};
+			Policy(vec![signing.iter().enumerate().map(condition).collect()])
+		};
+		// Four outputs, each under one: of keys of the height 2 and of
+		// the greatest height, with a channel's condition and without.
+		let (short, tallest) = (tall(key().public().height), tall(HEIGHT_MOST));
+		assert_eq!(short.0, key().public());
+		let kinds = [
+			(&short, false),
+			(&short, true),
+			(&tallest, false),
+			(&tallest, true),
+		];
+		let policies = kinds.map(|(of, bound)| policy_of(of.0.hash(), bound));
+		assert!(policies.iter().all(Policy::sound));
+		let amount = subsidy(1) / 4;
+		let under_each = |policy: &Policy| Output {
+			key: policy.root(),
+			amount,
+			memo: [1; 20],
+		};
+		let first = Transaction {
+			outputs: policies.iter().map(under_each).collect(),
+			..Transaction::default()
+		};
+		let (mut outputs, names) = (Outputs::new(), Names::new());
+		outputs.apply(1, subsidy(1), [0; 32], &[first]).unwrap();
+		let before = header(&outputs, &names, 1);
+		// The transaction that spends the output at `position` by its
+		// leaf: the first keys of each condition signing, as many as it
+		// asks. A channel's sign the channel, the outputs and the
+		// state, which is nothing, each with its first leaf: the
+		// others, the transaction's id, with the second.
+		let spent = |position: usize| {
+			let ((public, sign), bound) = kinds[position];
+			let signed = |_: usize, id: &[u8; 32], cover: &[u8; 32]| {
+				let shown = |(at, by): (usize, &u32)| {
+					let (leaf, message) = match bound && at == 0 {
+						true => (0, policy::rebind(&channel, cover, 0)),
+						false => (1, *id),
+					};
+					let signer = |key: usize| {
+						let signs = || (*public, sign(leaf, &message));
+						(key < *by as usize).then(signs)
+					};
+					Shown::Signers((0..KEYS).map(signer).collect())
+				};
+				signing.iter().enumerate().map(shown).collect()
+			};
+			let spend = Spend::of(&policies[position], 0, amount, position as u64).unwrap();
+			let covered = u32::from(bound);
+			under(vec![spend], vec![paid(amount, 2)], covered, &signed)
+		};
+		// Whether a pool takes it, for the next block: and whether the
+		// block of it, with what pays the miner after it, has leaves
+		// that are made, each of the size that was planned for it.
+		let fate = |spending: Transaction| {
+			let mut pool = Pool::with_policy(pool::Policy::NONE);
+			let took = pool.take(spending.clone(), (&outputs, &names), 2, 0);
+			let block = [spending, reward(2)];
+			let made = || {
+				let state = (&outputs, &names);
+				let mut going = leaves(circuits, &SIZES, state, &before, &block)?;
+				let mut made = 0;
+				while going.following()?.is_some() {
+					made += 1;
+				}
+				Ok::<usize, Unfit>(made)
+			};
+			(took.is_ok(), made())
+		};
+		// With keys of the height 2, each is taken, and has them.
+		for position in [0, 1] {
+			let (took, made) = fate(spent(position));
+			assert!(took && made.is_ok(), "{:?}", (position, took, made));
+		}
+		// With the tallest: not taken, or it has them. Without a
+		// channel's condition, and with one.
+		let fates = [2, 3].map(|position| fate(spent(position)));
+		assert!(
+			fates.iter().all(|(took, made)| !took || made.is_ok()),
+			"the pool took an input under a policy that is all that the rules allow ({} signing, \
+			 of {} keys of the height {}), and no block is proven with it: whether it was taken, \
+			 and its leaves, without a channel's condition and with one: {:?}",
+			SIGNERS,
+			CONDITIONS * KEYS,
+			HEIGHT_MOST,
+			fates
+		);
 	}
 
 	/// Proves the block of `transactions` after a chain of two blocks

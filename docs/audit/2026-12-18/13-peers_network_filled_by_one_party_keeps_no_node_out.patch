@@ -1,0 +1,74 @@
+diff --git a/src/peers.rs b/src/peers.rs
+index a5e02cb..3295bf8 100644
+--- a/src/peers.rs
++++ b/src/peers.rs
+@@ -3663,6 +3663,69 @@ mod test {
+ 		assert_eq!(b.len(), 4);
+ 	}
+ 
++	#[test]
++	fn peers_network_filled_by_one_party_keeps_no_node_out() {
++		// One party has four hosts in the network of an honest node, and
++		// comes to another node from two ports of each: as many as that
++		// node takes of one network, unless another number is set.
++		let (v, h) = (node(1), node(2));
++		let (at_v, at_h) = (public(9, 1), public(7, 200));
++		let theirs: Vec<SocketAddr> = (1..=4u8)
++			.flat_map(|host| [3737, 3738].map(|port| SocketAddr::new(public(7, host).ip(), port)))
++			.collect();
++		for from in &theirs {
++			assert!(comes(&v, *from, NOW).confirmed.is_some());
++		}
++		assert_eq!(v.len(), 8);
++
++		// The honest node starts, and seeks the other, which it found
++		// before. For twenty minutes each looks over its peers every
++		// second, and what they send each other is carried; the eight go
++		// on showing that they are there, as costs them nothing.
++		h.know(&[(at_v, NOW, true)]);
++		let (mut heard, mut held) = (0, 0);
++		let seconds = 1200u64;
++		for second in 0..seconds {
++			let now = NOW + second * 1000;
++			if second % 20 == 0 {
++				for from in &theirs {
++					comes(&v, *from, now);
++				}
++			}
++			let from_h = h.tick(now).send.into_iter().map(|(to, m)| (at_h, to, m));
++			let from_v = v.tick(now).send.into_iter().map(|(to, m)| (at_v, to, m));
++			let mut queue: VecDeque<(SocketAddr, SocketAddr, Message)> =
++				from_h.chain(from_v).collect();
++			while let Some((from, to, message)) = queue.pop_front() {
++				let node = match to {
++					to if to == at_v => &v,
++					to if to == at_h => &h,
++					// (What is sent to the eight is lost.)
++					_ => continue,
++				};
++				for (next, message) in node.handle(from, message, now).send {
++					queue.push_back((to, next, message));
++				}
++			}
++			// Whether the other node hears the honest one now: takes a
++			// message of the chain from it. And whether the honest one
++			// has the other for a peer.
++			heard += u64::from(v.hears(&at_h, &cookie_at(&v, at_h, now), now));
++			held += u64::from(h.peers().iter().any(|(addr, _)| *addr == at_v));
++		}
++		// The honest node is heard at some time: it is not for whoever
++		// came first from its network to keep it from every node there
++		// is, at the cost of four addresses in the one network, and to be
++		// all the peers it has.
++		assert!(
++			heard > 0,
++			"in {} seconds the node was never heard, and held the one that would not hear it \
++			 for a peer in {} of them",
++			seconds,
++			held
++		);
++	}
++
+ 	#[test]
+ 	fn peers_sought_first() {
+ 		// The addresses that the node has itself found a node at before

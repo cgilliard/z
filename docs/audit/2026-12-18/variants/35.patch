@@ -1,0 +1,184 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index 055b88e..214cf87 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2558,6 +2558,179 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn pool_suggests_no_rate_that_no_block_had() {
++		// A block's body says what it spent and what it made, and not of
++		// which transactions: the pool takes one that it held, and let go
++		// when the block came, to have been in the block if the block made
++		// its outputs. But a miner fills its block once, when the block
++		// before it comes, and seeks from then on: what takes the place of
++		// a transaction after that is in the pools, and what it took the
++		// place of is in the block. So a sender has twenty of its own in
++		// each of six blocks, each paying the floor and making two outputs:
++		// and once the miners have begun, has each give place in the pools
++		// to one that makes the first of those outputs alone and leaves the
++		// other as its fee, a thousand times the floor. That is never paid,
++		// as no block has it. The blocks are as they would be had the pools
++		// held nothing but what was in them: and so is what a payment is to
++		// pay, with no fee said.
++		let per = pool::MIN_FEE_PER_UNIT;
++		let weights = pool::Weights::DEFAULT;
++		let (low, high) = (per * weights.of(1, 2), 1000 * per * weights.of(1, 1));
++		let kept = |at: u64| paid(COIN - high, at as u8);
++		let mined =
++			|at: u64| spending(&[(at, COIN)], vec![kept(at), paid(high - low, at as u8)], 0);
++		let shown = |at: u64| spending(&[(at, COIN)], vec![kept(at)], 1);
++		// What the pool says after those six blocks, with more waiting than
++		// a block has room for: where each of the sender's gave place to
++		// one that no block had, if `replaced`, and else as they were sent.
++		let said = |replaced: bool| {
++			let mut outputs = rich(181);
++			let names = Names::new();
++			let mut pool = Pool::new();
++			for round in 0..6u64 {
++				let (height, began) = (2 + round as u32, 1000 * round);
++				let own = 20 * round..20 * (round + 1);
++				for at in own.clone() {
++					let state = (&outputs, &names);
++					pool.take(mined(at), state, height, began).unwrap();
++				}
++				// What a miner begins with: and all that its block pays it.
++				let mut block = pool.chosen(pool::MINER_BLOCK_INPUTS, body::MOST);
++				assert_eq!((block.len(), fees(&block)), (20, 20 * low));
++				for at in own.filter(|_| replaced) {
++					let state = (&outputs, &names);
++					pool.take(shown(at), state, height, began + 300).unwrap();
++				}
++				block.push(Transaction {
++					outputs: vec![paid(20 * low, 0)],
++					..Transaction::default()
++				});
++				outputs.apply(height, 0, [0; 32], &block).unwrap();
++				let gone = pool.settle((&outputs, &names), height + 1);
++				assert_eq!((gone.len(), pool.len()), (20, 0));
++				pool.confirmed(&gone, &Body::of(&block).made, began + 500);
++			}
++			for at in 120..181 {
++				let state = (&outputs, &names);
++				pool.take(paying(at..at + 1, per), state, 8, 5950).unwrap();
++			}
++			pool.suggest(pool::TARGET_BLOCK, 6000)
++		};
++		let (plain, replaced) = (said(false), said(true));
++		assert!(
++			replaced <= plain,
++			"transactions that were in no block set what a wallet pays with no fee said: {} times \
++			 the floor, where the same blocks say {} with nothing replaced, and each of them had \
++			 only what paid the floor",
++			replaced / per,
++			plain / per
++		);
++	}
++
++	#[test]
++	fn pool_suggests_no_rate_that_one_sender_set_where_all_others_were_in_time() {
++		// Forty payments went into blocks at the floor, every one of them
++		// within ten minutes, and more than a block has room for waits. One
++		// sender has twenty of its own go into a block in time, at ten
++		// thousand times the floor: and four more a little under that,
++		// which waited longer, as one sent just after a block does, that
++		// the block after the next is the first to have. The count of what
++		// was in time stops at those four, which are its own: nothing that
++		// the others paid, nor how soon they were in a block, is looked at.
++		// What every wallet pays with no fee said is not what that sender
++		// paid, nor near it.
++		let outputs = rich(125);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let high = 10_000 * per;
++		let seen = |positions: std::ops::Range<u64>, rate: u64, arrived: u64| {
++			let mut seen = Pool::new();
++			for at in positions {
++				seen.take(paying(at..at + 1, rate), state, 2, arrived)
++					.unwrap();
++			}
++			let gone = seen.all();
++			let made: Vec<Output> = (gone.iter())
++				.flat_map(|entry| entry.transaction.outputs.clone())
++				.collect();
++			(gone, made)
++		};
++		let mut pool = Pool::new();
++		let (gone, made) = seen(0..40, per, 0);
++		pool.confirmed(&gone, &made, 300);
++		for at in 64..125 {
++			pool.take(paying(at..at + 1, per), state, 2, 950).unwrap();
++		}
++		assert_eq!(pool.suggest(pool::TARGET_BLOCK, 1000), per);
++		let (gone, made) = seen(40..60, high, 800);
++		pool.confirmed(&gone, &made, 900);
++		let (gone, made) = seen(60..64, high - per, 100);
++		pool.confirmed(&gone, &made, 900);
++		let said = pool.suggest(pool::TARGET_BLOCK, 1000);
++		assert!(
++			said <= 100 * per,
++			"twenty-four transactions of one sender set what a wallet pays with no fee said: {} \
++			 times the floor, where every other payment went into a block in time at the floor",
++			said / per
++		);
++	}
++
++	#[test]
++	fn pool_confirmed_of_a_full_block_is_quick() {
++		// A block of near as many bytes as a body may be, of eight
++		// transactions that the pool held, each of four thousand outputs:
++		// which is what a transaction that nodes pass on has room for, and
++		// what a miner that proves more than this node's has in a block.
++		// Which of what the pool let go the block had is said by looking
++		// for each of their outputs among all that the block made, one
++		// after another: and it is said with the chain held
++		// ([`crate::server`]), so that every other thread of the node waits
++		// for it, for blocks and all else. It is to be no longer for the
++		// block's being large than going through it once is: here, not a
++		// tenth of a second, at the best of three times.
++		let outputs = rich(8);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let each = 4000usize;
++		let fee = per * pool::Weights::DEFAULT.of(1, each);
++		let mut seen = Pool::new();
++		for at in 0..8u64 {
++			let made = (0..each as u32).map(|count| {
++				let mut output = paid((COIN - fee) / each as u64, at as u8);
++				output.memo[..4].copy_from_slice(&count.to_le_bytes());
++				output
++			});
++			let transaction = spending(&[(at, COIN)], made.collect(), at as u32);
++			seen.take(transaction, state, 2, 0).unwrap();
++		}
++		let gone = seen.all();
++		let block: Vec<Transaction> = (gone.iter())
++			.map(|entry| Transaction::clone(&entry.transaction))
++			.collect();
++		let body = Body::of(&block);
++		assert!(body.made.len() == 8 * each && body.len() <= body::MOST);
++		let within = std::time::Duration::from_millis(100);
++		let mut best = std::time::Duration::MAX;
++		for _ in 0..3 {
++			let mut pool = Pool::new();
++			let began = std::time::Instant::now();
++			pool.confirmed(&gone, &body.made, 300);
++			best = best.min(began.elapsed());
++			if best < within {
++				break;
++			}
++		}
++		assert!(
++			best < within,
++			"a block that made {} outputs, of {} transactions that the pool held, had the pool \
++			 say which of them it had for {:?}, with the chain held",
++			body.made.len(),
++			gone.len(),
++			best
++		);
++	}
++
+ 	#[test]
+ 	fn pool_refuses() {
+ 		// What is not taken, and why.

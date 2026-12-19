@@ -1,0 +1,83 @@
+diff --git a/src/chain.rs b/src/chain.rs
+index a099af9..a8638be 100644
+--- a/src/chain.rs
++++ b/src/chain.rs
+@@ -5938,6 +5938,78 @@ pub(crate) mod test {
+ 		let _ = fs::remove_dir_all(scratch("chain_goes_on_slow"));
+ 	}
+ 
++	#[test]
++	fn chain_goes_on_after_refused_block() {
++		// A block whose work is done, and whose proof holds for what its
++		// header states, but whose body does not come to the state that
++		// the header says, is refused: and nothing of what it touched is
++		// left in mind for it. Whoever makes blocks does not wait on it,
++		// and the block that does hold is applied after it, as it would
++		// be had the other never come. The limits are those of a node,
++		// and the body is one that a node reads.
++		let given = 1500 * COIN;
++		let (mut store, mut kept, dir) = store("chain_goes_on_after_refused_block");
++		let mut ours = Chain::new(network()).proven_by(Arc::new(Stated::default()));
++		let first = mined(&ours, vec![reward(given, 1)]);
++		let id = ours.take_header(&first.header, due(12)).unwrap();
++		let proof = first.header.statement.to_vec();
++		assert_eq!(ours.take_block(&id, first.body.clone(), proof), Ok(true));
++		let mut seq = 0;
++		let stored = written(&mut store, &mut kept, &mut ours, &[&first], &mut seq);
++		set_over(&mut ours, &stored, seq);
++		assert_eq!(ours.in_mind(), (0, 0));
++		// The block after it, which holds: and two others of the same
++		// header but for what it says its block spends and makes, with
++		// the work done again. Each states what that block does, so that
++		// the proof of that block is a proof of it: but its body is that
++		// block's with as many records of names as a body has room for.
++		let honest = mined(&ours, vec![reward(given, 2)]);
++		let stated = honest.header.statement.to_vec();
++		let other = |chain: &Chain, tag: u8| {
++			let mut body = Body::of(&honest.body);
++			let room = (body::MOST - body.len()) / body::NAMED;
++			let record = |at: usize| Record {
++				name: Name::new(&format!("n{tag}_{at}")).unwrap(),
++				owner: [tag; 32],
++				value: [3; 32],
++				memo: [0; 32],
++			};
++			body.named = (0..room).map(|at| (1, record(at))).collect();
++			assert_eq!(Body::decode(&body.encode()).as_ref(), Some(&body));
++			let (spends, makes) = body.hashes();
++			let mut header = honest.header;
++			header.body = body_of(&spends, &makes);
++			assert!(chain.mine(&mut header, 0, 10_000));
++			(header, body)
++		};
++		assert!(!ours.waits_to_be_kept());
++		for tag in [1, 2] {
++			let (header, body) = other(&ours, tag);
++			let id = ours.take_header(&header, due(12)).unwrap();
++			let taken = ours.take_block(&id, body, stated.clone());
++			assert!(taken.is_err(), "{taken:?}");
++			assert_eq!((ours.height(), ours.best()), (1, first.header.id()));
++			// Nothing was applied since the state was kept: there is
++			// nothing for whoever makes blocks to wait for.
++			assert!(
++				!ours.waits_to_be_kept(),
++				"whoever makes blocks waits for a refused block to be kept: {:?} in mind",
++				ours.in_mind()
++			);
++		}
++		// The block that holds comes after them, and is applied.
++		let id = ours.take_header(&honest.header, due(12)).unwrap();
++		assert_eq!(
++			ours.take_block(&id, honest.body.clone(), stated),
++			Ok(true),
++			"the block that holds is not applied: {:?} in mind",
++			ours.in_mind()
++		);
++		assert_eq!((ours.height(), ours.best()), (2, id));
++		drop(stored);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn chain_goes_on_back() {
+ 		// A way that takes a block back is applied as far as a chain of

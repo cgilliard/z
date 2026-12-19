@@ -1,0 +1,298 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index 055b88e..d85563c 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2992,6 +2992,138 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn pool_oldest_of_two_inputs_is_had_while_firsts_one_short_of_a_block_come() {
++		// The sender's are each of one input fewer than a block of this
++		// node's miner has room for: so none of them fills the block by
++		// itself, and yet the reserve, whose share is six inputs besides
++		// the first, is left the one. The oldest is an ordinary payment
++		// of two inputs, at the floor: there is no room for it, in the
++		// reserve or after, for as long as the sender keeps on. It is what
++		// the reserve is for all the same, and is in a block within the
++		// hour.
++		let inputs = pool::MINER_BLOCK_INPUTS;
++		let (blocks, short) = (6, inputs - 1);
++		let outputs = rich((2 + blocks * short) as u16);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		let old = paying(0..2, per);
++		pool.take(old.clone(), state, 2, 0).unwrap();
++		let mut had = None;
++		for block in 0..blocks {
++			let from = (2 + block * short) as u64;
++			let wide = paying(from..from + short as u64, per + 1);
++			pool.take(wide, state, 2, 10 + block as u64).unwrap();
++			let chosen = pool.chosen(inputs, body::MOST);
++			if chosen.contains(&old) {
++				had = Some(block);
++				break;
++			}
++			// (The block is made: what it has is gone from the pool.)
++			for transaction in &chosen {
++				pool.remove(&transaction.id());
++			}
++		}
++		assert!(
++			had.is_some(),
++			"a sender had {} blocks, for a unit over the floor each, with one of {} inputs where a \
++			 block has room for {}: and the oldest, of two inputs at the floor, was in none of \
++			 them, the reserve being left one input of its share",
++			blocks,
++			short,
++			inputs
++		);
++	}
++
++	#[test]
++	fn pool_small_one_is_had_while_older_firsts_at_the_floor_fill_each_block() {
++		// The sender pays no more than anyone: the floor, which is what a
++		// wallet pays with no fee said while nothing waits long. It gave
++		// its own beforehand, each of as many inputs as a block of this
++		// node's miner has room for: so of those that pay as much, which
++		// is all of the pool, the first is the oldest, and that is the
++		// sender's, block after block. Which is to have whole blocks for
++		// the floor, by waiting. A payment of one input that came after
++		// them is the oldest that the reserve has room for, the sender's
++		// being more than its share: so it is in a block, and does not
++		// wait until the sender has no more.
++		let inputs = pool::MINER_BLOCK_INPUTS;
++		let blocks = 6;
++		let outputs = rich((1 + blocks * inputs) as u16);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		for block in 0..blocks {
++			let from = (1 + block * inputs) as u64;
++			let wide = paying(from..from + inputs as u64, per);
++			pool.take(wide, state, 2, block as u64).unwrap();
++		}
++		let small = paying(0..1, per);
++		pool.take(small.clone(), state, 2, 10).unwrap();
++		let mut had = None;
++		for block in 0..blocks {
++			let chosen = pool.chosen(inputs, body::MOST);
++			if chosen.contains(&small) {
++				had = Some(block);
++				break;
++			}
++			// (The block is made: what it has is gone from the pool.)
++			for transaction in &chosen {
++				pool.remove(&transaction.id());
++			}
++		}
++		assert!(
++			had.is_some(),
++			"a sender had {} blocks to itself at the floor, by giving its own first: a payment of \
++			 one input at the floor, the oldest that the reserve has room for, was in none of them",
++			blocks
++		);
++	}
++
++	#[test]
++	fn pool_oldest_is_had_while_firsts_at_thrice_the_floor_fill_each_block() {
++		// The reserve is for the oldest whatever they pay: and so whatever
++		// the first of the block pays. The sender's, of as many inputs as
++		// a block of this node's miner has room for, pay thrice the floor
++		// here, well over anything else: and each leaves less all the same
++		// than a block full of payments such as the oldest would, an input
++		// weighing a third of an output. So it is not a block's worth that
++		// keeps the oldest out; and the oldest is in a block within the
++		// hour, as it is when the first pays a unit over the floor.
++		let inputs = pool::MINER_BLOCK_INPUTS;
++		let blocks = 6;
++		let outputs = rich((1 + blocks * inputs) as u16);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		let old = paying(0..1, per);
++		pool.take(old.clone(), state, 2, 0).unwrap();
++		let mut had = None;
++		for block in 0..blocks {
++			let from = (1 + block * inputs) as u64;
++			let wide = paying(from..from + inputs as u64, 3 * per);
++			assert!(wide.fee() < inputs as u64 * old.fee());
++			pool.take(wide, state, 2, 10 + block as u64).unwrap();
++			let chosen = pool.chosen(inputs, body::MOST);
++			if chosen.contains(&old) {
++				had = Some(block);
++				break;
++			}
++			// (The block is made: what it has is gone from the pool.)
++			for transaction in &chosen {
++				pool.remove(&transaction.id());
++			}
++		}
++		assert!(
++			had.is_some(),
++			"a sender had {} blocks to itself at thrice the floor, each for less than a block of \
++			 ordinary payments leaves at the floor: and the oldest, at the floor, was in none of \
++			 them",
++			blocks
++		);
++	}
++
+ 	#[test]
+ 	fn pool_ranks_many_inputs_by_their_rate() {
+ 		// Those of more inputs than a block of this node's miner has room
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..c795613 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12035,6 +12035,150 @@ mod test {
+ 		);
+ 	}
+ 
++	/// Six blocks of the miner as it is by default, each of what the pool
++	/// chooses for it and as [`filled`] makes it, when block after block a
++	/// sender gives one of `inputs` inputs and `outputs` outputs that pays
++	/// a unit over the floor, and the oldest of the pool is a payment of
++	/// one input at the floor: which of the blocks had the oldest, if one
++	/// did; and for how many of those before it the pool chose the oldest,
++	/// and the block that was made of that left it out. Whoever proves is
++	/// asked as the node's own prover is, of the chain's sizes of leaf.
++	fn oldest_beside_firsts(inputs: u64, outputs: u64) -> (Option<u64>, usize) {
++		let began = time::now() / 1000 - 600 * 400;
++		let work = network(began).work;
++		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
++		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
++		let mut chain = Chain::new(network(began));
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let (key, to) = (secret.public(), secret.public().hash());
++		// The first block makes what they spend: at the positions from
++		// nothing on.
++		let blocks = 6;
++		let (count, amount) = (1 + blocks * inputs, chain::subsidy(1) / 2000);
++		let paid = |amount: u64| Output {
++			key: to,
++			amount,
++			memo: [0; MEMO],
++		};
++		let mut made = vec![paid(amount); count as usize];
++		made.push(paid(chain::subsidy(1) - count * amount));
++		let made = Transaction {
++			outputs: made,
++			..Transaction::default()
++		};
++		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
++		assert!(chain.mine(&mut block.header, 0, 1 << 20));
++		let id = chain
++			.take_header(&block.header, time::now() / 1000)
++			.unwrap();
++		assert_eq!(chain.take_body(&id, block.body), Ok(true));
++		let chain = chain.proven_by(prover.clone());
++		// One that spends those at `spent`, makes `outputs` outputs of what
++		// is left, and leaves `per` a unit of its weight.
++		let spending = |spent: std::ops::Range<u64>, outputs: u64, per: u64| {
++			let named: Vec<(Digest, u64)> = (spent.clone())
++				.map(|position| (commitment(&to, amount), position))
++				.collect();
++			let weight = crate::pool::Weights::DEFAULT.of(named.len(), outputs as usize);
++			let left = named.len() as u64 * amount - per * weight;
++			let mut made = vec![paid(left / outputs); outputs as usize];
++			made[0].amount += left % outputs;
++			let id = Transaction::id_of(&named, &made);
++			let signature = secret.sign(spent.start as u32 % 16, &id);
++			let input = |position: u64| Input {
++				key,
++				amount,
++				position,
++				signature: signature.clone(),
++			};
++			Transaction {
++				inputs: spent.map(input).collect(),
++				outputs: made,
++				..Transaction::default()
++			}
++		};
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		let room = super::INPUTS_A_LEAF * leaves;
++		let per = crate::pool::MIN_FEE_PER_UNIT;
++		let tip = chain.tip();
++		let state = (chain.outputs(), chain.names());
++		let mut pool = Pool::new();
++		let old = spending(0..1, 1, per);
++		pool.take(old.clone(), state, 2, 0).unwrap();
++		let mut chose = 0;
++		for block in 0..blocks {
++			let from = 1 + block * inputs;
++			let first = spending(from..from + inputs, outputs, per + 1);
++			// (Nodes pass it on; and by itself it is of no more leaves than
++			// this miner is told to prove.)
++			assert!(crate::pool::size_of(&first) <= crate::config::DEFAULT_MAX_TX_SIZE);
++			if block == 0 {
++				let (alone, _) = filled(&tip, vec![first.clone()], (to, [0; MEMO]), leaves);
++				let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &alone);
++				assert!(planned.is_some_and(|planned| planned.len() <= leaves));
++			}
++			pool.take(first, state, 2, 10 + block).unwrap();
++			let chosen = pool.chosen(room, body::MOST - super::REWARD_ROOM);
++			let pooled = chosen.contains(&old);
++			let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
++			if body.contains(&old) {
++				return (Some(block), chose);
++			}
++			chose += usize::from(pooled);
++			// (The block is made: what it has is gone from the pool.)
++			for transaction in &body {
++				pool.remove(&transaction.id());
++			}
++		}
++		(None, chose)
++	}
++
++	#[test]
++	fn server_filled_has_oldest_beside_firsts_that_fill_the_leaves_with_outputs() {
++		// A sender gives, block after block, one that pays a unit over
++		// the floor: of fewer inputs than a block of this miner has room
++		// for, by the reserve's share (fifty-four of sixty), and of as
++		// many outputs as fill what is left of the last leaf of the
++		// block's proof. The pool gives the reserve its share beside such
++		// a first, as that goes by inputs, and chooses the oldest; and
++		// the block that is made of what the pool chose leaves the oldest
++		// out, the first being kept whatever it leaves, and the proof
++		// having no leaf left. So the oldest, which the reserve is for
++		// whatever it pays, would wait for as long as the sender keeps
++		// on: at 147 units of weight a block, where a block of ordinary
++		// payments is 240. It is in a block of this miner within the hour
++		// all the same.
++		let (had, chose) = oldest_beside_firsts(54, 31);
++		assert!(
++			had.is_some(),
++			"a sender had six blocks of this miner, for a unit over the floor each, with one of 54 \
++			 inputs and 31 outputs: the pool chose the oldest, at the floor, for {} of them, and \
++			 no block that was made had it, the leaves of its proof being full of the first",
++			chose
++		);
++	}
++
++	#[test]
++	fn server_filled_has_oldest_beside_firsts_of_a_block_s_inputs() {
++		// The same, when the sender's are each of as many inputs as a
++		// block of this miner has room for, and of one output: the leaves
++		// of the block's proof are full of the first, and one more input
++		// is one more leaf. So it is not enough that the pool choose the
++		// oldest beside such a first, as its reserve is said to be besides
++		// the first: the block that is made of that passes over all but
++		// the first, for the leaves that the miner is told. Whichever of
++		// the two leaves it out, the oldest is in a block of this miner
++		// within the hour.
++		let (had, chose) = oldest_beside_firsts(60, 1);
++		assert!(
++			had.is_some(),
++			"a sender had six blocks of this miner, for a unit over the floor each, with one of \
++			 as many inputs as its block has room for: the oldest, at the floor, was in none of \
++			 them (the pool chose it for {}, and the block that was made of that had it not)",
++			chose
++		);
++	}
++
+ 	#[test]
+ 	fn server_points_placed() {
+ 		// A wallet is reached at relays chosen by their places in the

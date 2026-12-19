@@ -1,0 +1,359 @@
+diff --git a/src/leaf.rs b/src/leaf.rs
+index e753c6a..daff503 100644
+--- a/src/leaf.rs
++++ b/src/leaf.rs
+@@ -934,7 +934,7 @@ mod test {
+ 	use crate::outputs::Outputs;
+ 	use crate::payment::{Input, Output, Transaction, commitment};
+ 	use crate::payments::{Filled, Going, Rows};
+-	use crate::policy::{self, Condition, KEYS, Policy, SIGNERS, Shown, Spend};
++	use crate::policy::{self, CONDITIONS, Condition, KEYS, Policy, SIGNERS, Shown, Spend};
+ 	use crate::reach::{Reach, Within};
+ 	use crate::signature::Secret;
+ 	use crate::target::{Schedule, Target};
+@@ -2163,6 +2163,167 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A key of `height` levels, and what signs for it with a leaf of
++	/// its own: the tests' key is the lowest of its tree, at the left,
++	/// and the hashes beside the way above that are of nothing that
++	/// anyone holds. So it is made at no cost, where to make a key of
++	/// twenty levels is to make a million one-time keys: and to a pool
++	/// and to a proof it is a key as any other, each signature of
++	/// which is the tests' key's with those hashes after its own.
++	fn tall(
++		height: usize,
++	) -> (
++		crate::signature::Public,
++		impl Fn(u32, &[u8; 32]) -> crate::signature::Signature,
++	) {
++		let low = key().public();
++		let above: Vec<[u8; 32]> = (low.height..height)
++			.map(|level| [level as u8; 32])
++			.collect();
++		let root = crate::tree::climb(crate::hash::Domain::Key, &low.root, 0, &above);
++		let public = crate::signature::Public {
++			root,
++			seed: low.seed,
++			height,
++		};
++		let sign = move |leaf: u32, message: &[u8; 32]| {
++			let mut signature = key().sign(leaf, message);
++			signature.beside.extend(&above);
++			signature
++		};
++		(public, sign)
++	}
++
++	#[test]
++	fn leaf_policy_tallest_keys_most_signers_proven() {
++		// The most that the rules let one input under a policy be, in
++		// every way at once: as many conditions as a leaf may have,
++		// each with as many keys as a condition may, as many of them
++		// signing as may sign for a leaf, and each key as tall as a key
++		// may be. It is one item, and lies in one part of a proof: so
++		// either the pool does not take it, or the sizes that a chain's
++		// leaves are of have room for it, in every table, and its
++		// leaves are made. (Held to keys of the height 13 alone, the
++		// rule could be mended to let fourteen sign: and with the
++		// tallest keys there would still be no part for it.) And so
++		// where the first condition is a channel's, whose keys sign as
++		// the others do, and take the same rows.
++		use crate::pool::{self, Pool};
++		use crate::signature::HEIGHT_MOST;
++		let circuits = circuits();
++		let channel = [5; 32];
++		// How many sign for each condition: all that may sign for a
++		// leaf, shared out among them.
++		let (leaf, most) = (CONDITIONS as u32, SIGNERS);
++		let signing: Vec<u32> = (0..leaf)
++			.map(|at| most / leaf + u32::from(at < most % leaf))
++			.collect();
++		assert_eq!(signing.iter().sum::<u32>(), SIGNERS);
++		// The policy of one such leaf, whose keys are all the key of
++		// the hash `key`: its first condition a channel's, if `bound`.
++		let policy_of = |key: [u8; 32], bound: bool| {
++			let keys = vec![key; KEYS];
++			let condition = |(at, by): (usize, &u32)| match bound && at == 0 {
++				true => Condition::Rebind {
++					by: *by,
++					keys: keys.clone(),
++					channel,
++				},
++				false => Condition::Signed {
++					by: *by,
++					keys: keys.clone(),
++				},
++			};
++			Policy(vec![signing.iter().enumerate().map(condition).collect()])
++		};
++		// Four outputs, each under one: of keys of the height 2 and of
++		// the greatest height, with a channel's condition and without.
++		let (short, tallest) = (tall(key().public().height), tall(HEIGHT_MOST));
++		assert_eq!(short.0, key().public());
++		let kinds = [
++			(&short, false),
++			(&short, true),
++			(&tallest, false),
++			(&tallest, true),
++		];
++		let policies = kinds.map(|(of, bound)| policy_of(of.0.hash(), bound));
++		assert!(policies.iter().all(Policy::sound));
++		let amount = subsidy(1) / 4;
++		let under_each = |policy: &Policy| Output {
++			key: policy.root(),
++			amount,
++			memo: [1; 20],
++		};
++		let first = Transaction {
++			outputs: policies.iter().map(under_each).collect(),
++			..Transaction::default()
++		};
++		let (mut outputs, names) = (Outputs::new(), Names::new());
++		outputs.apply(1, subsidy(1), [0; 32], &[first]).unwrap();
++		let before = header(&outputs, &names, 1);
++		// The transaction that spends the output at `position` by its
++		// leaf: the first keys of each condition signing, as many as it
++		// asks. A channel's sign the channel, the outputs and the
++		// state, which is nothing, each with its first leaf: the
++		// others, the transaction's id, with the second.
++		let spent = |position: usize| {
++			let ((public, sign), bound) = kinds[position];
++			let signed = |_: usize, id: &[u8; 32], cover: &[u8; 32]| {
++				let shown = |(at, by): (usize, &u32)| {
++					let (leaf, message) = match bound && at == 0 {
++						true => (0, policy::rebind(&channel, cover, 0)),
++						false => (1, *id),
++					};
++					let signer = |key: usize| {
++						let signs = || (*public, sign(leaf, &message));
++						(key < *by as usize).then(signs)
++					};
++					Shown::Signers((0..KEYS).map(signer).collect())
++				};
++				signing.iter().enumerate().map(shown).collect()
++			};
++			let spend = Spend::of(&policies[position], 0, amount, position as u64).unwrap();
++			let covered = u32::from(bound);
++			under(vec![spend], vec![paid(amount, 2)], covered, &signed)
++		};
++		// Whether a pool takes it, for the next block: and whether the
++		// block of it, with what pays the miner after it, has leaves
++		// that are made, each of the size that was planned for it.
++		let fate = |spending: Transaction| {
++			let mut pool = Pool::with_policy(pool::Policy::NONE);
++			let took = pool.take(spending.clone(), (&outputs, &names), 2, 0);
++			let block = [spending, reward(2)];
++			let made = || {
++				let state = (&outputs, &names);
++				let mut going = leaves(circuits, &SIZES, state, &before, &block)?;
++				let mut made = 0;
++				while going.following()?.is_some() {
++					made += 1;
++				}
++				Ok::<usize, Unfit>(made)
++			};
++			(took.is_ok(), made())
++		};
++		// With keys of the height 2, each is taken, and has them.
++		for position in [0, 1] {
++			let (took, made) = fate(spent(position));
++			assert!(took && made.is_ok(), "{:?}", (position, took, made));
++		}
++		// With the tallest: not taken, or it has them. Without a
++		// channel's condition, and with one.
++		let fates = [2, 3].map(|position| fate(spent(position)));
++		assert!(
++			fates.iter().all(|(took, made)| !took || made.is_ok()),
++			"the pool took an input under a policy that is all that the rules allow ({} signing, \
++			 of {} keys of the height {}), and no block is proven with it: whether it was taken, \
++			 and its leaves, without a channel's condition and with one: {:?}",
++			SIGNERS,
++			CONDITIONS * KEYS,
++			HEIGHT_MOST,
++			fates
++		);
++	}
++
+ 	/// Proves the block of `transactions` after a chain of two blocks
+ 	/// as a leaf of the size `size`, wraps it, and checks both: with
+ 	/// what each took told of.
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..1806c0f 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12035,6 +12035,173 @@ mod test {
+ 		);
+ 	}
+ 
++	/// Whoever proves with fewer sizes of leaf than a chain has: none of
++	/// its parts has room for a signature. What it says of a block is what
++	/// the node's own prover says of one ([`crate::chained::Prover`]), by
++	/// those sizes: and it makes a proof of a block that has leaves of
++	/// them, and of no other.
++	struct Narrow {
++		circuits: crate::leaf::Circuits,
++		sizes: Vec<crate::leaf::Size>,
++	}
++
++	impl Narrow {
++		fn new(work: &Params) -> Arc<Self> {
++			let unsigned = |size: &&crate::leaf::Size| size.rooted || size.chains == 0;
++			Arc::new(Self {
++				circuits: crate::leaf::Circuits::new(work),
++				sizes: crate::leaf::SIZES
++					.iter()
++					.filter(unsigned)
++					.copied()
++					.collect(),
++			})
++		}
++	}
++
++	impl Proofs for Narrow {
++		fn make(
++			&self,
++			outputs: &Outputs,
++			names: &Names,
++			before: &Header,
++			body: &[Transaction],
++			_: Option<&[u8]>,
++		) -> Option<Vec<u8>> {
++			self.plan(outputs, names, before, body).map(|_| vec![1])
++		}
++
++		fn check(&self, _: &Outputs, _: &Header, _: &Header, _: &Body, proof: &[u8]) -> bool {
++			proof == [1]
++		}
++
++		fn room(
++			&self,
++			outputs: &Outputs,
++			names: &Names,
++			before: &Header,
++			pooled: &[Transaction],
++			last: Option<&Transaction>,
++			most: usize,
++		) -> Option<usize> {
++			let chain = (outputs, names, before);
++			crate::leaf::room(&self.circuits, &self.sizes, chain, pooled, last, most).ok()
++		}
++
++		fn plan(
++			&self,
++			outputs: &Outputs,
++			names: &Names,
++			before: &Header,
++			body: &[Transaction],
++		) -> Option<Vec<usize>> {
++			let chain = (outputs, names, before);
++			crate::leaf::planned(&self.circuits, &self.sizes, chain, body).ok()
++		}
++	}
++
++	#[test]
++	fn server_filled_passes_over_what_no_leaf_holds() {
++		// A block of this miner's is to be one that whoever proves has
++		// leaves for: or it is mined, cannot be proven, and is made again
++		// of the same pool, for as long as the pool holds what there was
++		// no leaf for, and nothing else of the pool is in a block the
++		// while. Here whoever proves has no part with room for a
++		// signature, so that an input under a policy that a key signs for
++		// lies in no leaf of its: in a transaction that holds by every
++		// rule. With that in what the pool gives, first (as what pays most
++		// is) or after another, the miner's block is to have leaves, and
++		// to be of the other: what has no leaf is passed over, and keeps
++		// nobody else's out.
++		let began = time::now() / 1000 - 600 * 400;
++		let narrow = Narrow::new(&network(began).work);
++		let mut chain = Chain::new(network(began));
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let (key, to) = (secret.public(), secret.public().hash());
++		// The first block makes an output under a policy that the key
++		// signs for, and one that is paid to the key.
++		let signed = Policy(vec![vec![Condition::Signed {
++			by: 1,
++			keys: vec![to],
++		}]]);
++		let half = chain::subsidy(1) / 2;
++		let amounts = [half, chain::subsidy(1) - half];
++		let paid = |key: Digest, amount: u64| Output {
++			key,
++			amount,
++			memo: [0; MEMO],
++		};
++		let made = Transaction {
++			outputs: vec![paid(signed.root(), amounts[0]), paid(to, amounts[1])],
++			..Transaction::default()
++		};
++		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
++		assert!(chain.mine(&mut block.header, 0, 1 << 20));
++		let id = chain
++			.take_header(&block.header, time::now() / 1000)
++			.unwrap();
++		assert_eq!(chain.take_body(&id, block.body), Ok(true));
++		let chain = chain.proven_by(narrow.clone());
++		// A transaction that spends each, and makes nothing: so each pays
++		// all that it spends.
++		let mut unfit = Transaction {
++			policies: vec![Spend::of(&signed, 0, amounts[0], 0).unwrap()],
++			..Transaction::default()
++		};
++		let signer = Some((key, secret.sign(0, &unfit.id())));
++		unfit.policies[0].shown = vec![Shown::Signers(vec![signer])];
++		let named = [(commitment(&to, amounts[1]), 1)];
++		let fit = Transaction {
++			inputs: vec![Input {
++				key,
++				amount: amounts[1],
++				position: 1,
++				signature: secret.sign(1, &Transaction::id_of(&named, &[])),
++			}],
++			..Transaction::default()
++		};
++		// Each is such as a pool takes. The block of the one, with what
++		// pays the miner, has leaves; and that of the other has none, of
++		// these sizes, though it has of a chain's own.
++		let tip = chain.tip();
++		let state = (tip.outputs(), tip.names());
++		let pays = |fees: u64| Transaction {
++			outputs: vec![paid(to, chain::subsidy(2) + fees)],
++			..Transaction::default()
++		};
++		let planned = |sizes: &[crate::leaf::Size], body: &[Transaction]| {
++			let chain = (state.0, state.1, tip.last());
++			crate::leaf::planned(&narrow.circuits, sizes, chain, body)
++		};
++		for transaction in [&unfit, &fit] {
++			assert!(crate::pool::holds(transaction, state, 2).is_ok());
++		}
++		assert!(planned(&narrow.sizes, &[fit.clone(), pays(amounts[1])]).is_ok());
++		let with = [unfit.clone(), pays(amounts[0])];
++		assert_eq!(
++			planned(&narrow.sizes, &with),
++			Err(crate::leaf::Unfit::TooLarge)
++		);
++		assert!(planned(&crate::leaf::SIZES, &with).is_ok());
++		// What the miner makes of the two, in either order.
++		let made = |pooled: Vec<Transaction>| {
++			let (body, _) = filled(&tip, pooled, (to, [0; MEMO]), 4);
++			let leaves = narrow.plan(state.0, state.1, tip.last(), &body);
++			(leaves.is_some(), body.contains(&fit))
++		};
++		let first = made(vec![unfit.clone(), fit.clone()]);
++		let after = made(vec![fit.clone(), unfit.clone()]);
++		assert!(
++			first == (true, true) && after == (true, true),
++			"a miner's block has a transaction that whoever proves has no leaf for: the block is \
++			 mined, has no proof, and is made again of the same pool. Whether the block has \
++			 leaves, and the pool's other transaction, with that one first: {:?}, and with it \
++			 after the other: {:?}",
++			first,
++			after
++		);
++	}
++
+ 	#[test]
+ 	fn server_points_placed() {
+ 		// A wallet is reached at relays chosen by their places in the

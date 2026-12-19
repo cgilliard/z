@@ -1,0 +1,110 @@
+diff --git a/src/server.rs b/src/server.rs
+index 49dba8b..dd0dcd0 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -8061,6 +8061,105 @@ mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn server_tell_not_held_by_terminal_that_takes_nothing() {
++		// A thread that listens tells whoever is at the prompt of what
++		// came, and goes on to the next datagram: whether or not the
++		// terminal takes what is written to it. One that is stopped
++		// (Ctrl-S, a selection in a console window, a link that stalls)
++		// takes nothing, and a thread that waited for it would hear no
++		// more datagrams until someone let it go on.
++		//
++		// What is written to cannot be changed in a process that runs:
++		// so the test runs itself again, as a child whose output is a
++		// pipe that nobody reads, and which says how it ended by the
++		// code it ends with.
++		const CHILD: &str = "TABMINER_TEST_TELLS_UNREAD";
++		const NAME: &str = "server::test::server_tell_not_held_by_terminal_that_takes_nothing";
++		const TOLD: i32 = 7;
++		const HELD: i32 = 8;
++		if std::env::var_os(CHILD).is_none() {
++			let mut child = std::process::Command::new(std::env::current_exe().unwrap())
++				.args([NAME, "--exact"])
++				.env(CHILD, "1")
++				.stdin(std::process::Stdio::null())
++				.stdout(std::process::Stdio::piped())
++				.spawn()
++				.unwrap();
++			// (Were the child never to end, the test would fail and not
++			// wait for ever.)
++			let until = Instant::now() + PATIENCE;
++			let ended = loop {
++				match child.try_wait().unwrap() {
++					Some(status) => break status.code(),
++					None if Instant::now() > until => {
++						child.kill().unwrap();
++						break Some(HELD);
++					}
++					None => sleep(Duration::from_millis(20)),
++				}
++			};
++			// The pipe was open to here, and nothing read from it.
++			drop(child.stdout.take());
++			let held = match ended {
++				Some(TOLD) => false,
++				Some(HELD) => true,
++				other => panic!("the child did not come to tell: it ended with {:?}", other),
++			};
++			assert!(
++				!held,
++				"the thread that told was held by what it wrote to, which took nothing: \
++				 a node whose terminal is stopped hears no more datagrams"
++			);
++			return;
++		}
++
++		// The child: a listener that tells aloud, as one does once the
++		// prompt runs.
++		let dir = fresh("server_tell_not_held_by_terminal_that_takes_nothing");
++		let mut server = Server::new(local(), dir.clone(), dir.clone());
++		let opened = server.open().unwrap();
++		let (updates, _queue) = updates(100);
++		let (requests, _requests_queue) = request::channel(100);
++		let mut listener = Listener {
++			name: String::from("thread 0"),
++			thread: 0,
++			requests,
++			stats: Arc::new(Stats::default()),
++			peer_max_age: 0,
++			socket: Arc::new(opened.listener),
++			peers: Arc::new(opened.peers),
++			updates,
++			main_log: server.main_log.take().unwrap(),
++			chain: None,
++			debug: false,
++			wallet: None,
++			served: Arc::default(),
++			aloud: Arc::new(AtomicBool::new(true)),
++			serving: None,
++			quit: Arc::new(AtomicBool::new(false)),
++			timer: Arc::default(),
++		};
++		// More than any pipe holds, in lines such as a payment that
++		// came is told of by: a few hundred thousand bytes.
++		let told = "Payment 0123456789abcdef received: 1.00000000 to this wallet, \
++		            unverified until a block has it";
++		let (done, went_on) = mpsc::channel();
++		thread::spawn(move || {
++			for _ in 0..4096 {
++				listener.tell(told);
++			}
++			let _ = done.send(());
++		});
++		// A thread that is not held has told them all in much less.
++		let ended = match went_on.recv_timeout(Duration::from_secs(5)) {
++			Ok(()) => TOLD,
++			Err(_) => HELD,
++		};
++		let _ = fs::remove_dir_all(&dir);
++		std::process::exit(ended);
++	}
++
+ 	#[test]
+ 	fn server_no_debug() {
+ 		let dir = fresh("server_no_debug");

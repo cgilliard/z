@@ -1,0 +1,87 @@
+diff --git a/src/serve.rs b/src/serve.rs
+index 90aac2f..4ed70ae 100644
+--- a/src/serve.rs
++++ b/src/serve.rs
+@@ -611,6 +611,82 @@ mod test {
+ 		assert_eq!(serve.waiting(), (0, 0));
+ 	}
+ 
++	#[test]
++	fn serve_full_lines_keep_no_host_out() {
++		// Sixty-four hosts, as many as eight networks may have as peers,
++		// that keep their lines full: each asks again as often as a part
++		// is sent, as for headers, of which a few bytes ask sixteen
++		// datagrams, and which wait as often as they are asked for. And
++		// one other host, which has nothing waiting, and asks for a block
++		// of the most bytes, ten times a second, for the first parts that
++		// it lacks, as many as one asking may: and each time just as a
++		// part has gone, before the others ask, which is the best that it
++		// can come by. In a minute it is to have its block: that is not a
++		// fourth of what would be its share of what the node sends in
++		// that time, were all the hosts sent alike.
++		let mut serve = Serve::new(
++			super::DEFAULT_RATE,
++			(super::DEFAULT_QUEUE, super::DEFAULT_QUEUE_EACH),
++			super::DEFAULT_AT_ONCE,
++		);
++		let crowd = (PARTS_ALL / PARTS_EACH) as u8;
++		let again = |serve: &mut Serve| {
++			for host in 1..=crowd {
++				for _ in 0..PARTS_EACH {
++					if !serve.offer(at(host, 1), 7, vec![0]) {
++						break;
++					}
++				}
++			}
++		};
++		again(&mut serve);
++		let other = at(200, 1);
++		let block = crate::message::parts(crate::body::MOST as u32) as u16;
++		let asking = usize::from(crate::message::MAX_ASKED_PARTS);
++		let mut had = vec![false; usize::from(block)];
++		// (As the node does of a GET_PARTS: a part that waits already is
++		// passed over, and none follows one that was not taken.)
++		let ask = |serve: &mut Serve, had: &[bool]| {
++			let lacks = (0..block).filter(|index| !had[usize::from(*index)]);
++			for index in lacks.take(asking) {
++				let key = (other, [7; 8], index, 1);
++				if serve.waits(&key) {
++					continue;
++				}
++				if !serve.offer_part(other, 1 << 16, key, index.to_le_bytes().to_vec()) {
++					break;
++				}
++			}
++		};
++		let (mut now, mut asks, mut sent) = (1_000_000, 1_000_000, 0u32);
++		let until = now + 60_000_000;
++		while now < until {
++			let Some((to, part)) = serve.next(now) else {
++				now += serve.wait(now).unwrap_or(1).max(1);
++				continue;
++			};
++			sent += 1;
++			if to == other {
++				had[usize::from(u16::from_le_bytes([part[0], part[1]]))] = true;
++			}
++			if now >= asks {
++				ask(&mut serve, &had);
++				asks = now + 100_000;
++			}
++			again(&mut serve);
++		}
++		let had = had.iter().filter(|had| **had).count();
++		assert!(
++			had == usize::from(block),
++			"a host that had nothing waiting was sent {} of the {} parts of its block in a minute, \
++			 of {} parts that were sent, to {} hosts that kept their lines full",
++			had,
++			block,
++			sent,
++			crowd
++		);
++	}
++
+ 	#[test]
+ 	fn serve_few_at_once() {
+ 		// Of twenty hosts that ask for a hundred parts each, the first

@@ -1,0 +1,428 @@
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..99d7e7c 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -12035,6 +12035,423 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn server_filled_has_what_waits_beside_one_that_is_more_than_it_proves() {
++		// The same transaction, of inputs under a policy that no key signs
++		// for, and of more leaves than a miner proves in the time that a
++		// block is waited for: it pays most of its pool. Beside it waits a
++		// payment of one input, which pays less for its weight. A miner
++		// that has no room for the first is to pass it over, and no more
++		// than it: its block is to have the payment. Were the first only
++		// left out of the block once the pool had chosen it, alone, as one
++		// that fills a block, the block would be empty: and so would
++		// every block be for as long as it pays most, which costs its
++		// sender nothing, since no block has it.
++		let began = time::now() / 1000 - 600 * 400;
++		let work = network(began).work;
++		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
++		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
++		let mut chain = Chain::new(network(began));
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let key = secret.public();
++		let to = key.hash();
++		// The first block makes the outputs under the policy, at the
++		// positions from nothing on, and one after them that the key of
++		// the payment has.
++		let open = Policy(vec![vec![Condition::After(0)]]);
++		let (count, amount) = (1691u64, chain::subsidy(1) / 2000);
++		let under = Output {
++			key: open.root(),
++			amount,
++			memo: [0; MEMO],
++		};
++		let rest = Output {
++			key: to,
++			amount: chain::subsidy(1) - count * amount,
++			memo: [0; MEMO],
++		};
++		let mut outputs = vec![under; count as usize];
++		outputs.push(rest);
++		let made = Transaction {
++			outputs,
++			..Transaction::default()
++		};
++		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
++		assert!(chain.mine(&mut block.header, 0, 1 << 20));
++		let id = chain
++			.take_header(&block.header, time::now() / 1000)
++			.unwrap();
++		assert_eq!(chain.take_body(&id, block.body), Ok(true));
++		let chain = chain.proven_by(prover.clone());
++		let spend = |position: u64| {
++			let mut spend = Spend::of(&open, 0, amount, position).unwrap();
++			spend.shown = vec![Shown::Nothing];
++			spend
++		};
++		let giant = Transaction {
++			policies: (0..count).map(spend).collect(),
++			..Transaction::default()
++		};
++		// The payment: of one input and one output, and it leaves more
++		// than the pool asks of it. (Less for its weight than the other,
++		// which leaves all that it spends.)
++		let paid = vec![Output {
++			key: [3; 32],
++			amount: rest.amount - LEFT,
++			memo: [0; MEMO],
++		}];
++		let id = Transaction::id_of(&[(commitment(&to, rest.amount), count)], &paid);
++		let payment = Transaction {
++			inputs: vec![Input {
++				key,
++				amount: rest.amount,
++				position: count,
++				signature: secret.sign(0, &id),
++			}],
++			outputs: paid,
++			..Transaction::default()
++		};
++		assert!(amount > LEFT);
++		let mut pool = Pool::new();
++		let state = (chain.outputs(), chain.names());
++		assert_eq!(pool.take(payment.clone(), state, 2, 0), Ok(payment.id()));
++		assert_eq!(pool.take(giant.clone(), state, 2, 10), Ok(giant.id()));
++		// The block of the miner as it is by default.
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		let inputs = super::INPUTS_A_LEAF * leaves;
++		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
++		let tip = chain.tip();
++		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
++		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
++		let planned = planned.expect("a block that holds has leaves").len();
++		assert!(
++			body.contains(&payment),
++			"a miner told to prove {} leaves has a block of {} leaves, {} the one transaction \
++			 that pays most: and the payment that waits beside it in the pool, which a block of \
++			 few leaves holds, is not in the block",
++			leaves,
++			planned,
++			if body.contains(&giant) {
++				"with"
++			} else {
++				"without"
++			}
++		);
++	}
++
++	#[test]
++	fn server_filled_of_no_more_leaves_than_told_whatever_is_first() {
++		// One transaction of no more bytes than a node passes on, with no
++		// input under a policy: one input by a key, and as many outputs as
++		// its bytes hold. The pool counts it as one input, so that it is
++		// not more than the pool takes a block to have room for: it is had
++		// beside others, wherever it comes by what it pays. It pays most,
++		// so it is the first: and whoever proves counts the first though
++		// it is of more leaves than the miner was told. A miner is told how
++		// many leaves it proves by whoever runs it, who knows what the
++		// machine does in the time that a block is waited for: its block is
++		// of no more, whatever is first in it.
++		let began = time::now() / 1000 - 600 * 400;
++		let work = network(began).work;
++		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
++		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
++		let mut chain = Chain::new(network(began));
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let key = secret.public();
++		let to = key.hash();
++		// The first block pays the key what a block is given.
++		let given = chain::subsidy(1);
++		let made = Transaction {
++			outputs: vec![Output {
++				key: to,
++				amount: given,
++				memo: [0; MEMO],
++			}],
++			..Transaction::default()
++		};
++		let mut block = chain.build(vec![made], began + 600, [0; 32]).unwrap();
++		assert!(chain.mine(&mut block.header, 0, 1 << 20));
++		let id = chain
++			.take_header(&block.header, time::now() / 1000)
++			.unwrap();
++		assert_eq!(chain.take_body(&id, block.body), Ok(true));
++		let chain = chain.proven_by(prover.clone());
++		// The transaction that spends it, into so many outputs: and
++		// leaves a fifth of it, which is far more than the pool asks.
++		let count = 4200u64;
++		let paid = Output {
++			key: [3; 32],
++			amount: given / 5 * 4 / count,
++			memo: [0; MEMO],
++		};
++		let paid = vec![paid; count as usize];
++		let id = Transaction::id_of(&[(commitment(&to, given), 0)], &paid);
++		let broad = Transaction {
++			inputs: vec![Input {
++				key,
++				amount: given,
++				position: 0,
++				signature: secret.sign(0, &id),
++			}],
++			outputs: paid,
++			..Transaction::default()
++		};
++		assert!(crate::pool::size_of(&broad) <= crate::config::DEFAULT_MAX_TX_SIZE);
++		let mut pool = Pool::new();
++		let state = (chain.outputs(), chain.names());
++		assert_eq!(pool.take(broad.clone(), state, 2, 0), Ok(broad.id()));
++		// The block of the miner as it is by default.
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		let inputs = super::INPUTS_A_LEAF * leaves;
++		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
++		let tip = chain.tip();
++		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
++		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
++		let planned = planned.expect("a block that holds has leaves").len();
++		assert!(
++			planned <= leaves,
++			"a miner told to prove {} leaves has a block of {} leaves: of one transaction of one \
++			 input, which its pool takes a block to have room for beside {} more",
++			leaves,
++			planned,
++			inputs - 1
++		);
++	}
++
++	#[test]
++	fn server_filled_of_sweeps_is_proven_within_a_block_time() {
++		// Commitments to names that were not revealed in their time,
++		// one of each block for a while: anyone may make them, and a
++		// miner sweeps none where its block would be of a leaf more
++		// for it, so in a quiet time they are left. Then one
++		// transaction of one input sweeps them all: anyone may. It is
++		// a few bytes for each, and its pool counts it as one input,
++		// since a sweep is none: but a part of a proof holds sixteen
++		// sweeps. It pays most, so it is the first of the miner's
++		// block: which is to be one that the miner proves in the time
++		// that a block is waited for, as with the inputs under
++		// policies.
++		let commits = 352u32;
++		let began = time::now() / 1000 - 600 * 700;
++		let work = network(began).work;
++		let names = vec![[[0; 32]; 3]; crate::leaf::SIZES.len()];
++		let prover = Arc::new(crate::chained::Prover::kept(&work, &names).unwrap());
++		let mut chain = Chain::new(network(began));
++		let secret = Secret::new(&[5; 32], PLAIN);
++		let key = secret.public();
++		let to = key.hash();
++		let grow = |chain: &mut Chain, operations: Vec<Op>| {
++			let height = chain.height() + 1;
++			let made = Transaction {
++				outputs: vec![Output {
++					key: to,
++					amount: chain::subsidy(height),
++					memo: [0; MEMO],
++				}],
++				operations,
++				..Transaction::default()
++			};
++			let time = began + 600 * u64::from(height);
++			let mut block = chain.build(vec![made], time, [0; 32]).unwrap();
++			assert!(chain.mine(&mut block.header, 0, 1 << 20));
++			let id = chain
++				.take_header(&block.header, time::now() / 1000)
++				.unwrap();
++			assert_eq!(chain.take_body(&id, block.body), Ok(true));
++			chain.changes();
++		};
++		// Each of the first blocks makes its output and, after it, a
++		// commitment: at the positions 1, 3, 5, and so on. Then blocks
++		// with none, until the last of them is past its time.
++		for height in 1..=commits {
++			let mut commit = [0; 32];
++			commit[..4].copy_from_slice(&height.to_le_bytes());
++			let commit = Op::Commit {
++				commit,
++				memo: [0; MEMO],
++			};
++			grow(&mut chain, vec![commit]);
++		}
++		while chain.height() < commits + crate::name::REVEAL_UNTIL + 1 {
++			grow(&mut chain, Vec::new());
++		}
++		let chain = chain.proven_by(prover.clone());
++		// The transaction that sweeps them all: it spends what the first
++		// block paid, and makes nothing.
++		let given = chain::subsidy(1);
++		let operations: Vec<Op> = (0..u64::from(commits))
++			.map(|at| Op::Sweep {
++				position: 2 * at + 1,
++			})
++			.collect();
++		let id = Transaction::id_with(&[(commitment(&to, given), 0)], &[], &operations);
++		let sweeper = Transaction {
++			inputs: vec![Input {
++				key,
++				amount: given,
++				position: 0,
++				signature: secret.sign(0, &id),
++			}],
++			operations,
++			..Transaction::default()
++		};
++		assert!(crate::pool::size_of(&sweeper) <= crate::config::DEFAULT_MAX_TX_SIZE);
++		let mut pool = Pool::new();
++		let state = (chain.outputs(), chain.names());
++		let next = chain.height() + 1;
++		assert_eq!(pool.take(sweeper.clone(), state, next, 0), Ok(sweeper.id()));
++		// The block of the miner as it is by default.
++		let leaves = crate::config::DEFAULT_MAX_BLOCK_LEAVES;
++		let inputs = super::INPUTS_A_LEAF * leaves;
++		let chosen = pool.chosen(inputs, body::MOST - super::REWARD_ROOM);
++		let tip = chain.tip();
++		let (body, _) = filled(&tip, chosen, (to, [0; MEMO]), leaves);
++		let planned = prover.plan(tip.outputs(), tip.names(), tip.last(), &body);
++		let planned = planned.expect("a block that holds has leaves").len();
++		let within = (crate::pool::TARGET_BLOCK / 30) as usize;
++		assert!(
++			planned <= within,
++			"a miner told to prove {} leaves has a block of {} leaves, of one transaction of one \
++			 input and {} bytes that sweeps {} commitments: at half a minute a leaf, {} minutes \
++			 of proving, where a block is waited for {} minutes",
++			leaves,
++			planned,
++			crate::pool::size_of(&sweeper),
++			commits,
++			planned / 2,
++			crate::pool::TARGET_BLOCK / 60
++		);
++	}
++
++	/// Proofs that are waited for: made and checked as [`Stamped`] makes
++	/// and checks them, but one that is begun while it holds is not done
++	/// until it holds no more. Each that was begun is noted, by the
++	/// height of its block.
++	struct Waited {
++		stamped: Arc<Stamped>,
++		holds: AtomicBool,
++		begun: Mutex<Vec<u32>>,
++	}
++
++	impl Proofs for Waited {
++		fn make(
++			&self,
++			outputs: &Outputs,
++			names: &Names,
++			before: &Header,
++			body: &[Transaction],
++			was: Option<&[u8]>,
++		) -> Option<Vec<u8>> {
++			self.begun.lock().unwrap().push(before.height + 1);
++			while self.holds.load(Ordering::Relaxed) {
++				sleep(Duration::from_millis(5));
++			}
++			self.stamped.make(outputs, names, before, body, was)
++		}
++
++		fn check(
++			&self,
++			outputs: &Outputs,
++			before: &Header,
++			header: &Header,
++			body: &Body,
++			proof: &[u8],
++		) -> bool {
++			self.stamped.check(outputs, before, header, body, proof)
++		}
++	}
++
++	#[test]
++	fn server_miner_goes_on_when_a_block_came_while_its_own_was_proven() {
++		// A miner has its block proven while it searches, and a proof
++		// takes half a minute a leaf: minutes, for a block as it is by
++		// default, and as long as its leaves are many. When another block
++		// comes at the height of its own, the proof that is being made is
++		// of a block that the chain will not have. The miner is to go on
++		// to a block after the one that came: and not wait out that proof
++		// first, with nothing of its own searched for the while. Whoever
++		// proves here holds each proof that is begun: the proof of the
++		// block after is to be begun while the first is held still.
++		let dir = fresh("server_miner_goes_on_when_a_block_came_while_its_own_was_proven");
++		let network = network(time::now() / 1000);
++		let proofs = Arc::new(Waited {
++			stamped: Stamped::new(true),
++			holds: AtomicBool::new(false),
++			begun: Mutex::new(Vec::new()),
++		});
++		let mut config = local();
++		config.no_mine = false;
++		config.mine_to = Some([5; 32]);
++		let mut server = Server::new(config, dir.clone(), dir.clone());
++		server.network = Some(network);
++		server.proofs = Some(proofs.clone());
++		let opened = server.open().unwrap();
++		let _running = server.run(opened).unwrap();
++		let shared = server.chain().unwrap();
++		// A few blocks, with nothing held: and the miner at rest.
++		assert!(wait_long(|| height(&server) >= 2));
++		chained(&shared).mining = false;
++		assert!(
++			wait_long(|| chained(&shared).idle),
++			"the miner did not stop"
++		);
++		let before = height(&server);
++		// It mines again, and the proof of its next block is begun, and
++		// held: the chain has not that block.
++		proofs.begun.lock().unwrap().clear();
++		proofs.holds.store(true, Ordering::Relaxed);
++		{
++			let mut guard = chained(&shared);
++			(guard.mining, guard.mine_until) = (true, None);
++		}
++		let begun = |height: u32| proofs.begun.lock().unwrap().contains(&height);
++		assert!(wait_long(|| begun(before + 1)));
++		// Another block of that height comes, from elsewhere, with its
++		// proof: the chain is at it.
++		{
++			let mut guard = chained(&shared);
++			let chain = &mut guard.chain;
++			assert_eq!(chain.height(), before);
++			let time = time::now() / 1000;
++			let reward = Transaction {
++				outputs: vec![Output {
++					key: [1; 32],
++					amount: chain::subsidy(before + 1),
++					memo: [0; MEMO],
++				}],
++				..Transaction::default()
++			};
++			let mut block = chain.build(vec![reward], time, [0; 32]).unwrap();
++			assert!(chain.mine(&mut block.header, 0, 1 << 20));
++			let last = *chain.header(&block.header.before).unwrap();
++			let (outputs, names) = (chain.outputs(), chain.names());
++			let proof = (proofs.stamped).make(outputs, names, &last, &block.body, None);
++			let id = chain.take_header(&block.header, time).unwrap();
++			assert_eq!(chain.take_block(&id, block.body, proof.unwrap()), Ok(true));
++			assert_eq!((chain.height(), chain.best()), (before + 1, id));
++		}
++		// The miner goes on to the block after it: which is seen by its
++		// proof being begun. (Waited for, a while: it never is, where the
++		// miner waits for the proof that is held.)
++		let deadline = Instant::now() + Duration::from_secs(10);
++		while !begun(before + 2) && Instant::now() < deadline {
++			sleep(Duration::from_millis(10));
++		}
++		let went_on = begun(before + 2);
++		// (What is held is let go, whatever came of it: so that no thread
++		// is left waiting.)
++		chained(&shared).mining = false;
++		proofs.holds.store(false, Ordering::Relaxed);
++		assert!(
++			went_on,
++			"a block came at the height {} while the miner's own block of that height was being \
++			 proven, and the miner began no block after it: it waits for the proof of a block \
++			 that the chain will not have, for as long as that takes",
++			before + 1
++		);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn server_points_placed() {
+ 		// A wallet is reached at relays chosen by their places in the

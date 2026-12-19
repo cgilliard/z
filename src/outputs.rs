@@ -1331,6 +1331,131 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn outputs_tried_no_longer_for_what_is_in_mind() {
+		// Whether a transaction holds is asked of every one that a pool
+		// has, each time a block comes: and by the miner, whose block
+		// could not be made, with the chain held all the while. So it
+		// is to take no longer for the outputs in mind that the
+		// transaction has nothing to do with, as those of the block
+		// that just came are: else going through the pool takes the
+		// pool times the block, and all who want the chain wait for it.
+		// Here one payment of one input is tried where few outputs are
+		// in mind, and where a hundred thousand are: fewer than a full
+		// block may leave there, of what it spent and made.
+		use std::time::{Duration, Instant};
+		let names = Names::default();
+		let made = |count: usize| {
+			let mut outputs = Outputs::new();
+			let reward = spending(&[], vec![paid(600); count], 0);
+			let given = 600 * count as u64;
+			outputs.apply(1, given, [0; 32], &[reward]).unwrap();
+			outputs
+		};
+		let (few, many) = (made(8), made(100_000));
+		let block = [spending(&[(0, 600)], vec![paid(600)], 0)];
+		// The best of some rounds, each of some tries: what else the
+		// machine does is not counted against either.
+		let took = |outputs: &Outputs| {
+			let round = || {
+				let began = Instant::now();
+				for _ in 0..16 {
+					assert_eq!(outputs.tried(&names, 2, 0, &block, true), Ok(()));
+				}
+				began.elapsed()
+			};
+			(0..5).map(|_| round()).min().unwrap_or(Duration::MAX)
+		};
+		let (with_few, with_many) = (took(&few), took(&many));
+		// (Many times as long is let pass: what is looked up among more
+		// is found a little later. Not hundreds of times.)
+		assert!(
+			with_many < with_few * 20,
+			"trying one payment of one input took {:?} with 8 outputs in mind and {:?} with 100,000: \
+			 all that is in mind is copied for each transaction that is tried",
+			with_few / 16,
+			with_many / 16
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn outputs_tried_no_longer_for_the_names_in_mind() {
+		// A reveal or an update of a name is tried as a payment is, for
+		// every one that a pool has, each time a block comes: and the
+		// names are copied for it as the outputs are, and the hashes of
+		// their tree with them, which are a hundred and more for each
+		// name in mind. So it is to take no longer for the names in mind
+		// that it has nothing to do with, as those that the last block
+		// put are: else one who has some thousands of names, and updates
+		// them block after block, has every node go through what its
+		// pool holds of names at the pool times the block, and a miner
+		// with the chain held. Were the outputs alone no longer copied,
+		// this would be as it is. Here one update of one name is tried
+		// where few names are in mind, and where four thousand are:
+		// fewer than half of what one block may update.
+		use std::time::{Duration, Instant};
+		let owner = key().public();
+		let alice = name::Record {
+			name: Name::new("alice").unwrap(),
+			owner: owner.hash(),
+			value: [3; 32],
+			memo: crate::name::unnumbered([4; 32]),
+		};
+		let named = |count: usize| {
+			let mut names = Names::new();
+			names.put(alice);
+			for at in 0..count {
+				let name = Name::new(&format!("n{}", at)).unwrap();
+				names.put(name::Record { name, ..alice });
+			}
+			names
+		};
+		let (few, many) = (named(8), named(4000));
+		// Few outputs are in mind, in both: it is not for them.
+		let mut outputs = Outputs::new();
+		let reward = spending(&[], vec![paid(600)], 0);
+		outputs.apply(1, 600, [0; 32], &[reward]).unwrap();
+		// Alice is handed to another key, by her own.
+		let next = Secret::new(&[7; 32], 2);
+		let later = name::Record {
+			owner: next.public().hash(),
+			..alice
+		}
+		.with_serial(1);
+		let update = Op::Update {
+			record: later,
+			was: alice.hash(),
+			key: owner,
+			signature: key().sign(1, &later.to_sign(&alice.hash())),
+		};
+		let block = [naming(7, vec![update])];
+		// The best of some rounds, each of some tries: what else the
+		// machine does is not counted against either.
+		let took = |names: &Names| {
+			let round = || {
+				let began = Instant::now();
+				for _ in 0..8 {
+					assert_eq!(outputs.tried(names, 2, 7, &block, true), Ok(()));
+				}
+				began.elapsed()
+			};
+			(0..5).map(|_| round()).min().unwrap_or(Duration::MAX)
+		};
+		let (with_few, with_many) = (took(&few), took(&many));
+		// (Many times as long is let pass: what is looked up among more
+		// is found a little later. Not hundreds of times.)
+		assert!(
+			with_many < with_few * 20,
+			"trying one update of one name took {:?} with 8 other names in mind and {:?} with 4,000: \
+			 all the names in mind, and the hashes of their tree, are copied for each transaction \
+			 that is tried",
+			with_few / 8,
+			with_many / 8
+		);
+	}
+
+	#[test]
 	fn outputs_bytes() {
 		// The outputs are read back as they were written: their root,
 		// their next position, and each of them. With none, and with
@@ -2077,5 +2202,77 @@ mod test {
 			.unwrap();
 		assert_eq!(outputs.record(position), None);
 		assert_eq!(outputs.next(), before + 1);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn outputs_tried_refuses_commitment_as_amount() {
+		// A commitment to a name is any bytes that its maker will: and
+		// so those of a payment to a key, of an amount. Its output is
+		// one of no amount all the same, and an input that names it as
+		// one of that amount spends what is not there.
+		let (mut outputs, mut names) = (Outputs::new(), Names::new());
+		let commit = commitment(&key().public().hash(), 500);
+		let memo = [6; 20];
+		let block = [naming(1000, vec![Op::Commit { commit, memo }])];
+		outputs
+			.apply_with(&mut names, 1, 1000, [0; 32], &block)
+			.unwrap();
+		assert_eq!(whole_record(&outputs, 1).amount, 0);
+		// No block has it: the leaf that it would take out is not in
+		// the tree.
+		let block = [spending(&[(1, 500)], vec![paid(500)], 0)];
+		let (mut applied_to, mut named) = (outputs.clone(), names.clone());
+		let applied = applied_to.apply_with(&mut named, 2, 0, [0; 32], &block);
+		assert_eq!(applied.err(), Some(Refused::NotThere));
+		// And what is tried without the tree, as a pool tries it, is
+		// to find the same: or the pool holds, and gives its miner,
+		// what no block can have.
+		let tried = outputs.tried(&names, 2, 0, &block, false);
+		assert!(
+			tried.is_err(),
+			"an input of 500 that spends a commitment's output of no amount was found to hold"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn outputs_tried_refuses_commitment_as_amount_under_a_policy() {
+		// What is so of an input of a key is so of one under a policy:
+		// a commitment to a name may as well be the bytes of a payment
+		// to a policy's root, of an amount, and its output is one of no
+		// amount all the same. Here the policy is one that anyone spends
+		// by, from the first block on: so whoever does this signs
+		// nothing, and has no key at all.
+		let open = Policy(vec![vec![Condition::After(0)]]);
+		let (mut outputs, mut names) = (Outputs::new(), Names::new());
+		let commit = commitment(&open.root(), 500);
+		let memo = [6; 20];
+		let block = [naming(1000, vec![Op::Commit { commit, memo }])];
+		outputs
+			.apply_with(&mut names, 1, 1000, [0; 32], &block)
+			.unwrap();
+		assert_eq!(whole_record(&outputs, 1).amount, 0);
+		let mut spend = Spend::of(&open, 0, 500, 1).unwrap();
+		spend.shown = vec![Shown::Nothing];
+		let spent = Transaction {
+			outputs: vec![paid(500)],
+			policies: vec![spend],
+			..Transaction::default()
+		};
+		// No block has it: the leaf that it would take out is not in
+		// the tree.
+		let block = [spent];
+		let (mut applied_to, mut named) = (outputs.clone(), names.clone());
+		let applied = applied_to.apply_with(&mut named, 2, 0, [0; 32], &block);
+		assert_eq!(applied.err(), Some(Refused::NotThere));
+		// And what is tried without the tree is to find the same, of
+		// this kind of input as of the other.
+		let tried = outputs.tried(&names, 2, 0, &block, false);
+		assert!(
+			tried.is_err(),
+			"an input under a policy, of 500, that spends a commitment's output of no amount was \
+			 found to hold"
+		);
 	}
 }

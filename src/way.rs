@@ -2192,6 +2192,620 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_in_use_not_let_go_for_ways_one_host_opens_by_many_relays() {
+		// A wallet is reached at a relay, by a way that comes to it through
+		// a relay of the list: the relay has the keys, and the wallet says
+		// along it that it is there, every half a minute. One host then
+		// opens as many ways as it may at each of four relays of the list
+		// (four at each, here), that one among them, and has them all go
+		// on to the relay: which sees the four relays before it and holds
+		// them to no number, so that the one host has all its ways but the
+		// wallet's. Nothing is ever said along them, and each is newer than
+		// what the wallet last said. The wallet's way is not the one let
+		// go for the next of them: when the wallet next says that it is
+		// there, the relay hears it.
+		let (id, key) = relay_of(1, 0);
+		let mut relay = Relayed::new(Limits {
+			most: 16,
+			each_host: 4,
+			..Limits::default()
+		});
+		let mut certs = Certs::new();
+		let path = vec![(id, at(1))];
+		let begun = Way::begin(7, path, Purpose::Session, (&[50; 96], &mut certs), 0);
+		let (mut way, step) = begun;
+		let opened = relay.open(
+			(&key, &mut Bench::new()),
+			at(2),
+			(step.circuit, step.count),
+			&step.bytes,
+			&[9; 32],
+			true,
+			0,
+		);
+		let answer = opened.expect("the wallet's way is opened").bytes;
+		assert_eq!(way.opened(&answer, (&[51; 96], &mut certs), 0), Came::Ready);
+		let there = |way: &mut Way, relay: &mut Relayed, now: u64| {
+			let step = way.say(&[PING]).expect("the way is open");
+			let keys = (Some(&key), &mut Bench::new());
+			relay.forward(keys, at(2), step.circuit, step.count, step.bytes, 1, now)
+		};
+		// The keys, with the first thing said: and the relay's answer.
+		let Out::Said { way: known_by, .. } = there(&mut way, &mut relay, 0) else {
+			panic!("the relay has not the keys");
+		};
+		let back = relay.say(known_by, &[PONG], 0).unwrap();
+		let came = way.back(back.count, &back.bytes, (&[52; 96], &mut certs), 0);
+		assert_eq!(came, Came::Said(vec![PONG]));
+		// Half a minute on, it is there yet.
+		let heard = there(&mut way, &mut relay, 30_000);
+		assert!(matches!(heard, Out::Said { .. }), "{:?}", heard);
+		// The one host's ways, through the four relays: fifteen have the
+		// relay hold as many as it may, and the sixteenth is one more.
+		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
+		for n in 0..16u8 {
+			relay.open(
+				(&key, &mut Bench::new()),
+				at(2 + n % 4),
+				(100 + u64::from(n), FARTHEST),
+				&hello(n),
+				&[n; 32],
+				true,
+				31_000 + 100 * u64::from(n),
+			);
+		}
+		let heard = there(&mut way, &mut relay, 60_000);
+		assert!(
+			matches!(heard, Out::Said { .. }),
+			"the way that a wallet is reached by, which said that it is there half a minute ago, was let go for the ways of one host that came through four relays and never said anything: the relay holds {} ways, let {} go to make room, and of the wallet's being there yet it hears {:?}",
+			relay.len(),
+			relay.evicted(),
+			heard
+		);
+	}
+
+	/// `way`, which came to `relay` from the neighbour `from`, says along
+	/// it at `now` that whoever opened it is there: what the relay, of the
+	/// keys `key`, makes of that.
+	fn there(
+		way: &mut Way,
+		relay: &mut Relayed,
+		key: &Handshakes,
+		from: SocketAddr,
+		now: u64,
+	) -> Out {
+		let step = way.say(&[PING]).expect("the way is open");
+		let keys = (Some(key), &mut Bench::new());
+		relay.forward(keys, from, step.circuit, step.count, step.bytes, 1, now)
+	}
+
+	/// Opens a way that ends at `relay`, which is at the host 1 and of the
+	/// id and keys `of`, as it comes to it from the relay of the list at
+	/// `from`, known between the two as `circuit`, at `now`: and gives the
+	/// relay its keys, with the first thing said along it, which the relay
+	/// answers. A way as good as any that a wallet has: or none, if the
+	/// relay does not open it.
+	fn keyed(
+		relay: &mut Relayed,
+		(id, key): (&Digest, &Handshakes),
+		(from, circuit): (SocketAddr, u64),
+		now: u64,
+	) -> Option<Way> {
+		let mut certs = Certs::new();
+		let chance = [circuit as u8; 96];
+		let begun = Way::begin(
+			circuit,
+			vec![(*id, at(1))],
+			Purpose::Session,
+			(&chance, &mut certs),
+			0,
+		);
+		let (mut way, step) = begun;
+		let opened = relay.open(
+			(key, &mut Bench::new()),
+			from,
+			(step.circuit, step.count),
+			&step.bytes,
+			&[circuit as u8; 32],
+			true,
+			now,
+		);
+		let answer = opened?.bytes;
+		assert_eq!(way.opened(&answer, (&chance, &mut certs), 0), Came::Ready);
+		let Out::Said { way: known_by, .. } = there(&mut way, relay, key, from, now) else {
+			panic!("the relay has not the keys");
+		};
+		let back = relay.say(known_by, &[PONG], now).expect("it answers");
+		let came = way.back(back.count, &back.bytes, (&chance, &mut certs), 0);
+		assert_eq!(came, Came::Said(vec![PONG]));
+		Some(way)
+	}
+
+	/// One host's ways to `relay`, through the four relays of the list at
+	/// the hosts 2 to 5: fifteen, opened one after another from `now` on,
+	/// each with its keys and answered, as [`keyed`] opens them. Those of
+	/// them that the relay opened, with the neighbour that each came
+	/// from.
+	fn crowd(relay: &mut Relayed, of: (&Digest, &Handshakes), now: u64) -> Vec<(SocketAddr, Way)> {
+		let way = |n: u8| {
+			let from = at(2 + n % 4);
+			let known = (from, 100 + u64::from(n));
+			Some((from, keyed(relay, of, known, now + 100 * u64::from(n))?))
+		};
+		(0..15u8).filter_map(way).collect()
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_in_use_not_let_go_for_newer_ways_that_one_host_keeps_fresh() {
+		// A wallet is reached at a relay, by a way that came to it through
+		// a relay of the list, and says along it that it is there, every
+		// half a minute. One host then opens ways at each of four relays
+		// of the list, that one among them, and has them all go on to the
+		// relay, which holds the four to no number: and it does with each
+		// what a wallet does, so that the relay has the keys of every one
+		// and has answered along it. A second before the wallet is next to
+		// speak, the host says something along each of its ways, which
+		// costs it a datagram: so each was heard of later than the
+		// wallet's. Then it opens one more. That the wallet's way is the
+		// one that it is longest since anything passed along is the host's
+		// doing, and no reason to let it go: it is older than all of the
+		// host's, and as much was said along it. The wallet is heard yet.
+		let (id, key) = relay_of(1, 0);
+		let mut relay = Relayed::new(Limits {
+			most: 16,
+			each_host: 4,
+			..Limits::default()
+		});
+		let wallet = keyed(&mut relay, (&id, &key), (at(2), 7), 0);
+		let mut wallet = wallet.expect("the wallet's way is opened");
+		let heard = there(&mut wallet, &mut relay, &key, at(2), 30_000);
+		assert!(matches!(heard, Out::Said { .. }), "{:?}", heard);
+		let mut crowd = crowd(&mut relay, (&id, &key), 31_000);
+		for (from, way) in &mut crowd {
+			there(way, &mut relay, &key, *from, 59_000);
+		}
+		// One more, through the relay that the fewest of them came by.
+		let hello = onion::Opening::new(&[200; 96], 0).hello().to_vec();
+		relay.open(
+			(&key, &mut Bench::new()),
+			at(5),
+			(200, FARTHEST),
+			&hello,
+			&[200; 32],
+			true,
+			59_500,
+		);
+		let heard = there(&mut wallet, &mut relay, &key, at(2), 60_000);
+		assert!(
+			matches!(heard, Out::Said { .. }),
+			"the way that a wallet is reached by, which has its keys and is the oldest that the relay holds, was let go for one more way of a host that had said something along each of its fifteen a second before: the relay holds {} ways, let {} go to make room, and of the wallet's being there yet it hears {:?}",
+			relay.len(),
+			relay.evicted(),
+			heard
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_that_passes_on_not_let_go_for_newer_ways_that_one_host_keeps_fresh() {
+		// The same, of a way that does not end at the relay: a wallet's
+		// way came to it through a relay of the list and goes on from it
+		// to another, where the wallet is reached. Nothing is ever said
+		// to this relay along it after its keys, and nothing is held for
+		// it here: what the wallet says passes, every half a minute, and
+		// what is answered passes back. The one host's ways end at the
+		// relay, are spoken along to it a second before the wallet next
+		// speaks, and one more is opened. The way that passes on is not
+		// the one let go: what the wallet says next passes on yet.
+		let (id, key) = relay_of(1, 0);
+		let (next_id, next_key) = relay_of(2, 0);
+		let mut relay = Relayed::new(Limits {
+			most: 16,
+			each_host: 4,
+			..Limits::default()
+		});
+		let mut next = Relayed::new(Limits::default());
+		let mut certs = Certs::new();
+		let path = vec![(id, at(1)), (next_id, at(9))];
+		let begun = Way::begin(7, path, Purpose::Session, (&[50; 96], &mut certs), 0);
+		let (mut way, step) = begun;
+		let opened = relay.open(
+			(&key, &mut Bench::new()),
+			at(2),
+			(step.circuit, step.count),
+			&step.bytes,
+			&[9; 32],
+			true,
+			0,
+		);
+		let answer = opened.expect("the wallet's way is opened").bytes;
+		let Came::Step(step) = way.opened(&answer, (&[51; 96], &mut certs), 0) else {
+			panic!("the way is to go on");
+		};
+		// On to the next relay, which answers: and its answer back.
+		let passed = |relay: &mut Relayed, step: Step, now: u64| {
+			let keys = (Some(&key), &mut Bench::new());
+			relay.forward(keys, at(2), step.circuit, step.count, step.bytes, 77, now)
+		};
+		let Out::Step(on) = passed(&mut relay, step, 0) else {
+			panic!("the relay goes not on");
+		};
+		assert_eq!((on.kind, on.to), (OPEN, at(9)));
+		let opened = next.open(
+			(&next_key, &mut Bench::new()),
+			at(1),
+			(on.circuit, on.count),
+			&on.bytes,
+			&[8; 32],
+			true,
+			0,
+		);
+		let answer = opened.expect("the next relay opens it");
+		let back = relay.opened(at(9), answer.circuit, &answer.bytes, 0);
+		let back = back.expect("the answer is said back");
+		let came = way.back(back.count, &back.bytes, (&[52; 96], &mut certs), 0);
+		assert_eq!(came, Came::Ready);
+		// The keys of the next relay, with the first thing said: which
+		// passes here, and is answered through here.
+		let step = way.say(&[PING]).expect("the way is open");
+		let Out::Step(on) = passed(&mut relay, step, 0) else {
+			panic!("what the wallet says passes not");
+		};
+		let keys = (Some(&next_key), &mut Bench::new());
+		let said = next.forward(keys, at(1), on.circuit, on.count, on.bytes, 1, 0);
+		let Out::Said { way: known_by, .. } = said else {
+			panic!("the next relay has not the keys");
+		};
+		let pong = next.say(known_by, &[PONG], 0).expect("it answers");
+		let back = relay.back(at(9), pong.circuit, pong.count, pong.bytes, 0);
+		let back = back.expect("the answer passes back");
+		let came = way.back(back.count, &back.bytes, (&[53; 96], &mut certs), 0);
+		assert_eq!(came, Came::Said(vec![PONG]));
+		// Half a minute on, the wallet is there yet.
+		let step = way.say(&[PING]).expect("the way is open");
+		let on = passed(&mut relay, step, 30_000);
+		assert!(matches!(on, Out::Step(_)), "{:?}", on);
+		// The one host's ways, each spoken along a second before the
+		// wallet next speaks: and one more.
+		let mut crowd = crowd(&mut relay, (&id, &key), 31_000);
+		for (from, way) in &mut crowd {
+			there(way, &mut relay, &key, *from, 59_000);
+		}
+		let hello = onion::Opening::new(&[200; 96], 0).hello().to_vec();
+		relay.open(
+			(&key, &mut Bench::new()),
+			at(5),
+			(200, FARTHEST),
+			&hello,
+			&[200; 32],
+			true,
+			59_500,
+		);
+		let step = way.say(&[PING]).expect("the way is open");
+		let on = passed(&mut relay, step, 60_000);
+		assert!(
+			matches!(on, Out::Step(_)),
+			"a way that passes through the relay on to where a wallet is reached, the oldest that the relay holds, was let go for one more way of a host that had said something along each of its fifteen a second before: the relay holds {} ways, let {} go to make room, and what the wallet says next comes to {:?}",
+			relay.len(),
+			relay.evicted(),
+			on
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_through_listed_relay_opened_at_a_relay_full_of_ways_never_keyed() {
+		// One host opens as many ways as it may at each of four relays of
+		// the list (four at each, here) and has them all go on to one
+		// relay, which sees the four before it and holds them to no
+		// number: so that it holds as many ways as it may, each through
+		// one of the four, as many through each. The host does nothing
+		// more with them: the relay never has the keys of one, and nothing
+		// is said along any. A minute later, long after anyone who opens a
+		// way would have given it up for not opening, a wallet's way comes
+		// to the relay through one of the four. It is opened: that the
+		// relay before it has as many ways here as any other is the one
+		// host's doing, and there are sixteen ways here that are nobody's.
+		let (id, key) = relay_of(1, 0);
+		let mut relay = Relayed::new(Limits {
+			most: 16,
+			each_host: 4,
+			..Limits::default()
+		});
+		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
+		for n in 0..16u8 {
+			relay.open(
+				(&key, &mut Bench::new()),
+				at(2 + n % 4),
+				(100 + u64::from(n), FARTHEST),
+				&hello(n),
+				&[n; 32],
+				true,
+				100 * u64::from(n),
+			);
+		}
+		let later = 60_000;
+		assert!(later > 5 * crate::way::OPENING);
+		let mut certs = Certs::new();
+		let path = vec![(id, at(1))];
+		let begun = Way::begin(7, path, Purpose::Session, (&[50; 96], &mut certs), 0);
+		let (_, step) = begun;
+		let opened = relay.open(
+			(&key, &mut Bench::new()),
+			at(2),
+			(step.circuit, step.count),
+			&step.bytes,
+			&[9; 32],
+			true,
+			later,
+		);
+		assert!(
+			opened.is_some(),
+			"a wallet's way that came through a relay of the list was refused by a relay whose {} ways are all one host's, opened through four relays a minute ago and never given their keys: none was let go for it ({} let go)",
+			relay.len(),
+			relay.evicted()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_of_a_node_beside_a_listed_relay_not_held_to_what_the_relay_brings() {
+		// A relay of the list brings to another the ways of everybody
+		// that pass through it, and is held to no number of them. At its
+		// address, at another port, is a node that is no relay of the
+		// list: its keeper's own wallet, or another behind the same
+		// address. That node opens a way at the other relay, its first:
+		// it is opened. What the relay beside it brought, in all or in
+		// that second, is not the node's, and is not counted as its own.
+		let key = relay_of(1, 0).1;
+		let mut relay = Relayed::new(Limits {
+			most: 100,
+			each_host: 4,
+			opens: 8,
+			..Limits::default()
+		});
+		let hello = |n: u8| onion::Opening::new(&[n; 96], 0).hello().to_vec();
+		let open = |relay: &mut Relayed, from: SocketAddr, n: u8, listed: bool, now: u64| {
+			let keys = (&key, &mut Bench::new());
+			let known = (u64::from(n), FARTHEST);
+			let opened = relay.open(keys, from, known, &hello(n), &[n; 32], listed, now);
+			opened.is_some()
+		};
+		let beside = SocketAddr::new(at(2).ip(), 4000);
+		// As many ways through the relay of the list as one host may
+		// have.
+		for n in 0..4 {
+			open(&mut relay, at(2), n, true, 0);
+		}
+		assert!(
+			open(&mut relay, beside, 50, false, 5_000),
+			"the first way of a node that is at the address of a relay of the list was refused: the relay brought {} ways, which are counted as the node's",
+			relay.len()
+		);
+		// And as many openings through it in one second as one host may
+		// make.
+		for n in 10..18 {
+			open(&mut relay, at(2), n, true, 10_000);
+		}
+		assert!(
+			open(&mut relay, beside, 51, false, 10_500),
+			"the second way of a node that is at the address of a relay of the list was refused in a second in which the relay brought eight openings, which are counted as the node's"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_full_relay_refuses_openings_without_looking_through_ways() {
+		// A relay that holds as many ways as it may, which came through
+		// ten relays of the list, as many through each: as whoever opens
+		// ways at many relays, all on to one, has it hold them. And a host
+		// that is not of the list, which has opened as many ways this
+		// second as it may. Each opening more of that host's is refused:
+		// and at no cost, for it may send as many as it likes. The relay
+		// does not go through the ways that it holds to say so, of which
+		// there are very many, and all of them one party's that would
+		// have it spend its time looking.
+		let key = relay_of(1, 0).1;
+		let limits = Limits::default();
+		let mut relay = Relayed::new(limits);
+		let each = limits.most as u64 / 10;
+		for host in 1..=10u8 {
+			for circuit in 0..each {
+				relay.hold_blank((at(host), circuit), 0);
+			}
+		}
+		assert_eq!(relay.len(), limits.most);
+		let hello = onion::Opening::new(&[1; 96], 0).hello().to_vec();
+		let open = |relay: &mut Relayed, circuit: u64| {
+			let from = (&key, &mut Bench::new());
+			let opened = relay.open(
+				from,
+				at(50),
+				(circuit, FARTHEST),
+				&hello,
+				&[0; 32],
+				false,
+				0,
+			);
+			opened.is_some()
+		};
+		// As many as it may open in a second, each made room for.
+		let opens = limits.opens as u64;
+		assert!((0..opens).all(|circuit| open(&mut relay, circuit)));
+		assert_eq!(relay.len(), limits.most);
+		// And five hundred more in that second, none of which is opened:
+		// what a peer sends in a second with no trouble. A refusal looks
+		// to the host and to the second, which is a few lookups: a tenth
+		// of a millisecond each is hundreds of times that.
+		let began = std::time::Instant::now();
+		let opened = (opens..opens + 500)
+			.filter(|circuit| open(&mut relay, *circuit))
+			.count();
+		let took = began.elapsed();
+		assert_eq!(opened, 0);
+		assert_eq!(relay.len(), limits.most);
+		assert!(
+			took < std::time::Duration::from_millis(50),
+			"500 openings over the limit of a second, each refused, took {:?} of a full relay",
+			took
+		);
+	}
+
+	/// A relay that holds as many ways as it may, which came through ten
+	/// relays of the list (the hosts 1 to 10), as many through each: as
+	/// whoever opens ways at many relays, all on to one, has it hold
+	/// them.
+	fn full_of_one_party(limits: Limits) -> Relayed {
+		let mut relay = Relayed::new(limits);
+		let each = limits.most as u64 / 10;
+		for host in 1..=10u8 {
+			for circuit in 0..each {
+				relay.hold_blank((at(host), circuit), 0);
+			}
+		}
+		assert_eq!(relay.len(), limits.most);
+		relay
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_full_relay_looks_not_through_ways_for_what_is_no_hello() {
+		// A relay that holds as many ways as it may, all one party's. And
+		// a host that is not of the list, which has opened nothing this
+		// second: what it sends as openings are no hellos, a single byte
+		// each, or as long as a hello and nothing that keys are agreed
+		// of. None is opened, so none is counted against what the host
+		// may open in a second, however many come: and it may send as
+		// many as it likes, each in one small datagram. Each is refused
+		// at no more cost than one that is over that number: the relay
+		// does not go through the ways that it holds for any of them.
+		let key = relay_of(1, 0).1;
+		let limits = Limits::default();
+		let mut relay = full_of_one_party(limits);
+		let short = vec![1u8];
+		let long = vec![0xff; onion::HELLO_LEN];
+		assert!(onion::answer(&key, &short, &[0; 32]).is_none());
+		assert!(onion::answer(&key, &long, &[0; 32]).is_none());
+		let began = std::time::Instant::now();
+		let opened = (0..500u64)
+			.filter(|circuit| {
+				let hello = [&short, &long][(circuit % 2) as usize];
+				let from = (&key, &mut Bench::new());
+				let opened = relay.open(
+					from,
+					at(50),
+					(*circuit, FARTHEST),
+					hello,
+					&[0; 32],
+					false,
+					0,
+				);
+				opened.is_some()
+			})
+			.count();
+		let took = began.elapsed();
+		assert_eq!(opened, 0);
+		assert_eq!(relay.len(), limits.most);
+		// (What is no hello is seen to be none in a few thousandths of a
+		// millisecond: a tenth of a millisecond each is many times that.)
+		assert!(
+			took < std::time::Duration::from_millis(50),
+			"500 openings that are no hellos, of a host that opened nothing this second, each refused, took {:?} of a full relay",
+			took
+		);
+	}
+
+	/// How long `relay` takes to open `many` ways for each of `hosts`, in
+	/// one second, each known by a number of its own: all are opened.
+	fn opening_takes(
+		relay: &mut Relayed,
+		hosts: &[SocketAddr],
+		many: u64,
+		listed: bool,
+	) -> std::time::Duration {
+		let key = relay_of(1, 0).1;
+		let hello = onion::Opening::new(&[1; 96], 0).hello().to_vec();
+		let began = std::time::Instant::now();
+		for host in hosts {
+			for circuit in 0..many {
+				let from = (&key, &mut Bench::new());
+				let opened = relay.open(
+					from,
+					*host,
+					(1_000_000 + circuit, FARTHEST),
+					&hello,
+					&[0; 32],
+					listed,
+					0,
+				);
+				assert!(opened.is_some(), "a way of {} is not opened", host);
+			}
+		}
+		began.elapsed()
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_full_relay_makes_room_for_ways_from_a_listed_relay_without_looking_through_ways() {
+		// A relay that holds as many ways as it may, all one party's. And
+		// ways that come on to it from a relay of the list that it holds
+		// none through yet: as most ways come to a relay, a wallet's
+		// among them, and as that party's come when it has them go on
+		// from one relay more. A relay of the list is held to no number
+		// in a second, so each is made room for, and opened. Making room
+		// costs little more than opening a way where there is room: the
+		// relay does not go through the ways that it holds for each, of
+		// which there are very many, with all else that the node does
+		// waiting.
+		let limits = Limits::default();
+		let from = [at(11)];
+		// (Where there is room: what the agreeing of keys takes, which
+		// is the same for both.)
+		let mut roomy = Relayed::new(limits);
+		let plain = opening_takes(&mut roomy, &from, 200, true);
+		let mut relay = full_of_one_party(limits);
+		let took = opening_takes(&mut relay, &from, 200, true);
+		assert_eq!(relay.len(), limits.most);
+		assert_eq!(relay.evicted(), 200);
+		assert!(
+			took < plain * 3 + std::time::Duration::from_millis(20),
+			"200 ways that came on from a relay of the list were opened in {:?} by a full relay, each made room for: and in {:?} by one that has room",
+			took,
+			plain
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_full_relay_makes_room_for_many_hosts_without_looking_through_ways() {
+		// A relay that holds as many ways as it may, all one party's. And
+		// fifty hosts that are not of the list, each of which opens four
+		// ways in a second: half of what one host may. As many wallets
+		// do at a busy time, and as that party does from as many
+		// addresses, of which it has more than these already. None is
+		// over its number, so each is made room for, and opened. Making
+		// room costs little more than opening a way where there is room:
+		// the relay does not go through the ways that it holds for each.
+		let limits = Limits::default();
+		assert!(limits.opens >= 4);
+		let hosts: Vec<SocketAddr> = (50..100u8).map(at).collect();
+		let mut roomy = Relayed::new(limits);
+		let plain = opening_takes(&mut roomy, &hosts, 4, false);
+		let mut relay = full_of_one_party(limits);
+		let took = opening_takes(&mut relay, &hosts, 4, false);
+		assert_eq!(relay.len(), limits.most);
+		assert_eq!(relay.evicted(), 200);
+		assert!(
+			took < plain * 3 + std::time::Duration::from_millis(20),
+			"200 ways of fifty hosts, four of each in a second, were opened in {:?} by a full relay, each made room for: and in {:?} by one that has room",
+			took,
+			plain
+		);
+	}
+
+	#[test]
 	fn way_allowance() {
 		// No more passes along a way than may: so much at once, and so
 		// much more with time, each way by itself. What is over falls.
@@ -2277,6 +2891,63 @@ mod test {
 			"the last relay's count is of how much went before it was on the way"
 		);
 		assert!(counts.iter().all(|count| *count > 64), "{:?}", counts);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn way_opening_count_says_nothing_of_how_long_the_way_was_kept() {
+		// Two ways through the same two relays, as a wallet keeps to spare:
+		// the last relay of one answers that it is there five times more
+		// than that of the other, as it does of a way that was kept so much
+		// longer. Each goes on to a third, as when the wallet pays. What the
+		// opening tells the third (its count) is after which block it is to
+		// begin what it says back, and no more: the place in that block is
+		// the same of both. Or the relay that a wallet is paid at knows by
+		// it how long the way was kept before, to half a minute: and so two
+		// ways that were begun at one time for one wallet's.
+		let mut world = World::new();
+		let path = world.path();
+		let places: Vec<u64> = [0u8, 5]
+			.iter()
+			.map(|pings| {
+				let circuit = 10 + u64::from(*pings);
+				let mut way = world.open(circuit, path[..2].to_vec());
+				for _ in 0..*pings {
+					let step = way.say(&[PING]).unwrap();
+					let (known_by, _) = world.carry(at(ME), step).1.expect("it comes there");
+					let step = world.relays[1].say(known_by, &[PONG], 0).unwrap();
+					let came = world.carry(at(2), step).0.unwrap();
+					assert_eq!(world.back(&mut way, &came), Came::Said(vec![PONG]));
+				}
+				let step = way
+					.extend(path[2], (&[60; 96], &mut world.certs), 0)
+					.unwrap();
+				// As it comes to the first, and to the second: which opens
+				// the way at the third.
+				let keys = (Some(&world.keys[0].1), &mut Bench::new());
+				let (count, bytes) = (step.count, step.bytes);
+				let Out::Step(into) =
+					world.relays[0].forward(keys, at(ME), circuit, count, bytes, 1, 0)
+				else {
+					panic!("not passed on");
+				};
+				let keys = (Some(&world.keys[1].1), &mut Bench::new());
+				let (on, count, bytes) = (into.circuit, into.count, into.bytes);
+				let Out::Step(opening) =
+					world.relays[1].forward(keys, at(1), on, count, bytes, 2000 + circuit, 0)
+				else {
+					panic!("not gone on with");
+				};
+				assert_eq!((opening.to, opening.kind), (at(3), OPEN));
+				// (Less the two bits of how far the way may go on.)
+				(opening.count >> 2) & 63
+			})
+			.collect();
+		assert_eq!(
+			places[0], places[1],
+			"the opening tells the next relay how many times the way's last said that it is there: {:?}",
+			places
+		);
 	}
 
 	#[test]

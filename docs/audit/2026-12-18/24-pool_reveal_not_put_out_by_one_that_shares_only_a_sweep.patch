@@ -1,0 +1,74 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index f3d7879..e64bdc8 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -3875,6 +3875,69 @@ mod test {
+ 		assert_eq!(pool.take_returned(), [makers.id()]);
+ 	}
+ 
++	#[test]
++	fn pool_reveal_not_put_out_by_one_that_shares_only_a_sweep() {
++		// A sweep is signed by nobody, as a reveal is, and anyone may sweep
++		// a commitment that is past its time. So a copier puts the maker's
++		// reveal in one of their own beside such a sweep, paying a little
++		// more for its weight, and has it take the place of the maker's:
++		// and then sends one that has the sweep alone, paying a little
++		// more again. That one has nothing to do with the name. Were it to
++		// take the place of the copy for the sweep's sake, no transaction
++		// of the pool would have the reveal, for less than the maker paid:
++		// and the pool would know nothing of the name, so that another's
++		// reveal of it, of a commitment made after they saw the maker's,
++		// would be taken, and keep the maker's own out.
++		let (junk, alice) = (named_record("junk", 8), named_record("alice", 1));
++		let taker = named_record("alice", 9);
++		// Committed in the blocks 2, 3 and 4, at 5, 7 and 9: so that the
++		// next block is the last that may have the reveal of the second,
++		// and may sweep the first.
++		let (outputs, names) = rich_committed(4, &[(junk, 2), (alice, 1), (taker, 3)]);
++		let height = 3 + crate::name::REVEAL_UNTIL;
++		let reveal = Op::Reveal {
++			record: alice,
++			salt: [1; 32],
++			position: 7,
++		};
++		let sweep = Op::Sweep { position: 5 };
++		let state = (&outputs, &names);
++		let per = pool::MIN_FEE_PER_UNIT;
++		let mut pool = Pool::new();
++		// One input, an output and a reveal: 8 units, at 10 a unit.
++		let makers = revealing(0..1, 10 * per * 8, vec![reveal.clone()], 1);
++		assert_eq!(pool.take(makers.clone(), state, height, 0), Ok(makers.id()));
++		// The copy, with the sweep beside the reveal: 9 units, at 12 a unit.
++		let copied = revealing(1..2, 12 * per * 9, vec![reveal.clone(), sweep.clone()], 2);
++		let _ = pool.take(copied, state, height, 0);
++		// And the sweep alone: 5 units, at 14 a unit, which is less in all
++		// than the maker's pays.
++		let sweeping = revealing(2..3, 14 * per * 5, vec![sweep], 3);
++		let _ = pool.take(sweeping, state, height, 0);
++		let revealed = |pool: &Pool| {
++			let all = pool.all();
++			all.iter()
++				.any(|entry| entry.transaction.operations.contains(&reveal))
++		};
++		assert!(
++			revealed(&pool),
++			"the maker's reveal was put out of the pool by one that has only a sweep, which a copy had beside it"
++		);
++		// The other's reveal of the name, of the later commitment.
++		let theirs = Op::Reveal {
++			record: taker,
++			salt: [3; 32],
++			position: 9,
++		};
++		let taking = revealing(3..4, 20 * per * 8, vec![theirs], 4);
++		assert_eq!(
++			pool.take(taking, state, height, 0),
++			Err(Unwanted::Named),
++			"another's reveal of the name was taken, the maker's having been put out"
++		);
++		assert!(revealed(&pool));
++	}
++
+ 	#[test]
+ 	fn pool_ousted_kept_few_of_a_name() {
+ 		// What a name's contest put out is kept aside, but only the first

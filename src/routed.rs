@@ -2441,6 +2441,583 @@ mod test {
 		assert!(relay.session(&to).is_some());
 	}
 
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_paid_by_many_each_message_comes_or_its_payer_is_told() {
+		// A wallet is paid by forty in four seconds, as a shop or a faucet
+		// is: each payer gives its message at the relay that the wallet is
+		// reached at, and, hearing nothing of it, gives it again every so
+		// often (RESEND) for as long as a payer waits on a relay (WAIT).
+		// Each message comes to the wallet in that while, or its payer is
+		// told that it is not passed on, and may go elsewhere at once: none
+		// is let fall with nothing said, and held to be on its way all the
+		// same, so that giving it again does nothing.
+		use crate::online::{RESEND, WAIT};
+		use crate::relay::Notice;
+		use crate::sealed::{Announced, KIND_SLATE, seal, sealed_id};
+		const PAYERS: u64 = 40;
+		const APART: u64 = 100;
+		let mut net = Net::new();
+		let paid = at(20);
+		let point = net.relays[2];
+		net.tick(paid, &[point], T + 1000);
+		net.tick(paid, &[point], T + 2000);
+		let to = net.nodes[&paid].online.id();
+		let relay = net.nodes[&point.1].relay.as_ref().unwrap();
+		let session = relay.session(&to).expect("held at the end of the way");
+		let announce = session.announce.clone();
+		let read = Announced::read(&announce, T / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[7; 64]);
+		// Each payer's slate, sealed to the wallet, and the way that the
+		// payer gives it down: a way of its own each, which the relay
+		// holds all the while, as it holds the way of one that waits.
+		let payer = |count: u64| {
+			let slate = Slate::begun([count as u8; 16], (5, 1), [2; 32], b"", b"");
+			let chance = [count as u8; 32];
+			let sealed = seal(
+				&read,
+				reply.public_key(),
+				KIND_SLATE,
+				&slate.to_bytes(),
+				&chance,
+			);
+			((at(10), 1000 + count), sealed.unwrap())
+		};
+		let payers: Vec<((SocketAddr, u64), Vec<u8>)> = (0..PAYERS).map(payer).collect();
+		let begun = T + 3000;
+		for (way, _) in &payers {
+			let node = net.nodes.get_mut(&point.1).unwrap();
+			node.routed.relayed.hold_blank(*way, begun);
+		}
+		// The messages that came to the wallet, and were opened by it.
+		let came = |net: &Net| -> Vec<Digest> {
+			let asked = |(at_, event): &(SocketAddr, Event)| match event {
+				Event::Asked(asked) if *at_ == paid => Some(asked.id),
+				_ => None,
+			};
+			net.events.iter().filter_map(asked).collect()
+		};
+		// A payer begins every tenth of a second, and every node looks to
+		// what it keeps as often.
+		let mut told = vec![false; payers.len()];
+		let mut now = begun;
+		while now < begun + PAYERS * APART + WAIT {
+			for relay in net.relays.clone() {
+				net.tick(relay.1, &[], now);
+			}
+			net.tick(paid, &[point], now);
+			let there = came(&net);
+			for (count, (way, sealed)) in payers.iter().enumerate() {
+				let since = now.checked_sub(begun + count as u64 * APART);
+				let due = since.is_some_and(|since| since < WAIT && since % RESEND == 0);
+				if !due || told[count] || there.contains(&sealed_id(sealed)) {
+					continue;
+				}
+				let node = net.nodes.get_mut(&point.1).unwrap();
+				let claim = Some([count as u8 + 1; 32]);
+				let relay = node.relay.as_mut().unwrap();
+				let acts = relay.give_claimed(*way, sealed.clone(), claim, now);
+				// (Told down its own way that the message is not passed on.)
+				let not = [Notice::Refused.code(), Notice::Offline.code()];
+				let refused = |act: &Act| {
+					matches!(act, Act::Say(down, said)
+						if down == way && said[0] == way::NOTICE && not.contains(&said[33]))
+				};
+				told[count] = acts.iter().any(refused);
+				let (moved, _) = node.routed.down(acts, now);
+				net.run(point.1, moved, now);
+			}
+			now += APART;
+		}
+		let there = came(&net);
+		// (The first, given with the way empty, came: the wallet is reached
+		// and opens what these payers seal.)
+		assert!(there.contains(&sealed_id(&payers[0].1)));
+		let lost = |(count, (_, sealed)): &(usize, &((SocketAddr, u64), Vec<u8>))| {
+			!told[*count] && !there.contains(&sealed_id(sealed))
+		};
+		let lost = payers.iter().enumerate().filter(lost).count();
+		assert_eq!(
+			lost, 0,
+			"{} of {} messages never came to the wallet, though given again until the payer gave the relay up: and nothing was said of them",
+			lost, PAYERS
+		);
+	}
+
+	/// A network whose wallet, at node 20, is reached at one relay by a
+	/// way: the network, that relay, the wallet's id, and what the wallet
+	/// announced there.
+	fn reached() -> (Net, Listed, Digest, Vec<u8>) {
+		let mut net = Net::new();
+		let point = net.relays[2];
+		net.tick(at(20), &[point], T + 1000);
+		net.tick(at(20), &[point], T + 2000);
+		let to = net.nodes[&at(20)].online.id();
+		let relay = net.nodes[&point.1].relay.as_ref().unwrap();
+		let session = relay.session(&to).expect("held at the end of the way");
+		let announce = session.announce.to_vec();
+		(net, point, to, announce)
+	}
+
+	/// As many slates as `many`, each of another payer, sealed to the
+	/// wallet that announced `announce`.
+	fn slates_for(announce: &[u8], many: u64) -> Vec<Vec<u8>> {
+		use crate::sealed::{Announced, KIND_SLATE, seal};
+		let read = Announced::read(announce, T / 1000).unwrap();
+		let reply = crate::mlkem::keygen(&[7; 64]);
+		let sealed = |count: u64| {
+			let slate = Slate::begun([count as u8; 16], (5, 1), [2; 32], b"", b"");
+			let chance = crate::blake3::hash(&count.to_le_bytes());
+			let body = slate.to_bytes();
+			seal(&read, reply.public_key(), KIND_SLATE, &body, &chance).unwrap()
+		};
+		(0..many).map(sealed).collect()
+	}
+
+	/// The ids of the messages that came to the wallet at node 20, and
+	/// were opened by it.
+	fn came_to_wallet(net: &Net) -> Vec<Digest> {
+		let asked = |(at_, event): &(SocketAddr, Event)| match event {
+			Event::Asked(asked) if *at_ == at(20) => Some(asked.id),
+			_ => None,
+		};
+		net.events.iter().filter_map(asked).collect()
+	}
+
+	/// Every relay, and the wallet that is reached at `point`, looks to
+	/// what it keeps, at `now`.
+	fn all_look(net: &mut Net, point: Listed, now: u64) {
+		for relay in net.relays.clone() {
+			net.tick(relay.1, &[], now);
+		}
+		net.tick(at(20), &[point], now);
+	}
+
+	/// Whoever is at the end of the way `way` gives `sealed` at the relay
+	/// `point`, at `now`, claimed by `claim`: and all that comes of it is
+	/// done. Whether they are told, down that way, that it is not passed
+	/// on.
+	fn given_down(
+		net: &mut Net,
+		point: Listed,
+		(way, claim): ((SocketAddr, u64), Option<Digest>),
+		sealed: &[u8],
+		now: u64,
+	) -> bool {
+		use crate::relay::Notice;
+		let node = net.nodes.get_mut(&point.1).unwrap();
+		let relay = node.relay.as_mut().unwrap();
+		let acts = relay.give_claimed(way, sealed.to_vec(), claim, now);
+		let not = [Notice::Refused.code(), Notice::Offline.code()];
+		let refused = |act: &Act| {
+			matches!(act, Act::Say(down, said)
+				if *down == way && said[0] == way::NOTICE && not.contains(&said[33]))
+		};
+		let told = acts.iter().any(refused);
+		let (moved, _) = node.routed.down(acts, now);
+		net.run(point.1, moved, now);
+		told
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_paid_by_more_at_once_than_a_way_lets_pass_each_message_comes_or_its_payer_is_told() {
+		// A wallet is paid by fifty-six within a second, as a shop is at
+		// its busiest, or an address that an exchange is paid at: more than
+		// the relays of its way let pass down it at once, which is half a
+		// million bytes, forty-one such messages. So however many steps
+		// the relay's own node keeps along a way, some of these fall
+		// further down it, at a relay that tells nobody: and what a way
+		// bears is not to be had by making more room at its end alone.
+		// Each payer, hearing nothing, gives its message again every so
+		// often (RESEND) for as long as a payer waits on a relay (WAIT):
+		// and each message comes to the wallet in that while, or its payer
+		// is told that it is not passed on.
+		use crate::online::{RESEND, WAIT};
+		use crate::sealed::sealed_id;
+		const PAYERS: u64 = 56;
+		const APART: u64 = 100;
+		let (mut net, point, _, announce) = reached();
+		let slates = slates_for(&announce, PAYERS);
+		let step = (way::SIZES[1] + crate::onion::SEAL) as u64;
+		assert!(slates[0].len() + 8 <= way::SIZES[1] && PAYERS * step > way::DEFAULT_BURST);
+		// (Each down a way of its own, which the relay holds all the
+		// while; seven begin in each tenth of a second.)
+		let payer = |count: u64| ((at(10), 1000 + count), Some([count as u8 + 1; 32]));
+		let begins = |count: u64| T + 3000 + count / 7 * APART;
+		for count in 0..PAYERS {
+			let node = net.nodes.get_mut(&point.1).unwrap();
+			node.routed.relayed.hold_blank(payer(count).0, T + 3000);
+		}
+		let mut told = vec![false; slates.len()];
+		let mut now = T + 3000;
+		while now < begins(PAYERS) + WAIT {
+			all_look(&mut net, point, now);
+			let there = came_to_wallet(&net);
+			for (count, sealed) in slates.iter().enumerate() {
+				let since = now.checked_sub(begins(count as u64));
+				let due = since.is_some_and(|since| since < WAIT && since % RESEND == 0);
+				if due && !told[count] && !there.contains(&sealed_id(sealed)) {
+					told[count] = given_down(&mut net, point, payer(count as u64), sealed, now);
+				}
+			}
+			now += APART;
+		}
+		let there = came_to_wallet(&net);
+		assert!(there.contains(&sealed_id(&slates[0])));
+		let lost = |(count, sealed): &(usize, &Vec<u8>)| {
+			!told[*count] && !there.contains(&sealed_id(sealed))
+		};
+		let lost = slates.iter().enumerate().filter(lost).count();
+		assert_eq!(
+			lost, 0,
+			"{} of {} messages given within a second never came to the wallet, though given again until the payer gave the relay up: and nothing was said of them",
+			lost, PAYERS
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_offered_by_many_each_message_comes_or_whoever_offered_it_is_told() {
+		// A wallet that is reached by a way is paid by forty in four
+		// seconds, each a node that offers its message to the relay from
+		// its own address: as a node does that takes the network to be in
+		// init mode yet, and as the relay takes of any. The relay asks for
+		// each, has it, and passes it down the wallet's way. Each payer,
+		// hearing nothing, offers its message again every so often (RESEND)
+		// for as long as a payer waits on a relay (WAIT): and each message
+		// comes to the wallet in that while, or whoever offered it is told
+		// that it is not passed on. None is let fall with nothing said, and
+		// held to be on its way all the same, so that to offer it again
+		// does nothing: no more than of one that is given down a way.
+		use crate::online::{RESEND, WAIT};
+		use crate::relay::Notice;
+		use crate::sealed::sealed_id;
+		use crate::sync::Object;
+		const PAYERS: u64 = 40;
+		const APART: u64 = 100;
+		let (mut net, point, to, announce) = reached();
+		// (What the relay would send to an address is not sent by this
+		// network of ways: it is looked at here, and let be.)
+		net.lenient = true;
+		let slates = slates_for(&announce, PAYERS);
+		let payer = |count: usize| SocketAddr::from(([10, 0, 1, count as u8], 3737));
+		let begun = T + 3000;
+		let mut told = vec![false; slates.len()];
+		let mut now = begun;
+		while now < begun + PAYERS * APART + WAIT {
+			all_look(&mut net, point, now);
+			let there = came_to_wallet(&net);
+			for (count, sealed) in slates.iter().enumerate() {
+				let since = now.checked_sub(begun + count as u64 * APART);
+				let due = since.is_some_and(|since| since < WAIT && since % RESEND == 0);
+				let id = sealed_id(sealed);
+				if !due || told[count] || there.contains(&id) {
+					continue;
+				}
+				let from = payer(count);
+				let node = net.nodes.get_mut(&point.1).unwrap();
+				let relay = node.relay.as_mut().unwrap();
+				let offered = relay.offered(from, (to, id, sealed.len() as u32), now);
+				// (Asked for, it is sent: and what comes of that is done.)
+				let acts = match offered {
+					Some(Act::Fetch(of, Object::Sealed, asked)) if of == from && asked == id => {
+						relay.came(from, &id, sealed.clone(), now)
+					}
+					other => other.into_iter().collect(),
+				};
+				let refused = |act: &Act| {
+					matches!(act, Act::Notice(of, about, Notice::Refused | Notice::Offline)
+						if *of == from && *about == id)
+				};
+				told[count] = acts.iter().any(refused);
+				let (moved, _) = node.routed.down(acts, now);
+				net.run(point.1, moved, now);
+			}
+			now += APART;
+		}
+		let there = came_to_wallet(&net);
+		// (The first, offered with the way empty, came.)
+		assert!(there.contains(&sealed_id(&slates[0])));
+		let lost = |(count, sealed): &(usize, &Vec<u8>)| {
+			!told[*count] && !there.contains(&sealed_id(sealed))
+		};
+		let lost = slates.iter().enumerate().filter(lost).count();
+		assert_eq!(
+			lost, 0,
+			"{} of {} messages offered from addresses never came to the wallet, though offered again until the payer gave the relay up: and nothing was said of them",
+			lost, PAYERS
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_junk_given_for_a_wallet_keeps_no_payer_from_it_down_its_way() {
+		// Whoever knows a wallet's id gives its relay messages for it that
+		// it cannot open, ten a second, down five ways of their own: two a
+		// second down each, which any way bears. They are passed down the
+		// wallet's way as any are, and take what room it has: what the
+		// relay's node keeps along it, and what the relays of it let pass.
+		// One who would pay the wallet gives a true message meanwhile, and
+		// gives it again every so often (RESEND) for as long as a payer
+		// waits on a relay (WAIT): it comes to the wallet in that while.
+		// The room of a wallet's way is not theirs to fill who give the
+		// most, no more than what the relay keeps for the wallet is: else
+		// the wallet is paid by nobody at that relay, nor at the next,
+		// where the same is done.
+		use crate::online::{RESEND, WAIT};
+		use crate::sealed::sealed_id;
+		const WAYS: u64 = 5;
+		const APART: u64 = 100;
+		let (mut net, point, _, announce) = reached();
+		let slates = slates_for(&announce, 3);
+		// (Its last bytes changed, a message is not opened by the wallet.)
+		let junk = |count: u64| {
+			let mut bytes = slates[2].clone();
+			let end = bytes.len() - 8;
+			bytes[end..].copy_from_slice(&count.to_le_bytes());
+			bytes
+		};
+		let (first, payer) = ((at(10), 1000), (at(10), 1001));
+		let ways = [first, payer].into_iter();
+		for way in ways.chain((0..WAYS).map(|way| (at(10), 2000 + way))) {
+			let node = net.nodes.get_mut(&point.1).unwrap();
+			node.routed.relayed.hold_blank(way, T + 2500);
+		}
+		// (One given before any junk comes: the wallet is reached, and
+		// opens what these payers seal.)
+		given_down(
+			&mut net,
+			point,
+			(first, Some([1; 32])),
+			&slates[0],
+			T + 2500,
+		);
+		assert!(came_to_wallet(&net).contains(&sealed_id(&slates[0])));
+		let (begun, pays) = (T + 3000, T + 3000 + 15_000);
+		let (mut junked, mut now) = (0, begun);
+		while now < pays + WAIT {
+			all_look(&mut net, point, now);
+			let way = (at(10), 2000 + junked % WAYS);
+			given_down(&mut net, point, (way, None), &junk(junked), now);
+			junked += 1;
+			let due = now >= pays && (now - pays) % RESEND == 0;
+			if due && !came_to_wallet(&net).contains(&sealed_id(&slates[1])) {
+				given_down(&mut net, point, (payer, Some([2; 32])), &slates[1], now);
+			}
+			now += APART;
+		}
+		assert!(
+			came_to_wallet(&net).contains(&sealed_id(&slates[1])),
+			"a true message, given again for {} seconds, never came to the wallet: {} that it cannot open were given for it meanwhile, down {} ways",
+			WAIT / 1000,
+			junked,
+			WAYS
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_answers_said_to_be_passed_on_went_down_the_payers_way() {
+		// One pays a wallet thirty-six times in a quarter of a minute, as
+		// one that pays a shop for many does, each message down the one
+		// way that it has to that relay for that wallet. The wallet takes
+		// each as it comes, and, having been busy the while, answers them
+		// all within a moment: each answer given to the relay along the
+		// wallet's way, and given again every so often (RESEND) until the
+		// relay says what became of it, and no more after. Of each answer
+		// that the wallet is told was passed on, the answer went down the
+		// payer's way, then or later: none is let fall there, for what the
+		// way keeps, with the wallet told that it was passed on all the
+		// same. (The payer, told that its message was passed on, waits
+		// five minutes on the answer, and is given it by nobody.)
+		use crate::online::{RESEND, WAIT};
+		use crate::relay::Notice;
+		use crate::sealed::{ANSWER_OVERHEAD, sealed_answers, sealed_id};
+		const PAID: u64 = 36;
+		const APART: u64 = 400;
+		let (mut net, point, to, announce) = reached();
+		let slates = slates_for(&announce, PAID);
+		let payer = (at(10), 1000);
+		let begun = T + 3000;
+		let node = net.nodes.get_mut(&point.1).unwrap();
+		node.routed.relayed.hold_blank(payer, begun);
+		let wallet = match node.relay.as_ref().unwrap().session(&to).unwrap().at {
+			Where::Way(before, circuit) => (before, circuit),
+			Where::Addr(_) => panic!("held at an address"),
+		};
+		// The messages, one every four tenths of a second: each comes.
+		let mut now = begun;
+		while now < begun + PAID * APART + 1000 {
+			all_look(&mut net, point, now);
+			let count = (now - begun) / APART;
+			if (now - begun).is_multiple_of(APART) && count < PAID {
+				let claim = Some([count as u8 + 1; 32]);
+				given_down(
+					&mut net,
+					point,
+					(payer, claim),
+					&slates[count as usize],
+					now,
+				);
+			}
+			now += 100;
+		}
+		assert_eq!(came_to_wallet(&net).len() as u64, PAID);
+		// (An answer, as the relay knows one: by its first byte, and by
+		// the message that it answers. What it says is nothing to the
+		// relay.)
+		let answer = |count: usize| {
+			let mut bytes = vec![count as u8; ANSWER_OVERHEAD + 200];
+			bytes[0] = 1;
+			bytes[1..33].copy_from_slice(&sealed_id(&slates[count]));
+			bytes
+		};
+		assert_eq!(sealed_answers(&answer(0)), Some(sealed_id(&slates[0])));
+		// The answers, all at once: and again until something is said of
+		// each.
+		let (answered, mut heard) = (now, vec![None; slates.len()]);
+		while now < answered + WAIT {
+			all_look(&mut net, point, now);
+			for (count, heard) in heard.iter_mut().enumerate() {
+				if heard.is_some() || !(now - answered).is_multiple_of(RESEND) {
+					continue;
+				}
+				let bytes = answer(count);
+				let id = sealed_id(&bytes);
+				let node = net.nodes.get_mut(&point.1).unwrap();
+				let acts = node.relay.as_mut().unwrap().give(wallet, bytes, now);
+				let noticed = |act: &Act| match act {
+					Act::Say(down, said)
+						if *down == wallet && said[0] == way::NOTICE && said[1..33] == id =>
+					{
+						Notice::of(said[33])
+					}
+					_ => None,
+				};
+				*heard = acts.iter().find_map(noticed);
+				let (moved, _) = node.routed.down(acts, now);
+				net.run(point.1, moved, now);
+			}
+			now += 100;
+		}
+		let passed = |heard: &&Option<Notice>| **heard == Some(Notice::Passed);
+		let passed = heard.iter().filter(passed).count();
+		// (Nothing else that is long goes down the payer's way: each long
+		// step along it, by its first part, is an answer.)
+		let answer_down = |(from, to, step): &&(SocketAddr, SocketAddr, Step)| {
+			let along = *from == point.1 && (*to, step.circuit) == payer;
+			along && step.kind == way::BACK | super::PART && step.bytes[0] == 0
+		};
+		let went = net.given.iter().filter(answer_down).count();
+		assert!(
+			passed <= went,
+			"the wallet was told of {} answers that they were passed on, and {} went down the payer's way",
+			passed,
+			went
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_payer_whose_way_goes_nowhere_any_more_has_its_answer_all_the_same() {
+		// A wallet pays another by ways, and is told that its message was
+		// passed on. Then the way that it sent by goes nowhere any more:
+		// its first relay lets go of it, as one that began anew has, and
+		// nobody is told. The paid wallet answers within the second, as it
+		// does: the relay passes the answer down the way that the message
+		// came by, which is all that it knows of, and tells the wallet
+		// that it was passed on. The payer has its answer all the same,
+		// within a minute, by whatever way: it is not left to wait five
+		// minutes on an answer that was let fall half way, with the relay
+		// keeping nothing of it, the paid wallet told that all is well,
+		// and the payer saying nothing along a way that it does not know
+		// to be gone.
+		let mut net = Net::new();
+		let (payer, paid) = (at(10), at(20));
+		let point = net.relays[2];
+		net.tick(paid, &[point], T + 1000);
+		net.tick(paid, &[point], T + 2000);
+		let to = net.nodes[&paid].online.id();
+		let slate = Slate::begun([7; 16], (5, 1), [2; 32], b"", b"");
+		let pays = net.nodes.get_mut(&payer).unwrap();
+		let nodes = vec![point.1];
+		(pays.online)
+			.pay((to, false), slate.clone(), nodes, T + 3000)
+			.unwrap();
+		net.tick(payer, &[], T + 3000);
+		net.tick(payer, &[], T + 3100);
+		let asked = net.events.iter().find_map(|(at_, event)| match event {
+			Event::Asked(asked) if *at_ == paid => Some(asked.clone()),
+			_ => None,
+		});
+		let asked = asked.expect("the slate came to the paid wallet");
+		let passed = |(at_, event): &(SocketAddr, Event)| {
+			*at_ == payer && matches!(event, Event::Passed(..))
+		};
+		assert!(net.events.iter().any(passed));
+		// The first relay of the payer's way lets go of it, and tells no
+		// one.
+		let sends = |way: &&Way| way.purpose == Purpose::Send;
+		let sent_by = net.nodes[&payer].routed.ways.iter().find(sends);
+		let (first, circuit) = sent_by.map(|way| (way.first(), way.circuit())).unwrap();
+		let relay = net.nodes.get_mut(&first).unwrap();
+		assert!(relay.routed.relayed.close(payer, circuit).is_some());
+		// The paid wallet answers, down its way.
+		let receipt = crate::proofs::Receipt {
+			key: vec![0; crate::slhdsa::PK_LEN],
+			signature: vec![0; crate::slhdsa::SIG_LEN],
+		};
+		let answer = Slate {
+			to: Some([9; 32]),
+			receipt: Some(receipt),
+			..slate.clone()
+		};
+		let node = net.nodes.get_mut(&paid).unwrap();
+		let out = node
+			.online
+			.answer(&asked, &answer, T + 4000, &mut chance())
+			.unwrap();
+		let relays = net.relays.clone();
+		let onion = |addr: &SocketAddr| relays.iter().find(|relay| relay.1 == *addr).copied();
+		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+		let mut random = chance();
+		let mut ctx = Ctx {
+			handshakes: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		let (direct, moved, _) = node.routed.wallet(
+			&mut node.online,
+			vec![out],
+			(&onion, &none),
+			&mut ctx,
+			T + 4000,
+		);
+		assert!(direct.is_empty());
+		net.run(paid, moved, T + 4000);
+		// A minute, with every node looking to what it keeps twice a
+		// second. (A way that is begun anew is begun with other random
+		// bytes than the first was, as a node's are.)
+		net.lenient = true;
+		let answered = |net: &Net| {
+			let answered = |(at_, event): &(SocketAddr, Event)| {
+				*at_ == payer && matches!(event, Event::Answered(slate, _) if *slate == answer)
+			};
+			net.events.iter().any(answered)
+		};
+		let mut now = T + 4000;
+		while now < T + 4000 + 60_000 && !answered(&net) {
+			now += 500;
+			all_look(&mut net, point, now);
+			net.tick(payer, &[], now);
+		}
+		assert!(
+			answered(&net),
+			"the payer has no answer a minute after the paid wallet gave it: its way went nowhere, and the answer was passed down it and kept by nobody"
+		);
+	}
+
 	/// Over how long, of the nodes' time, the fuzz test gives them what
 	/// it gives: in milliseconds.
 	const FUZZ_SPAN: u64 = 600_000;
@@ -3098,6 +3675,76 @@ mod test {
 		);
 	}
 
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_first_relay_not_told_by_the_opening_where_its_way_ends() {
+		// The wallet is reached at one relay of five, and its node has two
+		// of them for peers as yet: that one, and one other, which is so
+		// the first of every way to it. The way is begun anew a few times,
+		// as it is when it goes nowhere, or the first relay lets it fall.
+		// The first relay knows the list, itself, and the relay that it is
+		// told to go on to: and it has the opening that it was sent, with
+		// its 32 bytes of chance, which anyone between the two has too. It
+		// takes those bytes for what the relays of the way were drawn by,
+		// tries each other relay as the way's end, and keeps those with
+		// which the second relay would have been drawn so. What it is left
+		// with, after all the ways, is not the node that the wallet is
+		// reached at, alone: or the relay that sees where the wallet's node
+		// is knows where the wallet is reached too, which is said of each
+		// wallet to whoever asks after it, and so whose the node is.
+		let net = Net::new();
+		let relays = net.relays.clone();
+		let (first, point) = (relays[0], relays[2]);
+		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
+		let ek = crate::mlkem::EK_LEN;
+		let mut left: Vec<SocketAddr> = relays.iter().map(|relay| relay.1).collect();
+		for run in 0..24u64 {
+			let mut random = chance_after(run * 1000);
+			let mut ctx = Ctx {
+				handshakes: None,
+				listed: &listed,
+				chance: &mut random,
+			};
+			let plan = Plan {
+				relays: &relays,
+				sessions: &[point],
+				peers: &[point.1, first.1],
+				own: None,
+				spares: false,
+			};
+			let mut routed = Routed::new(10 << 32);
+			routed.keep(&plan, &mut ctx, T);
+			let paths = routed.paths(Purpose::Session);
+			assert_eq!(paths.len(), 1);
+			assert_eq!(
+				(paths[0].len(), paths[0][0], paths[0][2]),
+				(3, first.1, point.1)
+			);
+			let second = paths[0][1];
+			// What the first relay was sent: the opening.
+			let opening = |leaving: &&super::Leaving| leaving.step.kind == way::OPEN;
+			let sent = routed.leaving.values().find(opening).expect("an opening");
+			let hello = &sent.step.bytes;
+			assert_eq!(
+				(sent.step.to, hello.len()),
+				(first.1, crate::onion::HELLO_LEN)
+			);
+			let drawn = u64::from_le_bytes(hello[ek + 8..ek + 16].try_into().unwrap()) as usize;
+			// Each relay that the way may end at, by what the first knows:
+			// kept, if the second is the one drawn of the others so.
+			left.retain(|end| {
+				let other = |relay: &&Listed| relay.1 != *end && relay.1 != first.1;
+				let others: Vec<&Listed> = relays.iter().filter(other).collect();
+				*end != first.1 && *end != second && others[drawn % others.len()].1 == second
+			});
+		}
+		assert_ne!(
+			left,
+			[point.1],
+			"the first relay of the wallet's ways found the node that the wallet is reached at, of five, by the chance of the openings that it was sent"
+		);
+	}
+
 	/// The node of `routed` looks to its ways at `now`, having none, and
 	/// none to open.
 	fn kept(routed: &mut Routed, now: u64) -> Vec<Moved> {
@@ -3222,6 +3869,185 @@ mod test {
 		kept(&mut routed, T + super::KEPT);
 		assert!(routed.coming.is_empty() && routed.coming_of.is_empty());
 		assert!(told(&mut routed, 1, each + 2));
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_gathering_and_coming_a_few_neighbours_do_not_shut_another() {
+		// A few neighbours that send first parts and no more, and tell of
+		// what they never give, each within its share, do not keep the
+		// step of another from coming. An opening is longer than a
+		// datagram, and of no way yet: it is put together of its parts;
+		// and one that lost a part is asked for when it is told of.
+		let (mut here, mut there) = (Routed::new(1), Routed::new(2));
+		let listed = |_: &SocketAddr| false;
+		let mut random = chance();
+		let mut ctx = Ctx {
+			handshakes: None,
+			listed: &listed,
+			chance: &mut random,
+		};
+		// The first part, of two, of an opening of the count `count`.
+		let part = |count: u64| {
+			let mut bytes = vec![0; super::PART_HEAD + super::PART_LEN];
+			bytes[1] = 2;
+			bytes[2..super::PART_HEAD].copy_from_slice(&count.to_le_bytes());
+			bytes
+		};
+		// As few neighbours as have the whole between them, each at a host
+		// of its own: eight, which one network may be.
+		let few = (super::GATHERING / super::GATHERING_EACH) as u8;
+		for host in 1..=few {
+			for count in 0..super::GATHERING_EACH as u64 {
+				let step = (7, way::OPEN | super::PART, count);
+				there.step(&mut ctx, at(host), step, part(count), T);
+			}
+		}
+		// Another neighbour sends an opening, as it is sent: in parts.
+		let other = at(100);
+		let opening = |count: u64| Step {
+			to: at(200),
+			circuit: 7,
+			kind: way::OPEN,
+			count,
+			bytes: (0..crate::onion::HELLO_LEN)
+				.map(|at| (at as u64 * 31 + count) as u8)
+				.collect(),
+		};
+		let whole = opening(1);
+		let mut came = Vec::new();
+		for sent in here.carry(whole.clone(), T) {
+			let part = match sent {
+				Sent::Whole(part) if part.kind == way::OPEN | super::PART => part,
+				other => panic!("{:?}", other),
+			};
+			came.extend(there.gathered(other, (7, way::OPEN, 1), &part.bytes, T + 1));
+		}
+		let together = came == std::slice::from_ref(&whole.bytes);
+		// And as few hosts as have the whole between them tell of openings
+		// that they never give: sixteen.
+		let hash = |host: u8, count: u64| {
+			crate::blake3::hash(&[&[host][..], &count.to_le_bytes()].concat())
+		};
+		let length = crate::onion::HELLO_LEN as u32;
+		let few = (super::COMING / super::COMING_EACH) as u8;
+		for host in 11..11 + few {
+			for count in 0..super::COMING_EACH as u64 {
+				let step = (7, way::OPEN, count);
+				there.told(at(host), step, (hash(host, count), length), T);
+			}
+		}
+		// The other tells of an opening that a part of was lost.
+		let lost = crate::blake3::hash(&opening(2).bytes);
+		let asked = there.told(other, (7, way::OPEN, 2), (lost, length), T + 1);
+		assert!(
+			together && asked,
+			"an opening of another neighbour, put together of its parts: {}; asked for, told of: {}",
+			together,
+			asked
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_coming_one_opener_does_not_shut_the_other_ways_of_a_neighbour() {
+		// What a neighbour tells of comes along the ways that go through
+		// it, and each of those is of whoever opened it: who need be no
+		// neighbour of this node, nor a peer of it at all. One that opens
+		// a few ways through a relay, and sends along each as many long
+		// steps as the relay keeps for a way, has the relay tell of them
+		// all: and those that are not asked for yet, or that the relay let
+		// go of to make room before they were, are being asked for of it
+		// still. They are not to be all that is asked for of that relay:
+		// the step of another's way through it is asked for all the same.
+		let mut routed = Routed::new(1);
+		let relay = at(1);
+		let ways = (super::COMING_EACH / super::LEAVING_WAY) as u64;
+		for circuit in 1..=ways + 1 {
+			routed.relayed.hold_blank((relay, circuit), T);
+		}
+		let hash = |circuit: u64, count: u64| {
+			crate::blake3::hash(&[circuit.to_le_bytes(), count.to_le_bytes()].concat())
+		};
+		// (Longer than goes at once: told of, and asked for.)
+		let length = super::PUSHED as u32 + 1;
+		for circuit in 1..=ways {
+			for count in 0..super::LEAVING_WAY as u64 {
+				let step = (circuit, way::FORWARD, count);
+				routed.told(relay, step, (hash(circuit, count), length), T);
+			}
+		}
+		let other = (ways + 1, way::FORWARD, 0);
+		let asked = routed.told(relay, other, (hash(ways + 1, 0), length), T + 1);
+		assert!(
+			asked,
+			"a step of another's way through the relay is not asked for, {} ways of one opener having all that is asked for of the relay",
+			ways
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_gathering_many_neighbours_that_hold_one_each_do_not_shut_a_listed_relay() {
+		// As many neighbours as steps are put together of at once, each
+		// at a host of its own, send one first part each and no more: so
+		// none of them holds more than another that comes would, and none
+		// is the one to let go of anything for it. A relay of the list
+		// carries the ways of everybody, and its steps are not to wait on
+		// such: the opening that it sends, in its parts, is put together
+		// and answered all the same.
+		let (mut here, mut there) = (Routed::new(1), Routed::new(2));
+		let relay = at(1);
+		let keys = crate::onion::relay_of(2, T / 1000).1;
+		let listed = |addr: &SocketAddr| *addr == relay;
+		let mut random = chance();
+		let mut ctx = Ctx {
+			handshakes: Some(&keys),
+			listed: &listed,
+			chance: &mut random,
+		};
+		// The first part, of two, of an opening of the count `count`.
+		let part = |count: u64| {
+			let mut bytes = vec![0; super::PART_HEAD + super::PART_LEN];
+			bytes[1] = 2;
+			bytes[2..super::PART_HEAD].copy_from_slice(&count.to_le_bytes());
+			bytes
+		};
+		// (Eight hosts of each network, as a node has peers of one.)
+		for neighbour in 0..super::GATHERING {
+			let host = [172, (neighbour / 8) as u8, 0, 1 + (neighbour % 8) as u8];
+			let step = (7, way::OPEN | super::PART, neighbour as u64);
+			let first = part(neighbour as u64);
+			there.step(&mut ctx, SocketAddr::from((host, 3737)), step, first, T);
+		}
+		// The relay sends an opening, as it is sent: in parts.
+		let opening = Step {
+			to: at(2),
+			circuit: 7,
+			kind: way::OPEN,
+			count: 2,
+			bytes: crate::onion::Opening::new(&[9; 96], 0).hello().to_vec(),
+		};
+		let mut moved = Vec::new();
+		for sent in here.carry(opening, T) {
+			let part = match sent {
+				Sent::Whole(part) if part.kind == way::OPEN | super::PART => part,
+				other => panic!("{:?}", other),
+			};
+			let step = (part.circuit, part.kind, part.count);
+			moved.extend(there.step(&mut ctx, relay, step, part.bytes, T + 1));
+		}
+		let answered = |moved: &Moved| match moved {
+			Moved::Send(Sent::Whole(step)) => {
+				step.to == relay && step.kind & !super::PART == way::OPENED
+			}
+			_ => false,
+		};
+		assert!(
+			moved.iter().any(answered),
+			"the opening of a listed relay is not answered, {} neighbours holding one first part each",
+			super::GATHERING
+		);
 	}
 
 	#[test]
@@ -3465,6 +4291,76 @@ mod test {
 		assert!(
 			!routed.carry(here, T).is_empty(),
 			"a step to a neighbour that the opener never named is refused: {} steps of {} bytes kept for {} neighbours of one host",
+			routed.leaving.len(),
+			routed.leaving_bytes,
+			routed.leaving_of.len()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_leaving_one_step_along_each_of_many_ways_does_not_shut_a_neighbour() {
+		// One host opens as many ways as it may at each of two relays of
+		// the list, and has them all pass through this node and go on to
+		// the same neighbour: this node sees the two relays before it,
+		// through which the ways of everybody come, and holds them to no
+		// number of ways. Along each the host sends one short step (of two
+		// datagrams) every ten seconds, which is kept so long. That is as
+		// many steps as are kept for the neighbour, each along a way of its
+		// own: no way holds more than another's would with one step. An
+		// opening that another way goes on to that neighbour with, which is
+		// always of two datagrams, is carried yet: that every way holds
+		// little is no reason to shut the neighbour to one that holds
+		// nothing.
+		let mut routed = Routed::new(0);
+		let ways = super::LEAVING_EACH;
+		assert!(ways <= 2 * way::DEFAULT_EACH_HOST);
+		let short = way::STEPPED + 1;
+		for circuit in 0..ways as u64 {
+			let step = leaving_step(at(2), circuit, 0, short);
+			assert!(!routed.carry(step, T).is_empty());
+		}
+		let hello = crate::onion::HELLO_LEN;
+		assert!(hello > way::STEPPED);
+		let mut opening = leaving_step(at(2), 9999, 0, hello);
+		opening.kind = way::OPEN;
+		let kept = routed.leaving_of.get(&at(2)).copied().unwrap_or_default();
+		assert!(
+			!routed.carry(opening, T).is_empty(),
+			"an opening that another way goes on to the neighbour with is refused: {} steps of {} bytes kept for it, one along each of as many ways",
+			kept.0,
+			kept.1
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn routed_leaving_one_step_along_each_of_many_ways_does_not_shut_every_neighbour() {
+		// The same, in all: one host opens as many ways as it may at each
+		// of sixteen relays of the list, and has them all pass through
+		// this node and go on to eight neighbours of its own naming (ports
+		// of one host), as many to each as are kept for one. Along each it
+		// sends one short step every ten seconds: five megabytes in all, a
+		// tenth of what is kept in bytes. A neighbour that it sends
+		// nothing to is told of an opening yet, by a way that holds
+		// nothing.
+		let mut routed = Routed::new(0);
+		let port = |port: u16| SocketAddr::new(at(9).ip(), 5000 + port);
+		let ways = super::LEAVING_EACH;
+		assert_eq!(ways * 8, super::LEAVING);
+		assert!(ways * 8 <= 16 * way::DEFAULT_EACH_HOST);
+		let short = way::STEPPED + 1;
+		for to in 0..8 {
+			for circuit in 0..ways as u64 {
+				let step = leaving_step(port(to), circuit, 0, short);
+				assert!(!routed.carry(step, T).is_empty());
+			}
+		}
+		let mut opening = leaving_step(at(3), 9999, 0, crate::onion::HELLO_LEN);
+		opening.kind = way::OPEN;
+		assert!(
+			!routed.carry(opening, T).is_empty(),
+			"an opening to a neighbour that the host never named is refused: {} steps of {} bytes kept for {} neighbours of its naming, one along each of as many ways",
 			routed.leaving.len(),
 			routed.leaving_bytes,
 			routed.leaving_of.len()

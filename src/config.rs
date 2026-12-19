@@ -1805,6 +1805,131 @@ mod test {
 		let _ = fs::remove_dir_all(&dir);
 	}
 
+	/// A configuration with `dir` for the logs and for the data, which
+	/// is there, with nothing in it.
+	fn in_dir(name: &str) -> (PathBuf, NodeConfig) {
+		let dir = crate::testing::scratch(name);
+		let _ = fs::remove_dir_all(&dir);
+		fs::create_dir_all(&dir).unwrap();
+		let config = NodeConfig {
+			logs_path: Some(dir.clone()),
+			data_path: Some(dir.clone()),
+			// (A log of requests is written only where it is asked for.)
+			request_logs_enabled: true,
+			..NodeConfig::default()
+		};
+		(dir, config)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn check_logs_not_one_file() {
+		// Each log has what writes it, which goes by the name alone,
+		// and by its own count of what it wrote. So two logs that are
+		// given the one name, as by one who would have all in one file,
+		// are each put aside by the other: what the one writes goes on
+		// into the file that the other gave another name, and that is
+		// put aside under it, when it is not yet as old or as large as
+		// is set. Nothing of that is known to what writes a log: it is
+		// here, where the names are all known, that it is seen.
+		let (dir, config) = in_dir("check_logs_not_one_file");
+		assert!(check_config(&config).is_ok());
+		let one = dir.join("node.log");
+		let given = |main: bool, stat: bool, request: bool| {
+			let (_, mut c) = in_dir("check_logs_not_one_file");
+			let log = |is: bool| is.then(|| one.clone());
+			(c.main_log, c.stat_log, c.request_log) = (log(main), log(stat), log(request));
+			check_config(&c).is_err()
+		};
+		let refused = [
+			given(true, true, false),
+			given(true, false, true),
+			given(false, true, true),
+		];
+		// And a log that is given the name which another has where
+		// none is given it.
+		let (_, mut c) = in_dir("check_logs_not_one_file");
+		c.stat_log = Some(dir.join("main.log"));
+		let default = check_config(&c).is_err();
+		let _ = fs::remove_dir_all(&dir);
+		assert_eq!(
+			refused, [true; 3],
+			"two logs are given the one file: main and stat, main and request, stat and request"
+		);
+		assert!(
+			default,
+			"the log of statistics is given the file that the main log has"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn check_log_not_a_file_of_the_data() {
+		// A log is written at the end of whatever has its name, which
+		// is then given another name when the log is put aside: so a
+		// log that is given the name of the wallet's file, or of the
+		// store's, as by a name that is typed wrong, has its lines
+		// written into the wallet, and the wallet put aside as an old
+		// log is, with a file of lines where it was.
+		let (dir, _) = in_dir("check_log_not_a_file_of_the_data");
+		let mut taken = Vec::new();
+		for file in [crate::server::WALLET_FILE, "store"] {
+			for flag in ["--main-log", "--stat-log", "--request-log"] {
+				let (_, mut c) = in_dir("check_log_not_a_file_of_the_data");
+				let log = Some(dir.join(file));
+				match flag {
+					"--main-log" => c.main_log = log,
+					"--stat-log" => c.stat_log = log,
+					_ => c.request_log = log,
+				}
+				if check_config(&c).is_ok() {
+					taken.push(format!("{} {}", flag, file));
+				}
+			}
+		}
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			taken.is_empty(),
+			"a log is given a file that the node keeps: {:?}",
+			taken
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn check_pow_table_not_another_file() {
+		// The file of the miner's table is looked to as a log's is: for
+		// the directory that it is in, and no more. And a file with its
+		// name that is no table is written over from its beginning,
+		// with nothing said of what it was: so one that is given the
+		// name of the wallet's file, or the store's, or a log's, has
+		// that file cut to nothing and a table written in its place,
+		// while the node has it open.
+		let (dir, _) = in_dir("check_pow_table_not_another_file");
+		let mut taken = Vec::new();
+		for file in [crate::server::WALLET_FILE, "store", "main.log"] {
+			let (_, mut c) = in_dir("check_pow_table_not_another_file");
+			(c.no_mine, c.pow_table) = (false, Some(dir.join(file)));
+			if check_config(&c).is_ok() {
+				taken.push(String::from(file));
+			}
+		}
+		// And the name that a log is given.
+		let (_, mut c) = in_dir("check_pow_table_not_another_file");
+		let named = dir.join("node.log");
+		(c.no_mine, c.pow_table) = (false, Some(named.clone()));
+		c.stat_log = Some(named);
+		if check_config(&c).is_ok() {
+			taken.push(String::from("--stat-log node.log"));
+		}
+		let _ = fs::remove_dir_all(&dir);
+		assert!(
+			taken.is_empty(),
+			"the table of the work is given a file that is another's: {:?}",
+			taken
+		);
+	}
+
 	#[test]
 	fn config_rotation() {
 		let c = parse(&[

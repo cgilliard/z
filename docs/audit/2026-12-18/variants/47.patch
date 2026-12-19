@@ -1,0 +1,423 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 4e6da96..e25ed99 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -12209,6 +12209,418 @@ mod test {
+ 		);
+ 	}
+ 
++	/// The node of `net` that begins from a proof is given `bytes` for
++	/// the roots by the peer that told of the block, which gives them
++	/// as it is asked for them: each message that comes to the node is
++	/// handled as the server gives it, with the chain held. How many
++	/// parts came, and how long the message that was longest in the
++	/// handling was.
++	fn roots_given(net: &mut Net, bytes: Vec<u8>) -> (usize, std::time::Duration) {
++		use std::time::{Duration, Instant};
++		let target = net.nodes[0].chain.at(4).unwrap();
++		let served = (state_id(&target), check_of(&bytes), bytes);
++		net.nodes[0].served.push_front(served);
++		net.announce(0);
++		let (mut came, mut longest) = (0, Duration::ZERO);
++		while let Some((from, to, message)) = net.sent.pop_front() {
++			if to != 1 {
++				net.deliver_one(from, to, message);
++				continue;
++			}
++			came += usize::from(message.name() == "PART");
++			let peers = net.peers(1);
++			let node = &mut net.nodes[1];
++			let (chain, pool) = (&mut node.chain, &mut node.pool);
++			let began = Instant::now();
++			let outcome = node
++				.sync
++				.handle(chain, pool, &peers, addr(from), message, net.now);
++			longest = longest.max(began.elapsed());
++			let waiting = node.chain.unverified();
++			net.act(1, outcome);
++			net.check_these(1, waiting);
++		}
++		(came, longest)
++	}
++
++	#[test]
++	fn sync_roots_of_spread_names_above_the_leaves_hold_not_the_chain() {
++		use std::time::Duration;
++		// No part of the names' tree that an honest peer gives is lower
++		// than a piece of the names is high: the eighth level, which has
++		// as many places under it as a piece has names. But to refuse
++		// the parts below that is not enough. A peer gives as many parts
++		// as are taken at the most, each at that level, and each far
++		// from the next: and the root of the names is made of them a
++		// hundred levels and more over each, as of the leaves, with the
++		// chain held, before they are found not to be the chain's.
++		let (mut net, ..) = proven(6, true);
++		let level = super::NAMES_A_PIECE.trailing_zeros() as u8;
++		let spread: Parts = (0..super::NAME_PARTS_MOST as u128)
++			.map(|at| ((level, at << 104), [1; 32]))
++			.collect();
++		let bytes = roots_bytes(0, &[], &spread);
++		assert!(roots_from(&bytes).is_some());
++		let count = super::parts(bytes.len() as u32) as usize;
++		let (came, longest) = roots_given(&mut net, bytes);
++		// The roots came, every part of them: and nothing is kept of
++		// them, nor does the node begin from any block.
++		assert!(came >= count);
++		let ours = &net.nodes[1];
++		assert!(!ours.kept.iter().any(|keep| matches!(keep, Keep::Want(..))));
++		assert_eq!((ours.chain.height(), ours.chain.base()), (0, 0));
++		assert!(
++			longest < Duration::from_millis(250),
++			"the chain was held for {:?} over one message of a peer",
++			longest
++		);
++	}
++
++	#[test]
++	fn sync_roots_of_many_pieces_hold_not_the_chain() {
++		use std::time::Duration;
++		// Nor is it the names alone that the roots are made of before
++		// they are held to the header. A peer gives no part of the names
++		// at all, and the root of a piece of the outputs for as many
++		// pieces as the most bytes that roots may be have room for: some
++		// two million of them, none empty. They are put together, their
++		// hash is made, and the root of the outputs is made of them
++		// level by level, all with the chain held: and only then are
++		// they found not to be the chain's, whose few blocks have made
++		// no more outputs than one piece has room for.
++		let (mut net, ..) = proven(6, true);
++		let pieces = (super::MOST_LENGTH as usize - 8) / 32;
++		let roots = vec![[1; 32]; pieces];
++		let bytes = roots_bytes((pieces as u64) << PIECE, &roots, &[]);
++		assert!(bytes.len() <= super::MOST_LENGTH as usize && roots_from(&bytes).is_some());
++		let count = super::parts(bytes.len() as u32) as usize;
++		let (came, longest) = roots_given(&mut net, bytes);
++		assert!(came >= count);
++		let ours = &net.nodes[1];
++		assert!(!ours.kept.iter().any(|keep| matches!(keep, Keep::Want(..))));
++		assert_eq!((ours.chain.height(), ours.chain.base()), (0, 0));
++		assert!(
++			longest < Duration::from_millis(250),
++			"the chain was held for {:?} over one message of a peer",
++			longest
++		);
++	}
++
++	#[test]
++	fn sync_roots_as_they_come_are_within_what_may_be_held() {
++		// What has come of the roots is kept until all of them have, as
++		// what has come of a piece is: and the roots are asked of two
++		// peers at once, where two can give them. Each of the two says
++		// that they are twelve million bytes, which is less than all the
++		// pieces that are being asked for may come to together, and
++		// sends every part but the last, asked for or not. The node is
++		// to hold no more of what it asks for of the state, of every
++		// peer together, than the most that it may: though it is the
++		// roots, and though each asking by itself is within that.
++		let (mut net, ..) = proven_among(3, 6, true);
++		net.nodes[2].mirror = Some(0);
++		net.announce(0);
++		net.announce(2);
++		// The askings for the roots, as they are sent: each of which
++		// peer, and by which tag. The peers answer them themselves.
++		let mut asked: Vec<(usize, u64)> = Vec::new();
++		while let Some((from, to, message)) = net.sent.pop_front() {
++			match message {
++				Message::GetState {
++					piece: ROOTS, tag, ..
++				} if from == 1 => asked.push((to, tag)),
++				message => net.deliver_one(from, to, message),
++			}
++		}
++		assert!(!asked.is_empty());
++		let length: u32 = 12 << 20;
++		assert!((length as usize) < super::PIECES_HELD);
++		let count = super::parts(length) as u16;
++		let peers = net.peers(1);
++		let mut given = 0;
++		for (peer, tag) in asked {
++			for index in 0..count - 1 {
++				let part = Message::Part {
++					echo: [0; 16],
++					tag,
++					check: [peer as u8; 8],
++					length,
++					index,
++					bytes: vec![7; super::part_len(length, index)],
++				};
++				let node = &mut net.nodes[1];
++				let (chain, pool) = (&mut node.chain, &mut node.pool);
++				node.sync
++					.handle(chain, pool, &peers, addr(peer), part, net.now);
++				given += super::part_len(length, index);
++			}
++		}
++		// All that was sent is held, of all that the node asks for of
++		// the state: or less than that, and no more than may be.
++		let sync = &net.nodes[1].sync;
++		let part = |part: &Option<Vec<u8>>| part.as_ref().map_or(0, |part| part.len());
++		let held = |pull: &super::Pull| pull.fetch.parts.iter().map(part).sum::<usize>();
++		let held: usize = sync.states.out.values().map(held).sum();
++		assert!(held <= given);
++		assert!(
++			held <= super::PIECES_HELD,
++			"{} bytes of the roots are held, of {} askings",
++			held,
++			sync.states.askings()
++		);
++	}
++
++	#[test]
++	fn sync_roots_asked_of_one_after_another_are_within_what_may_be_held() {
++		// Nor is it only of two peers at once that the roots are asked.
++		// An asking that has run out of time is kept, with all that came
++		// of it, for as long as its peer is of the crew: and when every
++		// asking for the roots has run out of time, they are asked of
++		// one more peer that can give them, and so of each of the crew
++		// in turn. Five peers each say that the roots are five million
++		// bytes, and send every part but the last: two such askings are
++		// well within what may be held, and so is each alone. But as one
++		// after another runs out of time, what the node holds of them
++		// all is to be no more than the most that it may.
++		let (mut net, ..) = proven_among(6, 6, true);
++		for peer in 2..6 {
++			net.nodes[peer].mirror = Some(0);
++		}
++		for peer in [0, 2, 3, 4, 5] {
++			net.announce(peer);
++		}
++		let length: u32 = 5 << 20;
++		assert!(2 * (length as usize) < super::PIECES_HELD);
++		let count = super::parts(length) as u16;
++		let held = |net: &Net| -> (usize, usize) {
++			let states = &net.nodes[1].sync.states;
++			let part = |part: &Option<Vec<u8>>| part.as_ref().map_or(0, |part| part.len());
++			let held = |pull: &super::Pull| pull.fetch.parts.iter().map(part).sum::<usize>();
++			(states.out.values().map(held).sum(), states.askings())
++		};
++		// Each asking for the roots is answered by its peer, the first
++		// time that it is made: and then nothing more comes of it,
++		// however many times the last part is asked for again.
++		let mut answered: Vec<(usize, u64)> = Vec::new();
++		let mut most = (0, 0);
++		for _ in 0..4 {
++			while let Some((from, to, message)) = net.sent.pop_front() {
++				let tag = match message {
++					Message::GetState {
++						piece: ROOTS, tag, ..
++					} if from == 1 => tag,
++					message => {
++						net.deliver_one(from, to, message);
++						continue;
++					}
++				};
++				if answered.contains(&(to, tag >> 16)) {
++					continue;
++				}
++				answered.push((to, tag >> 16));
++				for index in 0..count - 1 {
++					let part = Message::Part {
++						echo: [0; 16],
++						tag,
++						check: [to as u8; 8],
++						length,
++						index,
++						bytes: vec![7; super::part_len(length, index)],
++					};
++					let peers = net.peers(1);
++					let node = &mut net.nodes[1];
++					let (chain, pool) = (&mut node.chain, &mut node.pool);
++					let outcome = node
++						.sync
++						.handle(chain, pool, &peers, addr(to), part, net.now);
++					net.act(1, outcome);
++				}
++			}
++			most = most.max(held(&net));
++			// As long goes by as anything is waited for.
++			net.now += OVER_MOST + 1000;
++			net.tick_now();
++		}
++		assert!(!answered.is_empty());
++		assert!(
++			most.0 <= super::PIECES_HELD,
++			"{} bytes of the roots were held at once, of {} askings",
++			most.0,
++			most.1
++		);
++	}
++
++	/// The headers of a chain of `top` blocks, each on time and with
++	/// its work done: nothing else of that chain is made. Those at
++	/// `heights` state that no output is unspent after their blocks,
++	/// and that the names' tree is the one that `parts` are the parts
++	/// of: as the headers of a chain with so many names do.
++	fn stating(top: u32, heights: &[u32], parts: &Parts) -> Vec<Header> {
++		let mut chain = Chain::new(network());
++		let (outputs, names) = (top_root(&[]), named_root(parts));
++		let first = network().beginning();
++		let now = BEGAN + 600 * u64::from(top);
++		let mut before = first.id();
++		let mut headers = Vec::new();
++		for height in 1..=top {
++			let time = BEGAN + 600 * u64::from(height);
++			let mut header = Header {
++				before,
++				height,
++				time,
++				..first
++			};
++			if heights.contains(&height) {
++				let reach = crate::reach::Reach {
++					height,
++					next: 0,
++					outputs,
++					names,
++					tip: before,
++				};
++				header.state = crate::chain::state_of(&outputs, &names);
++				header.statement = reach.hash();
++			}
++			assert!(chain.mine(&mut header, 0, 10_000));
++			before = chain.take_header(&header, now).unwrap();
++			headers.push(header);
++		}
++		headers
++	}
++
++	/// The node of `net` that begins from a proof takes `headers`, at
++	/// the time of the last of them, and its peer tells it of that one:
++	/// the tag of the asking for the roots that the node then sends.
++	fn told_asks(net: &mut Net, headers: &[Header]) -> u64 {
++		let last = *headers.last().unwrap();
++		net.now = last.time * 1000;
++		let (now, peers) = (net.now, net.peers(1));
++		let node = &mut net.nodes[1];
++		for header in headers {
++			node.chain.take_header(header, now / 1000).unwrap();
++		}
++		let tip = Message::Tip {
++			echo: [0; 16],
++			header: last,
++		};
++		let (chain, pool) = (&mut node.chain, &mut node.pool);
++		let outcome = node.sync.handle(chain, pool, &peers, addr(0), tip, now);
++		let roots = |(_, message): &(SocketAddr, Message)| match message {
++			Message::GetState {
++				piece: ROOTS, tag, ..
++			} => Some(*tag),
++			_ => None,
++		};
++		outcome
++			.send
++			.iter()
++			.find_map(roots)
++			.expect("roots asked for")
++	}
++
++	/// The peer of the node of `net` that begins from a proof answers
++	/// the asking of the tag `tag` with `bytes`, every part of them:
++	/// each is handled as the server gives it, with the chain held, and
++	/// what the node is to keep of them is noted. How long the part
++	/// that was longest in the handling took.
++	fn roots_told(net: &mut Net, tag: u64, bytes: &[u8]) -> std::time::Duration {
++		use std::time::{Duration, Instant};
++		let (check, length) = (check_of(bytes), bytes.len() as u32);
++		let (now, peers) = (net.now, net.peers(1));
++		let mut longest = Duration::ZERO;
++		for (index, part) in bytes.chunks(PART_LEN).enumerate() {
++			let part = Message::Part {
++				echo: [0; 16],
++				tag,
++				check,
++				length,
++				index: index as u16,
++				bytes: part.to_vec(),
++			};
++			let node = &mut net.nodes[1];
++			let (chain, pool) = (&mut node.chain, &mut node.pool);
++			let began = Instant::now();
++			let outcome = node.sync.handle(chain, pool, &peers, addr(0), part, now);
++			longest = longest.max(began.elapsed());
++			node.kept.extend(outcome.keep);
++		}
++		longest
++	}
++
++	#[test]
++	fn sync_roots_as_fine_as_a_tall_chain_has_names_hold_not_the_chain() {
++		use std::time::Duration;
++		// To take no more parts of the names' tree than the chain can
++		// have names by its height is not enough either: a chain of
++		// some months has as many as are taken at the most. And where
++		// the chain has so many names, a peer need not lie. The header
++		// states a tree of names, fewer of them than the chain has
++		// blocks, each far from the next: and the peer gives that tree
++		// cut as fine as it can be, each name a part by itself, which
++		// is the tree that the header states and no other. Its root is
++		// made a hundred levels and more over each part, and made again
++		// to hold the parts to it, and again for whoever keeps them,
++		// all with the chain held: and the peer is not struck, having
++		// sent what is true.
++		let names = 1u32 << 14;
++		let fine: Parts = (0..u128::from(names))
++			.map(|at| ((0, at << 114), [1; 32]))
++			.collect();
++		let headers = stating(names + 66, &[names + 64], &fine);
++		let (mut net, ..) = proven(0, true);
++		let tag = told_asks(&mut net, &headers);
++		let longest = roots_told(&mut net, tag, &roots_bytes(0, &[], &fine));
++		assert!(
++			longest < Duration::from_millis(250),
++			"the chain was held for {:?} over one message of a peer",
++			longest
++		);
++	}
++
++	#[test]
++	fn sync_roots_after_a_state_was_left_hold_not_the_chain() {
++		use std::time::Duration;
++		// Nor is the making of the two roots all that is done with the
++		// chain held when the roots have come. A chain of some millions
++		// of names is cut into tens of thousands of parts by an honest
++		// peer, each a few levels under the top and next to the one
++		// before: their root is soon made. The node takes them, and
++		// asks for the names. The chain goes on four blocks meanwhile,
++		// and the node leaves that state for one as of a later block,
++		// keeping what came that is the same: and the names are the
++		// same. When the roots of the later state come, each part is
++		// looked for among those of the state that was left: which is
++		// to take no longer, to speak of, than it took to take the
++		// same roots with nothing left before. (Half as many parts as
++		// are taken at the most: of all of them it is four times as
++		// long.)
++		let names = 1u32 << 15;
++		let parts: Parts = (0..u128::from(names))
++			.map(|at| ((113, at), [1; 32]))
++			.collect();
++		let bytes = roots_bytes(0, &[], &parts);
++		let headers = stating(names + 70, &[names + 64, names + 68], &parts);
++		let (first, later) = headers.split_at(names as usize + 66);
++		let (mut net, ..) = proven(0, true);
++		let tag = told_asks(&mut net, first);
++		let alone = roots_told(&mut net, tag, &bytes);
++		// They are the roots that the header states: the node takes
++		// them, and is to keep them.
++		let wanted = |net: &Net| {
++			let want = |keep: &&Keep| matches!(keep, Keep::Want(..));
++			net.nodes[1].kept.iter().filter(want).count()
++		};
++		assert_eq!(wanted(&net), 1);
++		let tag = told_asks(&mut net, later);
++		let after = roots_told(&mut net, tag, &bytes);
++		assert!(
++			after < Duration::from_millis(100).max(4 * alone),
++			"the chain was held for {:?} over one message of a peer: for {:?} with no state left",
++			after,
++			alone
++		);
++	}
++
+ 	#[test]
+ 	fn sync_serves_outputs() {
+ 		// A node gives the roots and the pieces of the outputs after

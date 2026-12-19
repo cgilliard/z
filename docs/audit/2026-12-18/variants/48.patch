@@ -1,0 +1,228 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 4e6da96..fa63309 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -9405,6 +9405,223 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A node that sixteen peers have each told of as many transactions
++	/// as may wait and be asked for of one, and sent none, when
++	/// `tellers` are those peers: with its peers, which are those
++	/// sixteen and one more that told of nothing.
++	fn told_by(tellers: std::ops::RangeInclusive<usize>) -> (Net, Vec<(SocketAddr, Cookie)>) {
++		let mut net = Net::new(2);
++		let peers: Vec<(SocketAddr, Cookie)> = (2..=18)
++			.map(|node| (addr(node), [node as u8; 16]))
++			.collect();
++		// (Each tells of so many more again as were asked of it at once.)
++		for teller in tellers.clone().chain(tellers) {
++			let ids = (0..(super::WAITING_EACH + LOOSE_EACH) as u16)
++				.map(|at| {
++					let mut id = [teller as u8; 32];
++					id[..2].copy_from_slice(&at.to_le_bytes());
++					id
++				})
++				.collect();
++			let node = &mut net.nodes[1];
++			let have = Message::Have { echo: [0; 16], ids };
++			let (chain, pool) = (&mut node.chain, &mut node.pool);
++			(node.sync).handle(chain, pool, &peers, addr(teller), have, net.now);
++		}
++		(net, peers)
++	}
++
++	/// How long the node at 1 of `net` is about a thousand of `message`
++	/// from `from`, none of which it sends anything for: the least of
++	/// some rounds, so that what else the machine does is not counted.
++	fn about_each(
++		net: &mut Net,
++		peers: &[(SocketAddr, Cookie)],
++		from: SocketAddr,
++		message: &Message,
++	) -> std::time::Duration {
++		let mut round = || {
++			let began = std::time::Instant::now();
++			for _ in 0..1000 {
++				let node = &mut net.nodes[1];
++				let (chain, pool) = (&mut node.chain, &mut node.pool);
++				let done = (node.sync).handle(chain, pool, peers, from, message.clone(), net.now);
++				assert!(done.send.is_empty() && done.strikes.is_empty());
++			}
++			began.elapsed()
++		};
++		(0..8).map(|_| round()).min().unwrap()
++	}
++
++	#[test]
++	fn sync_relay_full_waiting_makes_have_of_what_the_node_told_dear() {
++		// A peer that has nothing waiting, and tells the node of nothing
++		// that it has not: of the transactions that the node itself told
++		// its peers of, as many as one HAVE holds, as any peer does of
++		// what is in its pool each time its turn to tell comes. None of
++		// them is to wait, the node having each: and yet each is looked
++		// for among all that wait, one after another, before that is
++		// gone by, and all that wait are gone through once more after.
++		// So with all the room taken by sixteen others the node is many
++		// times as long about that one datagram, with the chain held, as
++		// with one peer's share taken: for a peer that holds no share
++		// itself, and of which nothing is counted.
++		let told: Vec<Digest> = (0..crate::message::MAX_HAVE as u8)
++			.map(|at| {
++				let mut id = [0xdd; 32];
++				id[31] = at;
++				id
++			})
++			.collect();
++		let about = |tellers: std::ops::RangeInclusive<usize>| {
++			let (mut net, peers) = told_by(tellers.clone());
++			let sync = &mut net.nodes[1].sync;
++			assert_eq!(sync.have(&told, &peers, None).len(), peers.len());
++			let waits = tellers.count() * super::WAITING_EACH;
++			assert_eq!(sync.waiting.len(), waits);
++			let have = Message::Have {
++				echo: [0; 16],
++				ids: told.clone(),
++			};
++			let about = about_each(&mut net, &peers, addr(18), &have);
++			// (Nothing came of any of them.)
++			assert_eq!(net.nodes[1].sync.waiting.len(), waits);
++			about
++		};
++		let (few, many) = (about(2..=2), about(2..=17));
++		assert!(
++			many <= 3 * few,
++			"a HAVE of what the node told of is {:?} a thousand with all the room taken, and {:?} with one peer's share of it",
++			many,
++			few
++		);
++	}
++
++	#[test]
++	fn sync_relay_full_waiting_makes_each_part_dear() {
++		// Not a HAVE alone: a peer that is asked for a transaction that
++		// it told of sends the last part of it, and then the same part
++		// again and again, which is no lie of it, a part being sent twice
++		// where it was asked for twice. Each brings nothing, and frees no
++		// asking: and for each the node goes through all that wait to be
++		// asked for, with the chain held. So with all the room taken by
++		// sixteen peers it is many times as long about each part of one
++		// of them as with that one's share alone: and one that is kept
++		// from telling without end is not kept from this.
++		let about = |tellers: std::ops::RangeInclusive<usize>| {
++			let (mut net, peers) = told_by(tellers.clone());
++			let waits = tellers.count() * super::WAITING_EACH;
++			let sync = &net.nodes[1].sync;
++			assert_eq!(sync.waiting.len(), waits);
++			let asked = sync.loose.values().find(|fetch| fetch.peer == addr(2));
++			let tag = asked.expect("one that it is asked for").tagged();
++			// (The last part of two, which is of one byte: so that it is
++			// not all of it, and the datagram is as short as a HAVE of
++			// one.)
++			let length = PART_LEN as u32 + 1;
++			let part = Message::Part {
++				echo: [0; 16],
++				tag,
++				check: [1; 8],
++				length,
++				index: 1,
++				bytes: vec![0; crate::message::part_len(length, 1)],
++			};
++			let node = &mut net.nodes[1];
++			let (chain, pool) = (&mut node.chain, &mut node.pool);
++			(node.sync).handle(chain, pool, &peers, addr(2), part.clone(), net.now);
++			let asking = node.sync.loose.len();
++			let about = about_each(&mut net, &peers, addr(2), &part);
++			// (Nothing came of any of them.)
++			let sync = &net.nodes[1].sync;
++			assert_eq!((sync.waiting.len(), sync.loose.len()), (waits, asking));
++			about
++		};
++		let (few, many) = (about(2..=2), about(2..=17));
++		assert!(
++			many <= 3 * few,
++			"a part that came before is {:?} a thousand with all the room taken, and {:?} with one peer's share of it",
++			many,
++			few
++		);
++	}
++
++	#[test]
++	fn sync_step_told_again_goes_through_all_that_is_asked_for() {
++		// The same of the things that are asked for by their hashes,
++		// whose room is kept as that of the transactions that wait. A
++		// neighbour tells of more steps of ways than it is asked for at
++		// once: those past its share are not asked for, and wait with
++		// whoever takes the steps ([`crate::routed::Routed::told`]), to
++		// be asked for when it tells of them again. So it tells of one
++		// of them again, and again: and each time the node goes through
++		// every thing that is being asked for, of every kind and of
++		// every host, to find that the neighbour's share is full, which
++		// it was the time before. With as many asked for as may be, of
++		// eight hosts, it is many times as long about each such datagram,
++		// with the chain held, as with that neighbour's share alone.
++		use super::{ANNOUNCES_EACH, Object, SEALED_EACH, STEPS_EACH};
++		let about = |hosts: std::ops::RangeInclusive<usize>| {
++			let mut net = Net::new(2);
++			let peers: Vec<(SocketAddr, Cookie)> =
++				(2..=9).map(|node| (addr(node), [node as u8; 16])).collect();
++			let mut routed = crate::routed::Routed::new(1);
++			let (now, length) = (net.now, crate::onion::HELLO_LEN as u32);
++			let sync = &mut net.nodes[1].sync;
++			// (As the node does when a neighbour tells of a step.)
++			let mut tell = |sync: &mut Sync, from: SocketAddr, count: u64| {
++				let hash = Object::Step.hash(&count.to_le_bytes());
++				let step = (count, crate::way::OPEN, count);
++				let asks = routed.told(from, step, (hash, length), now);
++				asks.then(|| sync.fetch_object(&peers, (Object::Step, &hash), Some(from), now))
++			};
++			let mut count = 0;
++			for host in hosts.clone() {
++				let from = addr(host);
++				for kind in [Object::Announce, Object::Sealed] {
++					let each = match kind {
++						Object::Announce => ANNOUNCES_EACH,
++						_ => SEALED_EACH,
++					};
++					for _ in 0..each {
++						count += 1;
++						let hash = kind.hash(&u64::to_le_bytes(count));
++						sync.fetch_object(&peers, (kind, &hash), Some(from), now);
++					}
++				}
++				for _ in 0..STEPS_EACH {
++					count += 1;
++					let asked = tell(sync, from, count).expect("one that is taken");
++					assert_eq!(asked.send.len(), 1);
++				}
++			}
++			let all = hosts.count() * (ANNOUNCES_EACH + SEALED_EACH + STEPS_EACH);
++			assert_eq!(sync.objects.len(), all);
++			// One more of the first, past its share: not asked for, and
++			// not when it is told of again.
++			count += 1;
++			let mut round = || {
++				let began = std::time::Instant::now();
++				for _ in 0..1000 {
++					let asked = tell(sync, addr(2), count);
++					assert!(asked.is_none_or(|asked| asked.send.is_empty()));
++				}
++				began.elapsed()
++			};
++			let about = (0..8).map(|_| round()).min().unwrap();
++			// (Nothing came of any of them.)
++			assert_eq!(sync.objects.len(), all);
++			about
++		};
++		let (few, many) = (about(2..=2), about(2..=9));
++		assert!(
++			many <= 3 * few,
++			"a step told of again, past its teller's share, is {:?} a thousand with all the room taken, and {:?} with one host's share of it",
++			many,
++			few
++		);
++	}
++
+ 	#[test]
+ 	fn sync_relay_one_host_takes_one_share() {
+ 		// One host that comes as two peers, by two ports, takes the

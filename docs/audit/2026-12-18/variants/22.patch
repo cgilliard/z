@@ -1,0 +1,80 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index 9414437..abc5648 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -3200,6 +3200,75 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn routed_first_relay_not_told_by_the_opening_where_its_way_ends() {
++		// The wallet is reached at one relay of five, and its node has two
++		// of them for peers as yet: that one, and one other, which is so
++		// the first of every way to it. The way is begun anew a few times,
++		// as it is when it goes nowhere, or the first relay lets it fall.
++		// The first relay knows the list, itself, and the relay that it is
++		// told to go on to: and it has the opening that it was sent, with
++		// its 32 bytes of chance, which anyone between the two has too. It
++		// takes those bytes for what the relays of the way were drawn by,
++		// tries each other relay as the way's end, and keeps those with
++		// which the second relay would have been drawn so. What it is left
++		// with, after all the ways, is not the node that the wallet is
++		// reached at, alone: or the relay that sees where the wallet's node
++		// is knows where the wallet is reached too, which is said of each
++		// wallet to whoever asks after it, and so whose the node is.
++		let net = Net::new();
++		let relays = net.relays.clone();
++		let (first, point) = (relays[0], relays[2]);
++		let listed = |addr: &SocketAddr| relays.iter().any(|relay| relay.1 == *addr);
++		let ek = crate::mlkem::EK_LEN;
++		let mut left: Vec<SocketAddr> = relays.iter().map(|relay| relay.1).collect();
++		for run in 0..24u64 {
++			let mut random = chance_after(run * 1000);
++			let mut ctx = Ctx {
++				handshakes: None,
++				listed: &listed,
++				chance: &mut random,
++			};
++			let plan = Plan {
++				relays: &relays,
++				sessions: &[point],
++				peers: &[point.1, first.1],
++				own: None,
++				spares: false,
++			};
++			let mut routed = Routed::new(10 << 32);
++			routed.keep(&plan, &mut ctx, T);
++			let paths = routed.paths(Purpose::Session);
++			assert_eq!(paths.len(), 1);
++			assert_eq!(
++				(paths[0].len(), paths[0][0], paths[0][2]),
++				(3, first.1, point.1)
++			);
++			let second = paths[0][1];
++			// What the first relay was sent: the opening.
++			let opening = |leaving: &&super::Leaving| leaving.step.kind == way::OPEN;
++			let sent = routed.leaving.values().find(opening).expect("an opening");
++			let hello = &sent.step.bytes;
++			assert_eq!(
++				(sent.step.to, hello.len()),
++				(first.1, crate::onion::HELLO_LEN)
++			);
++			let drawn = u64::from_le_bytes(hello[ek + 8..ek + 16].try_into().unwrap()) as usize;
++			// Each relay that the way may end at, by what the first knows:
++			// kept, if the second is the one drawn of the others so.
++			left.retain(|end| {
++				let other = |relay: &&Listed| relay.1 != *end && relay.1 != first.1;
++				let others: Vec<&Listed> = relays.iter().filter(other).collect();
++				*end != first.1 && *end != second && others[drawn % others.len()].1 == second
++			});
++		}
++		assert_ne!(
++			left,
++			[point.1],
++			"the first relay of the wallet's ways found the node that the wallet is reached at, of five, by the chance of the openings that it was sent"
++		);
++	}
++
+ 	/// The node of `routed` looks to its ways at `now`, having none, and
+ 	/// none to open.
+ 	fn kept(routed: &mut Routed, now: u64) -> Vec<Moved> {

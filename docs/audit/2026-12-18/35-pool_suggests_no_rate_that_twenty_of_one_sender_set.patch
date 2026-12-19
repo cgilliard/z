@@ -1,0 +1,62 @@
+diff --git a/src/pool.rs b/src/pool.rs
+index f3d7879..59fb7a1 100644
+--- a/src/pool.rs
++++ b/src/pool.rs
+@@ -2507,6 +2507,57 @@ mod test {
+ 		assert_eq!(pool.estimate(pool::TARGET_BLOCK, 10_000), Some(2 * per));
+ 	}
+ 
++	#[test]
++	fn pool_suggests_no_rate_that_twenty_of_one_sender_set() {
++		// Forty payments went into blocks at the floor, each into the
++		// first block that came after it: twenty-five within ten minutes,
++		// and fifteen later, as blocks come. More than a block has room for
++		// waits, so that what was seen is gone by. With no fee said, a
++		// wallet pays what the pool says here: about the floor, as nothing
++		// waited behind anything.
++		let outputs = rich(121);
++		let state = (&outputs, &Names::new());
++		let per = pool::MIN_FEE_PER_UNIT;
++		let high = 10_000 * per;
++		// Those of `positions`, each of one input at `rate`, as a pool that
++		// took them at `arrived` held them; and the outputs that they make.
++		let seen = |positions: std::ops::Range<u64>, rate: u64, arrived: u64| {
++			let mut seen = Pool::new();
++			for at in positions {
++				seen.take(paying(at..at + 1, rate), state, 2, arrived)
++					.unwrap();
++			}
++			let gone = seen.all();
++			let made: Vec<Output> = (gone.iter())
++				.flat_map(|entry| entry.transaction.outputs.clone())
++				.collect();
++			(gone, made)
++		};
++		let mut pool = Pool::new();
++		let (gone, made) = seen(0..25, per, 0);
++		pool.confirmed(&gone, &made, 300);
++		let (gone, made) = seen(25..40, per, 0);
++		pool.confirmed(&gone, &made, 900);
++		for at in 60..121 {
++			pool.take(paying(at..at + 1, per), state, 2, 950).unwrap();
++		}
++		assert!(pool.suggest(pool::TARGET_BLOCK, 1000) <= 100 * per);
++		// One sender has twenty of its own go into a block, each sent a
++		// little before it: at ten thousand times the floor. Nobody else
++		// paid so, and what the others paid was enough for the next block.
++		// What every wallet pays with no fee said is not what those twenty
++		// paid, nor near it.
++		let (gone, made) = seen(40..60, high, 800);
++		pool.confirmed(&gone, &made, 900);
++		let said = pool.suggest(pool::TARGET_BLOCK, 1000);
++		assert!(
++			said <= 100 * per,
++			"twenty transactions of one sender set what a wallet pays with no fee said: {} times \
++			 the floor, as they paid, where all the rest went into the next block at the floor",
++			said / per
++		);
++	}
++
+ 	#[test]
+ 	fn pool_refuses() {
+ 		// What is not taken, and why.

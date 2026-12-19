@@ -1,0 +1,72 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 8e350d4..df324ea 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -3655,6 +3655,67 @@ mod test {
+ 		assert_eq!(relay.room(&other), None);
+ 	}
+ 
++	#[test]
++	fn relay_full_takes_sessions_said_of_wallets_not_held_quickly() {
++		// A relay that holds as many sessions as it may, at the ends of
++		// the ways of three hosts, as many at each as may be: which costs
++		// whoever holds them an announcement signed for each, once. A peer
++		// of a fourth host then says that wallets are there, of which none
++		// is held: two thousand of them, which is what comes in a second at
++		// less than two hundred thousand bytes, each being a datagram of 94
++		// bytes. Each is taken with the chain held ([`crate::server`]): so
++		// what they take is what every other thread of the node waits, for
++		// blocks and all else. It is to be no more for the sessions being
++		// many: here, not a tenth of the second that they come in, at the
++		// best of three times.
++		let mut relay = Relay::new(super::DEFAULT_MOST);
++		let digest = |count: u32, of: u8| {
++			let mut digest = [of; 32];
++			digest[..4].copy_from_slice(&count.to_le_bytes());
++			digest
++		};
++		for count in 0..super::DEFAULT_MOST as u32 {
++			let way = u64::from(count) / EACH_WAY as u64;
++			let host = 1 + (way % 3) as u8;
++			let session = super::Session {
++				at: Where::Way(addr(host, 1), way),
++				seq: 1,
++				announce: Default::default(),
++				hash: digest(count, 2),
++				seen: 1000,
++				cert: None,
++				signer: None,
++				contested: None,
++			};
++			relay.sessions.insert(digest(count, 1), session);
++		}
++		assert_eq!(relay.sessions(), super::DEFAULT_MOST);
++		let (from, each) = (addr(9, 1), 2000u32);
++		let mut best = std::time::Duration::MAX;
++		for round in 0..3u32 {
++			let began = std::time::Instant::now();
++			for count in 0..each {
++				let count = round * each + count;
++				let (id, hash) = (digest(count, 3), digest(count, 4));
++				let (held, _) = relay.said(from, (id, 1, hash), 2000);
++				assert_eq!(held, 0);
++			}
++			best = best.min(began.elapsed());
++		}
++		// (None of them is held, and none that was held is let go.)
++		assert_eq!(
++			(relay.sessions(), relay.evicted()),
++			(super::DEFAULT_MOST, 0)
++		);
++		assert!(
++			best < std::time::Duration::from_millis(100),
++			"{} sessions said of wallets not held, by one peer, held a relay of {} sessions for {:?}",
++			each,
++			relay.sessions(),
++			best
++		);
++	}
++
+ 	/// Bob's answer to the message `sent`, given back down the way `back`:
+ 	/// what is done of it.
+ 	fn answered(

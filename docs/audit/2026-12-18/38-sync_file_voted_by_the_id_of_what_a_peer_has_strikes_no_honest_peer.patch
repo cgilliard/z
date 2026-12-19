@@ -1,0 +1,60 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 081ea80..ccef669 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -8830,6 +8830,55 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn sync_file_voted_by_the_id_of_what_a_peer_has_strikes_no_honest_peer() {
++		// A miner votes for a consensus file by whatever hash it will:
++		// as the id of a block of the chain, or of a transaction of the
++		// pools. The node asks a peer for the file of that hash, as it
++		// does every file that is voted for and not had: and the peer,
++		// which is honest, sends what it has by that id, the asking not
++		// saying of what kind it is. That is no file of that hash, and
++		// is not held: but the peer did what every honest peer does, and
++		// is not to be struck for it. Else one vote has every node
++		// strike each of its peers in turn, for as long as the vote is
++		// counted, and ban them all.
++		let mut net = settled(2);
++		let block = net.nodes[0].chain.best();
++		let pooled = net.submit(0, spending(&[0])).unwrap();
++		for (hash, what) in [(block, "a block"), (pooled, "a transaction of its pool")] {
++			// (The peer has something by that id, which is no file.)
++			let peer = &net.nodes[0];
++			assert!(peer.chain.block(&hash).is_some() || peer.pool.get(&hash).is_some());
++			let peers = net.peers(1);
++			let asked = net.nodes[1].sync.fetch_file(&peers, &hash, 0, NOW);
++			assert!(matches!(&asked.send[..], [(_, Message::GetParts { .. })]));
++			let mut asks: VecDeque<Message> = asked.send.into_iter().map(|(_, ask)| ask).collect();
++			let (mut strikes, mut files) = (Vec::new(), Vec::new());
++			while let Some(ask) = asks.pop_front() {
++				if !matches!(ask, Message::GetParts { .. }) {
++					continue;
++				}
++				// What the peer answers, the node takes.
++				for part in answered(&mut net, 0, 1, ask) {
++					let node = &mut net.nodes[1];
++					let outcome =
++						node.sync
++							.handle(&mut node.chain, &mut node.pool, &peers, addr(0), part, NOW);
++					strikes.extend(outcome.strikes);
++					files.extend(outcome.objects);
++					asks.extend(outcome.send.into_iter().map(|(_, ask)| ask));
++				}
++			}
++			// It is no file, and is taken for none.
++			assert!(files.is_empty());
++			assert!(
++				strikes.is_empty(),
++				"the honest peer was struck for sending {what} that it has by the id \
++				 that a miner voted for as a file: {strikes:?}"
++			);
++		}
++	}
++
+ 	#[test]
+ 	fn sync_due() {
+ 		// A node that asks for nothing has nothing to look at until

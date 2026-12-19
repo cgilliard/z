@@ -1,0 +1,336 @@
+diff --git a/src/server.rs b/src/server.rs
+index 44b76ec..988681f 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -7867,6 +7867,331 @@ mod test {
+ 		);
+ 	}
+ 
++	/// A wallet that is reached, in a node that listens, which answers
++	/// `most` payments of no invoice in a minute, and none of them where
++	/// it is not `auto`: the directory of the node's logs, its thread,
++	/// the wallet, and what the wallet announced, which a payer seals to.
++	fn reached_wallet(
++		test: &str,
++		(most, auto): (usize, bool),
++	) -> (PathBuf, Listener, super::Purse, Arc<Vec<u8>>) {
++		use crate::online::Online;
++		let (dir, mut listener, _) = listening(test, false);
++		let wallet = Arc::new(Mutex::new(Wallet::new([1; 16])));
++		let mut random = super::chance;
++		let online = Online::new(super::signing_key(&wallet), time::now(), &mut random);
++		let mut online = online.unwrap();
++		let announced = online.bound(0).unwrap();
++		{
++			let mut guard = chained(listener.chain.as_ref().unwrap());
++			guard.online = Some(online);
++			(guard.asked_most, guard.auto_receive) = (most, auto);
++		}
++		listener.wallet = Some(wallet.clone());
++		(dir, listener, wallet, announced)
++	}
++
++	/// How many answers the wallet of the node gave, that the node they
++	/// are offered to has not said what became of: each answer that the
++	/// wallet gives is one more.
++	fn answers_given(shared: &Shared) -> usize {
++		let guard = chained(shared);
++		(guard.online.as_ref()).map_or(0, crate::online::Online::answering)
++	}
++
++	#[test]
++	fn server_payment_of_no_invoice_refused_is_not_taken() {
++		// A wallet answers only its invoices (--no-auto-receive), and one
++		// who knows no better pays its address: the slate is of no invoice,
++		// and is refused, as it is meant to be. But whoever sent it is to
++		// be told so. Where the wallet takes the message all the same, the
++		// node that it came by tells the payer that it was passed on: and
++		// the payer waits for an answer that never comes, for as long as a
++		// message is kept, at each node that the wallet is reached at, and
++		// is told at last that it did not come in time. (No limit of so
++		// many a minute has a part in this: nothing came before.)
++		use crate::slate::Slate;
++		let set = (crate::server::ASKED_A_MINUTE, false);
++		let (dir, mut listener, wallet, announced) =
++			reached_wallet("server_no_invoice_refused", set);
++		let shared = listener.chain.clone().unwrap();
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let payers = Slate::begun([7; 16], (3, 1), [2; 32], b"", b"");
++		let taken = slate_comes((&mut listener, &shared), &announced, &payers, from);
++		let answered = purse(&wallet).answered_slate(&[7; 16]);
++		let _ = fs::remove_dir_all(&dir);
++		assert!(
++			answered || !taken,
++			"a payment of no invoice, which a wallet that answers only invoices refuses, was \
++			 taken: its payer is told that it was passed on, and waits for an answer that never \
++			 comes"
++		);
++	}
++
++	#[test]
++	fn server_payment_of_an_invoice_run_out_is_not_taken() {
++		// One who was given an invoice pays it a moment too late: by the
++		// wallet's clock its time is past, and the wallet does not answer
++		// it, as it answers none that is of another payer, or of another
++		// amount, or that it cannot keep. The limit of so many a minute let
++		// it through: it is the wallet that will not. And here too the
++		// message was taken before the wallet was asked: so the payer is
++		// told that it was passed on, and waits out an answer that never
++		// comes, where he might have been told at once.
++		use crate::slate::Slate;
++		let set = (crate::server::ASKED_A_MINUTE, true);
++		let (dir, mut listener, wallet, announced) = reached_wallet("server_invoice_run_out", set);
++		let shared = listener.chain.clone().unwrap();
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let past = time::now() / 1000 - 1;
++		let (number, _) = purse(&wallet).invoice(5, b"", past).unwrap();
++		let payers = Slate::begun(number, (5, 1), [2; 32], b"", b"");
++		let taken = slate_comes((&mut listener, &shared), &announced, &payers, from);
++		let answered = answers_given(&shared);
++		let _ = fs::remove_dir_all(&dir);
++		assert!(
++			answered == 1 || !taken,
++			"a payment of an invoice whose time is past, which the wallet does not answer, was \
++			 taken: its payer is told that it was passed on, and waits for an answer that never \
++			 comes"
++		);
++	}
++
++	#[test]
++	fn server_slate_answered_before_is_not_taken_again_for_nothing() {
++		// A payer's slate comes and is answered: and the answer is lost on
++		// its way back, as when the node that it goes by lets go of it for
++		// room. The payer waits it out, and sends the slate by the next
++		// node that the wallet is reached at: a new message, of the same
++		// slate. The wallet may answer it again, as it does one of an
++		// invoice; or, if a slate of no invoice is answered once and no
++		// more, it is not to take the message either. Taken and not
++		// answered, the payer is told again that it was passed on, and
++		// waits as long again at that node, and at each after it: so that
++		// passing on to the next node, which is there for what is lost, is
++		// of no use once the wallet has answered.
++		use crate::slate::Slate;
++		let set = (crate::server::ASKED_A_MINUTE, true);
++		let (dir, mut listener, wallet, announced) = reached_wallet("server_answered_before", set);
++		let shared = listener.chain.clone().unwrap();
++		let first = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let next = SocketAddr::from(([10, 0, 0, 67], 3737));
++		let payers = Slate::begun([7; 16], (3, 1), [2; 32], b"", b"");
++		slate_comes((&mut listener, &shared), &announced, &payers, first);
++		assert!(
++			purse(&wallet).answered_slate(&[7; 16]),
++			"the wallet answered no slate at all"
++		);
++		let given = answers_given(&shared);
++		assert_eq!(given, 1);
++		// (Sealed anew, as the payer seals it for the next node: of
++		// another id.)
++		let taken = slate_comes((&mut listener, &shared), &announced, &payers, next);
++		let again = answers_given(&shared) > given;
++		let _ = fs::remove_dir_all(&dir);
++		assert!(
++			again || !taken,
++			"a slate that the wallet answered before, sent again by its payer when no answer \
++			 came, was taken and not answered: the payer is told that it was passed on, and \
++			 waits for nothing"
++		);
++	}
++
++	#[test]
++	fn server_slates_taken_no_more_than_are_answered_while_payers_wait() {
++		// More payments come to a wallet in a minute than it answers in
++		// one: of many who pay a shop at once, or of one sender who would
++		// have it so. A payer that is told that his slate was passed on
++		// waits for its answer for as long as a message is kept
++		// ([`crate::online::KEPT`]), and then gives the payment up. So the
++		// wallet may put by, to answer when there is room, no more than it
++		// can answer in that time, at so many a minute: and any past that
++		// is not to be taken, so that its payer is told at once. A wallet
++		// that puts by all that comes, and answers in the order that they
++		// came, is no better than one that answers none of them: whoever
++		// sends many is before every payer, and each payer is told that
++		// his payment was passed on, and has given it up when its turn
++		// comes.
++		use crate::slate::Slate;
++		let most = 1;
++		let (dir, mut listener, wallet, announced) =
++			reached_wallet("server_no_more_taken", (most, true));
++		let shared = listener.chain.clone().unwrap();
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let slate = |n: u8| Slate::begun([n; 16], (5, 1), [9; 32], b"", b"");
++		slate_comes((&mut listener, &shared), &announced, &slate(1), from);
++		assert!(
++			purse(&wallet).answered_slate(&[1; 16]),
++			"the wallet answered no slate at all"
++		);
++		// As many more as are answered in an hour, within the minute: how
++		// many of them are taken, and not answered.
++		let many = 60;
++		let mut waiting = 0;
++		for n in 2..2 + many {
++			let taken = slate_comes((&mut listener, &shared), &announced, &slate(n), from);
++			if taken && !purse(&wallet).answered_slate(&[n; 16]) {
++				waiting += 1;
++			}
++		}
++		let _ = fs::remove_dir_all(&dir);
++		// (Those of each minute that a payer waits, and of one more, for
++		// what a minute begun leaves.)
++		let in_time = most * (crate::online::KEPT / 60_000 + 1) as usize;
++		assert!(
++			waiting <= in_time,
++			"{} payments were taken and not answered, of {} that came in a minute to a wallet \
++			 that answers {} a minute: their payers are told that they were passed on, and no \
++			 more than {} can be answered before a payer gives up",
++			waiting,
++			many,
++			most,
++			in_time
++		);
++	}
++
++	#[test]
++	fn server_invoice_asked_again_answered_despite_slates_of_no_invoice() {
++		// A wallet gave an invoice, and its payer's slate came and was
++		// answered: of an open invoice, whatever else came. The answer is
++		// lost on its way back, and the payer asks again: the same slate,
++		// of the same payer, which the wallet answers again as it was.
++		// Meanwhile whoever knows the wallet's address seals slates of no
++		// invoice to it, as many as are answered in a minute. Those are to
++		// take nothing from the payer of the invoice: an invoice is what a
++		// wallet gives so as to be paid whoever else sends what, and none
++		// can ask again of it but the one payer that it was answered for.
++		// Counted with the slates of no invoice, the invoice is paid only
++		// if its first answer comes back: and one that has no invoice has
++		// it not come back for as long as he cares to send.
++		use crate::slate::Slate;
++		let (dir, mut listener, wallet, announced) =
++			reached_wallet("server_invoice_again_despite_none", (1, true));
++		let shared = listener.chain.clone().unwrap();
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let until = time::now() / 1000 + 600;
++		let (number, _) = purse(&wallet).invoice(5, b"", until).unwrap();
++		let payers = Slate::begun(number, (5, 1), [2; 32], b"", b"");
++		slate_comes((&mut listener, &shared), &announced, &payers, from);
++		assert_eq!(
++			answers_given(&shared),
++			1,
++			"the invoice was not answered at all"
++		);
++		// The slate of no invoice, which is answered: and no more are in
++		// this minute.
++		let junk = Slate::begun([1; 16], (5, 1), [9; 32], b"", b"");
++		slate_comes((&mut listener, &shared), &announced, &junk, from);
++		assert_eq!(answers_given(&shared), 2);
++		// The payer of the invoice asks again.
++		slate_comes((&mut listener, &shared), &announced, &payers, from);
++		let given = answers_given(&shared);
++		let _ = fs::remove_dir_all(&dir);
++		assert_eq!(
++			given, 3,
++			"the payer of an invoice, who asked again when its answer did not come, was not \
++			 answered: for a slate of no invoice, of whoever knows the wallet's address"
++		);
++	}
++
++	#[test]
++	fn server_invoice_asked_again_answered_despite_another_asked_again() {
++		// A wallet that answers only its invoices gave one to each of two
++		// payers, and answered each. The first asks again, and again, as
++		// often as are answered in a minute (which is once, here): each is
++		// answered as before, which is a signature, and is counted. Then
++		// the second, whose answer was lost on its way, asks again: once.
++		// It is to be answered. How often one invoice is asked of again is
++		// that invoice's to be counted by, which is of one payer: counted
++		// for all invoices together, whoever was given one invoice of a
++		// shop's keeps every other payer of the shop from being answered
++		// again, for as long as he cares to ask.
++		use crate::slate::Slate;
++		let (dir, mut listener, wallet, announced) =
++			reached_wallet("server_invoice_again_despite_another", (1, false));
++		let shared = listener.chain.clone().unwrap();
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let until = time::now() / 1000 + 600;
++		let (one, _) = purse(&wallet).invoice(5, b"", until).unwrap();
++		let (other, _) = purse(&wallet).invoice(5, b"", until).unwrap();
++		let first = Slate::begun(one, (5, 1), [9; 32], b"", b"");
++		let second = Slate::begun(other, (5, 1), [2; 32], b"", b"");
++		slate_comes((&mut listener, &shared), &announced, &first, from);
++		slate_comes((&mut listener, &shared), &announced, &second, from);
++		assert_eq!(
++			answers_given(&shared),
++			2,
++			"the invoices were not each answered"
++		);
++		// The first asks again, and is answered again: and no more are in
++		// this minute.
++		slate_comes((&mut listener, &shared), &announced, &first, from);
++		assert_eq!(answers_given(&shared), 3);
++		// The second asks again.
++		slate_comes((&mut listener, &shared), &announced, &second, from);
++		let given = answers_given(&shared);
++		let _ = fs::remove_dir_all(&dir);
++		assert_eq!(
++			given, 4,
++			"the payer of an invoice, who asked again when its answer did not come, was not \
++			 answered: for another invoice's payer, who asked again as often as are answered \
++			 in a minute"
++		);
++	}
++
++	#[test]
++	fn server_certificate_not_held_is_not_taken() {
++		// A certificate of a name under a name comes to the wallet that it
++		// names, sealed to it as a slate is: of a name that the wallet's
++		// chain has not, as that of a node that is behind has not the
++		// block yet that made the name. The wallet cannot hold it to the
++		// key that the name stands for, and does not hold it; as it holds
++		// none that it has no room for. Whoever gave it is to be told so,
++		// and gives it again later. Where the message is taken before the
++		// wallet is asked, the giver is told that it was passed on, takes
++		// the name as given, and gives it no more until it is signed anew:
++		// and what is paid to the name meanwhile finds no wallet.
++		use crate::online::Out;
++		use crate::relay::Notice;
++		use crate::sealed;
++		let set = (crate::server::ASKED_A_MINUTE, true);
++		let (dir, mut listener, wallet, announced) = reached_wallet("server_cert_not_held", set);
++		let shared = listener.chain.clone().unwrap();
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let now = time::now();
++		let (label, name) = (Name::new("alice").unwrap(), Name::new("shop").unwrap());
++		let holder = purse(&wallet).online_id();
++		let expires = now / 1000 + crate::subname::HOLDS;
++		let signer = sealed::identity(&[8; 32]);
++		let cert = crate::subname::certify(&signer, (&label, &name), &holder, (1, expires));
++		let to = sealed::Announced::read(&announced, now / 1000).unwrap();
++		let reply = crate::mlkem::keygen(&[5; 64]);
++		let chance = super::chance().unwrap();
++		let kind = sealed::KIND_NAME;
++		let bytes = sealed::seal(&to, reply.public_key(), kind, &cert, &chance).unwrap();
++		let id = sealed::sealed_id(&bytes);
++		let (outs, _, events) = {
++			let mut guard = chained(&shared);
++			let Chained { relay, online, .. } = &mut *guard;
++			let came = (sync::Object::Sealed, id, bytes, from);
++			super::came_whole((relay, online), came, &|_: &Name| None, now)
++		};
++		assert!(
++			events.contains(&crate::online::Event::Named(cert)),
++			"the certificate did not come to the wallet"
++		);
++		listener.wallet_events(&shared, &[], events);
++		let taken = outs.contains(&Out::Notice(from, id, Notice::Taken));
++		let point = crate::subname::point(&label, &name);
++		let held = purse(&wallet).held_names().contains_key(&point);
++		let _ = fs::remove_dir_all(&dir);
++		assert!(
++			held || !taken,
++			"a certificate of a name that the wallet does not hold was taken: whoever gave it \
++			 is told that it was passed on, and takes the name as given"
++		);
++	}
++
+ 	#[test]
+ 	fn server_new() {
+ 		let config = NodeConfig {

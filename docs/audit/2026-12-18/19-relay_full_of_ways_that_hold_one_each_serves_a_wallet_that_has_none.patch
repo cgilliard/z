@@ -1,0 +1,51 @@
+diff --git a/src/relay.rs b/src/relay.rs
+index 8e350d4..665a887 100644
+--- a/src/relay.rs
++++ b/src/relay.rs
+@@ -3372,6 +3372,46 @@ mod test {
+ 		assert_eq!(held, Some((Where::Way(way.0, way.1), 2)));
+ 	}
+ 
++	#[test]
++	fn relay_full_of_ways_that_hold_one_each_serves_a_wallet_that_has_none() {
++		// Ways cost little, and ids nothing: so a crowd holds one session
++		// of a made-up wallet at the end of each of as many ways as the
++		// relay holds sessions, all through one relay before this one, and
++		// says that each is there yet, for as long as it likes. No way has
++		// more than one: and a wallet that has none, which comes along a
++		// way through another relay, is to be held all the same, as one
++		// that has little is. Else whoever fills the relay so keeps every
++		// wallet that is not yet held there from being reached at it.
++		let mut relay = Relay::new(3);
++		let here = |relay: &mut Relay, seed: u8, way: (SocketAddr, u64), now: u64| {
++			let w = wallet(seed);
++			let kyber = w.1.public_key().try_into().unwrap();
++			let bytes = sealed::announce(&w.0, kyber, (1, 10_000), 5);
++			relay.here(way, Some(5), &bytes, &none, now).unwrap();
++			w.2
++		};
++		let crowd: Vec<(Digest, (SocketAddr, u64))> = (1..=3u8)
++			.map(|n| {
++				let way = (addr(9, 1), u64::from(n));
++				(here(&mut relay, 10 + n, way, 1000), way)
++			})
++			.collect();
++		assert_eq!(relay.sessions(), 3);
++		// (The crowd says that it is there yet: none of its is forgotten.)
++		for (id, way) in &crowd {
++			relay.still(*way, id, 1, 60_000);
++		}
++		relay.tick(60_000);
++		assert_eq!(relay.sessions(), 3);
++		let alice = here(&mut relay, 1, (addr(8, 1), 1), 61_000);
++		assert!(
++			relay.session(&alice).is_some(),
++			"a wallet that has no session is refused by a relay full of ways that hold one each"
++		);
++		// (Nor are more held for it than the relay holds.)
++		assert!(relay.sessions() <= 3);
++	}
++
+ 	#[test]
+ 	fn relay_held_said_of_its_own_way() {
+ 		// What a wallet is told is held for it, along a way, is what is

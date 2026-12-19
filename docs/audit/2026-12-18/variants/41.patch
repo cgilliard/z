@@ -1,0 +1,196 @@
+diff --git a/src/sync.rs b/src/sync.rs
+index 4e6da96..898ea5e 100644
+--- a/src/sync.rs
++++ b/src/sync.rs
+@@ -10746,6 +10746,191 @@ mod test {
+ 		}
+ 	}
+ 
++	#[test]
++	fn sync_peers_that_lose_a_part_in_three_slow_not_the_others() {
++		// Three peers of seven lose one part in three of what they send,
++		// as those do that are reached by a poor way, or that have more
++		// asked of them than they have room to send: each sends every
++		// block that it is asked for in the end, none sends nothing, and
++		// nothing tells them from honest peers, which they may be. What
++		// their askings lose is theirs, and says nothing of the way to
++		// the four others: the node takes the chain in little longer
++		// than with none such, the four being asked for what the three
++		// are slow to bring. (And not with what all the peers are asked
++		// for at once made less by every asking of the three, and more
++		// by a quarter of each of the others'.)
++		let lossy = |bad: std::ops::Range<usize>| -> Meddle {
++			let mut sent = 0u64;
++			Box::new(move |from, to, message, _| {
++				let lag = if from == 1 || to == 1 { 30 } else { 0 };
++				let part = matches!(message, Message::Part { .. });
++				let theirs = part && to == 1 && bad.contains(&from);
++				sent += u64::from(theirs);
++				(!(theirs && sent.is_multiple_of(3))).then_some(lag)
++			})
++		};
++		// Seven peers with a chain of blocks of a hundred parts each: the
++		// first's, which the others answer from. The second node has
++		// nothing.
++		let held = || {
++			let mut net = Net::new(8);
++			for node in net.nodes.iter_mut().skip(2) {
++				node.mirror = Some(0);
++			}
++			for memo in 1..=24 {
++				net.grow(0, vec![spread(memo, 2000)]);
++			}
++			net
++		};
++		let mut net = held();
++		net.meddle = Some(lossy(0..0));
++		let (clean, _) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
++		let clean = clean.expect("the chain, with no such peer");
++		let mut net = held();
++		net.meddle = Some(lossy(2..5));
++		let (took, stood) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
++		let took = took.expect("the chain, though three peers lose a part in three");
++		eprintln!(
++			"three of seven lose a part in three: {took} ms (clean {clean} ms), stood {stood} ms"
++		);
++		assert!(net.struck.is_empty(), "{:?}", net.struck);
++		assert!(
++			took <= clean + 1_500,
++			"with three of seven peers losing one part in three, the chain took {took} ms: \
++			 and {clean} ms with none such"
++		);
++	}
++
++	#[test]
++	fn sync_one_part_of_each_asking_for_the_state() {
++		// The same of the state that a node begins from, which is asked
++		// for by its pieces as a block is by its parts, of the peers that
++		// told of a chain as high: two of five send, of each asking for
++		// the roots or for a piece, the last part that was asked for and
++		// no other. What is lost of their askings is to take nothing from
++		// what the three others are asked for: the node begins from the
++		// proof, and comes to the chain, in little longer than with none
++		// such. (And not with what all the peers are asked for at once
++		// brought down to the least that it may be, for seconds on end.)
++		let one = |bad: std::ops::Range<usize>| -> Meddle {
++			// The last part that each asking of such a peer was for.
++			let mut tops: HashMap<u64, u16> = HashMap::new();
++			Box::new(move |from, to, message, _| match message {
++				Message::GetState { tag, runs, .. } if from == 1 && bad.contains(&to) => {
++					let top = runs.iter().map(|(from, count)| from + count - 1).max();
++					tops.insert(*tag, top.unwrap_or(0));
++					Some(0)
++				}
++				Message::Part {
++					tag, index, length, ..
++				} if to == 1 && tops.contains_key(tag) => {
++					let last = crate::message::parts(*length) as u16 - 1;
++					(*index == tops[tag].min(last)).then_some(0)
++				}
++				_ => Some(0),
++			})
++		};
++		// A state of thirty-two pieces, held by five peers, a round trip
++		// of sixty milliseconds away.
++		let begun = |bad: std::ops::Range<usize>| {
++			let mut net = held_by(6, 32 * 1024 - 8, 5);
++			net.meddle = Some(one(bad));
++			let took = taken(&mut net, 15);
++			assert!(net.struck.is_empty(), "{:?}", net.struck);
++			took
++		};
++		let (clean, took) = (begun(0..0), begun(2..4));
++		eprintln!("one part of each asking for the state: {took} ms (clean {clean} ms)");
++		assert!(
++			took <= clean + 1_500,
++			"with two of five peers sending one part of each asking for the state, the node \
++			 was {took} ms in beginning from the proof: and {clean} ms with none such"
++		);
++	}
++
++	#[test]
++	fn sync_parts_of_nothing_while_idle_slow_not_the_next_block() {
++		// A node that has taken the chain of its five peers, a round trip
++		// of a hundred milliseconds away: more than a thousand parts, in
++		// long enough to tell at what rate parts come, which is some
++		// thousands a second. Then it has nothing to ask for, and for a
++		// minute one of the peers sends it a part of nothing, five in
++		// three seconds: a part that answers no asking, which is let lie,
++		// and is nothing that a peer is struck for. After that a block of
++		// some hundreds of parts is made, and all tell of it. What a peer
++		// sent unasked, while nothing was asked for, says nothing of what
++		// the way to the others bears: the block comes in little longer
++		// than where no such part was sent. (And not a few parts at a
++		// time: the parts of that minute having been taken for the rate
++		// that parts come at, and what all the peers are asked for at
++		// once held to four seconds of it.)
++		let next = |drips: bool| -> (u64, usize) {
++			let mut net = Net::new(6);
++			for node in net.nodes.iter_mut().skip(2) {
++				node.mirror = Some(0);
++			}
++			for memo in 1..=12 {
++				net.grow(0, vec![spread(memo, 2000)]);
++			}
++			net.meddle = Some(Box::new(|from, to, _, _| {
++				Some(if from == 1 || to == 1 { 50 } else { 0 })
++			}));
++			let (took, _) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
++			assert!(took.is_some_and(|took| took > 500), "{took:?}");
++			// The minute: a part of nothing each six tenths of a second.
++			for step in 1..=300u64 {
++				net.run(190, |_| false);
++				if step.is_multiple_of(5) {
++					net.tick_now();
++				}
++				if !drips || !step.is_multiple_of(3) {
++					continue;
++				}
++				let part = Message::Part {
++					echo: [1; 16],
++					tag: u64::MAX,
++					check: [1; 8],
++					length: 1,
++					index: 0,
++					bytes: vec![0],
++				};
++				let peers = net.peers(1);
++				let node = &mut net.nodes[1];
++				let outcome = node.sync.handle(
++					&mut node.chain,
++					&mut node.pool,
++					&peers,
++					addr(2),
++					part,
++					net.now,
++				);
++				net.act(1, outcome);
++			}
++			assert!(net.struck.is_empty(), "{:?}", net.struck);
++			// The block, and how many askings it came in.
++			let asked = net.asked.len();
++			net.grow(0, vec![spread(99, 16_000)]);
++			let (took, _) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
++			let parts = |(from, _, message): &&(usize, usize, Message)| {
++				*from == 1 && matches!(message, Message::GetParts { .. })
++			};
++			let askings = net.asked[asked..].iter().filter(parts).count();
++			(took.expect("the block"), askings)
++		};
++		let (clean, few) = next(false);
++		let (took, askings) = next(true);
++		eprintln!(
++			"a block after a minute of parts of nothing: {took} ms in {askings} askings (with \
++			 none such {clean} ms in {few})"
++		);
++		assert!(
++			took <= 2 * clean,
++			"after a minute in which one peer sent a part of nothing now and then, the next \
++			 block took {took} ms to come, in {askings} askings: and {clean} ms in {few} with \
++			 no such part sent"
++		);
++	}
++
+ 	#[test]
+ 	fn sync_wrong_block_told_first() {
+ 		// A peer that is the first to tell of each new block, and

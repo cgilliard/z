@@ -1,0 +1,67 @@
+diff --git a/src/way.rs b/src/way.rs
+index 35b504a..e729092 100644
+--- a/src/way.rs
++++ b/src/way.rs
+@@ -2279,6 +2279,62 @@ mod test {
+ 		assert!(counts.iter().all(|count| *count > 64), "{:?}", counts);
+ 	}
+ 
++	#[test]
++	fn way_opening_count_says_nothing_of_how_long_the_way_was_kept() {
++		// Two ways through the same two relays, as a wallet keeps to spare:
++		// the last relay of one answers that it is there five times more
++		// than that of the other, as it does of a way that was kept so much
++		// longer. Each goes on to a third, as when the wallet pays. What the
++		// opening tells the third (its count) is after which block it is to
++		// begin what it says back, and no more: the place in that block is
++		// the same of both. Or the relay that a wallet is paid at knows by
++		// it how long the way was kept before, to half a minute: and so two
++		// ways that were begun at one time for one wallet's.
++		let mut world = World::new();
++		let path = world.path();
++		let places: Vec<u64> = [0u8, 5]
++			.iter()
++			.map(|pings| {
++				let circuit = 10 + u64::from(*pings);
++				let mut way = world.open(circuit, path[..2].to_vec());
++				for _ in 0..*pings {
++					let step = way.say(&[PING]).unwrap();
++					let (known_by, _) = world.carry(at(ME), step).1.expect("it comes there");
++					let step = world.relays[1].say(known_by, &[PONG], 0).unwrap();
++					let came = world.carry(at(2), step).0.unwrap();
++					assert_eq!(world.back(&mut way, &came), Came::Said(vec![PONG]));
++				}
++				let step = way
++					.extend(path[2], (&[60; 96], &mut world.certs), 0)
++					.unwrap();
++				// As it comes to the first, and to the second: which opens
++				// the way at the third.
++				let keys = (Some(&world.keys[0].1), &mut Bench::new());
++				let (count, bytes) = (step.count, step.bytes);
++				let Out::Step(into) =
++					world.relays[0].forward(keys, at(ME), circuit, count, bytes, 1, 0)
++				else {
++					panic!("not passed on");
++				};
++				let keys = (Some(&world.keys[1].1), &mut Bench::new());
++				let (on, count, bytes) = (into.circuit, into.count, into.bytes);
++				let Out::Step(opening) =
++					world.relays[1].forward(keys, at(1), on, count, bytes, 2000 + circuit, 0)
++				else {
++					panic!("not gone on with");
++				};
++				assert_eq!((opening.to, opening.kind), (at(3), OPEN));
++				// (Less the two bits of how far the way may go on.)
++				(opening.count >> 2) & 63
++			})
++			.collect();
++		assert_eq!(
++			places[0], places[1],
++			"the opening tells the next relay how many times the way's last said that it is there: {:?}",
++			places
++		);
++	}
++
+ 	#[test]
+ 	fn way_middle_relay_peels_no_count_twice() {
+ 		// The first relay of a way keeps something that it passed on to the

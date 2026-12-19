@@ -8709,6 +8709,63 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_steps_said_long_by_a_few_hosts_keep_no_other_step_from_coming() {
+		// A few hosts tell of steps of ways, no more each than one host
+		// is asked for at once, and send of each the first part alone:
+		// which says that the step is as long as one may be, whatever it
+		// was told of as. So as many bytes are to come, as far as it is
+		// known, as all the steps that are asked for may be. The step
+		// that another host tells of is asked for all the same, and
+		// comes: an opening, which is of two parts, that a part of was
+		// lost on its way.
+		use super::{Object, STEPS_BYTES, STEPS_EACH};
+		let mut net = Net::new(20);
+		let peers = net.peers(1);
+		let node = &mut net.nodes[1];
+		let step = crate::way::MAX_STEP;
+		let (fill, left) = (STEPS_BYTES / step, STEPS_BYTES % step);
+		let many = fill + usize::from(left > 0);
+		let few = many.div_ceil(STEPS_EACH);
+		for at in 0..many {
+			let hash = Object::Step.hash(&(at as u32).to_le_bytes());
+			let of = Some(addr(2 + at % few));
+			node.sync
+				.fetch_object(&peers, (Object::Step, &hash), of, NOW);
+		}
+		// What the first part of each said that it is: the last of them
+		// as long as there is room left for.
+		for (at, fetch) in node.sync.objects.values_mut().enumerate() {
+			let length = if at < fill { step } else { left };
+			fetch.whole = Some((Default::default(), length as u32));
+		}
+		let bytes = vec![7u8; crate::onion::HELLO_LEN];
+		let hash = Object::Step.hash(&bytes);
+		let other = addr(19);
+		let kind = (Object::Step, &hash);
+		let asked = node.sync.fetch_object(&peers, kind, Some(other), NOW);
+		let mut asks: VecDeque<Message> = asked.send.into_iter().map(|(_, ask)| ask).collect();
+		let mut whole = Vec::new();
+		while let Some(Message::GetParts { tag, runs, .. }) = asks.pop_front() {
+			let mut given = Outcome::default();
+			let of = (tag, check_of(&bytes));
+			parts_of(&mut given, (addr(1), [0; 16]), of, &bytes, &runs);
+			for (_, part) in given.send {
+				let (chain, pool) = (&mut node.chain, &mut node.pool);
+				let outcome = node.sync.handle(chain, pool, &peers, other, part, NOW);
+				whole.extend(outcome.objects);
+				asks.extend(outcome.send.into_iter().map(|(_, ask)| ask));
+			}
+		}
+		assert!(
+			whole == [(Object::Step, hash, bytes, other)],
+			"the step of another host does not come, {} hosts having said of {} steps that they are as long as all may be",
+			few,
+			many
+		);
+	}
+
+	#[test]
 	fn sync_file_silent() {
 		// A peer that sends nothing of a consensus file is asked for it
 		// twice, and no more: the next peer is asked then, and not
@@ -8828,6 +8885,61 @@ mod test {
 			peers.len(),
 			"the first file was not asked of every peer in turn: {of_first:?}"
 		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_file_voted_by_the_id_of_what_a_peer_has_strikes_no_honest_peer() {
+		// A miner votes for a consensus file by whatever hash it will:
+		// as the id of a block of the chain, or of a transaction of the
+		// pools. The node asks a peer for the file of that hash, as it
+		// does every file that is voted for and not had: and the peer,
+		// which is honest, sends what it has by that id, the asking not
+		// saying of what kind it is. That is no file of that hash, and
+		// is not held: but the peer did what every honest peer does, and
+		// is not to be struck for it. Else one vote has every node
+		// strike each of its peers in turn, for as long as the vote is
+		// counted, and ban them all.
+		let mut net = settled(2);
+		let block = net.nodes[0].chain.best();
+		let pooled = net.submit(0, spending(&[0])).unwrap();
+		for (hash, what) in [(block, "a block"), (pooled, "a transaction of its pool")] {
+			// (The peer has something by that id, which is no file.)
+			let peer = &net.nodes[0];
+			assert!(peer.chain.block(&hash).is_some() || peer.pool.get(&hash).is_some());
+			let peers = net.peers(1);
+			let asked = net.nodes[1].sync.fetch_file(&peers, &hash, 0, NOW);
+			assert!(matches!(&asked.send[..], [(_, Message::GetParts { .. })]));
+			let mut asks: VecDeque<Message> = asked.send.into_iter().map(|(_, ask)| ask).collect();
+			let (mut strikes, mut files) = (Vec::new(), Vec::new());
+			while let Some(ask) = asks.pop_front() {
+				if !matches!(ask, Message::GetParts { .. }) {
+					continue;
+				}
+				// What the peer answers, the node takes.
+				for part in answered(&mut net, 0, 1, ask) {
+					let node = &mut net.nodes[1];
+					let outcome = node.sync.handle(
+						&mut node.chain,
+						&mut node.pool,
+						&peers,
+						addr(0),
+						part,
+						NOW,
+					);
+					strikes.extend(outcome.strikes);
+					files.extend(outcome.objects);
+					asks.extend(outcome.send.into_iter().map(|(_, ask)| ask));
+				}
+			}
+			// It is no file, and is taken for none.
+			assert!(files.is_empty());
+			assert!(
+				strikes.is_empty(),
+				"the honest peer was struck for sending {what} that it has by the id \
+				 that a miner voted for as a file: {strikes:?}"
+			);
+		}
 	}
 
 	#[test]
@@ -9283,6 +9395,296 @@ mod test {
 	}
 
 	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_relay_full_waiting_makes_each_have_dear() {
+		// Sixteen peers that tell of as many transactions as they may,
+		// and send none, fill all the room there is to wait in. Each
+		// HAVE that one of them sends after that adds nothing, its share
+		// being full, and asks for nothing: and yet the node goes
+		// through all that wait for it, with the chain held, so that it
+		// is many times as long about it as about the same HAVE of a
+		// peer that is alone in telling. Which is what a host is to be
+		// kept from: making the node's work on each datagram of its
+		// own as long as all the others together have made room for.
+		let peers: Vec<(SocketAddr, Cookie)> = (2..=17)
+			.map(|node| (addr(node), [node as u8; 16]))
+			.collect();
+		let tell = |net: &mut Net, from: SocketAddr, ids: Vec<Digest>| {
+			let node = &mut net.nodes[1];
+			let have = Message::Have { echo: [0; 16], ids };
+			let now = net.now;
+			(node.sync).handle(&mut node.chain, &mut node.pool, &peers, from, have, now)
+		};
+		// (Each tells of so many more again as were asked of it at once.)
+		let fill = |net: &mut Net, tellers: std::ops::RangeInclusive<usize>| {
+			for node in tellers.clone().chain(tellers) {
+				let ids = (0..(super::WAITING_EACH + LOOSE_EACH) as u16)
+					.map(|at| {
+						let mut id = [node as u8; 32];
+						id[..2].copy_from_slice(&at.to_le_bytes());
+						id
+					})
+					.collect();
+				tell(net, addr(node), ids);
+			}
+		};
+		// How long the node is about a thousand of them, each of one
+		// that was not told of: the least of some rounds, so that what
+		// else the machine does is not counted.
+		let mut fresh = 0u32;
+		let mut about = |net: &mut Net| {
+			let round = |net: &mut Net, fresh: &mut u32| {
+				let began = std::time::Instant::now();
+				for _ in 0..1000 {
+					*fresh += 1;
+					let mut id = [0xee; 32];
+					id[..4].copy_from_slice(&fresh.to_le_bytes());
+					let asked = tell(net, addr(2), vec![id]);
+					assert!(asked.send.is_empty());
+				}
+				began.elapsed()
+			};
+			(0..8).map(|_| round(net, &mut fresh)).min().unwrap()
+		};
+		let mut alone = Net::new(2);
+		fill(&mut alone, 2..=2);
+		assert_eq!(alone.nodes[1].sync.waiting.len(), super::WAITING_EACH);
+		let mut full = Net::new(2);
+		fill(&mut full, 2..=17);
+		assert_eq!(full.nodes[1].sync.waiting.len(), super::WAITING_MOST);
+		let (few, many) = (about(&mut alone), about(&mut full));
+		// (Nothing came of any of them.)
+		assert_eq!(alone.nodes[1].sync.waiting.len(), super::WAITING_EACH);
+		assert_eq!(full.nodes[1].sync.waiting.len(), super::WAITING_MOST);
+		assert!(
+			many <= 3 * few,
+			"a HAVE that adds nothing is {:?} a thousand with all the room taken, and {:?} with one peer's share of it",
+			many,
+			few
+		);
+	}
+
+	/// A node that sixteen peers have each told of as many transactions
+	/// as may wait and be asked for of one, and sent none, when
+	/// `tellers` are those peers: with its peers, which are those
+	/// sixteen and one more that told of nothing.
+	fn told_by(tellers: std::ops::RangeInclusive<usize>) -> (Net, Vec<(SocketAddr, Cookie)>) {
+		let mut net = Net::new(2);
+		let peers: Vec<(SocketAddr, Cookie)> = (2..=18)
+			.map(|node| (addr(node), [node as u8; 16]))
+			.collect();
+		// (Each tells of so many more again as were asked of it at once.)
+		for teller in tellers.clone().chain(tellers) {
+			let ids = (0..(super::WAITING_EACH + LOOSE_EACH) as u16)
+				.map(|at| {
+					let mut id = [teller as u8; 32];
+					id[..2].copy_from_slice(&at.to_le_bytes());
+					id
+				})
+				.collect();
+			let node = &mut net.nodes[1];
+			let have = Message::Have { echo: [0; 16], ids };
+			let (chain, pool) = (&mut node.chain, &mut node.pool);
+			(node.sync).handle(chain, pool, &peers, addr(teller), have, net.now);
+		}
+		(net, peers)
+	}
+
+	/// How long the node at 1 of `net` is about a thousand of `message`
+	/// from `from`, none of which it sends anything for: the least of
+	/// some rounds, so that what else the machine does is not counted.
+	fn about_each(
+		net: &mut Net,
+		peers: &[(SocketAddr, Cookie)],
+		from: SocketAddr,
+		message: &Message,
+	) -> std::time::Duration {
+		let mut round = || {
+			let began = std::time::Instant::now();
+			for _ in 0..1000 {
+				let node = &mut net.nodes[1];
+				let (chain, pool) = (&mut node.chain, &mut node.pool);
+				let done = (node.sync).handle(chain, pool, peers, from, message.clone(), net.now);
+				assert!(done.send.is_empty() && done.strikes.is_empty());
+			}
+			began.elapsed()
+		};
+		(0..8).map(|_| round()).min().unwrap()
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_relay_full_waiting_makes_have_of_what_the_node_told_dear() {
+		// A peer that has nothing waiting, and tells the node of nothing
+		// that it has not: of the transactions that the node itself told
+		// its peers of, as many as one HAVE holds, as any peer does of
+		// what is in its pool each time its turn to tell comes. None of
+		// them is to wait, the node having each: and yet each is looked
+		// for among all that wait, one after another, before that is
+		// gone by, and all that wait are gone through once more after.
+		// So with all the room taken by sixteen others the node is many
+		// times as long about that one datagram, with the chain held, as
+		// with one peer's share taken: for a peer that holds no share
+		// itself, and of which nothing is counted.
+		let told: Vec<Digest> = (0..crate::message::MAX_HAVE as u8)
+			.map(|at| {
+				let mut id = [0xdd; 32];
+				id[31] = at;
+				id
+			})
+			.collect();
+		let about = |tellers: std::ops::RangeInclusive<usize>| {
+			let (mut net, peers) = told_by(tellers.clone());
+			let sync = &mut net.nodes[1].sync;
+			assert_eq!(sync.have(&told, &peers, None).len(), peers.len());
+			let waits = tellers.count() * super::WAITING_EACH;
+			assert_eq!(sync.waiting.len(), waits);
+			let have = Message::Have {
+				echo: [0; 16],
+				ids: told.clone(),
+			};
+			let about = about_each(&mut net, &peers, addr(18), &have);
+			// (Nothing came of any of them.)
+			assert_eq!(net.nodes[1].sync.waiting.len(), waits);
+			about
+		};
+		let (few, many) = (about(2..=2), about(2..=17));
+		assert!(
+			many <= 3 * few,
+			"a HAVE of what the node told of is {:?} a thousand with all the room taken, and {:?} with one peer's share of it",
+			many,
+			few
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_relay_full_waiting_makes_each_part_dear() {
+		// Not a HAVE alone: a peer that is asked for a transaction that
+		// it told of sends the last part of it, and then the same part
+		// again and again, which is no lie of it, a part being sent twice
+		// where it was asked for twice. Each brings nothing, and frees no
+		// asking: and for each the node goes through all that wait to be
+		// asked for, with the chain held. So with all the room taken by
+		// sixteen peers it is many times as long about each part of one
+		// of them as with that one's share alone: and one that is kept
+		// from telling without end is not kept from this.
+		let about = |tellers: std::ops::RangeInclusive<usize>| {
+			let (mut net, peers) = told_by(tellers.clone());
+			let waits = tellers.count() * super::WAITING_EACH;
+			let sync = &net.nodes[1].sync;
+			assert_eq!(sync.waiting.len(), waits);
+			let asked = sync.loose.values().find(|fetch| fetch.peer == addr(2));
+			let tag = asked.expect("one that it is asked for").tagged();
+			// (The last part of two, which is of one byte: so that it is
+			// not all of it, and the datagram is as short as a HAVE of
+			// one.)
+			let length = PART_LEN as u32 + 1;
+			let part = Message::Part {
+				echo: [0; 16],
+				tag,
+				check: [1; 8],
+				length,
+				index: 1,
+				bytes: vec![0; crate::message::part_len(length, 1)],
+			};
+			let node = &mut net.nodes[1];
+			let (chain, pool) = (&mut node.chain, &mut node.pool);
+			(node.sync).handle(chain, pool, &peers, addr(2), part.clone(), net.now);
+			let asking = node.sync.loose.len();
+			let about = about_each(&mut net, &peers, addr(2), &part);
+			// (Nothing came of any of them.)
+			let sync = &net.nodes[1].sync;
+			assert_eq!((sync.waiting.len(), sync.loose.len()), (waits, asking));
+			about
+		};
+		let (few, many) = (about(2..=2), about(2..=17));
+		assert!(
+			many <= 3 * few,
+			"a part that came before is {:?} a thousand with all the room taken, and {:?} with one peer's share of it",
+			many,
+			few
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_step_told_again_goes_through_all_that_is_asked_for() {
+		// The same of the things that are asked for by their hashes,
+		// whose room is kept as that of the transactions that wait. A
+		// neighbour tells of more steps of ways than it is asked for at
+		// once: those past its share are not asked for, and wait with
+		// whoever takes the steps ([`crate::routed::Routed::told`]), to
+		// be asked for when it tells of them again. So it tells of one
+		// of them again, and again: and each time the node goes through
+		// every thing that is being asked for, of every kind and of
+		// every host, to find that the neighbour's share is full, which
+		// it was the time before. With as many asked for as may be, of
+		// eight hosts, it is many times as long about each such datagram,
+		// with the chain held, as with that neighbour's share alone.
+		use super::{ANNOUNCES_EACH, Object, SEALED_EACH, STEPS_EACH};
+		let about = |hosts: std::ops::RangeInclusive<usize>| {
+			let mut net = Net::new(2);
+			let peers: Vec<(SocketAddr, Cookie)> =
+				(2..=9).map(|node| (addr(node), [node as u8; 16])).collect();
+			let mut routed = crate::routed::Routed::new(1);
+			let (now, length) = (net.now, crate::onion::HELLO_LEN as u32);
+			let sync = &mut net.nodes[1].sync;
+			// (As the node does when a neighbour tells of a step.)
+			let mut tell = |sync: &mut Sync, from: SocketAddr, count: u64| {
+				let hash = Object::Step.hash(&count.to_le_bytes());
+				let step = (count, crate::way::OPEN, count);
+				let asks = routed.told(from, step, (hash, length), now);
+				asks.then(|| sync.fetch_object(&peers, (Object::Step, &hash), Some(from), now))
+			};
+			let mut count = 0;
+			for host in hosts.clone() {
+				let from = addr(host);
+				for kind in [Object::Announce, Object::Sealed] {
+					let each = match kind {
+						Object::Announce => ANNOUNCES_EACH,
+						_ => SEALED_EACH,
+					};
+					for _ in 0..each {
+						count += 1;
+						let hash = kind.hash(&u64::to_le_bytes(count));
+						sync.fetch_object(&peers, (kind, &hash), Some(from), now);
+					}
+				}
+				for _ in 0..STEPS_EACH {
+					count += 1;
+					let asked = tell(sync, from, count).expect("one that is taken");
+					assert_eq!(asked.send.len(), 1);
+				}
+			}
+			let all = hosts.count() * (ANNOUNCES_EACH + SEALED_EACH + STEPS_EACH);
+			assert_eq!(sync.objects.len(), all);
+			// One more of the first, past its share: not asked for, and
+			// not when it is told of again.
+			count += 1;
+			let mut round = || {
+				let began = std::time::Instant::now();
+				for _ in 0..1000 {
+					let asked = tell(sync, addr(2), count);
+					assert!(asked.is_none_or(|asked| asked.send.is_empty()));
+				}
+				began.elapsed()
+			};
+			let about = (0..8).map(|_| round()).min().unwrap();
+			// (Nothing came of any of them.)
+			assert_eq!(sync.objects.len(), all);
+			about
+		};
+		let (few, many) = (about(2..=2), about(2..=9));
+		assert!(
+			many <= 3 * few,
+			"a step told of again, past its teller's share, is {:?} a thousand with all the room taken, and {:?} with one host's share of it",
+			many,
+			few
+		);
+	}
+
+	#[test]
 	fn sync_relay_one_host_takes_one_share() {
 		// One host that comes as two peers, by two ports, takes the
 		// share of each: twice as many askings, and twice as much room
@@ -9705,6 +10107,37 @@ mod test {
 		let later = net.now + super::GREET_EVERY;
 		let again = node.sync.greet(&node.chain, &node.pool, peer, later);
 		assert!(!again.is_empty());
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_withheld_not_given_by_id() {
+		// What is withheld is the wallet's own, given to a relay to tell
+		// of: the peers are not told of it, and neither is one of them
+		// that asks for it by its id given it, as it is given a block.
+		// Whoever knows the id, as that relay does, would else ask every
+		// node, and have it of the one that it came from.
+		let spend = spending(&[0]);
+		let mut net = settled(2);
+		let id = spend.id();
+		let node = &mut net.nodes[0];
+		let state = (node.chain.outputs(), node.chain.names());
+		let taken = node.pool.take(spend, state, node.chain.height() + 1, 0);
+		assert_eq!(taken, Ok(id));
+		node.sync.withheld.insert(id);
+		let block = node.chain.best();
+		let asks = |id: Digest| Message::GetParts {
+			echo: [0; 16],
+			id,
+			tag: 1,
+			runs: vec![(0, 1)],
+		};
+		assert_eq!(answered(&mut net, 0, 1, asks(block)).len(), 1);
+		let given = answered(&mut net, 0, 1, asks(id));
+		assert!(
+			given.is_empty(),
+			"a transaction that is withheld was given to a peer that asked for it by its id"
+		);
 	}
 
 	#[test]
@@ -10427,6 +10860,749 @@ mod test {
 			);
 			assert!(took <= clean + 1_500, "{took} {clean}");
 		}
+	}
+
+	/// A node at the tip of a chain of three blocks is told of the
+	/// fourth by eight peers at once, and a second after by a ninth,
+	/// which has it and sends what it is asked for of it. The eight
+	/// send it too, unless they `drip`: then each answers every asking
+	/// a second and a half after, with one part more of a thing that it
+	/// says is as long as a block may be, and that is no block. How
+	/// long the node is in having the block, in milliseconds, if it has
+	/// it within `most`: and the peers that it asked for it, in the
+	/// order that each was first asked.
+	fn told_first_by_eight(drip: bool, most: u64) -> (Option<u64>, Vec<SocketAddr>) {
+		let mut net = Net::new(1);
+		let ids: Vec<Digest> = (1..=4u8)
+			.map(|memo| net.grow(0, vec![reward(memo)]))
+			.collect();
+		let theirs = &net.nodes[0].chain;
+		let mut chain = Chain::new(network());
+		for id in &ids[..3] {
+			let header = *theirs.header(id).unwrap();
+			chain.take_header(&header, NOW / 1000).unwrap();
+			assert_eq!(chain.take_body(id, theirs.body(id).unwrap()), Ok(true));
+		}
+		chain.changes();
+		let new = ids[3];
+		let header = *theirs.header(&new).unwrap();
+		let bytes = theirs.block(&new).unwrap();
+		let check = check_of(&bytes);
+		let mut pool = Pool::with_policy(crate::pool::Policy::NONE);
+		let mut sync = Sync::new();
+		let peers: Vec<(SocketAddr, Cookie)> =
+			(0..9).map(|node| (addr(node), [node as u8; 16])).collect();
+		let ninth = addr(8);
+		// What is on its way to the node, by when it comes: the eight
+		// tell of the block now, and the ninth a second later.
+		let mut coming: BTreeMap<(u64, usize), (SocketAddr, Message)> = BTreeMap::new();
+		for node in 0..9 {
+			let at = NOW + if node == 8 { 1_000 } else { 0 };
+			let tip = Message::Tip {
+				echo: [0; 16],
+				header,
+			};
+			coming.insert((at, node), (addr(node), tip));
+		}
+		let (mut sent, mut asked, mut now) = (9, Vec::new(), NOW);
+		while now - NOW <= most {
+			let mut outcomes = Vec::new();
+			while let Some(entry) = coming.first_entry() {
+				if entry.key().0 > now {
+					break;
+				}
+				let (from, message) = entry.remove();
+				outcomes.push(sync.handle(&mut chain, &mut pool, &peers, from, message, now));
+			}
+			if chain.best() == new {
+				return (Some(now - NOW), asked);
+			}
+			now += PACE;
+			outcomes.push(sync.pace(&mut chain, &peers, now));
+			if (now - NOW).is_multiple_of(1000) {
+				outcomes.push(sync.tick(&mut chain, &pool, &peers, now));
+			}
+			for (to, message) in outcomes.into_iter().flat_map(|outcome| outcome.send) {
+				let Message::GetParts { id, tag, runs, .. } = message else {
+					continue;
+				};
+				let Some((first, _)) = runs.first().filter(|_| id == new) else {
+					continue;
+				};
+				if !asked.contains(&to) {
+					asked.push(to);
+				}
+				let drips = drip && to != ninth;
+				let mut given = Outcome::default();
+				match drips {
+					// The first part that it is asked for, which has
+					// not come yet: and no more.
+					true => {
+						let part = Message::Part {
+							echo: [0; 16],
+							tag,
+							check: [1; 8],
+							length: crate::body::BLOCK_MOST as u32,
+							index: *first,
+							bytes: vec![0; crate::message::PART_LEN],
+						};
+						given.send.push((to, part));
+					}
+					false => parts_of(&mut given, (to, [0; 16]), (tag, check), &bytes, &runs),
+				}
+				let lag = if drips { 1_500 } else { 30 };
+				for (_, part) in given.send {
+					coming.insert((now + lag, sent), (to, part));
+					sent += 1;
+				}
+			}
+		}
+		(None, asked)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_block_dripped_by_first_tellers_comes_of_another() {
+		// At the chain's tip, eight peers tell of each new block before
+		// any other does, as those can that do not check it first: and
+		// send it a part at a time, one for each asking, of a thing as
+		// long as a block may be, so that something of it is always
+		// coming and nothing ever comes whole. A ninth peer tells of
+		// the block a second later, and has it. The block is to be had
+		// of the ninth, and the node is not to stand a block behind for
+		// as long as the eight care to go on: within ten minutes, which
+		// is as long as a block is in being made.
+		//
+		// (With the eight sending the block as it is, it comes at once:
+		// so it is not for how the peers are made here that it does not
+		// come.)
+		let (clean, _) = told_first_by_eight(false, 60_000);
+		assert!(clean.is_some_and(|took| took <= 1_000), "{clean:?}");
+		let (took, asked) = told_first_by_eight(true, 600_000);
+		assert!(
+			took.is_some(),
+			"the block did not come in ten minutes, though the ninth peer ({}) told of it \
+			 and has it: it was asked of {asked:?} alone",
+			addr(8)
+		);
+	}
+
+	/// How the peers that tell of a block first send it, in the tests
+	/// of what such peers keep a node from.
+	#[derive(Clone, Copy, PartialEq, Eq)]
+	enum Sent {
+		/// As it is, as the others do.
+		Whole,
+		/// For each asking, a second and a half after it, the first
+		/// part that it was for, and no more: of a thing that is said
+		/// to be as long as a block may be, and that is no block.
+		Dripped,
+		/// Of such a thing, a part each four tenths of a second from
+		/// the first asking on, in their order, whatever is asked
+		/// after: as a peer sends by a way that bears little.
+		Steadily,
+		/// Nothing at all.
+		Nothing,
+	}
+
+	/// A node at the tip of a chain of three blocks is told of the
+	/// fourth by the first `first` of its peers, one after another at
+	/// the same moment, and `after` milliseconds later by `others`
+	/// more, which have it and send what they are asked for of it,
+	/// thirty milliseconds after. The first send it as `sent` says.
+	/// With `trips`, the node has been answered by every one of them
+	/// before: by each of the first within so many milliseconds as the
+	/// first of the two, and by each of the others within the second.
+	/// How long the node is in having the block, in milliseconds, if
+	/// it has it within `most`: and the peers that it asked for it, in
+	/// the order that each was first asked.
+	fn told_first(
+		(first, others, after): (usize, usize, u64),
+		sent: Sent,
+		trips: Option<(u64, u64)>,
+		most: u64,
+	) -> (Option<u64>, Vec<SocketAddr>) {
+		let mut net = Net::new(1);
+		let ids: Vec<Digest> = (1..=4u8)
+			.map(|memo| net.grow(0, vec![reward(memo)]))
+			.collect();
+		let theirs = &net.nodes[0].chain;
+		let mut chain = Chain::new(network());
+		for id in &ids[..3] {
+			let header = *theirs.header(id).unwrap();
+			chain.take_header(&header, NOW / 1000).unwrap();
+			assert_eq!(chain.take_body(id, theirs.body(id).unwrap()), Ok(true));
+		}
+		chain.changes();
+		let new = ids[3];
+		let header = *theirs.header(&new).unwrap();
+		let bytes = theirs.block(&new).unwrap();
+		let check = check_of(&bytes);
+		let mut pool = Pool::with_policy(crate::pool::Policy::NONE);
+		let mut sync = Sync::new();
+		let all = first + others;
+		let peers: Vec<(SocketAddr, Cookie)> = (0..all)
+			.map(|node| (addr(node), [node as u8; 16]))
+			.collect();
+		if let Some((firsts, rest)) = trips {
+			for node in 0..all {
+				let link = sync.links.entry(addr(node)).or_default();
+				link.timed(if node < first { firsts } else { rest });
+			}
+		}
+		// What is on its way to the node, by when it comes.
+		let mut coming: BTreeMap<(u64, usize), (SocketAddr, Message)> = BTreeMap::new();
+		for node in 0..all {
+			let at = NOW + if node < first { 0 } else { after };
+			let tip = Message::Tip {
+				echo: [0; 16],
+				header,
+			};
+			coming.insert((at, node), (addr(node), tip));
+		}
+		// A part of what is no block, and is said to be as long as one
+		// may be.
+		let junk = |tag: u64, index: u16| Message::Part {
+			echo: [0; 16],
+			tag,
+			check: [1; 8],
+			length: crate::body::BLOCK_MOST as u32,
+			index,
+			bytes: vec![0; crate::message::PART_LEN],
+		};
+		let (mut count, mut asked, mut now) = (all, Vec::new(), NOW);
+		while now - NOW <= most {
+			let mut outcomes = Vec::new();
+			while let Some(entry) = coming.first_entry() {
+				if entry.key().0 > now {
+					break;
+				}
+				let (from, message) = entry.remove();
+				outcomes.push(sync.handle(&mut chain, &mut pool, &peers, from, message, now));
+			}
+			if chain.best() == new {
+				return (Some(now - NOW), asked);
+			}
+			now += PACE;
+			outcomes.push(sync.pace(&mut chain, &peers, now));
+			if (now - NOW).is_multiple_of(1000) {
+				outcomes.push(sync.tick(&mut chain, &pool, &peers, now));
+			}
+			for (to, message) in outcomes.into_iter().flat_map(|outcome| outcome.send) {
+				let Message::GetParts { id, tag, runs, .. } = message else {
+					continue;
+				};
+				let Some((from, _)) = runs.first().filter(|_| id == new) else {
+					continue;
+				};
+				let begun = asked.contains(&to);
+				if !begun {
+					asked.push(to);
+				}
+				let mut given = Vec::new();
+				match (node_of(&to) < first, sent) {
+					(false, _) | (true, Sent::Whole) => {
+						let mut whole = Outcome::default();
+						parts_of(&mut whole, (to, [0; 16]), (tag, check), &bytes, &runs);
+						given.extend(whole.send.into_iter().map(|(_, part)| (30, part)));
+					}
+					(true, Sent::Dripped) => given.push((1_500, junk(tag, *from))),
+					// (All that it is to send within the time, from
+					// its first asking: by that asking's tag, which
+					// says what it is a part of.)
+					(true, Sent::Steadily) if !begun => {
+						let parts = (most - (now - NOW)) / 400;
+						given.extend((0..parts).map(|at| (400 * (at + 1), junk(tag, at as u16))));
+					}
+					(true, Sent::Steadily | Sent::Nothing) => {}
+				}
+				for (lag, part) in given {
+					coming.insert((now + lag, count), (to, part));
+					count += 1;
+				}
+			}
+		}
+		(None, asked)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_block_dripped_by_three_comes_of_another_of_the_crew() {
+		// At the chain's tip, three peers tell of a new block before
+		// any other does, and five more a moment after: all eight are
+		// of the crew of blocks, and it is not full. The three answer
+		// sooner than the five, as those do that are nearer. And each
+		// sends the block a part at a time, one for each asking, of a
+		// thing as long as a block may be: so that something of it is
+		// always coming and nothing ever comes whole. The block is
+		// asked of the first that told of it, and of the second with
+		// it; and when both have run out of time, of the one that
+		// answers the soonest, which is the third. With three askings
+		// out, none of which ever ends, it is asked of no other: though
+		// five of the crew have it, and are asked for nothing. It is to
+		// be had of one of those, and the node is not to stand a block
+		// behind for as long as the three care to go on: within ten
+		// minutes, which is as long as a block is in being made.
+		//
+		// (With the three sending the block as it is, it comes at
+		// once.)
+		let (plan, trips) = ((3, 5, 10), Some((5, 60)));
+		let (clean, _) = told_first(plan, Sent::Whole, trips, 60_000);
+		assert!(clean.is_some_and(|took| took <= 1_000), "{clean:?}");
+		let (took, asked) = told_first(plan, Sent::Dripped, trips, 600_000);
+		assert!(
+			took.is_some(),
+			"the block did not come in ten minutes, though five peers of the crew told of it \
+			 and have it: it was asked of {asked:?} alone"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_block_sent_steadily_by_first_tellers_comes_of_another() {
+		// The eight that tell of each new block first send it steadily,
+		// and slowly: a part each four tenths of a second, of a thing
+		// as long as a block may be, as a peer sends a full block by a
+		// way that bears little. It is more than a quarter of an hour
+		// in coming so, and is no block when it has all come. So much
+		// comes of each asking, and so evenly, that whatever time an
+		// asking is given by what has come of it, as an asking for a
+		// transaction is, these are given: an asking that ends only
+		// when nothing comes of it, or when it has not earned its time,
+		// ends none of these. A ninth peer tells of the block a second
+		// later, and has it. What is long in coming of some, however
+		// steadily, is to be asked of another that has it meanwhile:
+		// the block is to be had of the ninth within ten minutes, which
+		// is as long as a block is in being made.
+		//
+		// (With the eight sending the block as it is, it comes at
+		// once.)
+		let plan = (8, 1, 1_000);
+		let (clean, _) = told_first(plan, Sent::Whole, None, 60_000);
+		assert!(clean.is_some_and(|took| took <= 1_000), "{clean:?}");
+		let (took, asked) = told_first(plan, Sent::Steadily, None, 600_000);
+		assert!(
+			took.is_some(),
+			"the block did not come in ten minutes, though the ninth peer ({}) told of it \
+			 and has it: it was asked of {asked:?} alone",
+			addr(8)
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_block_unsent_by_first_tellers_comes_of_another() {
+		// The eight that tell of each new block first send nothing of
+		// it at all. Each has answered the node before, in six tenths
+		// of a second: so an asking of one of them is given some two
+		// seconds and a half, and twice as long each time that one of
+		// its askings has run out of time. But an asking that nothing
+		// comes of is asked again three times, each after two seconds,
+		// and is then over: after eight seconds, which is before the
+		// third asking of a peer has run out of the ten that it is
+		// given. So no peer of the eight runs out of time a third time,
+		// none is let go, the crew stays full of them, and the block is
+		// asked of them in turn without end. A ninth peer tells of the
+		// block a second later, and has it. An asking that came to
+		// nothing is as much against its peer as one that ran out of
+		// time, and a crew that is full of such is not closed to one
+		// that has the block: it is to be had of the ninth within ten
+		// minutes, which is as long as a block is in being made.
+		//
+		// (With the eight sending the block as it is, it comes at
+		// once.)
+		let (plan, trips) = ((8, 1, 1_000), Some((600, 60)));
+		let (clean, _) = told_first(plan, Sent::Whole, trips, 60_000);
+		assert!(clean.is_some_and(|took| took <= 1_000), "{clean:?}");
+		let (took, asked) = told_first(plan, Sent::Nothing, trips, 600_000);
+		assert!(
+			took.is_some(),
+			"the block did not come in ten minutes, though the ninth peer ({}) told of it \
+			 and has it: it was asked of {asked:?} alone",
+			addr(8)
+		);
+	}
+
+	/// A node with nothing begins from a proof, the state being of two
+	/// pieces, among `others` peers that have the chain: and the first
+	/// node, which has it too, is a peer of it only from a second after
+	/// it has asked the others for the state, and sends what it is
+	/// asked for of it. If the others `drip`, each sends, of whatever
+	/// it is asked for of the state, one part for each asking, a second
+	/// and a half after: the first that the asking was for, and no
+	/// more. (And the blocks as they are.) If `long`, what each of them
+	/// sends as the roots of the state is a thing of a thousand parts,
+	/// which is no roots. How long after the first node came the second
+	/// has begun, in milliseconds, if it has within `most`: and the net.
+	fn begun_with_one_come_after(
+		others: usize,
+		(drip, long): (bool, bool),
+		most: u64,
+	) -> (Option<u64>, Net) {
+		let nodes = others + 2;
+		let mut net = held_by(nodes, 1_100, 5);
+		net.lag = vec![20; nodes];
+		let height = net.nodes[0].chain.height();
+		let target = net.nodes[0].chain.at(height - 2).unwrap();
+		if long {
+			let bytes = vec![0; 1000 * PART_LEN];
+			for node in net.nodes.iter_mut().skip(2) {
+				let served = (state_id(&target), check_of(&bytes), bytes.clone());
+				node.served.push_back(served);
+			}
+		}
+		// (The first part that each asking for the state was for, by
+		// the asking's tag: the parts of anything else are let by.)
+		let mut firsts: HashMap<u64, u16> = HashMap::new();
+		net.meddle = Some(Box::new(move |from, to, message, _| match message {
+			Message::GetState { tag, runs, .. } if drip && to >= 2 => {
+				firsts.insert(*tag, runs.first().map_or(0, |run| run.0));
+				Some(0)
+			}
+			Message::Part { tag, index, .. } if from >= 2 => match firsts.get(tag) {
+				Some(first) => (index == first).then_some(1_500),
+				None => Some(0),
+			},
+			_ => Some(0),
+		}));
+		net.away[0] = true;
+		(2..nodes).for_each(|at| net.announce(at));
+		// The roots, where they never come: and else the pieces.
+		let asked = |net: &Net| match long {
+			true => !asked_of(net, "GET_STATE").is_empty(),
+			false => !pieces_asked(net).is_empty(),
+		};
+		assert!(net.run(60_000, asked).is_some());
+		net.run(1_000, |_| false);
+		net.away[0] = false;
+		net.announce(0);
+		let took = net.run(most, caught);
+		(took, net)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_state_roots_dripped_by_the_crew_come_of_one_that_came_after() {
+		// A node with nothing is to begin from a proof. The eight peers
+		// that it has fill the crew of the state: and each sends, as
+		// the roots of the state, a part for each asking, a second and
+		// a half after, of a thing far longer than the roots are. (What
+		// is sent as the roots may be said to be of sixty-four million
+		// bytes, and is held to nothing until all of it has come.) A
+		// ninth peer comes a moment after, which has the state, and
+		// sends what it is asked for. The roots are asked of each of
+		// the eight in turn, as the asking of the one before runs out
+		// of time: once, for an asking that never ends. So none of them
+		// runs out of time again, none is let go, the ninth is never
+		// taken on, and the node never begins. The roots, and the state
+		// after them, are to be had of the ninth: within ten minutes,
+		// where they come within seconds of peers that send them.
+		let (clean, _) = begun_with_one_come_after(8, (false, false), 60_000);
+		assert!(clean.is_some_and(|took| took <= 10_000), "{clean:?}");
+		let (took, net) = begun_with_one_come_after(8, (true, true), 600_000);
+		let quick = net.nodes[1].sync.quick_to.as_ref();
+		let asked: Vec<SocketAddr> = asked_of(&net, "GET_STATE").into_iter().map(addr).collect();
+		assert!(
+			took.is_some(),
+			"the node has not begun in ten minutes, though a peer ({}) that has the state \
+			 came: the state was asked of {asked:?} alone, the crew of the state being {:?}",
+			addr(0),
+			quick.map(|quick| quick.crew.peers())
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_state_piece_dripped_by_three_comes_of_another_of_the_crew() {
+		// A node with nothing is to begin from a proof, and has three
+		// peers: each sends what it is asked for of the state as it
+		// is, but a part for each asking, a second and a half after.
+		// A fourth peer comes a moment after the pieces were first
+		// asked for, which has the state and sends what it is asked
+		// for: the crew of the state is not full, and it is of it. A
+		// piece is asked of one of the three, and of the next when
+		// that one has run out of time, and of the third: and with
+		// three askings out it is asked of no other, so that the
+		// fourth, of which both pieces would come in a round trip, is
+		// never asked for either. The node then begins when the three
+		// have sent the greater piece a part at a time, which is some
+		// minutes: and none of them is let go for it, as the piece
+		// came of it in the end. A piece that three are long in
+		// sending is to be asked of another of the crew that has it:
+		// and the node begins within a minute of that one's coming.
+		let (clean, _) = begun_with_one_come_after(3, (false, false), 60_000);
+		assert!(clean.is_some_and(|took| took <= 10_000), "{clean:?}");
+		let (took, net) = begun_with_one_come_after(3, (true, false), 60_000);
+		let quick = net.nodes[1].sync.quick_to.as_ref();
+		let asked: BTreeMap<SocketAddr, BTreeSet<u32>> = (pieces_asked(&net).into_iter())
+			.map(|(node, pieces)| (addr(node), pieces))
+			.collect();
+		assert!(
+			took.is_some(),
+			"the node has not begun a minute after a peer ({}) that has the state came: the \
+			 pieces were asked of {asked:?} alone, the crew of the state being {:?}",
+			addr(0),
+			quick.map(|quick| quick.crew.peers())
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_one_part_of_each_asking() {
+		// A peer that sends, of each asking for the parts of a block, the
+		// last part that was asked for and no other: so that the asking
+		// is over a moment after, with all but one part of it lost. And
+		// one block in three it sends whole, so that it is not let go for
+		// running out of time. What is lost of its askings says nothing
+		// of the way to the others, and is to take nothing from what they
+		// are asked for: the node takes the chain of the four others in
+		// little longer than with none such. (And not with what all the
+		// peers are asked for at once brought down to the least that it
+		// may be, and the others asked for a thing at a time.)
+		let one = |bad: std::ops::Range<usize>| -> Meddle {
+			// The last part that each asking of such a peer was for.
+			let mut tops: HashMap<u64, u16> = HashMap::new();
+			Box::new(move |from, to, message, _| {
+				let lag = if from == 1 || to == 1 { 30 } else { 0 };
+				match message {
+					Message::GetParts { tag, runs, .. } if from == 1 && bad.contains(&to) => {
+						let top = runs.iter().map(|(from, count)| from + count - 1).max();
+						tops.insert(*tag, top.unwrap_or(0));
+						Some(lag)
+					}
+					// (A block in three whole: by the number of the asking
+					// for it.)
+					Message::Part {
+						tag, index, length, ..
+					} if to == 1 && bad.contains(&from) && (tag >> 16) % 3 != 0 => {
+						let last = crate::message::parts(*length) as u16 - 1;
+						let top = tops.get(tag).copied().unwrap_or(0).min(last);
+						(*index == top).then_some(lag)
+					}
+					_ => Some(lag),
+				}
+			})
+		};
+		// Five peers with a chain of blocks of a hundred parts each: the
+		// first's, which the others answer from. The second node has
+		// nothing.
+		let held = || {
+			let mut net = Net::new(6);
+			for node in net.nodes.iter_mut().skip(2) {
+				node.mirror = Some(0);
+			}
+			for memo in 1..=24 {
+				net.grow(0, vec![spread(memo, 2000)]);
+			}
+			net
+		};
+		let mut net = held();
+		net.meddle = Some(one(0..0));
+		let (clean, _) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
+		let clean = clean.expect("the chain, with no such peer");
+		for bad in [2..3, 2..4] {
+			let mut net = held();
+			net.meddle = Some(one(bad.clone()));
+			let (took, stood) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
+			let took = took.expect("the chain, though some peers send a part of each asking");
+			eprintln!(
+				"one part of each asking, bad {bad:?}: {took} ms (clean {clean} ms), stood {stood} ms"
+			);
+			assert!(
+				took <= clean + 1_500,
+				"with {} of five peers sending one part of each asking, the chain took {took} ms: \
+				 and {clean} ms with none such",
+				bad.len()
+			);
+		}
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_peers_that_lose_a_part_in_three_slow_not_the_others() {
+		// Three peers of seven lose one part in three of what they send,
+		// as those do that are reached by a poor way, or that have more
+		// asked of them than they have room to send: each sends every
+		// block that it is asked for in the end, none sends nothing, and
+		// nothing tells them from honest peers, which they may be. What
+		// their askings lose is theirs, and says nothing of the way to
+		// the four others: the node takes the chain in little longer
+		// than with none such, the four being asked for what the three
+		// are slow to bring. (And not with what all the peers are asked
+		// for at once made less by every asking of the three, and more
+		// by a quarter of each of the others'.)
+		let lossy = |bad: std::ops::Range<usize>| -> Meddle {
+			let mut sent = 0u64;
+			Box::new(move |from, to, message, _| {
+				let lag = if from == 1 || to == 1 { 30 } else { 0 };
+				let part = matches!(message, Message::Part { .. });
+				let theirs = part && to == 1 && bad.contains(&from);
+				sent += u64::from(theirs);
+				(!(theirs && sent.is_multiple_of(3))).then_some(lag)
+			})
+		};
+		// Seven peers with a chain of blocks of a hundred parts each: the
+		// first's, which the others answer from. The second node has
+		// nothing.
+		let held = || {
+			let mut net = Net::new(8);
+			for node in net.nodes.iter_mut().skip(2) {
+				node.mirror = Some(0);
+			}
+			for memo in 1..=24 {
+				net.grow(0, vec![spread(memo, 2000)]);
+			}
+			net
+		};
+		let mut net = held();
+		net.meddle = Some(lossy(0..0));
+		let (clean, _) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
+		let clean = clean.expect("the chain, with no such peer");
+		let mut net = held();
+		net.meddle = Some(lossy(2..5));
+		let (took, stood) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
+		let took = took.expect("the chain, though three peers lose a part in three");
+		eprintln!(
+			"three of seven lose a part in three: {took} ms (clean {clean} ms), stood {stood} ms"
+		);
+		assert!(net.struck.is_empty(), "{:?}", net.struck);
+		assert!(
+			took <= clean + 1_500,
+			"with three of seven peers losing one part in three, the chain took {took} ms: \
+			 and {clean} ms with none such"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_one_part_of_each_asking_for_the_state() {
+		// The same of the state that a node begins from, which is asked
+		// for by its pieces as a block is by its parts, of the peers that
+		// told of a chain as high: two of five send, of each asking for
+		// the roots or for a piece, the last part that was asked for and
+		// no other. What is lost of their askings is to take nothing from
+		// what the three others are asked for: the node begins from the
+		// proof, and comes to the chain, in little longer than with none
+		// such. (And not with what all the peers are asked for at once
+		// brought down to the least that it may be, for seconds on end.)
+		let one = |bad: std::ops::Range<usize>| -> Meddle {
+			// The last part that each asking of such a peer was for.
+			let mut tops: HashMap<u64, u16> = HashMap::new();
+			Box::new(move |from, to, message, _| match message {
+				Message::GetState { tag, runs, .. } if from == 1 && bad.contains(&to) => {
+					let top = runs.iter().map(|(from, count)| from + count - 1).max();
+					tops.insert(*tag, top.unwrap_or(0));
+					Some(0)
+				}
+				Message::Part {
+					tag, index, length, ..
+				} if to == 1 && tops.contains_key(tag) => {
+					let last = crate::message::parts(*length) as u16 - 1;
+					(*index == tops[tag].min(last)).then_some(0)
+				}
+				_ => Some(0),
+			})
+		};
+		// A state of thirty-two pieces, held by five peers, a round trip
+		// of sixty milliseconds away.
+		let begun = |bad: std::ops::Range<usize>| {
+			let mut net = held_by(6, 32 * 1024 - 8, 5);
+			net.meddle = Some(one(bad));
+			let took = taken(&mut net, 15);
+			assert!(net.struck.is_empty(), "{:?}", net.struck);
+			took
+		};
+		let (clean, took) = (begun(0..0), begun(2..4));
+		eprintln!("one part of each asking for the state: {took} ms (clean {clean} ms)");
+		assert!(
+			took <= clean + 1_500,
+			"with two of five peers sending one part of each asking for the state, the node \
+			 was {took} ms in beginning from the proof: and {clean} ms with none such"
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_parts_of_nothing_while_idle_slow_not_the_next_block() {
+		// A node that has taken the chain of its five peers, a round trip
+		// of a hundred milliseconds away: more than a thousand parts, in
+		// long enough to tell at what rate parts come, which is some
+		// thousands a second. Then it has nothing to ask for, and for a
+		// minute one of the peers sends it a part of nothing, five in
+		// three seconds: a part that answers no asking, which is let lie,
+		// and is nothing that a peer is struck for. After that a block of
+		// some hundreds of parts is made, and all tell of it. What a peer
+		// sent unasked, while nothing was asked for, says nothing of what
+		// the way to the others bears: the block comes in little longer
+		// than where no such part was sent. (And not a few parts at a
+		// time: the parts of that minute having been taken for the rate
+		// that parts come at, and what all the peers are asked for at
+		// once held to four seconds of it.)
+		let next = |drips: bool| -> (u64, usize) {
+			let mut net = Net::new(6);
+			for node in net.nodes.iter_mut().skip(2) {
+				node.mirror = Some(0);
+			}
+			for memo in 1..=12 {
+				net.grow(0, vec![spread(memo, 2000)]);
+			}
+			net.meddle = Some(Box::new(|from, to, _, _| {
+				Some(if from == 1 || to == 1 { 50 } else { 0 })
+			}));
+			let (took, _) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
+			assert!(took.is_some_and(|took| took > 500), "{took:?}");
+			// The minute: a part of nothing each six tenths of a second.
+			for step in 1..=300u64 {
+				net.run(190, |_| false);
+				if step.is_multiple_of(5) {
+					net.tick_now();
+				}
+				if !drips || !step.is_multiple_of(3) {
+					continue;
+				}
+				let part = Message::Part {
+					echo: [1; 16],
+					tag: u64::MAX,
+					check: [1; 8],
+					length: 1,
+					index: 0,
+					bytes: vec![0],
+				};
+				let peers = net.peers(1);
+				let node = &mut net.nodes[1];
+				let outcome = node.sync.handle(
+					&mut node.chain,
+					&mut node.pool,
+					&peers,
+					addr(2),
+					part,
+					net.now,
+				);
+				net.act(1, outcome);
+			}
+			assert!(net.struck.is_empty(), "{:?}", net.struck);
+			// The block, and how many askings it came in.
+			let asked = net.asked.len();
+			net.grow(0, vec![spread(99, 16_000)]);
+			let (took, _) = taken_among(&mut net, 0..0, |_, _| None, 60_000);
+			let parts = |(from, _, message): &&(usize, usize, Message)| {
+				*from == 1 && matches!(message, Message::GetParts { .. })
+			};
+			let askings = net.asked[asked..].iter().filter(parts).count();
+			(took.expect("the block"), askings)
+		};
+		let (clean, few) = next(false);
+		let (took, askings) = next(true);
+		eprintln!(
+			"a block after a minute of parts of nothing: {took} ms in {askings} askings (with \
+			 none such {clean} ms in {few})"
+		);
+		assert!(
+			took <= 2 * clean,
+			"after a minute in which one peer sent a part of nothing now and then, the next \
+			 block took {took} ms to come, in {askings} askings: and {clean} ms in {few} with \
+			 no such part sent"
+		);
 	}
 
 	#[test]
@@ -11832,6 +13008,483 @@ mod test {
 		node.sync.staged(coming, 2);
 		let outcome = node.sync.tick(&mut node.chain, &node.pool, &peers, net.now);
 		assert!(outcome.moved && node.chain.base() == 4);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_roots_of_fine_names_hold_not_the_chain() {
+		use std::time::{Duration, Instant};
+		// A peer that is asked for the roots gives as many parts of the
+		// names' tree as are taken at the most, each a name's own place
+		// and far from the next: bytes that are roots as they are sent,
+		// and of the hash that they were said to have. They are not the
+		// chain's, and the node begins from nothing of them. But the
+		// root of the names is not to be made of them, a hundred levels
+		// and more over each, while the chain is held: for no other
+		// message is handled meanwhile, by any thread, and a peer would
+		// have so long of the node for each strike.
+		let (mut net, ..) = proven(6, true);
+		let target = net.nodes[0].chain.at(4).unwrap();
+		let fine: Parts = (0..super::NAME_PARTS_MOST as u128)
+			.map(|at| ((0, at << 112), [1; 32]))
+			.collect();
+		let bytes = roots_bytes(0, &[], &fine);
+		assert!(roots_from(&bytes).is_some());
+		let count = super::parts(bytes.len() as u32) as usize;
+		let served = (state_id(&target), check_of(&bytes), bytes);
+		net.nodes[0].served.push_front(served);
+		net.announce(0);
+		// Each message is given to the node as the server gives it,
+		// with the chain held: how many parts came, and how long the
+		// message that was longest in the handling was.
+		let (mut came, mut longest) = (0, Duration::ZERO);
+		while let Some((from, to, message)) = net.sent.pop_front() {
+			if to != 1 {
+				net.deliver_one(from, to, message);
+				continue;
+			}
+			came += usize::from(message.name() == "PART");
+			let peers = net.peers(1);
+			let node = &mut net.nodes[1];
+			let (chain, pool) = (&mut node.chain, &mut node.pool);
+			let began = Instant::now();
+			let outcome = node
+				.sync
+				.handle(chain, pool, &peers, addr(from), message, net.now);
+			longest = longest.max(began.elapsed());
+			let waiting = node.chain.unverified();
+			net.act(1, outcome);
+			net.check_these(1, waiting);
+		}
+		// The roots came, every part of them: and nothing is kept of
+		// them, nor does the node begin from any block.
+		assert!(came >= count);
+		let ours = &net.nodes[1];
+		assert!(!ours.kept.iter().any(|keep| matches!(keep, Keep::Want(..))));
+		assert_eq!((ours.chain.height(), ours.chain.base()), (0, 0));
+		assert!(
+			longest < Duration::from_millis(250),
+			"the chain was held for {:?} over one message of a peer",
+			longest
+		);
+	}
+
+	/// The node of `net` that begins from a proof is given `bytes` for
+	/// the roots by the peer that told of the block, which gives them
+	/// as it is asked for them: each message that comes to the node is
+	/// handled as the server gives it, with the chain held. How many
+	/// parts came, and how long the message that was longest in the
+	/// handling was.
+	fn roots_given(net: &mut Net, bytes: Vec<u8>) -> (usize, std::time::Duration) {
+		use std::time::{Duration, Instant};
+		let target = net.nodes[0].chain.at(4).unwrap();
+		let served = (state_id(&target), check_of(&bytes), bytes);
+		net.nodes[0].served.push_front(served);
+		net.announce(0);
+		let (mut came, mut longest) = (0, Duration::ZERO);
+		while let Some((from, to, message)) = net.sent.pop_front() {
+			if to != 1 {
+				net.deliver_one(from, to, message);
+				continue;
+			}
+			came += usize::from(message.name() == "PART");
+			let peers = net.peers(1);
+			let node = &mut net.nodes[1];
+			let (chain, pool) = (&mut node.chain, &mut node.pool);
+			let began = Instant::now();
+			let outcome = node
+				.sync
+				.handle(chain, pool, &peers, addr(from), message, net.now);
+			longest = longest.max(began.elapsed());
+			let waiting = node.chain.unverified();
+			net.act(1, outcome);
+			net.check_these(1, waiting);
+		}
+		(came, longest)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_roots_of_spread_names_above_the_leaves_hold_not_the_chain() {
+		use std::time::Duration;
+		// No part of the names' tree that an honest peer gives is lower
+		// than a piece of the names is high: the eighth level, which has
+		// as many places under it as a piece has names. But to refuse
+		// the parts below that is not enough. A peer gives as many parts
+		// as are taken at the most, each at that level, and each far
+		// from the next: and the root of the names is made of them a
+		// hundred levels and more over each, as of the leaves, with the
+		// chain held, before they are found not to be the chain's.
+		let (mut net, ..) = proven(6, true);
+		let level = super::NAMES_A_PIECE.trailing_zeros() as u8;
+		let spread: Parts = (0..super::NAME_PARTS_MOST as u128)
+			.map(|at| ((level, at << 104), [1; 32]))
+			.collect();
+		let bytes = roots_bytes(0, &[], &spread);
+		assert!(roots_from(&bytes).is_some());
+		let count = super::parts(bytes.len() as u32) as usize;
+		let (came, longest) = roots_given(&mut net, bytes);
+		// The roots came, every part of them: and nothing is kept of
+		// them, nor does the node begin from any block.
+		assert!(came >= count);
+		let ours = &net.nodes[1];
+		assert!(!ours.kept.iter().any(|keep| matches!(keep, Keep::Want(..))));
+		assert_eq!((ours.chain.height(), ours.chain.base()), (0, 0));
+		assert!(
+			longest < Duration::from_millis(250),
+			"the chain was held for {:?} over one message of a peer",
+			longest
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_roots_of_many_pieces_hold_not_the_chain() {
+		use std::time::Duration;
+		// Nor is it the names alone that the roots are made of before
+		// they are held to the header. A peer gives no part of the names
+		// at all, and the root of a piece of the outputs for as many
+		// pieces as the most bytes that roots may be have room for: some
+		// two million of them, none empty. They are put together, their
+		// hash is made, and the root of the outputs is made of them
+		// level by level, all with the chain held: and only then are
+		// they found not to be the chain's, whose few blocks have made
+		// no more outputs than one piece has room for.
+		let (mut net, ..) = proven(6, true);
+		let pieces = (super::MOST_LENGTH as usize - 8) / 32;
+		let roots = vec![[1; 32]; pieces];
+		let bytes = roots_bytes((pieces as u64) << PIECE, &roots, &[]);
+		assert!(bytes.len() <= super::MOST_LENGTH as usize && roots_from(&bytes).is_some());
+		let count = super::parts(bytes.len() as u32) as usize;
+		let (came, longest) = roots_given(&mut net, bytes);
+		assert!(came >= count);
+		let ours = &net.nodes[1];
+		assert!(!ours.kept.iter().any(|keep| matches!(keep, Keep::Want(..))));
+		assert_eq!((ours.chain.height(), ours.chain.base()), (0, 0));
+		assert!(
+			longest < Duration::from_millis(250),
+			"the chain was held for {:?} over one message of a peer",
+			longest
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_roots_as_they_come_are_within_what_may_be_held() {
+		// What has come of the roots is kept until all of them have, as
+		// what has come of a piece is: and the roots are asked of two
+		// peers at once, where two can give them. Each of the two says
+		// that they are twelve million bytes, which is less than all the
+		// pieces that are being asked for may come to together, and
+		// sends every part but the last, asked for or not. The node is
+		// to hold no more of what it asks for of the state, of every
+		// peer together, than the most that it may: though it is the
+		// roots, and though each asking by itself is within that.
+		let (mut net, ..) = proven_among(3, 6, true);
+		net.nodes[2].mirror = Some(0);
+		net.announce(0);
+		net.announce(2);
+		// The askings for the roots, as they are sent: each of which
+		// peer, and by which tag. The peers answer them themselves.
+		let mut asked: Vec<(usize, u64)> = Vec::new();
+		while let Some((from, to, message)) = net.sent.pop_front() {
+			match message {
+				Message::GetState {
+					piece: ROOTS, tag, ..
+				} if from == 1 => asked.push((to, tag)),
+				message => net.deliver_one(from, to, message),
+			}
+		}
+		assert!(!asked.is_empty());
+		let length: u32 = 12 << 20;
+		assert!((length as usize) < super::PIECES_HELD);
+		let count = super::parts(length) as u16;
+		let peers = net.peers(1);
+		let mut given = 0;
+		for (peer, tag) in asked {
+			for index in 0..count - 1 {
+				let part = Message::Part {
+					echo: [0; 16],
+					tag,
+					check: [peer as u8; 8],
+					length,
+					index,
+					bytes: vec![7; super::part_len(length, index)],
+				};
+				let node = &mut net.nodes[1];
+				let (chain, pool) = (&mut node.chain, &mut node.pool);
+				node.sync
+					.handle(chain, pool, &peers, addr(peer), part, net.now);
+				given += super::part_len(length, index);
+			}
+		}
+		// All that was sent is held, of all that the node asks for of
+		// the state: or less than that, and no more than may be.
+		let sync = &net.nodes[1].sync;
+		let part = |part: &Option<Vec<u8>>| part.as_ref().map_or(0, |part| part.len());
+		let held = |pull: &super::Pull| pull.fetch.parts.iter().map(part).sum::<usize>();
+		let held: usize = sync.states.out.values().map(held).sum();
+		assert!(held <= given);
+		assert!(
+			held <= super::PIECES_HELD,
+			"{} bytes of the roots are held, of {} askings",
+			held,
+			sync.states.askings()
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_roots_asked_of_one_after_another_are_within_what_may_be_held() {
+		// Nor is it only of two peers at once that the roots are asked.
+		// An asking that has run out of time is kept, with all that came
+		// of it, for as long as its peer is of the crew: and when every
+		// asking for the roots has run out of time, they are asked of
+		// one more peer that can give them, and so of each of the crew
+		// in turn. Five peers each say that the roots are five million
+		// bytes, and send every part but the last: two such askings are
+		// well within what may be held, and so is each alone. But as one
+		// after another runs out of time, what the node holds of them
+		// all is to be no more than the most that it may.
+		let (mut net, ..) = proven_among(6, 6, true);
+		for node in &mut net.nodes[2..6] {
+			node.mirror = Some(0);
+		}
+		for peer in [0, 2, 3, 4, 5] {
+			net.announce(peer);
+		}
+		let length: u32 = 5 << 20;
+		assert!(2 * (length as usize) < super::PIECES_HELD);
+		let count = super::parts(length) as u16;
+		let held = |net: &Net| -> (usize, usize) {
+			let states = &net.nodes[1].sync.states;
+			let part = |part: &Option<Vec<u8>>| part.as_ref().map_or(0, |part| part.len());
+			let held = |pull: &super::Pull| pull.fetch.parts.iter().map(part).sum::<usize>();
+			(states.out.values().map(held).sum(), states.askings())
+		};
+		// Each asking for the roots is answered by its peer, the first
+		// time that it is made: and then nothing more comes of it,
+		// however many times the last part is asked for again.
+		let mut answered: Vec<(usize, u64)> = Vec::new();
+		let mut most = (0, 0);
+		for _ in 0..4 {
+			while let Some((from, to, message)) = net.sent.pop_front() {
+				let tag = match message {
+					Message::GetState {
+						piece: ROOTS, tag, ..
+					} if from == 1 => tag,
+					message => {
+						net.deliver_one(from, to, message);
+						continue;
+					}
+				};
+				if answered.contains(&(to, tag >> 16)) {
+					continue;
+				}
+				answered.push((to, tag >> 16));
+				for index in 0..count - 1 {
+					let part = Message::Part {
+						echo: [0; 16],
+						tag,
+						check: [to as u8; 8],
+						length,
+						index,
+						bytes: vec![7; super::part_len(length, index)],
+					};
+					let peers = net.peers(1);
+					let node = &mut net.nodes[1];
+					let (chain, pool) = (&mut node.chain, &mut node.pool);
+					let outcome = node
+						.sync
+						.handle(chain, pool, &peers, addr(to), part, net.now);
+					net.act(1, outcome);
+				}
+			}
+			most = most.max(held(&net));
+			// As long goes by as anything is waited for.
+			net.now += OVER_MOST + 1000;
+			net.tick_now();
+		}
+		assert!(!answered.is_empty());
+		assert!(
+			most.0 <= super::PIECES_HELD,
+			"{} bytes of the roots were held at once, of {} askings",
+			most.0,
+			most.1
+		);
+	}
+
+	/// The headers of a chain of `top` blocks, each on time and with
+	/// its work done: nothing else of that chain is made. Those at
+	/// `heights` state that no output is unspent after their blocks,
+	/// and that the names' tree is the one that `parts` are the parts
+	/// of: as the headers of a chain with so many names do.
+	fn stating(top: u32, heights: &[u32], parts: &Parts) -> Vec<Header> {
+		let mut chain = Chain::new(network());
+		let (outputs, names) = (top_root(&[]), named_root(parts));
+		let first = network().beginning();
+		let now = BEGAN + 600 * u64::from(top);
+		let mut before = first.id();
+		let mut headers = Vec::new();
+		for height in 1..=top {
+			let time = BEGAN + 600 * u64::from(height);
+			let mut header = Header {
+				before,
+				height,
+				time,
+				..first
+			};
+			if heights.contains(&height) {
+				let reach = crate::reach::Reach {
+					height,
+					next: 0,
+					outputs,
+					names,
+					tip: before,
+				};
+				header.state = crate::chain::state_of(&outputs, &names);
+				header.statement = reach.hash();
+			}
+			assert!(chain.mine(&mut header, 0, 10_000));
+			before = chain.take_header(&header, now).unwrap();
+			headers.push(header);
+		}
+		headers
+	}
+
+	/// The node of `net` that begins from a proof takes `headers`, at
+	/// the time of the last of them, and its peer tells it of that one:
+	/// the tag of the asking for the roots that the node then sends.
+	fn told_asks(net: &mut Net, headers: &[Header]) -> u64 {
+		let last = *headers.last().unwrap();
+		net.now = last.time * 1000;
+		let (now, peers) = (net.now, net.peers(1));
+		let node = &mut net.nodes[1];
+		for header in headers {
+			node.chain.take_header(header, now / 1000).unwrap();
+		}
+		let tip = Message::Tip {
+			echo: [0; 16],
+			header: last,
+		};
+		let (chain, pool) = (&mut node.chain, &mut node.pool);
+		let outcome = node.sync.handle(chain, pool, &peers, addr(0), tip, now);
+		let roots = |(_, message): &(SocketAddr, Message)| match message {
+			Message::GetState {
+				piece: ROOTS, tag, ..
+			} => Some(*tag),
+			_ => None,
+		};
+		outcome
+			.send
+			.iter()
+			.find_map(roots)
+			.expect("roots asked for")
+	}
+
+	/// The peer of the node of `net` that begins from a proof answers
+	/// the asking of the tag `tag` with `bytes`, every part of them:
+	/// each is handled as the server gives it, with the chain held, and
+	/// what the node is to keep of them is noted. How long the part
+	/// that was longest in the handling took.
+	fn roots_told(net: &mut Net, tag: u64, bytes: &[u8]) -> std::time::Duration {
+		use std::time::{Duration, Instant};
+		let (check, length) = (check_of(bytes), bytes.len() as u32);
+		let (now, peers) = (net.now, net.peers(1));
+		let mut longest = Duration::ZERO;
+		for (index, part) in bytes.chunks(PART_LEN).enumerate() {
+			let part = Message::Part {
+				echo: [0; 16],
+				tag,
+				check,
+				length,
+				index: index as u16,
+				bytes: part.to_vec(),
+			};
+			let node = &mut net.nodes[1];
+			let (chain, pool) = (&mut node.chain, &mut node.pool);
+			let began = Instant::now();
+			let outcome = node.sync.handle(chain, pool, &peers, addr(0), part, now);
+			longest = longest.max(began.elapsed());
+			node.kept.extend(outcome.keep);
+		}
+		longest
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_roots_as_fine_as_a_tall_chain_has_names_hold_not_the_chain() {
+		use std::time::Duration;
+		// To take no more parts of the names' tree than the chain can
+		// have names by its height is not enough either: a chain of
+		// some months has as many as are taken at the most. And where
+		// the chain has so many names, a peer need not lie. The header
+		// states a tree of names, fewer of them than the chain has
+		// blocks, each far from the next: and the peer gives that tree
+		// cut as fine as it can be, each name a part by itself, which
+		// is the tree that the header states and no other. Its root is
+		// made a hundred levels and more over each part, and made again
+		// to hold the parts to it, and again for whoever keeps them,
+		// all with the chain held: and the peer is not struck, having
+		// sent what is true.
+		let names = 1u32 << 14;
+		let fine: Parts = (0..u128::from(names))
+			.map(|at| ((0, at << 114), [1; 32]))
+			.collect();
+		let headers = stating(names + 66, &[names + 64], &fine);
+		let (mut net, ..) = proven(0, true);
+		let tag = told_asks(&mut net, &headers);
+		let longest = roots_told(&mut net, tag, &roots_bytes(0, &[], &fine));
+		assert!(
+			longest < Duration::from_millis(250),
+			"the chain was held for {:?} over one message of a peer",
+			longest
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_roots_after_a_state_was_left_hold_not_the_chain() {
+		use std::time::Duration;
+		// Nor is the making of the two roots all that is done with the
+		// chain held when the roots have come. A chain of some millions
+		// of names is cut into tens of thousands of parts by an honest
+		// peer, each a few levels under the top and next to the one
+		// before: their root is soon made. The node takes them, and
+		// asks for the names. The chain goes on four blocks meanwhile,
+		// and the node leaves that state for one as of a later block,
+		// keeping what came that is the same: and the names are the
+		// same. When the roots of the later state come, each part is
+		// looked for among those of the state that was left: which is
+		// to take no longer, to speak of, than it took to take the
+		// same roots with nothing left before. (Half as many parts as
+		// are taken at the most: of all of them it is four times as
+		// long.)
+		let names = 1u32 << 15;
+		let parts: Parts = (0..u128::from(names))
+			.map(|at| ((113, at), [1; 32]))
+			.collect();
+		let bytes = roots_bytes(0, &[], &parts);
+		let headers = stating(names + 70, &[names + 64, names + 68], &parts);
+		let (first, later) = headers.split_at(names as usize + 66);
+		let (mut net, ..) = proven(0, true);
+		let tag = told_asks(&mut net, first);
+		let alone = roots_told(&mut net, tag, &bytes);
+		// They are the roots that the header states: the node takes
+		// them, and is to keep them.
+		let wanted = |net: &Net| {
+			let want = |keep: &&Keep| matches!(keep, Keep::Want(..));
+			net.nodes[1].kept.iter().filter(want).count()
+		};
+		assert_eq!(wanted(&net), 1);
+		let tag = told_asks(&mut net, later);
+		let after = roots_told(&mut net, tag, &bytes);
+		assert!(
+			after < Duration::from_millis(100).max(4 * alone),
+			"the chain was held for {:?} over one message of a peer: for {:?} with no state left",
+			after,
+			alone
+		);
 	}
 
 	#[test]
@@ -13607,6 +15260,297 @@ mod test {
 				took
 			);
 		}
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_climb_not_held_by_slow_crew_while_quick_peer_waits() {
+		// Nine peers have a chain of some thousands of blocks, and tell
+		// of it. The eight whose addresses come first fill the crew of
+		// the climb, and each answers every asking truly, but slowly: a
+		// message of four headers each 1800 ms, in their order. Each
+		// that comes gives its asking longer, and the run is whole just
+		// within the longest that an asking may be given: so none of
+		// them ever runs out of time, none is let go, and the ninth,
+		// which would send each run in one round trip, is never taken
+		// on. So it should not be: where a peer that has the chain is
+		// there to be asked, a crew that is slow does not keep the
+		// headers from the node, and within a minute it knows them all,
+		// as of that peer alone it would within seconds.
+		const HEADERS: u32 = 2000;
+		const DRIP: u64 = 1800;
+		let nodes = 10;
+		let mut net = chain_held_by(nodes, HEADERS);
+		net.lag = vec![20; nodes];
+		let slow = |node: usize| node != 1 && node != 9;
+		// (The runs that each of the slow was asked for, by where each
+		// begins: a message of its answer is of the run that begins
+		// nearest below it, and is so many messages into it.)
+		let mut runs: HashMap<usize, BTreeSet<u32>> = HashMap::new();
+		net.meddle = Some(Box::new(move |from, to, message, _| match message {
+			Message::GetHeaders { from: first, .. } if slow(to) => {
+				runs.entry(to).or_default().insert(*first);
+				Some(0)
+			}
+			Message::Headers { from: first, .. } if slow(from) => {
+				let run = runs.get(&from)?.range(..=*first).next_back()?;
+				let nth = (*first - *run) / crate::message::MAX_HEADERS as u32;
+				Some(DRIP * u64::from(nth + 1))
+			}
+			_ => Some(0),
+		}));
+		told(&mut net);
+		let known = |net: &Net| {
+			let best = net.nodes[0].chain.best();
+			net.nodes[1].chain.header(&best).is_some()
+		};
+		let took = net.run(60_000, known);
+		let sync = &net.nodes[1].sync;
+		let climbed = sync.climb.as_ref().map(|climb| climb.next);
+		let crew = sync.climb.as_ref().map(|climb| climb.crew.peers());
+		let crew: Vec<usize> = crew.unwrap_or_default().iter().map(node_of).collect();
+		let asked_quick = asked_of(&net, "GET_HEADERS").contains(&9);
+		assert!(
+			took.is_some(),
+			"after a minute the last of {} headers is not known: the climb is at {:?}, its \
+			 crew is {:?}, and the quick peer was asked for headers: {}",
+			HEADERS,
+			climbed,
+			crew,
+			asked_quick
+		);
+	}
+
+	/// What is done with the messages of a net whose nodes that are
+	/// `slow` answer every asking for headers truly, and slowly: each
+	/// message of four headers of a run 1800 ms after the one before
+	/// it, in their order. Each that comes gives its asking longer, and
+	/// the run is whole just within the longest that an asking may be
+	/// given: so no asking of such a node ever runs out of time.
+	fn headers_dripped_by(slow: impl Fn(usize) -> bool + 'static) -> Meddle {
+		const DRIP: u64 = 1800;
+		// (The runs that each of the slow was asked for, by where each
+		// begins: a message of its answer is of the run that begins
+		// nearest below it, and is so many messages into it.)
+		let mut runs: HashMap<usize, BTreeSet<u32>> = HashMap::new();
+		Box::new(move |from, to, message, _| match message {
+			Message::GetHeaders { from: first, .. } if slow(to) => {
+				runs.entry(to).or_default().insert(*first);
+				Some(0)
+			}
+			Message::Headers { from: first, .. } if slow(from) => {
+				let run = runs.get(&from)?.range(..=*first).next_back()?;
+				let nth = (*first - *run) / crate::message::MAX_HEADERS as u32;
+				Some(DRIP * u64::from(nth + 1))
+			}
+			_ => Some(0),
+		})
+	}
+
+	/// Whether the second node of `net` knows the last header of the
+	/// chain of the first.
+	fn headers_known(net: &Net) -> bool {
+		let best = net.nodes[0].chain.best();
+		net.nodes[1].chain.header(&best).is_some()
+	}
+
+	/// Where the climb of the second node of `net` is, and the nodes of
+	/// its crew, if it is climbing: and how many runs of headers it has
+	/// asked the node `of` for.
+	fn climb_of(net: &Net, of: usize) -> (Option<u32>, Vec<usize>, usize) {
+		let climb = net.nodes[1].sync.climb.as_ref();
+		let crew = climb.map(|climb| climb.crew.peers()).unwrap_or_default();
+		let run = |(from, to, message): &&(usize, usize, Message)| {
+			*from == 1 && *to == of && message.name() == "GET_HEADERS"
+		};
+		(
+			climb.map(|climb| climb.next),
+			crew.iter().map(node_of).collect(),
+			net.asked.iter().filter(run).count(),
+		)
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_climb_not_held_by_slow_crew_whose_quick_member_is_last() {
+		// Eight peers have a chain of some thousands of blocks, and tell
+		// of it: no more than fill the crew of the climb, so that every
+		// one of them is of it, and none waits. Seven answer every asking
+		// truly and slowly, and are never out of time; the eighth, whose
+		// address comes last, would send each run in one round trip. The
+		// runs are handed out in the order of the crew, as far as what
+		// all are asked for at once is enough for: so those that come
+		// first are asked for nearly all of them, each for more at once
+		// as its runs come whole, and the quick one for next to none;
+		// and the run that all the rest wait on is asked of the first of
+		// the crew. So it should not be: a peer of the crew that sends
+		// at once is not kept waiting behind those that do not, wherever
+		// its address comes, and within a minute the node knows all the
+		// headers, as it does within seconds where the quick one comes
+		// first. (Taking a peer that waits into the crew mends nothing
+		// here: none waits, and the quick one is of it already.)
+		const HEADERS: u32 = 2000;
+		let (nodes, quick) = (9, 8);
+		let mut net = chain_held_by(nodes, HEADERS);
+		net.lag = vec![20; nodes];
+		net.meddle = Some(headers_dripped_by(move |node| node != 1 && node != quick));
+		told(&mut net);
+		let took = net.run(60_000, headers_known);
+		let (climbed, crew, asked) = climb_of(&net, quick);
+		assert!(
+			took.is_some(),
+			"after a minute the last of {} headers is not known: the climb is at {:?}, its \
+			 crew is {:?}, and the quick peer, the last of it, was asked for {} runs",
+			HEADERS,
+			climbed,
+			crew,
+			asked
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_climb_not_held_by_slow_crew_of_first_tellers() {
+		// Eight peers tell a node of a chain of some thousands of blocks
+		// before any other does, and fill the crew of the climb: each
+		// answers every asking truly and slowly, and is never out of
+		// time. Five seconds after, a ninth tells of the chain, which
+		// would send each run in one round trip: and its address comes
+		// before all of theirs. It is never taken on, for no place of the
+		// crew is ever free: not by its address, which is the first, but
+		// because a place once taken is kept for as long as its peer is
+		// in time. So it should not be: whoever told first, a crew that
+		// is slow does not keep the headers from the node while a peer
+		// that has the chain waits, and within a minute of that peer's
+		// telling it knows them all. (Filling the crew in another order
+		// than that of the addresses mends nothing here: it was full
+		// before the quick peer came.)
+		const HEADERS: u32 = 2000;
+		let (nodes, quick) = (10, 0);
+		let mut net = chain_held_by(nodes, HEADERS);
+		net.lag = vec![20; nodes];
+		net.meddle = Some(headers_dripped_by(move |node| node != 1 && node != quick));
+		net.away[quick] = true;
+		told(&mut net);
+		assert_eq!(net.run(5_000, headers_known), None);
+		net.away[quick] = false;
+		net.announce(quick);
+		let took = net.run(60_000, headers_known);
+		let (climbed, crew, asked) = climb_of(&net, quick);
+		assert!(
+			took.is_some(),
+			"a minute after the quick peer told of the chain the last of {} headers is not \
+			 known: the climb is at {:?}, its crew is {:?}, and the quick peer was asked for \
+			 {} runs",
+			HEADERS,
+			climbed,
+			crew,
+			asked
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_blocks_not_held_by_slow_crew_while_quick_peer_waits() {
+		// Nine peers have a chain of some hundreds of blocks, and tell of
+		// it. The eight whose addresses come first fill the crew of the
+		// blocks, and each sends every block that it is asked for, 900
+		// ms after: in time for each asking, and for the block, as
+		// blocks are found to take, no block ever coming of any other
+		// peer by which to tell. So none of them ever runs out of time,
+		// none is let go, and the ninth, which would send each block at
+		// once, is never asked for one. So it should not be: where a
+		// peer that has the blocks is there to be asked, a crew that is
+		// slow does not keep them from the node, and within a minute it
+		// has the chain, as of that peer alone it has in a quarter of
+		// that.
+		const BLOCKS: u32 = 800;
+		let (nodes, quick) = (10, 9);
+		let mut net = chain_held_by(nodes, BLOCKS);
+		net.lag = vec![20; nodes];
+		net.meddle = Some(Box::new(move |from, to, message, _| {
+			let part = matches!(message, Message::Part { .. });
+			Some(if part && to == 1 && from != quick {
+				900
+			} else {
+				0
+			})
+		}));
+		told(&mut net);
+		let took = net.run(60_000, same);
+		let ours = &net.nodes[1];
+		let crew: Vec<usize> = ours.sync.crew.peers().iter().map(node_of).collect();
+		assert!(
+			took.is_some(),
+			"after a minute the node has {} blocks of {}: the crew of the blocks is {:?}, and \
+			 the quick peer was asked for blocks: {}",
+			ours.chain.height(),
+			BLOCKS,
+			crew,
+			asked_of(&net, "GET_PARTS").contains(&quick)
+		);
+	}
+
+	#[test]
+	#[ignore = "audit 2026-12-18: fails until fixed"]
+	fn sync_crew_of_one_lets_go_of_peer_that_sends_nothing() {
+		// A node that is told to take of one peer at a time
+		// (--sync-peers 1) has two peers that tell of a chain. The one
+		// whose address comes first is the whole crew: of the headers, of
+		// the blocks, and of the state that a node begins from. And it
+		// sends nothing of what it is asked for. A peer that is the only
+		// one of a crew is not let go for running out of time, as there
+		// is none to take its place: but that is told by the crew, which
+		// is of one however many peers there are, and not by the peers.
+		// One is there to take its place, which has all that is asked
+		// for and would send it at once, and is never asked: the node
+		// stands where it is for as long as the first is a peer. So it
+		// should not be: a peer that sends nothing is let go where
+		// another can be asked, however few are asked at once, and
+		// within a minute the node has what it asked for, as it has
+		// within seconds where the crew is of two.
+		let taken = |kind: usize, crew: usize| -> Option<u64> {
+			let mut net = match kind {
+				2 => held_by(3, 1_100, 5),
+				_ => chain_held_by(3, 200),
+			};
+			net.lag = vec![20; 3];
+			net.nodes[1].sync.sync_peers = Some(crew);
+			// (The first node is asked, and gives nothing: the third has
+			// the same chain, and gives what it is asked for.)
+			net.meddle = Some(Box::new(move |_, to, message, _| {
+				let asks = match kind {
+					0 => matches!(message, Message::GetHeaders { .. }),
+					1 => matches!(message, Message::GetParts { .. }),
+					_ => matches!(message, Message::GetState { .. }),
+				};
+				(!(asks && to == 0)).then_some(0)
+			}));
+			told(&mut net);
+			match kind {
+				0 => net.run(60_000, headers_known),
+				1 => net.run(60_000, same),
+				_ => net.run(60_000, caught),
+			}
+		};
+		let kinds = ["the headers", "the blocks", "the state to begin from"];
+		let mut kept = Vec::new();
+		for (kind, what) in kinds.into_iter().enumerate() {
+			let two = taken(kind, 2);
+			assert!(
+				two.is_some_and(|took| took <= 15_000),
+				"{what}, with a crew of two: {two:?}"
+			);
+			if taken(kind, 1).is_none() {
+				kept.push(what);
+			}
+		}
+		assert!(
+			kept.is_empty(),
+			"with a crew of one, a peer that sends nothing of what it is asked for kept the node \
+			 for a minute from {kept:?}: though another peer has them, and sent them within \
+			 seconds where the crew was of two"
+		);
 	}
 
 	/// How long the second node of `net` takes to come to the chain of

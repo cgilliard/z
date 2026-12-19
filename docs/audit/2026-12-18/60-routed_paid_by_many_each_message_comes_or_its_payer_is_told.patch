@@ -1,0 +1,113 @@
+diff --git a/src/routed.rs b/src/routed.rs
+index 75ddb6e..be6ab18 100644
+--- a/src/routed.rs
++++ b/src/routed.rs
+@@ -2441,6 +2441,108 @@ mod test {
+ 		assert!(relay.session(&to).is_some());
+ 	}
+ 
++	#[test]
++	fn routed_paid_by_many_each_message_comes_or_its_payer_is_told() {
++		// A wallet is paid by forty in four seconds, as a shop or a faucet
++		// is: each payer gives its message at the relay that the wallet is
++		// reached at, and, hearing nothing of it, gives it again every so
++		// often (RESEND) for as long as a payer waits on a relay (WAIT).
++		// Each message comes to the wallet in that while, or its payer is
++		// told that it is not passed on, and may go elsewhere at once: none
++		// is let fall with nothing said, and held to be on its way all the
++		// same, so that giving it again does nothing.
++		use crate::online::{RESEND, WAIT};
++		use crate::relay::Notice;
++		use crate::sealed::{Announced, KIND_SLATE, seal, sealed_id};
++		const PAYERS: u64 = 40;
++		const APART: u64 = 100;
++		let mut net = Net::new();
++		let paid = at(20);
++		let point = net.relays[2];
++		net.tick(paid, &[point], T + 1000);
++		net.tick(paid, &[point], T + 2000);
++		let to = net.nodes[&paid].online.id();
++		let relay = net.nodes[&point.1].relay.as_ref().unwrap();
++		let session = relay.session(&to).expect("held at the end of the way");
++		let announce = session.announce.clone();
++		let read = Announced::read(&announce, T / 1000).unwrap();
++		let reply = crate::mlkem::keygen(&[7; 64]);
++		// Each payer's slate, sealed to the wallet, and the way that the
++		// payer gives it down: a way of its own each, which the relay
++		// holds all the while, as it holds the way of one that waits.
++		let payer = |count: u64| {
++			let slate = Slate::begun([count as u8; 16], (5, 1), [2; 32], b"", b"");
++			let chance = [count as u8; 32];
++			let sealed = seal(
++				&read,
++				reply.public_key(),
++				KIND_SLATE,
++				&slate.to_bytes(),
++				&chance,
++			);
++			((at(10), 1000 + count), sealed.unwrap())
++		};
++		let payers: Vec<((SocketAddr, u64), Vec<u8>)> = (0..PAYERS).map(payer).collect();
++		let begun = T + 3000;
++		for (way, _) in &payers {
++			let node = net.nodes.get_mut(&point.1).unwrap();
++			node.routed.relayed.hold_blank(*way, begun);
++		}
++		// The messages that came to the wallet, and were opened by it.
++		let came = |net: &Net| -> Vec<Digest> {
++			let asked = |(at_, event): &(SocketAddr, Event)| match event {
++				Event::Asked(asked) if *at_ == paid => Some(asked.id),
++				_ => None,
++			};
++			net.events.iter().filter_map(asked).collect()
++		};
++		// A payer begins every tenth of a second, and every node looks to
++		// what it keeps as often.
++		let mut told = vec![false; payers.len()];
++		let mut now = begun;
++		while now < begun + PAYERS * APART + WAIT {
++			for relay in net.relays.clone() {
++				net.tick(relay.1, &[], now);
++			}
++			net.tick(paid, &[point], now);
++			let there = came(&net);
++			for (count, (way, sealed)) in payers.iter().enumerate() {
++				let since = now.checked_sub(begun + count as u64 * APART);
++				let due = since.is_some_and(|since| since < WAIT && since % RESEND == 0);
++				if !due || told[count] || there.contains(&sealed_id(sealed)) {
++					continue;
++				}
++				let node = net.nodes.get_mut(&point.1).unwrap();
++				let claim = Some([count as u8 + 1; 32]);
++				let relay = node.relay.as_mut().unwrap();
++				let acts = relay.give_claimed(*way, sealed.clone(), claim, now);
++				// (Told down its own way that the message is not passed on.)
++				let not = [Notice::Refused.code(), Notice::Offline.code()];
++				let refused = |act: &Act| {
++					matches!(act, Act::Say(down, said)
++						if down == way && said[0] == way::NOTICE && not.contains(&said[33]))
++				};
++				told[count] = acts.iter().any(refused);
++				let (moved, _) = node.routed.down(acts, now);
++				net.run(point.1, moved, now);
++			}
++			now += APART;
++		}
++		let there = came(&net);
++		// (The first, given with the way empty, came: the wallet is reached
++		// and opens what these payers seal.)
++		assert!(there.contains(&sealed_id(&payers[0].1)));
++		let lost = |(count, (_, sealed)): &(usize, &((SocketAddr, u64), Vec<u8>))| {
++			!told[*count] && !there.contains(&sealed_id(sealed))
++		};
++		let lost = payers.iter().enumerate().filter(lost).count();
++		assert_eq!(
++			lost, 0,
++			"{} of {} messages never came to the wallet, though given again until the payer gave the relay up: and nothing was said of them",
++			lost, PAYERS
++		);
++	}
++
+ 	/// Over how long, of the nodes' time, the fuzz test gives them what
+ 	/// it gives: in milliseconds.
+ 	const FUZZ_SPAN: u64 = 600_000;

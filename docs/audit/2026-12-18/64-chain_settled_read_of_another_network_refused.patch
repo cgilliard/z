@@ -1,0 +1,48 @@
+diff --git a/src/chain.rs b/src/chain.rs
+index a099af9..413323a 100644
+--- a/src/chain.rs
++++ b/src/chain.rs
+@@ -6743,6 +6743,43 @@ pub(crate) mod test {
+ 		let _ = fs::remove_dir_all(&dir);
+ 	}
+ 
++	#[test]
++	fn chain_settled_read_of_another_network_refused() {
++		// A store and a state that are of one network's chain, long
++		// enough that some of it is settled, are not read as the chain
++		// of another network: one whose first header is not theirs. A
++		// node of that other network is refused them, or begins at its
++		// own first header: it is not at the tip of a chain that is not
++		// its network's, to go on from there and write to it.
++		let ((store, kept, dir), (ours, _), _, _) =
++			settling("chain_settled_read_of_another_network_refused", 80);
++		let other = Network {
++			named: [9; 32],
++			..network()
++		};
++		let (first, theirs) = (other.beginning().id(), network().beginning().id());
++		assert_ne!(first, theirs);
++		// (What is settled at the beginning is the first header of the
++		// network whose chain it is: and not the other's.)
++		assert_eq!(ours.at(0), Some(theirs));
++		let loaded = super::load_with(&store, kept.state(), other, None, 4);
++		let read = loaded.ok().map(|loaded| {
++			let chain = loaded.chain;
++			(chain.at(0), chain.height(), chain.best())
++		});
++		assert!(
++			read.is_none_or(|read| (read.0, read.1) == (Some(first), 0)),
++			"the chain of another network was read as this one's: first header {:?}, where this network's is {:?}, at height {} and tip {:?}, where the other chain's tip is {:?}",
++			read.and_then(|read| read.0),
++			first,
++			read.map_or(0, |read| read.1),
++			read.map(|read| read.2),
++			ours.best()
++		);
++		drop(kept);
++		let _ = fs::remove_dir_all(&dir);
++	}
++
+ 	#[test]
+ 	fn chain_settled_left() {
+ 		// A node goes over to a chain of more work that left its own

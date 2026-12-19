@@ -1,0 +1,70 @@
+diff --git a/src/consensus.rs b/src/consensus.rs
+index 45bd88d..9473f59 100644
+--- a/src/consensus.rs
++++ b/src/consensus.rs
+@@ -1651,6 +1651,65 @@ mod test {
+ 		);
+ 	}
+ 
++	#[test]
++	fn consensus_file_of_one_vote_not_in_force_while_the_most_voted_is_coming() {
++		// All of a window but one block votes for a file; that one block
++		// votes for another, whose three relays are all its miner's. A
++		// node that begins well past the wait has every block's leaves,
++		// and of the two files the lesser, which came first: the other it
++		// has not so much as asked for yet. The file of one vote is not to
++		// be in force with it meanwhile: its relays would be the only ones
++		// that the node's ways go through, and that its wallet says where
++		// it is at, and they are one party's.
++		let mut chain = Chain::new(network());
++		let mut aux = Aux::new(NONE);
++		let most = onion().into_bytes();
++		let one = format!(
++			"mode onion\nrelay {} 10.9.0.1:3737\nrelay {} 10.9.0.2:3737\nrelay {} 10.9.0.3:3737\n",
++			relay_id(7),
++			relay_id(8),
++			relay_id(9)
++		)
++		.into_bytes();
++		let (most_hash, one_hash) = (file_hash(&most), file_hash(&one));
++		while chain.height() < EPOCH {
++			let vote = match chain.height() {
++				70 => one_hash,
++				_ => most_hash,
++			};
++			grow(&mut chain, &mut aux, Some(&vote));
++		}
++		while chain.height() < EPOCH + GRACE {
++			grow(&mut chain, &mut aux, None);
++		}
++		let mut fresh = Consensus::new(Vec::new());
++		assert!(fresh.came(&one_hash, one.clone()));
++		let looked = fresh.look(&chain, &aux);
++		let (_, decided, _) = fresh.votes();
++		assert_eq!(
++			decided.counts,
++			[(most_hash, EPOCH - 1, EPOCH), (one_hash, 1, 71)]
++		);
++		// The most voted is wanted, and has not been asked for of anyone.
++		assert_eq!(
++			(looked.wanted, fresh.times_asked(&most_hash)),
++			(vec![most_hash], 0)
++		);
++		let winner = fresh.current().0.winner;
++		assert_ne!(
++			winner.map(|(hash, _)| hash),
++			Some(one_hash),
++			"the file of 1 vote of {} is in force, the file of {} votes not having been asked for once: {:?}",
++			EPOCH,
++			EPOCH - 1,
++			fresh.current().0.file
++		);
++		// And when the most voted comes, it is in force.
++		assert!(fresh.came(&most_hash, most));
++		fresh.look(&chain, &aux);
++		assert_eq!(fresh.current().0.winner, Some((most_hash, EPOCH - 1)));
++	}
++
+ 	#[test]
+ 	fn consensus_changed_late_stands_beside() {
+ 		// Decided when the wait was over by the votes that were had; and

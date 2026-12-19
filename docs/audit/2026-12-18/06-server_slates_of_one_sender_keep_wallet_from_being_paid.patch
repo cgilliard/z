@@ -1,0 +1,109 @@
+diff --git a/src/server.rs b/src/server.rs
+index 49dba8b..d67c5cd 100644
+--- a/src/server.rs
++++ b/src/server.rs
+@@ -7769,6 +7769,104 @@ mod test {
+ 		);
+ 	}
+ 
++	/// `slate` comes to the wallet of `listener`, sealed to what it
++	/// `announced`, of the node at `from` that the wallet is reached at,
++	/// as a payer's does: whether that node is told that the wallet took
++	/// it, which whoever gave it is then told as passed on.
++	fn slate_comes(
++		(listener, shared): (&mut Listener, &Shared),
++		announced: &[u8],
++		slate: &crate::slate::Slate,
++		from: SocketAddr,
++	) -> bool {
++		use crate::online::Out;
++		use crate::relay::Notice;
++		use crate::sealed;
++		let now = time::now();
++		let to = sealed::Announced::read(announced, now / 1000).unwrap();
++		let reply = crate::mlkem::keygen(&[5; 64]);
++		let (kind, body) = (sealed::KIND_SLATE, slate.to_bytes());
++		let chance = super::chance().unwrap();
++		let bytes = sealed::seal(&to, reply.public_key(), kind, &body, &chance).unwrap();
++		let id = sealed::sealed_id(&bytes);
++		let (outs, _, events) = {
++			let mut guard = chained(shared);
++			let Chained { relay, online, .. } = &mut *guard;
++			let came = (sync::Object::Sealed, id, bytes, from);
++			super::came_whole((relay, online), came, &|_: &Name| None, now)
++		};
++		listener.wallet_events(shared, &[], events);
++		outs.contains(&Out::Notice(from, id, Notice::Taken))
++	}
++
++	#[test]
++	fn server_slates_of_one_sender_keep_wallet_from_being_paid() {
++		// Whoever knows a wallet's address seals slates to it, each of a
++		// new id and of no invoice, as many as are answered in a minute:
++		// and each is answered, as any payment asked of the wallet is.
++		// Then one who would pay the wallet seals a true slate to it,
++		// which comes while there is no room: and it ought to be answered,
++		// once there is room if not at once; or else not be taken, so that
++		// whoever sent it is not told that it was passed on, and may send
++		// it again. Taken and never answered, the payer waits for an
++		// answer for as long as a message is kept, and gives the payment
++		// up: and the room that comes is the first sender's to take, with
++		// the next slate that he seals, for as long as he cares to.
++		use crate::online::Online;
++		use crate::slate::Slate;
++		let (dir, mut listener, _) = listening("server_slates_of_one_sender", false);
++		let shared = listener.chain.clone().unwrap();
++		let wallet = Arc::new(Mutex::new(Wallet::new([1; 16])));
++		let mut random = super::chance;
++		let online = Online::new(super::signing_key(&wallet), time::now(), &mut random);
++		let mut online = online.unwrap();
++		let announced = online.bound(0).unwrap();
++		{
++			let mut guard = chained(&shared);
++			guard.online = Some(online);
++			// (One a minute, as a node may be told: each answer is signed,
++			// and the test is to be short.)
++			guard.asked_most = 1;
++		}
++		listener.wallet = Some(wallet.clone());
++		let from = SocketAddr::from(([10, 0, 0, 66], 3737));
++		let junk = |n: u8| Slate::begun([n; 16], (5, 1), [9; 32], b"", b"");
++		let payers = Slate::begun([7; 16], (3, 1), [2; 32], b"", b"");
++		// The first sender's slate comes, and is answered: and no more are
++		// in this minute.
++		slate_comes((&mut listener, &shared), &announced, &junk(1), from);
++		assert!(
++			purse(&wallet).answered_slate(&[1; 16]),
++			"the wallet answered no slate at all"
++		);
++		// (As if that had been all but a minute ago: so that room comes
++		// while the test waits, and not a minute on.)
++		let soon = 1_500;
++		for at in chained(&shared).asked.iter_mut() {
++			*at = time::now() - 60_000 + soon;
++		}
++		// The payer's slate comes while there is no room.
++		let taken = slate_comes((&mut listener, &shared), &announced, &payers, from);
++		// Room comes, and the node has its turn: and then the first
++		// sender's next slate comes, as one of his does every moment.
++		sleep(Duration::from_millis(soon + 100));
++		listener.tick(time::now());
++		listener.wallet_events(&shared, &[], Vec::new());
++		slate_comes((&mut listener, &shared), &announced, &junk(2), from);
++		listener.tick(time::now());
++		listener.wallet_events(&shared, &[], Vec::new());
++		let answered = purse(&wallet).answered_slate(&[7; 16]);
++		let next = purse(&wallet).answered_slate(&[2; 16]);
++		let _ = fs::remove_dir_all(&dir);
++		assert!(
++			answered || !taken,
++			"a true payment was taken (its payer is told that it was passed on, and waits) and \
++			 was not answered, for the slates of one sender: whose next was answered ({}) when \
++			 room came",
++			next
++		);
++	}
++
+ 	#[test]
+ 	fn server_new() {
+ 		let config = NodeConfig {
